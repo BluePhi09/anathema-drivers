@@ -66,6 +66,7 @@ struct Mode {
 class NVCleanFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NVCleanFB)
     friend struct SleepIo;
+    friend struct PlugIo;
     struct State {
         IOPCIDevice *pci;
         nvc_gpu_desc desc;
@@ -110,6 +111,7 @@ class NVCleanFB : public IOFramebuffer {
     void displayUp(const nvc_display &d);
     void displayChanged();
     void tellFamily(IOIndex event, bool there);
+    void monitorCame(const nvc_display &d);
     void offerDisplay(const nvc_display &d);
     void offerCard(const char *when);
     void nameAccelerator();
@@ -416,8 +418,31 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
     fb->release();
 }
 
+struct PlugIo {
+    NVCleanFB *fb;
+    nvc_display *d;
+    uint64_t worst;                 // the longest look so far, ns
+    bool look()
+    {
+        const uint64_t t0 = mk_now_ns();
+        const int found = nvc_display_look(d, 0);
+        const uint64_t took = mk_now_ns() - t0;
+        if (took > worst + worst / 2) { worst = took; mk_log("looking at the monitors took %llu us", took / 1000); }
+        return found;
+    }
+    template <class Do> bool gated(Do go)
+    {
+        const auto run = [](OSObject *, void *a, void *, void *, void *) -> IOReturn { return (*(Do *)a)() ? kIOReturnSuccess : kIOReturnNotReady; };
+        IOWorkLoop *gate = fb->getControllerWorkLoop();         // none: not opened yet
+        return (gate ? gate->runAction(run, fb, &go) : run(fb, &go, nullptr, nullptr, nullptr)) == kIOReturnSuccess;
+    }
+    bool leaving() { return fb->s->stopped; }
+    bool light() { return nvc_display_light(d) == 0; }
+    void tell() { fb->monitorCame(*d); }
+};
+
 // Monitors that are switched on or plugged in later, and one that was pulled and comes back: they get the picture there is, in the size it has.
-// NVKMS reports a change. In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
+// NVKMS reports a change (nvc_display_wait: once it is quiet again). In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
 // nothing moves, as reading a monitor's EDID holds up the flips.
 void NVCleanFB::plugWatch(void *ctx)
 {
@@ -433,29 +458,23 @@ void NVCleanFB::plugWatch(void *ctx)
             if (n != scan_shown(s->pipe)) continue;
         }
         if (s->stopped) break;
-        const uint64_t t0 = mk_now_ns();
-        const int found = s->sleep.asks([d] { return nvc_display_look(d, 0) != 0; });
-        const uint64_t took = mk_now_ns() - t0;
-        if (took > worst + worst / 2) { worst = took; mk_log("looking at the monitors took %llu us", took / 1000); }
-        if (!found) continue;
-        // with the gate held: a sleep takes the surface away, and a wake shows a new one, which displayUp must not undo
-        auto light = [](OSObject *o, void *a, void *, void *, void *) -> IOReturn {
-            NVCleanFB *fb = (NVCleanFB *)o;
-            State *s = fb->s;
-            nvc_display *d = (nvc_display *)a;
-            if (s->stopped || !s->sleep.asks([d] { return nvc_display_light(d) == 0; })) return kIOReturnNotReady;
-            const bool other = d->edid_len != s->edidLen || memcmp(d->edid, s->edid, d->edid_len);
-            fb->displayUp(*d);
-            if (other) fb->displayChanged();
-            return kIOReturnSuccess;
-        };
-        IOWorkLoop *gate = fb->getControllerWorkLoop();
-        if ((gate ? gate->runAction(light, fb, d) : light(fb, d, nullptr, nullptr, nullptr)) != kIOReturnSuccess) continue;
+        PlugIo io = { fb, d, worst };
+        const bool lit = s->sleep.monitors(io);
+        worst = io.worst;
+        if (!lit) continue;
         persist_lit(d->mode.width, d->mode.height, d->mode.refresh_mhz);
         mk_console("nvclean: a monitor came: %ux%u lit on the NVIDIA card", d->mode.width, d->mode.height);
     }
     if (d) IOFree(d, sizeof(nvc_display));
     fb->release();
+}
+
+// With the gate held, like the lighting before it (CardSleep::monitors).
+void NVCleanFB::monitorCame(const nvc_display &d)
+{
+    const bool other = d.edid_len != s->edidLen || memcmp(d.edid, s->edid, d.edid_len);
+    displayUp(d);
+    if (other) displayChanged();
 }
 
 void NVCleanFB::displayUp(const nvc_display &d)
@@ -691,6 +710,7 @@ void NVCleanFB::serverOpens()
 void NVCleanFB::systemWillShutdown(IOOptionBits spec)
 {
     if (s) s->stopped = true;       // the watch must not take a card that is being switched off for a lost one
+    if (s && s->cur == kNativeMode) nvc_display_leave();
     IOFramebuffer::systemWillShutdown(spec);
 }
 
@@ -923,6 +943,7 @@ void NVCleanFB::displayChanged()
 void NVCleanFB::stop(IOService *provider)
 {
     if (s) s->stopped = true;
+    if (s && s->cur == kNativeMode) nvc_display_leave();    // plugWatch lets go of this object at once, or the kext could not be unloaded for a while
     if (s && s->gpu) { s->gpu->end(); s->gpu->detach(provider); OSSafeReleaseNULL(s->gpu); }
     IOFramebuffer::stop(provider);
 }

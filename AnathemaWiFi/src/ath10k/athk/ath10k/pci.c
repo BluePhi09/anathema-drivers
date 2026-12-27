@@ -2166,6 +2166,9 @@ static void ath10k_pci_hif_stop(struct ath10k *ar)
 	ath10k_pci_irq_sync(ar);
 
 	ath10k_core_napi_sync_disable(ar);
+	/* ANX: before the reset, not only in ath10k_pci_flush(). Without memory for a buffer it tries again 50 ms later; a card in reset says
+	 * its rings are empty, and the buffers put in a second time push out the first ones: lost for good, up to 636 of them */
+	ath10k_pci_rx_retry_sync(ar);
 
 	cancel_work_sync(&ar_pci->dump_work);
 

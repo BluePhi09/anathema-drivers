@@ -26,7 +26,7 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
-void rtw_want_start(void); void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
+void rtw_want_start(bool want); void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
 #ifndef rtw_given_up			/* the other drivers have their own */
 void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the same */
@@ -39,7 +39,7 @@ struct mlme { struct sk_buff_head q; struct wiphy_work work; };
 static struct sta_ctx {
 	struct rtw_sta_events ev; void *evctx;
 	struct pci_dev pdev; const struct pci_driver *drv;
-	struct ieee80211_hw *hw; bool registered, started, joined, authorized, assoc, dead;
+	struct ieee80211_hw *hw; size_t priv_size; bool registered, started, joined, authorized, assoc, dead;
 	struct ieee80211_vif *vif; struct ieee80211_sta *sta; struct ieee80211_chanctx_conf *ctx;
 	enum ieee80211_sta_state state;
 	u8 zero_mac[8];
@@ -250,6 +250,7 @@ struct ieee80211_hw *ieee80211_alloc_hw(size_t priv, const struct ieee80211_ops 
 		kfree(hw);
 		return NULL;
 	}
+	S.priv_size = priv;
 	hw->wiphy->hw = hw;
 	hw->wiphy->rts_threshold = ~0U;
 	hw->ops = ops;
@@ -266,6 +267,7 @@ void ieee80211_free_hw(struct ieee80211_hw *hw)
 	if (S.hw == hw)
 		S.hw = NULL;
 	rtw_wiphy = NULL;
+	rtw_works_forget(hw->priv, S.priv_size);
 	kfree(hw->priv);
 	kfree(hw->wiphy);
 	kfree(hw);
@@ -1895,7 +1897,7 @@ static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 static bool leave(int reason)
 {
 	u8 body[2] = { (u8)reason, (u8)(reason >> 8) };
-	bool anew;
+	bool anew, given;
 	if (!S.sta && !S.ctx)
 		return false;
 	S.authorized = S.changing = false;
@@ -1928,7 +1930,7 @@ static bool leave(int reason)
 		S.tx_ba[t].late = 0;
 	}
 	skb_queue_purge(&S.mlme.q);
-	if (S.dead)
+	if ((given = S.dead))
 		rtw_given_up(S.hw, S.sta);		/* while the keys and the station are still there */
 	key_off(&S.ptk, true);
 	for (int i = 0; i < 4; i++)
@@ -1950,6 +1952,8 @@ static bool leave(int reason)
 	if (!S.dead)
 		S.hw->ops->link_info_changed(S.hw, S.vif, &S.vif->bss_conf, BSS_CHANGED_BSSID);
 	channel_leave(&S.vif->bss_conf);
+	if (S.dead && !given)				/* it died while we waited for it above */
+		rtw_given_up(S.hw, S.sta);
 	if (S.sta) {
 		for (int t = 0; t < NTIDS; t++)
 			kfree(S.sta->txq[t]);
@@ -2122,6 +2126,7 @@ void rtw_sta_remove(void)
 	if (S.drv)
 		S.drv->remove(&S.pdev);
 	S.drv = NULL;
+	rtw_works_forget(&S, sizeof S);			/* the next probe wipes it */
 	rtw_napi_forget();
 	rtw_devm_free_all();
 	rtw_os_unlock();
@@ -2142,8 +2147,10 @@ void rtw_sta_info(uint8_t mac[6], char fw[32], unsigned *bands)
 
 static void vif_free(void)
 {
-	if (S.vif)
+	if (S.vif) {
+		rtw_works_forget(S.vif, sizeof *S.vif + (size_t)S.hw->vif_data_size);
 		kfree(S.vif->txq);
+	}
 	kfree(S.vif);
 	S.vif = NULL;
 }
@@ -2252,8 +2259,8 @@ void rtw_sta_poll(void)
 }
 
 /* true, once: every frame from the access point is refused as sent before. The link has to be made anew */
-/* a driver's own word that its card has to be started anew (rtw88: rtw_check_answers) */
-void rtw_want_start(void) { S.want_start = true; }
+/* a driver's own word that its card has to be started anew, or no longer (rtw88: rtw_check_answers) */
+void rtw_want_start(bool want) { S.want_start = want; }
 int rtw_sta_start_anew(void)
 {
 	bool want;

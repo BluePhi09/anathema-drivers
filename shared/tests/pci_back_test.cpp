@@ -11,14 +11,14 @@ static const int kBar = 0x18;
 
 struct Card : IOPCIDevice {
 	AnaPCIBack b = {}; uint8_t was[256];
-	void set(int r, uint32_t v, int n) { memcpy(space + r, &v, n); }
-	uint32_t at(int r, int n) { uint32_t v = 0; memcpy(&v, space + r, n); return v; }
+	void set(int r, uint32_t v, int n) { memcpy(conf + r, &v, n); }
+	uint32_t at(int r, int n) { uint32_t v = 0; memcpy(&v, conf + r, n); return v; }
 	explicit Card(uint16_t msiControl = 0x0181) {            // a card in use
-		memset(space, 0, sizeof space); set(0, 0x816810ec, 4); set(4, 0x0406, 2); set(8, 0x02000007, 4); set(0xc, 0x40, 1);
+		memset(conf, 0, sizeof conf); set(0, 0x816810ec, 4); set(4, 0x0406, 2); set(8, 0x02000007, 4); set(0xc, 0x40, 1);
 		set(0x10, 0x1001, 4); set(0x18, 0x81100004, 4); set(0x20, 0x8110000c, 4); set(0x24, 0x2, 4); set(0x30, 0x81200000, 4); set(0x2c, 0x012310ec, 4); set(0x3c, 0x010b, 2);
 		set(0x50, 5, 1); set(0x52, msiControl, 2); set(0x54, 0xfee00000, 4); set(0x58, 0x11, 4); set(0x5c, 0x4071, 4); set(0x60, 0xfe, 4);
 		set(0x70, 0x10, 1); set(0x72, 2, 2); set(0x78, 0x2010, 2); set(0x80, 0x40, 2); set(0x98, 0x9, 2);
-		memcpy(was, space, sizeof was);
+		memcpy(was, conf, sizeof was);
 	}
 	bool tick(bool runs) { return anaPCIBack(&b, this, kBar, runs); }
 	void lost() { there = false; }
@@ -26,7 +26,7 @@ struct Card : IOPCIDevice {
 		there = true; set(4, 0, 2); set(0xc, 0, 1); set(0x30, 0, 4); for (int r = 0x10; r < 0x28; r += 4) set(r, r == 0x10 ? 1 : r == 0x18 ? 4 : r == 0x20 ? 0xc : 0, 4);
 		set(0x3c, 0x0100, 2); set(0x52, 0x0180, 2); for (int r = 0x54; r < 0x64; r += 4) set(r, 0, 4); set(0x78, 0x2810, 2); set(0x80, 0, 2); set(0x98, 0, 2);
 	}
-	bool asBefore() { was[4] &= ~4; bool same = !memcmp(space, was, sizeof was); was[4] |= 4; return same; }        // but for bus mastering
+	bool asBefore() { was[4] &= ~4; bool same = !memcmp(conf, was, sizeof was); was[4] |= 4; return same; }        // but for bus mastering
 };
 
 struct XCard : Card {                                    // on MSI-X, as the RTL8125: two interrupts in use, one of them masked
@@ -34,7 +34,7 @@ struct XCard : Card {                                    // on MSI-X, as the RTL
 	explicit XCard(int n) : Card(0x0180), size(n) {
 		msix = 0xb0; set(0xb0, 0x11, 1); set(0xb2, 0x8000 | (n - 1), 2); set(0xb4, 16 | 4, 4); for (int r = 0x54; r < 0x64; r += 4) set(r, 0, 4);
 		blank(); for (int i = 0; i < 2 && i < n; i++) { uint32_t *v = memory + 4 + i * 4; v[0] = 0xfee00000 + i * 0x1000; v[1] = i; v[2] = 0x4071 + i; v[3] = i; }
-		memcpy(was, space, sizeof was); memcpy(tableWas, memory, sizeof memory);
+		memcpy(was, conf, sizeof was); memcpy(tableWas, memory, sizeof memory);
 	}
 	void blank() { memset(memory, 0, 16); for (int i = 0; i < 40; i++) { uint32_t *v = memory + 4 + i * 4; v[0] = v[1] = v[2] = 0; v[3] = 1; } }
 	void gone() { lost(); empty(); blank(); set(0xb2, size - 1, 2); }
@@ -44,8 +44,8 @@ struct XCard : Card {                                    // on MSI-X, as the RTL
 int main() {
 	static const int kControls[] = {0x0181, 0x0081, 0x0101, 0x0001};
 	for (int control : kControls) {    // the way it should go, twice; every shape of the message interrupt
-		Card c((uint16_t)control); if (!(control & 0x80)) { c.set(0x60, 0, 4); memcpy(c.was, c.space, 256); }
-		if (!(control & 0x100)) c.set(control & 0x80 ? 0x60 : 0x5c, 0, 4), memcpy(c.was, c.space, 256);
+		Card c((uint16_t)control); if (!(control & 0x80)) { c.set(0x60, 0, 4); memcpy(c.was, c.conf, 256); }
+		if (!(control & 0x100)) c.set(control & 0x80 ? 0x60 : 0x5c, 0, 4), memcpy(c.was, c.conf, 256);
 		for (int n = 1; n <= 2; n++) {
 			CHECK(!c.tick(true)); CHECK(!c.tick(true)); if (n == 1) CHECK(!c.writes);
 			c.lost(); int w = c.writes; CHECK(!c.tick(false)); CHECK(c.writes == w);

@@ -22,9 +22,12 @@ enum { kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress1 = 0x14, kIOPCIC
        kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryIncoherentIOFlush = 1, kIOMemoryMapperNone = 0 };
 static const task_t kernel_task = 0;
 static void IOLog(const char *, ...) {}
-#define IONew(T, n) ((T *)malloc(sizeof(T) * (n)))
+static int asked, refuse;                               // requests for memory: the refuse-th is refused, negative: and all later ones, 0: none
+static bool no() { asked++; return refuse && (refuse < 0 ? asked >= -refuse : asked == refuse); }
+static void *memory(uint64_t n) { if (no()) return nullptr; void *p = malloc(n); memset(p, 0xa5, n); return p; }
+#define IONew(T, n) ((T *)memory(sizeof(T) * (n)))
 #define IODelete(p, T, n) free(p)
-#define IOMalloc(n) malloc(n)
+#define IOMalloc(n) memory(n)
 #define IOFree(p, n) free(p)
 #define bzero(p, n) memset((void *)(p), 0, n)
 #define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
@@ -49,7 +52,7 @@ class IOMemoryDescriptor : public OSObject { public:
 	void performOperation(int, uint64_t, uint64_t) {}
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
-	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, int, uint64_t n, uint64_t) { auto *m = new IOBufferMemoryDescriptor; m->b.resize(n); return m; }
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, int, uint64_t n, uint64_t) { if (no()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->b.resize(n); return m; }
 	void *getBytesNoCopy() { return b.data(); }
 };
 struct IOMemoryMap : OSObject { uint64_t getLength() { return 0; } uint64_t getVirtualAddress() { return 0; } };
@@ -61,7 +64,12 @@ static uint32_t cfg[64];                   // the card's config space, and wheth
 static bool cfgGone;
 static int cfgUsed;
 struct IODeviceMemory : OSObject { uint64_t pa = 0xd0000000, len = 256u << 20; uint64_t getPhysicalAddress() { return pa; } uint64_t getLength() { return len; } };
-struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } 
+struct IOPCIAddressSpace { uint32_t bits; };
+struct IOPCIDevice {
+	IOPCIAddressSpace space = {}; bool isInactive() { return false; }       // (shared/pci_quiet.h: a card taken out in order)
+	uint16_t configRead16(IOPCIAddressSpace, uint8_t at) { return configRead16(at); }
+	void configWrite16(IOPCIAddressSpace, uint8_t at, uint16_t v) { configWrite16(at, v); }
+	IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } 
 	void bit(uint32_t b, bool on) { if (!cfgGone) cfg[1] = on ? cfg[1] | b : cfg[1] & ~b; }
 	void setMemoryEnable(bool on) { bit(2, on); }
 	void setIOEnable(bool on) { bit(1, on); }
@@ -76,15 +84,16 @@ struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegi
 
 struct IOLock {};
 static IOLock aLock;
-static IOLock *IOLockAlloc() { return &aLock; }
-static void IOLockFree(IOLock *) {}
+static int locks;
+static IOLock *IOLockAlloc() { return no() ? nullptr : (locks++, &aLock); }
+static void IOLockFree(IOLock *) { locks--; }
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 struct IOSimpleLock { bool held; };
 static IOSimpleLock aSpin;
 static void (*otherCPU)();           // runs whenever the registers are free
-static IOSimpleLock *IOSimpleLockAlloc() { return &aSpin; }
-static void IOSimpleLockFree(IOSimpleLock *) {}
+static IOSimpleLock *IOSimpleLockAlloc() { return no() ? nullptr : (locks++, &aSpin); }
+static void IOSimpleLockFree(IOSimpleLock *) { locks--; }
 static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { CHECK(!l->held); l->held = true; return 0; }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = false; if (otherCPU) otherCPU(); }
 
@@ -148,20 +157,45 @@ void fbClearSurface(FBHW *h, uint64_t bytes) { CHECK(bytes <= h->surfMax); }
 bool edidValid(const uint8_t *) { return false; }
 uint32_t edidModes(const uint8_t *, uint32_t, FBMode *, uint32_t, FBMode *) { return 0; }
 void addStdModes(FBHW *, const FBMode &, bool, uint32_t, uint32_t, uint64_t) {}
-bool idProbe(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; d->on = true; return true; }
+// the sockets: what is in each, which of them say what it is, and what the driver did to the output
+static bool pipeAtStart = true;
+static uint32_t plugged = 2;
+static uint8_t monitorIn[4] = {0, 1, 0, 0};      // the EDID's first byte, 0: says nothing
+static int sets, setsFail;
+static bool lightsUp(IDisp *d) { sets++; return d->on = !(setsFail && setsFail--); }
+bool idProbe(IDisp *d)
+{
+	if (!pipeAtStart) return false;
+	d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; return d->on = true;
+}
 bool idCanSetModes(const IDisp *) { return true; }
-bool idColdStart(IDisp *) { return false; }
-bool idReadSink(IDisp *d) { d->sink.edidLen = 128; d->sink.edid[0]++; return true; }
-bool idConnected(IDisp *) { return true; }
-uint32_t idEdidModes(const uint8_t *, uint32_t, FBMode *m, uint32_t) { memcpy((void *)m, offered, sizeof offered); return offeredN; }
+bool idColdStart(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
+uint32_t idPlugged(IDisp *) { return plugged; }
+bool idFindMonitor(IDisp *d, uint32_t at)
+{
+	for (int p = 1; p <= 3; p++)
+		if (at & 1u << p && monitorIn[p]) { d->ddi = p; d->link = kIDDP; d->sink = IDSink{}; d->sink.edidLen = 128; d->sink.edid[0] = monitorIn[p]; return true; }
+	return false;
+}
+void idTake(IDisp *d, const IDisp *f) { CHECK(!d->on); d->ddi = f->ddi; d->link = f->link; d->sink = f->sink; d->cold = true; }
+bool idReadSink(IDisp *d)
+{
+	if (!monitorIn[d->ddi]) return false;
+	d->sink.edidLen = 128;
+	d->sink.edid[0] = monitorIn[d->ddi];
+	return true;
+}
+uint32_t idEdidModes(const uint8_t *, uint32_t len, FBMode *m, uint32_t) { memcpy((void *)m, offered, sizeof offered); return len ? offeredN : 0; }
+static void sockets(uint32_t p, uint8_t b, uint8_t c, uint8_t dd) { plugged = p; monitorIn[1] = b; monitorIn[2] = c; monitorIn[3] = dd; }
 bool idModeOK(const IDisp *, const FBMode &) { return true; }
 bool idCompute(const IDisp *, const FBMode &, const IDSurface &, IDState *) { return true; }
-bool idSetMode(IDisp *, IDState *) { return true; }
-bool idSetPower(IDisp *, bool) { return true; }
+bool idSetMode(IDisp *d, IDState *) { return lightsUp(d); }
+bool idSetPower(IDisp *d, bool on) { if (on == d->on) return true; if (!on) { d->on = false; return true; } return lightsUp(d); }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
 void idIrqEnable(IDisp *, bool, bool) {}
 void idIrqDisable(IDisp *) {}
+bool idIrqCheck(IDisp *) { return false; }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
 
@@ -194,6 +228,9 @@ static void firmware(FBHW *h, uint32_t w, uint32_t hh, uint32_t stride)
 }
 static void up(FBHW *h)
 {
+	sockets(2, 1, 0, 0);
+	pipeAtStart = true;
+	setsFail = 0;
 	firmware(h, 1024, 768, 4096);
 	offered[0] = mode(1920, 1080);
 	offeredN = 1;
@@ -221,12 +258,46 @@ static void testStop()
 	surface->release();
 }
 
+// WindowServer leaves the display pipe while the chip doesn't answer: its clock can't be told, and what is written is lost
+static void testSilentHome(bool clockSeen)
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+	surface->b.resize(1920 * 1080 * 4);
+	AnaScanoutFrame f = {};
+	f.md = surface;
+	f.w = 1920;
+	f.h = 1080;
+	f.stride = 1920 * 4;
+	const uint32_t home = (uint32_t)h.surfOffset;
+	CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && reg(PLANE_SURF) != home);
+	reg(PLANE_SURFLIVE) = reg(PLANE_SURF);
+	const std::vector<uint32_t> before = regs;
+	if (!clockSeen) reg(CLOCK) = 0;
+	intelFlipHome(&h, true);
+	intelFlipCheck(&h);
+	regs = before;                                          // all of it was lost
+	intelFlipCheck(&h);
+	CHECK(reg(PLANE_SURF) == home);
+	reg(PLANE_SURFLIVE) = home;
+	intelFlipCheck(&h);
+	reg(PLANE_SURF) = reg(PLANE_SURFLIVE) = 0x123000;       // there once: a later mode set's plane is its own business
+	intelFlipCheck(&h);
+	CHECK(reg(PLANE_SURF) == 0x123000);
+	intelStop(&h);
+	intelFree(&h);
+	surface->release();
+}
+
 static void testBiggerMonitor()
 {
 	FBHW h;
 	up(&h);
 	CHECK(intelSetMode(&h, 0));
-	offered[0] = mode(2560, 1600);                          // needs more than the screen memory made for the first one
+	sockets(2, 7, 0, 0);
+	offered[0] = mode(3840, 2160);                          // needs more than the screen memory made for the first one
 	offered[1] = mode(1280, 720);
 	offeredN = 2;
 	CHECK(intelReplug(&h) == 3);
@@ -236,7 +307,91 @@ static void testBiggerMonitor()
 		CHECK((uint64_t)strideFor(h.modes[i]) * h.modes[i].srcH <= room);
 		small = small || h.modes[i].srcW == 1280;
 	}
-	CHECK(small && h.modes[h.curMode].srcW == 1920);        // what runs is still said to run
+	const FBMode &now = h.modes[h.curMode];                 // the size macOS draws in goes on, on the new monitor's own timing
+	CHECK(small && now.srcW == 1920 && now.srcH == 1080 && now.hActive == 3840 && I(&h)->d.on);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// switched on with the monitor off: macOS gets a screen it can open, the output stays off, and the first monitor in any
+// socket is lit without anybody asking for a mode
+static void testNoMonitor()
+{
+	FBHW h;
+	firmware(&h, 1024, 768, 4096);
+	pipeAtStart = false;
+	setsFail = 0;
+	sockets(0, 0, 0, 0);
+	offered[0] = mode(2560, 1440);
+	offered[1] = mode(1920, 1080);
+	offeredN = 2;
+	sets = 0;
+	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && intelNoMonitor(&h) && !h.edidLen && h.modeCount == 1);
+	CHECK(intelSetMode(&h, 0) && h.modes[0].srcW == 1920 && intelPower(&h, false) && intelPower(&h, true) && !sets);
+	CHECK(h.surfMax >= 2560 * 1440 * 4);                    // room for a larger one
+	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4 && intelLookAgain(&h) == 2000 && intelNoMonitor(&h));
+	plugged = 8;                                            // something is there and says nothing yet
+	for (int i = 0; i < 40; i++) CHECK(intelReplug(&h) == 4);
+	CHECK(intelLookAgain(&h) == 30000 && !sets);
+	monitorIn[3] = 5;
+	CHECK(intelReplug(&h) == 3 && !intelNoMonitor(&h) && sets == 1 && I(&h)->d.on && h.ddi == 3 && h.edidLen == 128);
+	CHECK(h.modes[h.curMode].srcW == 2560);                 // its own size: nothing was on screen before
+	intelStop(&h);
+	intelFree(&h);
+}
+
+static void testSockets()
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	Intel *in = I(&h);
+	sets = 0;
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 1 && !sets && in->d.on);
+	sockets(4, 0, 1, 0);                                    // the same monitor, one socket further
+	const uint32_t size = h.modes[h.curMode].srcW;
+	CHECK(intelReplug(&h) >= 2 && sets == 1 && in->d.on && in->d.ddi == 2 && h.ddi == 2 && h.modes[h.curMode].srcW == size);
+	sets = 0;                                               // a second one next to it is none of our business, nor is its event
+	sockets(12, 0, 1, 9);
+	in->d.plugSeen = 8;
+	CHECK(intelReplug(&h) == 2 && !sets && in->d.ddi == 2);
+	in->d.plugSeen = 4;                                     // its own cable: DisplayPort has to be trained again
+	CHECK(intelReplug(&h) == 2 && sets == 1);
+	// the screen goes off, the monitor is pulled, the screen comes on and fails, the monitor comes back
+	CHECK(intelPower(&h, false) && !in->d.on);
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 1);
+	setsFail = 1;
+	CHECK(!intelPower(&h, true) && !in->d.on);
+	sockets(4, 0, 1, 0);
+	CHECK(intelReplug(&h) == 2 && in->d.on);
+	// another monitor while the screen is off: it stays off until macOS turns it on
+	CHECK(intelPower(&h, false));
+	sockets(2, 6, 0, 0);
+	CHECK(intelReplug(&h) == 3 && !in->d.on && in->d.ddi == 1);
+	CHECK(intelPower(&h, true) && in->d.on);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// the firmware's picture runs, but no socket has a monitor: that picture is left alone until one comes
+static void testFirmwareAlone()
+{
+	FBHW h;
+	firmware(&h, 1024, 768, 4096);
+	pipeAtStart = true;
+	setsFail = sets = 0;
+	sockets(0, 0, 0, 0);
+	offered[0] = mode(1920, 1080);
+	offeredN = 0;
+	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && !intelNoMonitor(&h) && h.modeCount == 1 && !sets && I(&h)->d.on);
+	CHECK(intelReplug(&h) == 1 && !sets);
+	plugged = 2;
+	CHECK(intelReplug(&h) == 4 && !sets && I(&h)->d.on);
+	monitorIn[1] = 3;
+	offeredN = 1;
+	CHECK(intelReplug(&h) == 3 && sets == 1 && I(&h)->d.on && h.modes[h.curMode].srcW == 1024);      // scaled up until macOS asks
 	intelStop(&h);
 	intelFree(&h);
 }
@@ -484,17 +639,69 @@ static void testSvgaBusy()
 	}
 }
 
+// no memory: each request refused once, alone and with all later ones. The driver may do without its part, the picture must not go
+static void testNoMemory()
+{
+	IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+	surface->b.resize(1920 * 1080 * 4);
+	int places = 0, unstarted = 0;
+	for (int all = 0; all < 2; all++) for (int at = 1;; at++) {
+		FBHW h;
+		firmware(&h, 1920, 1080, 7680);
+		pipeAtStart = true;
+		setsFail = 0;
+		sockets(2, 7, 0, 0);
+		offered[0] = mode(1920, 1080);
+		offered[1] = mode(1280, 720);
+		offeredN = 2;
+		const int before = locks;
+		asked = 0;
+		refuse = all ? -at : at;
+		if (intelProbe(&h) && intelStart(&h)) {
+			CHECK(h.modeCount && h.curMode < h.modeCount);
+			const bool lit = intelSetMode(&h, h.curMode);
+			CHECK(lit || !intelSetsModes(&h));
+			AnaScanoutFrame f = {};
+			f.md = surface; f.w = 1920; f.h = 1080; f.stride = 7680;
+			const bool shown = intelFlipShow(&h, &f) == kIOReturnSuccess;
+			CHECK(!shown || f.seq == intelFlipFrames(&h));
+			if (intelSetsModes(&h)) {
+				sockets(8, 0, 0, 5);                    // the monitor goes into another socket
+				intelReplug(&h);
+				refuse = 0;                             // there is memory again: the next look finds it
+				intelReplug(&h);
+				CHECK(I(&h)->d.on && h.ddi == 3);
+			}
+		} else unstarted++;
+		refuse = 0;
+		const bool past = asked < at;
+		intelStop(&h);
+		intelFree(&h);
+		CHECK(locks == before);
+		if (past) break;
+		places++;
+	}
+	surface->release();
+	CHECK(places > 10 && unstarted < places);
+	printf("no memory: %d places, %d starts refused\n", places, unstarted);
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();
+	if (!only || only == 8) testNoMonitor();
+	if (!only || only == 9) testSockets();
+	if (!only || only == 10) testFirmwareAlone();
+	if (!only || only == 11) testNoMemory();
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
-	if (!only || only == 7) testSvgaBusy();
-	if (!only || only == 8) testBochsAddresses();
-	if (!only || only == 9) testSvgaAddresses();
+	if (!only || only == 12) testSvgaBusy();
+	if (!only || only == 13) testBochsAddresses();
+	if (!only || only == 14) testSvgaAddresses();
+	if (!only || only == 7) { testSilentHome(true); testSilentHome(false); }
 	printf("hw: ok\n");
 }

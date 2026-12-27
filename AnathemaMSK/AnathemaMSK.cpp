@@ -17,7 +17,9 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/rx_watch.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -49,6 +51,10 @@ public:
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
         if (provider == pci && provider->isOpen(this)) provider->close(this);
         return IOEthernetController::didTerminate(provider, options, defer);
+    }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
     }
     void free() override;
 
@@ -116,6 +122,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     void updateLink();
     bool running() const { return (sc_if.if_flags & IFF_RUNNING) != 0; }
     bool up();
@@ -190,6 +197,7 @@ bool AnathemaMSK::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaMSK::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -330,7 +338,10 @@ void AnathemaMSK::second() {
     interrupt(NULL, 0);   /* anything a lost interrupt left behind, before the watchdog judges the ring */
     if (!running()) return;
     /* in place of OpenBSD's if_timer */
-    if (txWatch.stalled(sc_if.sk_cdata.sk_tx_prod != sc_if.sk_cdata.sk_tx_cons, sc_if.sk_cdata.sk_tx_cons, !linkUp)) {
+    /* a new ring begins with a descriptor that goes out together with the first frame: alone it is nothing to send */
+    const struct msk_chain_data &c = sc_if.sk_cdata;
+    bool none = c.sk_tx_prod == c.sk_tx_cons || (c.sk_tx_prod == 1 && c.sk_tx_cons == 0 && !c.sk_tx_busy[0]);
+    if (txWatch.stalled(!none, c.sk_tx_cons, !linkUp)) {
         if (stats) stats->outputErrors++;
         fault("sending stands still");
         return;
@@ -380,6 +391,7 @@ bool AnathemaMSK::start(IOService *provider) {
 
     pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    anaKeepBack(pci);
     pci->setMemoryEnable(true);
     /* msk(4): the control/status registers in the memory BAR at 0x10 (SK_PCI_LOMEM) */
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
@@ -495,6 +507,7 @@ void AnathemaMSK::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, ring.md != NULL, "AnathemaMSK");
     if (pci) pci->close(this);
     super::stop(provider);
 }

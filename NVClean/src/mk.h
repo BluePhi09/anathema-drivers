@@ -256,6 +256,7 @@ typedef struct {
     uint8_t edid[512];
     uint32_t edid_len;
     int dark;                                   /* no monitor: nobody sees it (kms.c) */
+    uint32_t serial;                            /* nvc_display_serial() as long as this is what the card shows */
 } nvc_display;
 
 /* The time limit for the whole start, seconds (boot-arg nvc_timeout, default 100, at least 10). */
@@ -290,8 +291,10 @@ int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
+void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
+uint32_t nvc_display_serial(void);
 int nvc_display_seen(void);                 /* a monitor is lit and still there */
-int nvc_display_look(nvc_display *out, int any_size);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: only in the size there is */
+int nvc_display_look(nvc_display *out, int any_size);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: the picture keeps its size, scaled if need be */
 int nvc_display_light(nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */

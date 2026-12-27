@@ -575,6 +575,23 @@ bool rtw_work_cancel(struct work_struct *w, bool sync)
 	return was;
 }
 
+/* MEM is about to be freed: no work inside it may stay in a list, whoever queued it and whatever stop left out. One that runs ends first */
+void rtw_works_forget(const void *mem, size_t size)
+{
+	struct work_struct *w, *next;
+	for (int i = 0; i < 2; i++) {
+		struct workq *q = &wq[i];
+		list_for_each_entry_safe(w, next, &q->l, entry)
+			if ((uintptr_t)w - (uintptr_t)mem < size)
+				work_unlist(w);
+		w = q->running;
+		if (w && (uintptr_t)w - (uintptr_t)mem < size && q->thread != rtw_os_self()) {
+			(void)WAIT(&q->running, q->running != w, 0ULL);
+			i = -1;				/* it may have queued itself or others again */
+		}
+	}
+}
+
 void rtw_work_flush(struct work_struct *w)
 {
 	struct workq *q = &wq[w->wiphy];

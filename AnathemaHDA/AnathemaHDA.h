@@ -36,6 +36,10 @@ enum AnaHDAKind { kAnaHDAOutput, kAnaHDADigital, kAnaHDAInput, kAnaHDAScreen = k
 // what an analog output can play through, each with a volume of its own
 enum AnaHDAWay { kAnaHDASpeakers, kAnaHDAHeadphones, kAnaHDALineOut, kAnaHDAWays };
 
+#ifndef ANA_HDA_READ
+#define ANA_HDA_READ(v) (v)	// test/ lets the chip give wrong answers here
+#endif
+
 class AnathemaHDADevice : public IOAudioDevice {
 	OSDeclareDefaultStructors(AnathemaHDADevice)
 	friend class AnathemaHDAEngine;
@@ -52,9 +56,9 @@ public:
 	bool command(UInt32 verb, UInt32 *resp, bool spare = false);
 
 	// register access
-	UInt8 r8(UInt32 o) { return *(volatile UInt8 *)(regs + o); }
-	UInt16 r16(UInt32 o) { return *(volatile UInt16 *)(regs + o); }
-	UInt32 r32(UInt32 o) { return *(volatile UInt32 *)(regs + o); }
+	UInt8 r8(UInt32 o) { return ANA_HDA_READ(*(volatile UInt8 *)(regs + o)); }
+	UInt16 r16(UInt32 o) { return ANA_HDA_READ(*(volatile UInt16 *)(regs + o)); }
+	UInt32 r32(UInt32 o) { return ANA_HDA_READ(*(volatile UInt32 *)(regs + o)); }
 	void w8(UInt32 o, UInt8 v) { *(volatile UInt8 *)(regs + o) = v; }
 	void w16(UInt32 o, UInt16 v) { *(volatile UInt16 *)(regs + o) = v; }
 	void w32(UInt32 o, UInt32 v) { *(volatile UInt32 *)(regs + o) = v; }
@@ -154,7 +158,8 @@ private:
 	UInt64 ringPhys = 0;
 	volatile UInt32 *corb = nullptr;
 	volatile UInt64 *rirb = nullptr;
-	UInt16 corbEntries = 0, rirbEntries = 0, rirbRead = 0;
+	UInt16 corbEntries = 0, rirbEntries = 0, corbWrite = 0, rirbRead = 0;
+	UInt8 ringSizes[2] = {};
 	bool pch = false;	// one of the ids that are matched whatever their class is (kPCH)
 	bool ungated = false;	// its resets need clock saving off, checkRings() found
 	bool gateTold = false;

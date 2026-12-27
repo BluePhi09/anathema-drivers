@@ -885,20 +885,20 @@ out_unlock:
 	return 0;
 }
 
-/* Anathema: asks 32 times for the receive ring's address, which we wrote. How
+/* Anathema: asks READS times for the receive ring's address, which we wrote. How
  * many answers were wrong; -1 if none was right (the card is gone, or never
  * tells this)
  */
-static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev)
+static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev, int reads)
 {
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	u32 dma = rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r.dma;
 	int i, wrong = 0;
 
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < reads; i++)
 		wrong += rtw_read32(rtwdev, RTK_PCI_RXBD_DESA_MPDUQ) != dma;
 
-	return wrong == 32 ? -1 : wrong;
+	return wrong == reads ? -1 : wrong;
 }
 
 static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
@@ -1221,7 +1221,8 @@ static void rtw_pci_irq_recognized(struct rtw_dev *rtwdev,
 		irq_status[3] = rtw_read32(rtwdev, RTK_PCI_HISR3);
 	else
 		irq_status[3] = 0;
-	irq_status[0] &= rtwpci->irq_mask[0];
+	/* ANX: and "no place left for a frame", see the caller. It is no reason for an interrupt */
+	irq_status[0] &= rtwpci->irq_mask[0] | IMR_RDU;
 	irq_status[1] &= rtwpci->irq_mask[1];
 	irq_status[3] &= rtwpci->irq_mask[3];
 	rtw_write32(rtwdev, RTK_PCI_HISR0, irq_status[0]);
@@ -1258,6 +1259,14 @@ static irqreturn_t rtw_pci_interrupt_threadfn(int irq, void *dev)
 	bool rx = false;
 
 	spin_lock_bh(&rtwpci->irq_lock);
+	/* ANX: we also look without an interrupt. While the card is being
+	 * started nobody can fetch frames yet; what is cleared here now is never
+	 * said again if the ring is full by then, and the card is deaf for good.
+	 */
+	if (!rtwpci->running) {
+		spin_unlock_bh(&rtwpci->irq_lock);
+		return IRQ_HANDLED;
+	}
 	rtw_pci_irq_recognized(rtwdev, rtwpci, irq_status);
 
 	if (irq_status[0] & IMR_MGNTDOK)
@@ -1274,7 +1283,8 @@ static irqreturn_t rtw_pci_interrupt_threadfn(int irq, void *dev)
 		rtw_pci_tx_isr(rtwdev, rtwpci, RTW_TX_QUEUE_VI);
 	if (irq_status[3] & IMR_H2CDOK)
 		rtw_pci_tx_isr(rtwdev, rtwpci, RTW_TX_QUEUE_H2C);
-	if (irq_status[0] & IMR_ROK) {
+	/* ANX: a full ring takes no frame, so none is ever reported again */
+	if (irq_status[0] & (IMR_ROK | IMR_RDU)) {
 		rtw_pci_rx_isr(rtwdev);
 		rx = true;
 	}

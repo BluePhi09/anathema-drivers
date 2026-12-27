@@ -15,7 +15,7 @@ unsigned card_complaints(void); void rtw_os_delay_us(uint32_t); void rtw_os_bus_
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
-extern "C" void rtw_want_start(void);
+extern "C" void rtw_want_start(bool want);
 extern "C" {                                            /* no handshake here */
 int anx_wpa_pmk_from_passphrase(uint8_t *, const char *, const uint8_t *, size_t) { return 0; }
 void anx_wpa_reset(struct anx_wpa *, const uint8_t *, const uint8_t *, size_t) {}
@@ -44,13 +44,14 @@ static int bad;
 #define T(c, ...) do { if (!(c)) { bad++; printf("FAIL line %d: ", __LINE__); printf(__VA_ARGS__); putchar('\n'); } } while (0)
 
 /* the control thread's loop for so many seconds, both clocks together */
-static uint64_t until;
+static uint64_t until, wantAt;						/* wantAt: the driver wants a new start from then on */
 static void loopFor(unsigned seconds)
 {
 	until = kitNs + seconds * 1000000000ull;
 	kitOnSleep = [] {
 		static uint64_t told;
 		if (kitNs - told > 100000000) { told = kitNs; rtw_os_delay_us(100000); host_settle(); }
+		if (wantAt && kitNs >= wantAt) { wantAt = 0; rtw_want_start(true); }
 		if (kitNs >= until) b->quitting = true;
 	};
 	b->ctlLoop();
@@ -167,17 +168,27 @@ int main()
 		scan(6);
 		T(cl.fatal == was + 1 && b->up && card_running(), "after a good time: %d restarts, up %d", cl.fatal - was, b->up);
 	}
-	/* the driver wants a new start, and wants it again as soon as the card runs: under the same limit */
+	/* the driver wants a new start, and wants it again as soon as the card runs: pauses of 20 s, doubled every time */
 	{
 		b->deaf = {};
 		int was = cl.fatal, at[4] = {}, n = 0; uint64_t t0 = nowMs();
 		for (int i = 0; i < 400; i++) {
 			int f = cl.fatal;
-			rtw_want_start(); goesOn(1);
+			rtw_want_start(true); goesOn(1);
 			if (cl.fatal != f && n < 4) at[n++] = (int)((nowMs() - t0) / 1000);
 		}
-		T(n == 3 && at[0] <= 2 && at[1] - at[0] >= 58 && at[2] - at[1] >= 116 && b->up && card_running(),
-		  "wanted all the time: %d restarts, after %d, %d, %d s, up %d", cl.fatal - was, at[0], at[1], at[2], b->up);
+		T(cl.fatal - was >= 5 && cl.fatal - was <= 6 && at[0] <= 2 && at[1] - at[0] >= 18 && at[1] - at[0] <= 40 && at[2] - at[1] >= 38 && at[3] - at[2] >= 78 && !b->deaf.restarts && b->up && card_running(),
+		  "wanted all the time for %d s: %d restarts, after %d, %d, %d, %d s, up %d", (int)((nowMs() - t0) / 1000), cl.fatal - was, at[0], at[1], at[2], at[3], b->up);
+		b->deaf = {}; rtw_want_start(false);					/* in the middle of a scan that hears nothing and does not end (40 s) */
+		WiFiScanRequest q{}; q.channels[0] = 6; q.nChannels = 1; T(b->startScan(q) == kWiFiOK, "no scan");
+		was = cl.fatal; t0 = nowMs(); wantAt = kitNs + 5000000000ull;
+		for (int i = 0; i < 60 && cl.fatal == was; i++) goesOn(1);
+		T(cl.fatal == was + 1 && nowMs() - t0 >= 5000 && nowMs() - t0 <= 12000 && b->up && card_running(), "wanted during a scan: %d restarts, after %d s, up %d", cl.fatal - was, (int)((nowMs() - t0) / 1000), b->up);
+		DeafCard d; int many = 0; uint64_t last = 0, least = ~0ull;	/* a whole day of it */
+		for (uint64_t t = 1000000; t < 1000000 + 86400000ull; t += 1000) if (d.restartRight(t)) { if (many++ && t - last < least) least = t - last; last = t; }
+		T(many >= 100 && many <= 150 && least >= 20000, "wanted for a day: %d restarts, %d s between two at least", many, (int)(least / 1000));
+		many = 0; for (uint64_t t = last + 1200000; t < last + 1230000; t += 1000) many += d.restartRight(t);
+		T(many == 2, "after a good time: %d restarts in 30 s", many);
 	}
 	b->powerOff(); b->unprobe();
 	T(card_given_back(), "not everything was given back");

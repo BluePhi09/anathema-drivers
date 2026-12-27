@@ -30,6 +30,8 @@ Every client has its own page directory, scratch page and register image. One cl
 4. restore the new client's registers, let the chip store which directory it uses, and compare: nothing of the client runs before that is right.
 
 ## Known gaps
+- An odd answer of a register decides nothing: it counts when it comes twice in a row, and none is written back. An engine that doesn't come back from a reset is asked again for 5 s while
+  everybody's work waits; only then it is given up. Before (2026-12-26, real chip): 18 odd reads in 6 s, the engine given up, WindowServer without its device, the desktop stood still. `hgt_test`, "odd reads".
 - Once in 14 million changes of client the chip named the new directory with bit 0 set (2026-12-23, cause unknown). Nothing runs then: the engine is reset and the client tries once more.
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`); else the worker looks every millisecond, and every 0.1 ms while jobs wait for the engine.

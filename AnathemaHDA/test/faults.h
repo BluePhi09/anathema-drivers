@@ -106,6 +106,25 @@ static void allFaults()
 		answers = -1;
 	}
 
+	// one register read in five is anything at all while it wakes and a sound begins. Afterwards, without another sleep, the
+	// next sound is heard: the line out is not left without power, its converter or its stream
+	who = "odd reads at the wake"; int deafRounds = 0; oddCount = 0;
+	for (int i = 0; i < 400; i++) {
+		chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start"); out = dev->engines[kAnaHDAOutput]; out->performAudioEngineStart();
+		std::map<int, int> before; for (auto &[nid, w] : chip.n) if ((w.w >> 20 & 15) == 4 && (w.ctl & 0x40)) before[nid] = heardAt(nid);
+		inBetween = [] { oddReads = getenv("ODD") ? atoi(getenv("ODD")) : 20; }; oddState = (getenv("SEED") ? atoi(getenv("SEED")) : 1) * 1000 + i; t = waited; nap((UInt16 *)(bad_regs + HDA_STATESTS)); inBetween = nullptr;
+		for (int k = 0; k < 3; k++) again();
+		ok(waited - t < 8000000, "round %d: the wake takes %d ms", i, int((waited - t) / 1000));
+		oddReads = 0; for (int k = 0; k < 6; k++) again();
+		if (i % 2 || out->refused) { out->performAudioEngineStop(); out->performAudioEngineStart(); }	// a new sound, or the one that went on by itself
+		bool same = !dev->asleep && (dev->r32(HDA_GCTL) & HDA_GCTL_CRST) && (dev->r8(out->sd(HDA_SD_CTL)) & HDA_SD_CTL_RUN);
+		for (auto &[nid, gain] : before) same &= heardAt(nid) == gain;
+		if (!same && getenv("WHY")) { printf("WHY %d asleep %d imm %d gctl %x ctl %x:", i, dev->asleep, dev->immediate, dev->r32(HDA_GCTL), dev->r8(out->sd(HDA_SD_CTL)));
+			for (auto &[nid, gain] : before) { Node &w = chip.n[nid]; printf(" %02x %d->%d ctl %x eapd %x pw %d sel %d out %02x", nid, gain, heardAt(nid), w.ctl, w.eapd, w.power, w.sel, w.out[0]); } puts(""); }
+		deafRounds += !same; dev->stop(badPCI); dev->release(); dev = nullptr;
+	}
+	ok(oddCount > 400, "only %llu odd reads", oddCount); ok(!deafRounds, "%d of 400 wakes leave it silent or at another volume", deafRounds);
+
 	// stopped, twice, and started without success
 	who = "stop"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start"); dev->engines[kAnaHDAOutput]->performAudioEngineStart();
 	dev->stop(badPCI); dev->stop(badPCI); t = waited; UInt32 r; ok(!dev->command(0x000f0000, &r) && waited == t, "a verb after the end");
@@ -140,10 +159,27 @@ static void allFaults()
 	}
 	nonsense = 0; answers = -1; chip = good;
 
+	// macOS plays through the first output at a start and through the last to come after a reload: both must be the built-in one, under the numbers it knows
+	who = "loaded anew"; int both = 0;
+	for (auto &c : everyChip) {
+		chip = c; newMachine();
+		for (UInt32 round = 0, was[ANA_HDA_ENGINES] = {}; round < 3; round++) {
+			auto &shown = IOAudioEngine::shown(); shown.clear(); std::vector<IOAudioEngine *> outs;
+			if (!ok(dev->initHardware(badPCI), "no start")) break;
+			AnathemaHDAEngine **e = dev->engines;
+			for (auto *s : shown) if (s == e[kAnaHDAOutput] || s == e[kAnaHDADigital]) outs.push_back(s);
+			if (outs.size() == 2) { both += !round; ok(outs[round ? 1 : 0] == e[kAnaHDAOutput], "%x, start %d: S/PDIF comes %s the built-in output", c.vid, round, round ? "after" : "before"); }
+			for (int i = 0; i < ANA_HDA_ENGINES; i++) if (e[i]) { ok(!round || was[i] == e[i]->index_, "%x, start %d: engine %d has number %d, not %d", c.vid, round, i, e[i]->index_, was[i]); was[i] = e[i]->index_; }
+			dev->stop(badPCI); dev->release(); gone("loaded anew"); if (round < 2) dev = new AnathemaHDADevice;
+		}
+	}
+	ok(both > 0, "no machine has S/PDIF"); if (only) printf("loaded anew: %d of %d machines have S/PDIF too\n", both, (int)everyChip.size());
+	chip = good;
+
 	// each single thing the start asks for is refused once
 	who = "no memory";
-	for (int n = 1;; n++) {
-		newMachine(); failAlloc = n; bool up = dev->initHardware(badPCI); const bool refused = !failAlloc; failAlloc = 0;
+	for (int after = 0; after < 2; after++) for (int n = 1;; n++) {
+		newMachine(); if (after) badPCI->setProperty("AnathemaHDA was here", true); failAlloc = n; bool up = dev->initHardware(badPCI); const bool refused = !failAlloc; failAlloc = 0;
 		ok(up || lines("AnathemaHDA:") > 0, "refusal %d: the start fails without a word", n);
 		if (up) dev->stop(badPCI);
 		dev->release(); gone("no memory");

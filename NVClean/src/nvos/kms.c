@@ -15,6 +15,11 @@
 #include "nvkms-kapi.h"
 #include "nvUnixVersion.h"
 #include "plug.h"
+#ifdef NVC_TEST_MONITOR
+#include "../../../../../common/sdk/nvidia/inc/nvos.h"
+#include "nv-kernel-rmapi-ops.h"
+#include "ctrl/ctrl0073.h"
+#endif
 
 NvU32 nvc_enumerate_gpus(nv_gpu_info_t *info);
 int nvc_open_gpu(NvU32 gpu_id);
@@ -47,7 +52,12 @@ NvBool nvkms_fd_is_nvidia_chardev(int fd) { return NV_FALSE; }
 void *nvkms_get_per_open_data(int fd) { return NULL; }
 
 /* ---- basics ------------------------------------------------------------------------------------------------ */
+#ifdef NVC_TEST_MONITOR
+static void testmon_saw(void *ops);
+void nvkms_call_rm(void *ops) { testmon_saw(ops); nvc_rmapi_op(ops); }
+#else
 void nvkms_call_rm(void *ops) { nvc_rmapi_op(ops); }
+#endif
 void *nvkms_alloc(size_t size, NvBool zero) { return mk_alloc(size ? size : 1); }  /* always zeroed */
 void nvkms_free(void *p, size_t size) { if (p) mk_free(p, size ? size : 1); }
 void *nvkms_memset(void *p, NvU8 c, size_t n) { return mk_memset(p, c, n); }
@@ -217,9 +227,29 @@ static const char *ioctl_name(NvU32 cmd)
     }
 }
 
+/* A picture of another size than the monitor's mode is scaled by the head: it fetches w x h and puts them at out. kapi always asks for the
+ * mode's size and has no word for this; the scaler of a layer is no way, as NVKMS reports none on a chip whose heads have one (Turing and
+ * later: seen on a RTX 3070, the mode set is turned down). So it is written into kapi's mode set on its way. w 0: nothing to scale. */
+static struct { NvU32 head, w, h; plug_rect out; } head_view;
+
+static void scale_head(struct NvKmsSetModeParams *m)
+{
+    struct NvKmsSetModeOneDispRequest *d = &m->request.disp[0];
+    struct NvKmsSetModeOneHeadRequest *r = &d->head[head_view.head];
+    if (!head_view.w || !(d->requestedHeadsBitMask & 1u << head_view.head)) return;
+    r->viewPortSizeIn.width = (NvU16)head_view.w;
+    r->viewPortSizeIn.height = (NvU16)head_view.h;
+    r->viewPortOut.x = (NvU16)head_view.out.x;
+    r->viewPortOut.y = (NvU16)head_view.out.y;
+    r->viewPortOut.width = (NvU16)head_view.out.w;
+    r->viewPortOut.height = (NvU16)head_view.out.h;
+    r->viewPortOutSpecified = NV_TRUE;
+}
+
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *p, NvU32 cmd, void *params, const size_t size)
 {
     NvBool r;
+    if (cmd == NVKMS_IOCTL_SET_MODE && size == sizeof(struct NvKmsSetModeParams)) scale_head(params);
     /* before the call, so that the synchronous record names the call the machine was in (numbers: nvkms-api.h) */
     if (cmd == NVKMS_IOCTL_GET_NEXT_EVENT) mk_trace("nvkms: next event");
     else mk_trace_all("nvkms ioctl %u (%s)", cmd, ioctl_name(cmd));
@@ -280,18 +310,25 @@ static void flip_test(void)
 static mk_mutex *plug_lock;
 static plug_state plug;
 static volatile NvU32 plug_events;                  /* NVKMS says that something was plugged in or pulled */
+static volatile NvU32 plug_which;                   /* the displays it named, but for what our own mode set stirred up */
+static volatile NvU64 plug_own;                     /* until then (ns) a report is about our own mode set */
+static volatile int plug_over;                      /* the driver is leaving: nobody waits any more */
+static volatile NvU32 display_serial;               /* another one with every start and every monitor lit */
+static plug_bunch bunch;
 static int dark;                                    /* no monitor: no head is on, and a flip "happens" 16 ms after it was asked for */
 static NvU64 dark_flip_at;
 static int shown2;                                  /* the second surface was the last one asked for */
 static NvU64 surf_cap;                              /* bytes there are for each surface */
 static NvU32 surf_w, surf_h, surf_pitch, surf_align;
-static struct { int at; NvKmsKapiDisplay display; NvU32 head; struct NvKmsKapiDisplayMode mode; } next;     /* what look found, for light */
+static struct { int at; NvKmsKapiDisplay display; NvU32 head; struct NvKmsKapiDisplayMode mode; int scaled; } next;     /* what look found, for light */
 static int next_ok;
 
 static void event_cb(const struct NvKmsKapiEvent *e)
 {
     if (e->type == NVKMS_EVENT_TYPE_DPY_CHANGED || e->type == NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED) {
-        mk_log("nvkms: a monitor was plugged in or pulled (event %d)", (int)e->type);
+        /* on the event thread, without a lock and without a word: there may be thousands (nvc_display_look tells) */
+        if (mk_now_ns() >= plug_own) __sync_fetch_and_or(&plug_which, e->type == NVKMS_EVENT_TYPE_DPY_CHANGED ? e->u.displayChanged.display :
+                                                         e->u.dynamicDisplayConnected.display);
         __sync_fetch_and_add(&plug_events, 1);
         mk_wakeup((void *)&plug_events, 1);
     } else if (e->type != NVKMS_EVENT_TYPE_FLIP_OCCURRED) mk_log("nvkms event %d", (int)e->type);
@@ -351,6 +388,11 @@ static NvU64 ms_since(NvU64 t0) { return (mk_now_ns() - t0) / 1000000; }
 #include "testmon.h"
 #endif
 
+/* what comes of our own mode set comes at once; a hand is slower */
+#define PLUG_OWN_NS 300000000ULL
+static const NvU32 plug_mask = 1u << NVKMS_EVENT_TYPE_DPY_CHANGED | 1u << NVKMS_EVENT_TYPE_DYNAMIC_DPY_CONNECTED;
+static plug_ms now_ms(void) { return mk_now_ns() / 1000000; }
+
 /* room for each surface when no monitor is there: 3840x2160 */
 #define DARK_CAP ((3840ULL * 4 * 2160 + 0xffff) & ~0xffffULL)
 
@@ -402,11 +444,12 @@ static int choose_mode(NvKmsKapiDisplay display, NvU32 align, NvU64 cap, NvU32 o
 
 /* Lights display on head with this mode and surface. The request is left in req. */
 static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
-                    const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface)
+                    const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface, NvU32 sw, NvU32 sh)
 {
     struct NvKmsKapiHeadRequestedConfig *h = &req->headRequestedConfig[head];
     struct NvKmsKapiLayerRequestedConfig *l = &h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX];
     NvU32 i;
+    int ok;
     mk_memset(req, 0, sizeof(*req));
     mk_memset(reply, 0, sizeof(*reply));
     req->headsMask = 1u << head;
@@ -431,10 +474,18 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
     }
     l->config.surface = surface;
     l->config.compParams.compMode = NVKMS_COMPOSITION_BLENDING_MODE_OPAQUE;
-    l->config.srcWidth = l->config.dstWidth = (NvU16)best->timings.hVisible;
-    l->config.srcHeight = l->config.dstHeight = (NvU16)best->timings.vVisible;
+    l->config.srcWidth = (NvU16)sw;
+    l->config.srcHeight = (NvU16)sh;
+    l->config.dstWidth = (NvU16)sw;
+    l->config.dstHeight = (NvU16)sh;
     l->config.minPresentInterval = 1;
-    return kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    head_view.head = head;
+    head_view.out = plug_fit(sw, sh, best->timings.hVisible, best->timings.vVisible);
+    head_view.h = sh;
+    head_view.w = sw != best->timings.hVisible || sh != best->timings.vVisible ? sw : 0;
+    ok = kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    head_view.w = 0;
+    return ok;
 }
 
 /* a flip is the same request with nothing changed but the primary layer's surface */
@@ -758,7 +809,7 @@ again:
         ksurf2 = kapi.createSurface(kdev, &sp);
         surf2_off = size;
         /* asked for before the mode set, which arms the display's completion notice */
-        if (ksurf2 && (!kapi.declareEventInterest || !kapi.declareEventInterest(kdev, 1u << NVKMS_EVENT_TYPE_FLIP_OCCURRED))) {
+        if (ksurf2 && (!kapi.declareEventInterest || !kapi.declareEventInterest(kdev, plug_mask | 1u << NVKMS_EVENT_TYPE_FLIP_OCCURRED))) {
             DLOG("display: no flip events");
             kapi.destroySurface(kdev, ksurf2);
             ksurf2 = NULL;
@@ -766,6 +817,9 @@ again:
         DLOG("display: second surface %s", ksurf2 ? "made" : "refused: pictures go into the one that is shown");
     }
 
+    /* NVKMS reports only what was asked for */
+    if (!ksurf2 && (!kapi.declareEventInterest || !kapi.declareEventInterest(kdev, plug_mask)))
+        DLOG("display: no reports about monitors: looking now and then only");
     surf_cap = size; surf_w = sp.width; surf_h = sp.height; surf_pitch = pitch; surf_align = align;
     shown2 = 0; next_ok = 0;
     if (ksurf2) flip_req = mk_alloc(sizeof(*flip_req));
@@ -775,7 +829,7 @@ again:
     if (dark) {
         dark_flip_at = 0;
     } else {
-        if (!set_mode(req, reply, khead, kdisplay, &best, ksurf)) {
+        if (!set_mode(req, reply, khead, kdisplay, &best, ksurf, surf_w, surf_h)) {
             DFAIL("display: mode set failed (flip result %d)", (int)reply->flipResult);
             goto done;
         }
@@ -791,6 +845,9 @@ again:
     else DLOG("display: lit %ux%u on head %u, surface 0x%llx pitch %u (%llu ms)", out->mode.width, out->mode.height,
               khead, (unsigned long long)out->phys, pitch, (unsigned long long)ms_since(t0));
     out->dark = dark;
+    out->serial = __sync_add_and_fetch(&display_serial, 1);
+    plug_own = mk_now_ns() + PLUG_OWN_NS;
+    plug_which = 0;
     rc = 0;
 
 done:
@@ -817,6 +874,8 @@ int nvc_display_start(nvc_display *out)
     if (!plug_lock) plug_lock = mk_mutex_alloc();
     if (!plug_lock) { nvc_display_failed(); return -1; }
     mk_mutex_lock(plug_lock);
+    plug_over = 0;
+    plug_own = ~0ULL;
     rc = display_start(out);
     mk_mutex_unlock(plug_lock);
     return rc;
@@ -889,27 +948,38 @@ void nvc_display_flip_forget(void)
 
 /* ---- monitors that come and go (src/kext/fb.cpp, plugWatch) ---- */
 
-/* Until NVKMS reports a change (1), us microseconds at most (0). */
+/* Until NVKMS has reported a change and it is quiet again (1), us microseconds at most (0), or nvc_display_leave (0). The reports come without
+ * plug_lock (NVKMS waits for them when it is stopped under it), so a wakeup may be missed: never asleep for more than a second. */
 int nvc_display_wait(uint64_t us)
 {
-    static NvU32 seen;
-    int told;
+    const NvU64 t0 = mk_now_ns();
+    int told = 0;
     if (!plug_lock) { mk_sleep_ms((NvU32)(us / 1000)); return 0; }
-#ifdef NVC_TEST_MONITOR
-    testmon_wait(&us);
-#endif
     mk_mutex_lock(plug_lock);
-    if (seen == plug_events) mk_mutex_sleep(plug_lock, (void *)&plug_events, us);
-    told = seen != plug_events;
-    seen = plug_events;
+    while (!plug_over) {
+        const NvU64 gone = (mk_now_ns() - t0) / 1000;
+        const int ms = plug_settle(&bunch, plug_events, now_ms());
+        NvU64 nap = ms > 0 ? (NvU64)ms * 1000 : us > gone ? us - gone : 0;
+        if (ms < 0) { told = 1; break; }
+        if (!nap) break;
+        mk_mutex_sleep(plug_lock, (void *)&plug_events, nap < 1000000 ? nap : 1000000);
+    }
     mk_mutex_unlock(plug_lock);
     return told;
 }
 
-int nvc_display_seen(void) { return !dark && !plug.gone; }
+/* The driver is leaving: nvc_display_wait returns, and nothing is looked at or lit any more. */
+void nvc_display_leave(void)
+{
+    plug_over = 1;
+    mk_wakeup((void *)&plug_events, 1);
+}
+
+int nvc_display_seen(void) { return !dark && !plug.gone && !plug.late; }
+uint32_t nvc_display_serial(void) { return display_serial; }
 
 /* Looks at every socket. 1: a monitor is to be lit (nvc_display_light), out says with which mode and EDID;
- * without any_size only a mode of the size the surfaces have is taken.
+ * without any_size the surfaces stay: a mode of their size, or the monitor's best one with the picture scaled to it.
  * 0: nothing to do. */
 int nvc_display_look(nvc_display *out, int any_size)
 {
@@ -917,24 +987,29 @@ int nvc_display_look(nvc_display *out, int any_size)
     struct NvKmsKapiStaticDisplayInfo st;
     NvKmsKapiDisplay displays[PLUG_MAX];
     unsigned char there[PLUG_MAX];
-    NvU32 n = PLUG_MAX, i;
+    NvU32 n = PLUG_MAX, i, which;
     int at, gone, rc = 0;
 
     if (!plug_lock || mock_va || !(dyn = mk_alloc(sizeof(*dyn)))) return 0;
     mk_memset(out, 0, sizeof(*out));
     mk_mutex_lock(plug_lock);
     next_ok = 0;
-    if (!kdev || !ksurf || nvc_card_given_up() || !kapi.getDisplays(kdev, &n, displays)) goto out;
+    if (plug_over || !kdev || !ksurf || nvc_card_given_up() || !kapi.getDisplays(kdev, &n, displays)) goto out;
+    which = __sync_lock_test_and_set(&plug_which, 0);           /* before the questions: what comes meanwhile is for the next look */
     for (i = 0; i < n; i++) there[i] = (unsigned char)ask_display(displays[i], dyn);
+    for (i = 0; i < n; i++) if (which & displays[i]) plug_told(&plug, (int)i, now_ms());
+    if (which) mk_log("display: reports about sockets 0x%x (%u in all)", which, plug_events);
     gone = plug.gone;
-    at = plug_look(&plug, there, (int)n);
+    at = plug_look(&plug, there, (int)n, now_ms());
     if (plug.gone && !gone) DLOG("display: the monitor 0x%x is unplugged or off", kdisplay);
     if (at < 0) goto out;
     mk_memset(&st, 0, sizeof(st));
+    next.scaled = 0;
     if (!ask_display(displays[at], dyn) || !kapi.getStaticDisplayInfo(kdev, displays[at], &st) || !st.headMask ||
-        !choose_mode(displays[at], surf_align, surf_cap, any_size ? 0 : surf_w, surf_h, &next.mode)) {
+        (!choose_mode(displays[at], surf_align, surf_cap, any_size ? 0 : surf_w, surf_h, &next.mode) &&
+         (any_size || !(next.scaled = choose_mode(displays[at], surf_align, ~0ULL, 0, 0, &next.mode))))) {
         DLOG("display: a monitor in socket %d (0x%x, EDID %u bytes), but no mode for it yet", at, displays[at], dyn->edid.bufferSize);
-        plug_tried(&plug, at, 0);
+        plug_tried(&plug, at, 0, now_ms());
         goto out;
     }
     next.at = at;
@@ -965,9 +1040,10 @@ int nvc_display_light(nvc_display *out)
 
     if (!plug_lock || !req || !reply) goto freed;
     mk_mutex_lock(plug_lock);
-    if (!kdev || !ksurf || !next_ok) { mk_mutex_unlock(plug_lock); goto freed; }
+    if (plug_over || !kdev || !ksurf || !next_ok) { mk_mutex_unlock(plug_lock); goto freed; }
     next_ok = 0;
-    w = next.mode.timings.hVisible; h = next.mode.timings.vVisible;
+    plug_own = ~0ULL;
+    w = next.scaled ? surf_w : next.mode.timings.hVisible; h = next.scaled ? surf_h : next.mode.timings.vVisible;
     pitch = plug_pitch(w, h, surf_align, surf_cap);
     resize = w != surf_w || h != surf_h;
     if (!pitch) goto out;
@@ -988,7 +1064,17 @@ int nvc_display_light(nvc_display *out)
         if (ksurf2) mk_memset((NvU8 *)kmem_va + surf2_off, 0, (NvU64)pitch * h);
         __asm__ volatile("sfence" ::: "memory");
     }
-    if (!set_mode(req, reply, next.head, next.display, &next.mode, resize ? a : shown2 && ksurf2 ? ksurf2 : ksurf)) {
+    if (!dark && next.head != khead) {
+        /* the one before went with another head: that would light its monitor too, should it come back */
+        mk_memset(req, 0, sizeof(*req));
+        mk_memset(reply, 0, sizeof(*reply));
+        req->headsMask = 1u << khead;
+        req->headRequestedConfig[khead].flags.activeChanged = req->headRequestedConfig[khead].flags.displaysChanged = NV_TRUE;
+        if (!kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE)) DLOG("display: head %u stays on", khead);
+        dark = 1;               /* until the new one is lit nobody reports a flip */
+        dark_flip_at = mk_now_ns();
+    }
+    if (!set_mode(req, reply, next.head, next.display, &next.mode, resize ? a : shown2 && ksurf2 ? ksurf2 : ksurf, w, h)) {
         DFAIL("display: the monitor could not be lit (flip result %d)", (int)reply->flipResult);
         goto out;
     }
@@ -1013,10 +1099,22 @@ int nvc_display_light(nvc_display *out)
     out->pitch = surf_pitch;
     out->size = surf_cap;
     out->dark = 0;
+    out->serial = __sync_add_and_fetch(&display_serial, 1);
+    if (next.scaled) {
+        /* macOS goes on with the size there is; the blanks are the monitor's */
+        const NvU32 dw = w - out->mode.width, dh = h - out->mode.height;
+        DLOG("display: the monitor has no %ux%u: scaled to its %ux%u", w, h, out->mode.width, out->mode.height);
+        out->mode.width = w; out->mode.height = h;
+        out->mode.h_active = (NvU16)w; out->mode.v_active = (NvU16)h;
+        out->mode.h_sync_start += dw; out->mode.h_sync_end += dw; out->mode.h_total += dw;
+        out->mode.v_sync_start += dh; out->mode.v_sync_end += dh; out->mode.v_total += dh;
+        out->mode.pclk_khz = (NvU32)((NvU64)out->mode.refresh_mhz * out->mode.h_total * out->mode.v_total / 1000000);
+    }
     rc = 0;
     DLOG("display: lit %ux%u on head %u for a monitor that came later (%llu ms)", w, h, khead, (unsigned long long)ms_since(t0));
 out:
-    plug_tried(&plug, next.at, !rc);
+    plug_tried(&plug, next.at, !rc, now_ms());
+    plug_own = mk_now_ns() + PLUG_OWN_NS;
     if (b) kapi.destroySurface(kdev, b);
     if (a) kapi.destroySurface(kdev, a);
     mk_mutex_unlock(plug_lock);

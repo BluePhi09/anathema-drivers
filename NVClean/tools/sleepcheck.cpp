@@ -46,6 +46,40 @@ typedef CardSleep<Card> S;
 // a look for monitors at any time: only an awake card is asked
 static void look(S &s, Card &c) { const int n = c.looks; CHECK(s.asks([&c] { return c.look(); }) == (s.state == kCardAwake) && c.looks - n == (s.state == kCardAwake)); }
 
+// plugWatch's round, with anything going on while it waits for the gate
+template <class Meanwhile> struct Watch {
+    S &s; Card &c; Meanwhile meanwhile;
+    bool gone = false, held = false, found = true, lights = true;
+    int lit = 0, told = 0, surface = 0;
+    bool look() { CHECK(!held); return c.look() && found; }         // reads EDIDs, which takes long: never with the gate
+    template <class Do> bool gated(Do go) { meanwhile(); held = true; const bool r = go(); held = false; return r; }
+    bool leaving() { CHECK(held); return gone; }
+    bool light() { CHECK(held && !gone && c.started && c.shown && c.there && c.awayFor <= 0 && !c.held); lit++; surface = c.surface; return lights; }
+    void tell() { CHECK(held && c.surface == surface); told++; }
+};
+template <class M> static Watch<M> watch(S &s, Card &c, M m) { return { s, c, m }; }
+
+static void plugs()
+{
+    const auto quiet = [] {};
+    snprintf(now, sizeof(now), "a monitor comes");
+    { Card c; S s; auto w = watch(s, c, quiet); CHECK(s.monitors(w) && w.lit == 1 && w.told == 1); }
+    { Card c; S s; auto w = watch(s, c, quiet); w.found = false; CHECK(!s.monitors(w) && c.looks == 1 && !w.lit && !w.told); }
+    { Card c; S s; auto w = watch(s, c, quiet); w.lights = false; CHECK(!s.monitors(w) && w.lit == 1 && !w.told); }
+    { Card c; S s; auto w = watch(s, c, quiet); w.gone = true; CHECK(!s.monitors(w) && !w.lit && !w.told); }
+    snprintf(now, sizeof(now), "a monitor comes, the card sleeps");
+    { Card c; S s; CHECK(s.down(c)); auto w = watch(s, c, quiet); CHECK(!s.monitors(w) && !c.looks && !w.lit && !w.told); }
+    { Card c; S s; auto w = watch(s, c, [&] { CHECK(s.down(c)); }); CHECK(!s.monitors(w) && c.looks == 1 && !w.lit && !w.told); }
+    { Card c; S s; auto w = watch(s, c, [&] { CHECK(s.down(c) && s.up(c)); }); CHECK(s.monitors(w) && w.lit == 1 && w.told == 1 && w.surface == 2); }
+    snprintf(now, sizeof(now), "a monitor comes, the card is away");
+    { Card c; S s; CHECK(s.down(c)); c.there = false; CHECK(!s.up(c) && s.state == kCardAway);
+      auto w = watch(s, c, quiet); CHECK(!s.monitors(w) && !c.looks && !w.lit && !w.told);
+      c.there = true; CHECK(s.up(c)); auto v = watch(s, c, quiet); CHECK(s.monitors(v) && v.told == 1); }
+    { Card c; S s; auto w = watch(s, c, [&] { CHECK(s.down(c)); c.there = false; CHECK(!s.up(c)); }); CHECK(!s.monitors(w) && c.looks == 1 && !w.lit && !w.told); }
+    snprintf(now, sizeof(now), "a monitor comes, the card is lost");
+    { Card c; S s; CHECK(s.down(c)); c.startFails = 9; CHECK(!s.up(c) && s.state == kCardLost); auto w = watch(s, c, quiet); CHECK(!s.monitors(w) && !c.looks && !w.lit); }
+}
+
 // n sleeps; the card loses everything in each
 static void naps(S &s, Card &c, int n)
 {
@@ -71,6 +105,7 @@ int main()
     // the switch: off by default, and never under somebody who draws on the card
     for (int i = 0; i < 8; i++) CHECK(sleepAllowed({(i & 1) != 0, (i & 2) != 0, (i & 4) != 0}) == (i == 1));
 
+    plugs();
     snprintf(now, sizeof(now), "well"); { Card c; S s; naps(s, c, 10); CHECK(s.state == kCardAwake && c.starts == 10 && c.stops == 10 && c.redraws == 10 && !c.lostSaid); }
     snprintf(now, sizeof(now), "never lit"); { Card c; S s; c.shown = false; CHECK(!s.down(c) && !s.up(c) && !c.starts && !c.stops && !c.held && s.state == kCardAwake); }
 

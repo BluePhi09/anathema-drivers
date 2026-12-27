@@ -51,6 +51,11 @@ struct Intel {
 	uint32_t fbGGTT;
 	uint64_t fbBytes;
 	uint32_t fwMode;                       // index of the mode the firmware left
+	FBMode pref;                           // the timing the monitor likes best of those this output can make
+	bool none;                             // no monitor yet: a screen in memory, the output off
+	bool asleep;                           // macOS has turned the output off
+	uint32_t sockets;                      // with something in them at the last look without an interrupt
+	uint32_t looks;                        // at sockets with something in them that says nothing, in a row
 	uint64_t fwSurf, fwMax;                // its surface in the aperture
 	uint32_t fwStride;
 	bool ours;                             // our memory is on screen
@@ -63,6 +68,7 @@ struct Intel {
 	uint64_t flipBytes, flipSaid;
 	uint32_t *flipLine;                    // a row on its way when its colours change
 	bool flipAsked;
+	uint32_t flipLost;                     // the tick's alone
 	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
 	AnaBusyMarks marks;                    // surfaces the 3D side still draws into
@@ -292,9 +298,12 @@ static void listModes(FBHW *h)
 	// the screen memory is as large as the first monitor's modes needed: another one gets what fits into it
 	const uint64_t room = in->fb ? in->fbBytes : h->apertureLen / 4;
 	h->modeCount = 0;
+	in->pref = FBMode{};
 	in->fwMode = in->d.cold ? 0 : ~0u;              // cold: the firmware has none
 	for (uint32_t i = 0; i < n; i++) {
-		if (!idModeOK(&in->d, all[i]) || (uint64_t)strideFor(all[i]) * all[i].srcH > room) continue;
+		const bool can = idModeOK(&in->d, all[i]);
+		if (can && !in->pref.hActive) in->pref = all[i];
+		if (!can || (uint64_t)strideFor(all[i]) * all[i].srcH > room) continue;
 		uint32_t a = all[i].refreshMilliHz(), b = fw.refreshMilliHz();
 		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && (a > b ? a - b : b - a) < 500 && !in->d.cold)
 			in->fwMode = h->modeCount;
@@ -307,17 +316,24 @@ static void listModes(FBHW *h)
 	}
 }
 
+// what a monitor plugged in later may need at least: the screen memory can't grow under a running WindowServer
+static const uint64_t LATER = 2560 * 1600 * 4;
+
 static bool startModeSets(FBHW *h)
 {
 	Intel *in = I(h);
 	if (!(h->flags & kANFBModes)) return false;
-	if (!idCanSetModes(&in->d) || !in->d.sink.edidLen) {
+	// the firmware's picture with nothing in any socket: it stays as it is, and the first monitor that says what it is takes over
+	const bool alone = !in->d.sink.edidLen && !in->d.cold && idCanSetModes(&in->d) && !idPlugged(&in->d);
+	if (!idCanSetModes(&in->d) || (!in->d.sink.edidLen && !in->none && !alone)) {
 		FB_LOG("intel: anfb bit 5 without effect here (%d pipes, port %c, link %d, EDID %u bytes): the firmware's timing stays",
 		       in->d.pipes, 'A' + in->d.ddi, in->d.link, in->d.sink.edidLen);
 		return false;
 	}
 	listModes(h);
-	if (h->modeCount < (in->d.cold ? 1u : 2u)) return false;
+	if (in->none) h->modes[h->modeCount++] = h->native;
+	if (h->modeCount < (in->d.cold || alone ? 1u : 2u)) return false;
+	if (LATER <= h->apertureLen / 4) in->fbBytes = LATER;
 	for (uint32_t i = 0; i < h->modeCount; i++) {
 		uint64_t b = (uint64_t)strideFor(h->modes[i]) * h->modes[i].srcH;
 		if (b > in->fbBytes) in->fbBytes = b;
@@ -339,11 +355,31 @@ static bool startModeSets(FBHW *h)
 
 static bool setReal(FBHW *h, uint32_t idx);
 
+// what macOS is told while no monitor is there: 1920x1080 at 60 Hz (CTA-861 code 16)
+static FBMode noMonitorMode()
+{
+	FBMode m = {};
+	m.hActive = m.srcW = 1920;
+	m.vActive = m.srcH = 1080;
+	m.hBlank = 280;
+	m.hSyncOff = 88;
+	m.hSyncW = 44;
+	m.vBlank = 45;
+	m.vSyncOff = 4;
+	m.vSyncW = 5;
+	m.pclkKHz = 148500;
+	m.hSyncPos = m.vSyncPos = 1;
+	return m;
+}
+
 bool intelStart(FBHW *h)
 {
 	Intel *in = I(h);
 	if (in->d.cold) {
-		if (!idColdStart(&in->d)) { FB_LOG("intel: no monitor to start"); return false; }
+		if (!idColdStart(&in->d)) { FB_LOG("intel: the output can't be started"); return false; }
+		// no monitor: start all the same, or macOS has nothing it can open and stays black until a restart
+		in->none = !in->d.sink.edidLen;
+		if (in->none) h->native = noMonitorMode();
 		h->pipe = in->d.pipe;
 		h->trans = in->d.trans;
 		h->ddi = in->d.ddi;
@@ -353,7 +389,8 @@ bool intelStart(FBHW *h)
 	}
 	h->edidLen = in->d.sink.edidLen;
 	memcpy(h->edid, in->d.sink.edid, sizeof(h->edid));
-	if (!h->edidLen) FB_LOG("intel: no EDID");
+	if (in->none) FB_LOG("intel: no monitor: waiting for one in any socket");
+	else if (!h->edidLen) FB_LOG("intel: no EDID");
 	in->setsModes = startModeSets(h);
 	if (in->d.cold) {
 		// the screen must be there before IOFramebuffer starts: the monitor's own mode, or the first that comes up
@@ -402,6 +439,7 @@ bool intelStart(FBHW *h)
 		}
 	}
 	in->d.cursor = h->hwCursor;
+	if (in->setsModes) in->sockets = idPlugged(&in->d);
 	FB_LOG("intel: %u modes%s, hardware cursor %s", h->modeCount, in->setsModes ? " from the monitor" : " at the firmware's timing",
 	       h->hwCursor ? "on" : "off");
 	return true;
@@ -454,8 +492,9 @@ static bool flipMake(FBHW *h)          // flipLock held
 	// behind idisp's own screen, below the cursor
 	const uint32_t at = (uint32_t)(h->apertureLen / 2 + (40ull << 20)), po = pipeOff(h->pipe);
 	if (bytes + 2 * SCREEN_GUARD * 4096 > room || at + n * room > h->apertureLen - (1u << 20) || h->surfOffset + h->surfMax > at - SCREEN_GUARD * 4096 ||
-	    iRd(h, PLANE_LINOFF + po) || iRd(h, PLANE_OFFSET + po)) {
-		FB_LOG("intel: no room for the display pipe's screens (%llu bytes, aperture %llu, plane offset 0x%x 0x%x)", bytes, h->apertureLen,
+	    (!in->none && (iRd(h, PLANE_LINOFF + po) || iRd(h, PLANE_OFFSET + po)))) {      // none: the pipe has no clock yet
+		if (in->none) FB_LOG("intel: no room for the display pipe's screens (%llu bytes)", bytes);
+		else FB_LOG("intel: no room for the display pipe's screens (%llu bytes, aperture %llu, plane offset 0x%x 0x%x)", bytes, h->apertureLen,
 		       iRd(h, PLANE_LINOFF + po), iRd(h, PLANE_OFFSET + po));
 		return false;
 	}
@@ -492,8 +531,19 @@ void intelFlipHome(FBHW *h, bool program)
 	if (!in || !in->flipLock) return;
 	FlipPlane p = plane(h);
 	IOLockLock(in->flipLock);
-	flipHome(&in->flip, &p, program && planeRuns(h));
+	flipHome(&in->flip, planeRuns(h) ? &p : nullptr, program);
 	IOLockUnlock(in->flipLock);
+}
+
+void intelFlipCheck(FBHW *h)
+{
+	Intel *in = I(h);
+	if (!in || !in->flipLock) return;
+	FlipPlane p = plane(h);
+	IOLockLock(in->flipLock);
+	const bool again = !in->stopped && planeRuns(h) && flipAgain(&in->flip, &p), home = in->flip.front < 0;
+	IOLockUnlock(in->flipLock);
+	if (again && in->flipLost++ % 60 == 0) FB_LOG("intel: the plane doesn't show %s: asked again", home ? "software's screen" : "the last frame");
 }
 
 IOMemoryDescriptor *intelFlipMemory(FBHW *h)
@@ -557,7 +607,7 @@ IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f)
 			OSSynchronizeIO();                                              // write combining buffers out before the plane may read
 			__asm__ volatile("sfence" ::: "memory");
 			// monitor off: nothing to show it on, and the mode set that turns it on begins with software's screen
-			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, planeRd(h, PLANE_SURF), nowNS()) : 0;
+			f->seq = planeRuns(h) ? flipTo(&in->flip, &p, i, (uint32_t)h->surfOffset, nowNS()) : 0;
 			r = kIOReturnSuccess;
 		}
 	}
@@ -586,6 +636,11 @@ static bool setReal(FBHW *h, uint32_t idx)
 	Intel *in = I(h);
 	const FBMode &m = h->modes[idx];
 	uint32_t stride = strideFor(m), was = h->curMode;
+	if (in->none) {                                // the screen is there, nobody sees it
+		showing(h, true, idx, stride);
+		fbClearSurface(h, (uint64_t)stride * m.srcH);
+		return true;
+	}
 	bool wasOurs = in->ours, wasOn = in->d.on;
 	IDState st, old = in->d.cur;
 	if (!idCompute(&in->d, m, IDSurface{in->fbGGTT, stride}, &st)) return false;
@@ -616,10 +671,11 @@ bool intelPower(FBHW *h, bool on)
 	if (!in || !in->setsModes) return true;
 	intelFlipHome(h, false);
 	h->curVisible = false;
+	in->asleep = !on;
 	if (on) flipBindAgain(h);
 	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);   // gone after a system sleep
 	if (on && h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, curGuard(h));
-	if (idSetPower(&in->d, on)) return true;
+	if (in->none || idSetPower(&in->d, on)) return true;
 	gaveUp(h);
 	return false;
 }
@@ -627,11 +683,14 @@ bool intelPower(FBHW *h, bool on)
 void intelIrqEnable(FBHW *h, bool on)
 {
 	if (!intelSetsModes(h)) return;
+	RegLock l(h);                                  // intelIrqCheck looks at the same registers
 	if (on) idIrqEnable(&I(h)->d, true, true);
 	else idIrqDisable(&I(h)->d);
 }
 
 uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context
+
+bool intelIrqCheck(FBHW *h) { RegLock l(h); return I(h) && idIrqCheck(&I(h)->d); }
 
 // the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
 bool intelIrqOff(FBHW *h) { return I(h) && I(h)->d.irqOff; }
@@ -642,33 +701,132 @@ void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx)
 	idIrqGT(&I(h)->d, fn, ctx);
 }
 
-// after a hot plug event has settled. 0: nothing to do, 1: unplugged, 2: the same monitor is back, 3: another monitor,
-// the mode list is new
+#ifdef IDISP_TEST_LATE
+bool idTestPlugged(uint32_t seconds) { return nowNS() > seconds * 1000000000ull; }
+#endif
+bool intelNoMonitor(FBHW *h) { return I(h) && I(h)->none; }
+
+// How long until the next look at the sockets, ms; 0: the interrupt says when. Without a monitor there is always a next one: an
+// edge may be lost, and a monitor that wakes up may be in its socket for seconds before it says what it is. One that never does
+// isn't asked for ever at that pace
+uint32_t intelLookAgain(FBHW *h)
+{
+	Intel *in = I(h);
+	const bool waiting = in->none || in->looks;
+	return in->looks >= 30 ? 30000 : waiting || !in->d.irqHpd ? 2000 : 0;
+}
+
+// for the looks nobody asked for (no interrupt here, or it was turned off): is there anything to do for intelReplug?
+bool intelSocketsChanged(FBHW *h)
+{
+	Intel *in = I(h);
+	const uint32_t was = in->sockets;
+	in->sockets = idPlugged(&in->d);
+	return in->none || in->looks || in->sockets != was;
+}
+
+// The mode for a monitor that has just come: as large as what macOS shows now if it can, else its own
+static uint32_t modeFor(FBHW *h, const FBMode &was)
+{
+	Intel *in = I(h);
+	if (in->none) return 0;
+	for (int pass = 0; pass < 2; pass++)
+		for (uint32_t i = 0; i < h->modeCount; i++) {
+			const FBMode &m = h->modes[i];
+			if (m.srcW == was.srcW && m.srcH == was.srcH && (pass || m.refreshMilliHz() / 1000 == was.refreshMilliHz() / 1000)) return i;
+		}
+	// macOS still draws in the old size until it has asked for the new list: scaled up to the monitor's own timing
+	FBMode m = in->pref;
+	if (!m.hActive || was.srcW > m.hActive || was.srcH > m.vActive) return 0;
+	m.srcW = was.srcW;
+	m.srcH = was.srcH;
+	m.scaled = 1;
+	m.preferred = 0;
+	if (h->modeCount == FB_MAX_MODES) h->modeCount--;
+	h->modes[h->modeCount] = m;
+	return h->modeCount++;
+}
+
+// after a hot plug event has settled. 1: unplugged, 2: the same monitor is back, 3: another monitor, the mode list is new,
+// 4: still none
 int intelReplug(FBHW *h)
 {
 	Intel *in = I(h);
-	if (!idConnected(&in->d)) return 1;
-	IDSink old = in->d.sink;
-	if (!idReadSink(&in->d) || !memcmp(old.edid, in->d.sink.edid, sizeof(old.edid))) {
-		in->d.sink = old;
-		if (in->d.on && in->d.link == kIDDP) {     // a DisplayPort receiver lost its training with the cable
-			IDState st = in->d.cur;
-			if (!idSetMode(&in->d, &st)) gaveUp(h);
+	IDisp *d = &in->d;
+	const uint32_t plugged = idPlugged(d), here = in->none || d->ddi < 0 ? 0 : plugged & 1u << d->ddi;
+	uint32_t seen;
+	{
+		RegLock l(h);
+		seen = d->plugSeen;
+		d->plugSeen = 0;
+	}
+	if (!plugged) { in->looks = 0; return in->none ? 4 : 1; }
+	IDisp *now = IONew(IDisp, 1);                  // the output runs on while the sockets are asked
+	if (!now) return in->none ? 4 : 2;
+	*now = *d;
+	const bool found = idFindMonitor(now, here ? here : plugged);
+	if (!found && !here) {
+		in->looks++;
+		IODelete(now, IDisp, 1);
+		return in->none ? 4 : 1;
+	}
+	if (!found && !d->sink.edidLen) {              // the firmware's picture, and something in the socket that doesn't talk yet
+		in->looks++;
+		IODelete(now, IDisp, 1);
+		return 4;
+	}
+	const bool same = !in->none && (!found || !memcmp(now->sink.edid, d->sink.edid, sizeof(d->sink.edid)));
+	const bool moved = found && (now->ddi != d->ddi || (now->link == kIDDP) != (d->link == kIDDP));
+	if (same && !moved) {
+		IODelete(now, IDisp, 1);
+		if (in->asleep) return 2;                  // turning it on trains the link anyway
+		// a DisplayPort receiver lost its training with the cable; and an output that didn't come up without its monitor
+		// (screen on again before the monitor was) gets its next chance now
+		if (d->on ? d->link == kIDDP && (!seen || seen & here) : true) {
+			intelFlipHome(h, false);
+			IDState st = d->cur;
+			if (!idSetMode(d, &st)) gaveUp(h);
 		}
 		return 2;
 	}
-	FBMode running = h->modes[h->curMode];
-	h->edidLen = in->d.sink.edidLen;
-	memcpy(h->edid, in->d.sink.edid, sizeof(h->edid));
+	const FBMode was = h->modes[h->curMode];
+	const uint32_t wasIdx = h->curMode, wasCount = h->modeCount;
+	intelFlipHome(h, false);
+	if (d->on) idSetPower(d, false);
+	{
+		RegLock l(h);
+		idTake(d, now);
+	}
+	IODelete(now, IDisp, 1);
+	h->ddi = d->ddi;
+	h->ddiMode = d->link;
+	h->edidLen = d->sink.edidLen;
+	memcpy(h->edid, d->sink.edid, sizeof(h->edid));
 	listModes(h);
-	h->curMode = in->fwMode;
-	for (uint32_t i = 0; i < h->modeCount; i++)
-		if (h->modes[i].hActive == running.hActive && h->modes[i].vActive == running.vActive &&
-		    h->modes[i].refreshMilliHz() / 1000 == running.refreshMilliHz() / 1000) { h->curMode = i; return 3; }
-	if (h->modeCount < FB_MAX_MODES) h->modeCount++;           // what runs is always in the list, on a full one in another's place
-	h->curMode = h->modeCount - 1 - (h->modeCount - 1 == in->fwMode);
-	h->modes[h->curMode] = running;
-	return 3;
+	if (!h->modeCount) {                           // nothing this output can make
+		FB_LOG("intel: no mode for this monitor");
+		h->modes[h->modeCount++] = was;
+		h->curMode = 0;
+		return 3;
+	}
+	uint32_t idx = modeFor(h, was);
+	in->none = false;
+	in->looks = 0;
+	h->native = in->pref;
+	h->curMode = idx;
+	const bool kept = same && idx == wasIdx && h->modeCount == wasCount;       // macOS needs to hear nothing
+	const bool resized = h->modes[idx].srcW != was.srcW || h->modes[idx].srcH != was.srcH;
+	showing(h, true, idx, strideFor(h->modes[idx]));
+	if (resized) fbClearSurface(h, (uint64_t)h->stride * h->modes[idx].srcH);
+	if (in->asleep) {                              // for the moment macOS turns it on
+		IDState st;
+		if (idCompute(d, h->modes[idx], IDSurface{in->fbGGTT, h->stride}, &st)) d->cur = st;
+		return kept ? 2 : 3;
+	}
+	bool lit = setReal(h, idx);
+	for (uint32_t i = 0; !lit && i < h->modeCount && i < 4; i++) lit = i != idx && setReal(h, i);
+	if (!lit) FB_LOG("intel: no mode comes up on this monitor");
+	return kept && h->curMode == idx ? 2 : 3;
 }
 
 // Firmware timing: only the source size, the plane and the scaler change; the link keeps running as it is.

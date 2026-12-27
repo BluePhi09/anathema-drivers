@@ -225,22 +225,37 @@ static void rtw_sw_beacon_loss_check(struct rtw_dev *rtwdev,
 /* Anathema: a card that for a time answered some reads wrongly keeps the damage:
  * most of its settings are read, changed in part and written back. Once four
  * rounds in a row were right it is to be started anew. Two wrong answers, so
- * that a single one costs nobody his connection
+ * that a single one costs nobody his connection.
+ * Where one answer in fifty is wrong every other round of 32 is right by chance,
+ * and a start made then is damaged again: so a long look has the last word, and
+ * another one follows every start
  */
+#define RTW_ANSWERS		32
+#define RTW_ANSWERS_LONG	1024
+
+static int rtw_wrong_answers(struct rtw_dev *rtwdev, int reads)
+{
+	return rtwdev->hci.ops->wrong_answers ?
+	       rtwdev->hci.ops->wrong_answers(rtwdev, reads) : -1;
+}
+
 static void rtw_check_answers(struct rtw_dev *rtwdev)
 {
-	int wrong = rtwdev->hci.ops->wrong_answers ?
-		    rtwdev->hci.ops->wrong_answers(rtwdev) : -1;
+	int wrong = rtw_wrong_answers(rtwdev, RTW_ANSWERS);
+	bool anew = !wrong && rtwdev->wrong_answers >= 2 && ++rtwdev->right_rounds >= 4;
 
+	if (anew)
+		wrong = rtw_wrong_answers(rtwdev, RTW_ANSWERS_LONG);
 	if (wrong < 0)
 		return;
 	if (wrong) {
 		if (!rtwdev->wrong_answers)
-			rtw_warn(rtwdev, "the card answers wrongly: %d of 32 times\n", wrong);
+			rtw_warn(rtwdev, "the card answers wrongly: %d of %d times\n", wrong, RTW_ANSWERS);
 		rtwdev->wrong_answers += wrong;
 		rtwdev->right_rounds = 0;
-	} else if (rtwdev->wrong_answers >= 2 && ++rtwdev->right_rounds >= 4) {
-		rtw_want_start();
+		rtw_want_start(false);
+	} else if (anew) {
+		rtw_want_start(true);
 	}
 }
 
@@ -1566,8 +1581,12 @@ int rtw_core_start(struct rtw_dev *rtwdev)
 	ieee80211_queue_delayed_work(rtwdev->hw, &rtwdev->watch_dog_work,
 				     RTW_WATCH_DOG_DELAY_TIME);
 
-	rtwdev->wrong_answers = 0;
+	/* ANX: a start under wrong answers needs another one, see rtw_check_answers */
+	rtwdev->wrong_answers = max(rtw_wrong_answers(rtwdev, RTW_ANSWERS_LONG), 0);
 	rtwdev->right_rounds = 0;
+	if (rtwdev->wrong_answers)
+		rtw_warn(rtwdev, "started while the card answers wrongly: %u of %d times\n",
+			 rtwdev->wrong_answers, RTW_ANSWERS_LONG);
 	set_bit(RTW_FLAG_RUNNING, rtwdev->flags);
 
 	return 0;
@@ -1927,7 +1946,8 @@ static int rtw_chip_parameter_setup(struct rtw_dev *rtwdev)
 	hal->chip_version = rtw_read32(rtwdev, REG_SYS_CFG1);
 	hal->cut_version = BIT_GET_CHIP_VER(hal->chip_version);
 	hal->mp_chip = (hal->chip_version & BIT_RTL_ID) ? 0 : 1;
-	if (hal->chip_version & BIT_RF_TYPE_ID) {
+	/* ANX: not for a chip that has only one: its second radio has no tables */
+	if (hal->chip_version & BIT_RF_TYPE_ID && chip->rf_tbl[RF_PATH_B]) {
 		hal->rf_type = RF_2T2R;
 		hal->rf_path_num = 2;
 		hal->antenna_tx = BB_PATH_AB;

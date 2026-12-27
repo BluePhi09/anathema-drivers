@@ -449,6 +449,7 @@ void rtw_work_init(struct work_struct *w, work_func_t f, u8 wiphy);
 bool rtw_work_queue(struct work_struct *w, unsigned long ms, bool again);	/* AGAIN: a pending one gets the new time */
 bool rtw_work_cancel(struct work_struct *w, bool sync);
 void rtw_work_flush(struct work_struct *w);
+void rtw_works_forget(const void *mem, size_t size);
 #define queue_work(q, w) ((void)(q), rtw_work_queue(w, 0, false))
 #define schedule_work(w) rtw_work_queue(w, 0, false)
 #define queue_delayed_work(q, w, ms) ((void)(q), rtw_work_queue(&(w)->work, ms, false))

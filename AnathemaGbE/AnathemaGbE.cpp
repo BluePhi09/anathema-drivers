@@ -18,6 +18,7 @@
 #include "../shared/net_card.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -134,6 +135,7 @@ private:
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     bool linkUp;
     AnaTxWatch txWatch;
+    AnaHole hole;
     uint32_t linkSpeed;
     bool linkFull;
 
@@ -143,6 +145,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
 
     bool phyId(uint32_t *id);
     void kmrnWrite(uint32_t off, uint16_t val);
@@ -175,6 +178,7 @@ private:
     void reclaimTx();
     uint32_t txFree() const { return (txHead + kNumTx - txTail - 1) % kNumTx; }
     void receive();
+    bool passedBy();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
@@ -203,6 +207,7 @@ bool AnathemaGbE::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaGbE::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -540,6 +545,14 @@ void AnathemaGbE::receive() {
     if (queued) netif->flushInputQueue();
 }
 
+/* the card has filled buffers behind the one we wait at, or has none left (its head at its tail) */
+bool AnathemaGbE::passedBy() {
+    bool ahead = rr(R_RDH) == rr(R_RDT);
+    for (uint32_t i = 0; i < kNumRx && !ahead; i++) ahead = (rx[i].status & RXS_DD) != 0;
+    __sync_synchronize();
+    return ahead && !(rx[rxNext].status & RXS_DD);
+}
+
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
     if (inD3()) return false;   /* a neighbour on the same line, or a late message */
     uint32_t icr = hw.claimInterrupt(msi);
@@ -588,6 +601,12 @@ void AnathemaGbE::tick(IOTimerEventSource *src) {
     checkLink();
     receive();
     reclaimTx();
+    if (anaHole(&hole, rxNext, passedBy())) {
+        LOG("receive reports got lost at buffer %u: chip reset", rxNext);
+        if (stats) stats->inputErrors++;
+        stopHardware();
+        bringUp();
+    }
     /* a transmitter that pause frames hold back is no reason for a reset */
     if (txWatch.stalled(txHead != txTail, txHead, !linkUp || (rr(R_STATUS) & STATUS_TXOFF))) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txTail, txHead,
@@ -625,7 +644,10 @@ bool AnathemaGbE::start(IOService *provider) {
 
     sleepsD3 = anaPCISleepD3(pci);
     if (keepsMaster()) pci->setBusMasterEnable(true);
-    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    else {
+        anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+        anaKeepBack(pci);
+    }
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -720,6 +742,7 @@ void AnathemaGbE::stop(IOService *provider) {
     if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaGbE");
     if (pci) pci->close(this);
     super::stop(provider);
 }

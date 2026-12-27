@@ -39,7 +39,8 @@ static inline void waitStep(int i)
 		IOSleep(1);
 }
 static const int kWaitSteps = 109;
-#define WAIT_FOR(cond) ({ for (int w_ = 0; w_ < kWaitSteps && !(cond); w_++) waitStep(w_); (cond); })
+// what was seen counts: asked once more, one wrong answer would undo it
+#define WAIT_FOR(cond) ({ bool is_ = (cond); for (int w_ = 0; w_ < kWaitSteps && !is_; w_++) { waitStep(w_); is_ = (cond); } is_; })
 
 // --- what azalia/ needs from us -----------------------------------------------
 
@@ -239,15 +240,19 @@ bool AnathemaHDADevice::setupRings()
 	w8(HDA_CORBCTL, 0);
 	w8(HDA_RIRBCTL, 0);
 	UInt8 csel, rsel;
-	corbEntries = ringSize(r8(HDA_CORBSIZE), &csel);
-	rirbEntries = ringSize(r8(HDA_RIRBSIZE), &rsel);
+	if (!ringSizes[0]) {	// what it can do stays the same over a sleep
+		ringSizes[0] = r8(HDA_CORBSIZE);
+		ringSizes[1] = r8(HDA_RIRBSIZE);
+	}
+	corbEntries = ringSize(ringSizes[0], &csel);
+	rirbEntries = ringSize(ringSizes[1], &rsel);
 	w8(HDA_CORBSIZE, csel);
 	w8(HDA_RIRBSIZE, rsel);
 	w32(HDA_CORBLBASE, (UInt32)ringPhys);
 	w32(HDA_CORBUBASE, (UInt32)(ringPhys >> 32));
 	w32(HDA_RIRBLBASE, (UInt32)(ringPhys + 1024));
 	w32(HDA_RIRBUBASE, (UInt32)((ringPhys + 1024) >> 32));
-	w16(HDA_CORBWP, 0);
+	w16(HDA_CORBWP, corbWrite = 0);
 	// the read pointer reset bit does not read back on every controller, so don't insist on it
 	w16(HDA_CORBRP, HDA_CORBRP_CORBRPRST);
 	WAIT_FOR(r16(HDA_CORBRP) & HDA_CORBRP_CORBRPRST);
@@ -267,7 +272,8 @@ bool AnathemaHDADevice::pollRing(UInt32 *resp, UInt32 from)
 {
 	for (;;) {
 		UInt16 raw = r16(HDA_RIRBWP), wp = raw & HDA_RIRBWP_RIRBWP;
-		if (raw == 0xffff || wp >= rirbEntries || wp == rirbRead)	// all ones: the controller has no power
+		// twice the same: after one wrong answer an old response would be taken for this one
+		if (raw == 0xffff || (wp != rirbRead && r16(HDA_RIRBWP) != raw) || wp >= rirbEntries || wp == rirbRead)	// all ones: the controller has no power
 			return false;
 		rirbRead = (rirbRead + 1) % rirbEntries;
 		UInt64 e = rirb[rirbRead];
@@ -295,7 +301,7 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp, bool spare)
 		UInt32 late;
 		while (pollRing(&late, v >> 28))	// an answer to a command that was given up
 			;
-		UInt16 wp = (r16(HDA_CORBWP) + 1) % corbEntries;
+		UInt16 wp = corbWrite = (corbWrite + 1) % corbEntries;	// not asked of the chip: a wrong answer would send old verbs again
 		corb[wp] = v;
 		__asm__ volatile("sfence" ::: "memory");
 		w16(HDA_CORBWP, wp);
@@ -539,7 +545,7 @@ bool AnathemaHDADevice::setUpInterrupt()
 	irq->enable();
 	intctl = HDA_INTCTL_GIE | HDA_INTCTL_CIE;
 	w32(HDA_INTCTL, intctl);
-	w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
+	w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST | HDA_GCTL_UNSOL);
 	return true;
 }
 
@@ -1285,6 +1291,9 @@ bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
 	return true;
 }
 
+// on the controller, left by a driver that was unloaded for the next one
+static const char kWasHere[] = "AnathemaHDA was here";
+
 // the mainboard's sound of AMD's SB600 to SB950 (boards for AMD FX), 1002:4383: ATI's vendor number, but no graphics card
 static const UInt32 kSBx00 = 0x43831002;
 
@@ -1381,14 +1390,21 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		setDeviceModelName(codec.name);
 	setDeviceTransportType(analog ? kIOAudioDeviceTransportTypeBuiltIn : kIOAudioDeviceTransportTypeHdmi);
 
-	if (!setUpInterrupt() || (analog && !publish(kAnaHDAOutput, 0))) {
+	// With no choice of the user's, macOS plays through the first output it finds when it starts, but through the one that
+	// came last when they come while it runs. So after an unload the built-in output comes behind S/PDIF, or S/PDIF would
+	// have the sound and the line out be silent
+	bool irqs = setUpInterrupt(), again = pci->getProperty(kWasHere), digital = analog && codec.dacs.ngroups > 1;
+	if (irqs && digital && again)
+		publish(kAnaHDADigital, 0);
+	if (!irqs || (analog && !publish(kAnaHDAOutput, 0))) {
 		LOG("no interrupt or no output engine");
+		deactivateAllAudioEngines();
 		tearDownInterrupt();
 		return false;
 	}
 	for (int i = 0; i < nInputs; i++)
 		publish(kAnaHDAInput, i);
-	if (analog && codec.dacs.ngroups > 1)
+	if (digital && !again)
 		publish(kAnaHDADigital, 0);
 	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nOut[kAnaHDASpeakers] + nOut[kAnaHDALineOut], nOut[kAnaHDAHeadphones], nInputs,
 	    engines[kAnaHDADigital] ? ", S/PDIF" : "");
@@ -1461,7 +1477,7 @@ bool AnathemaHDADevice::bringBack(int times)
 		stuck = false;
 		endRest();
 		w32(HDA_INTCTL, intctl);
-		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_UNSOL);
+		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST | HDA_GCTL_UNSOL);
 		anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 		LOG("wake: codec %d set up again", codecOpen ? codec.address : hdmi.address);
 		if (split)	// the line out's plug may have moved
@@ -1505,6 +1521,7 @@ void AnathemaHDADevice::stop(IOService *provider)
 	IOAudioDevice::stop(provider);
 	tearDownInterrupt();
 	quiet();
+	provider->setProperty(kWasHere, true);
 }
 
 void AnathemaHDADevice::detach(IOService *provider)
@@ -1559,11 +1576,12 @@ bool AnathemaHDAEngine::initWithDevice(AnathemaHDADevice *dev, AnaHDAKind k, int
 	return true;
 }
 
-// macOS remembers a device by this number: a screen keeps its pin's, however many came and went before it, and so does
-// the line out
+// macOS remembers a device by this number: a screen keeps its pin's, however many came and went before it, and so do
+// the others, in whatever order they come
 void AnathemaHDAEngine::setIndex(UInt32 i)
 {
-	IOAudioEngine::setIndex(kind == kAnaHDAScreen ? 16 + (UInt32)hda->screens[jack].pin : kind == kAnaHDALine ? 15 : i);
+	IOAudioEngine::setIndex(kind == kAnaHDAScreen ? 16 + (UInt32)hda->screens[jack].pin : kind == kAnaHDALine ? 15 : kind == kAnaHDAOutput ? 0 :
+				 input() ? 1 + (UInt32)jack : 1 + (UInt32)hda->nInputs);
 }
 
 const char *AnathemaHDAEngine::name() const
@@ -1801,6 +1819,8 @@ IOReturn AnathemaHDAEngine::begin()
 	if (azalia_params2fmt(rate, bits, channels, &fmt))
 		return kIOReturnUnsupported;
 	UInt32 g = hda->r32(HDA_GCTL);
+	if (g == 0xffffffff || !(g & HDA_GCTL_CRST))
+		g = hda->r32(HDA_GCTL);
 	if (!running && (g == 0xffffffff || !(g & HDA_GCTL_CRST))) {	// its power went while nothing played, so nobody saw it
 		LOG("the controller was reset or is gone (GCTL %08x)", g);
 		hda->asleep = true;
