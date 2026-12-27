@@ -192,8 +192,14 @@ public:
 	void monitorSeen(bool there);
 	bool monitorIn;                // at the last look
 	uint64_t goneAt;               // uptime in ms when the monitor was found pulled, 0: it's there, or macOS has been told
+	uint64_t darkAt;               // when the screen went dark, 0: it's lit
+	uint64_t swapAt;               // when macOS was told, late, of a pull whose monitor is back already, 0: nothing to tell
 	uint64_t uptimeMS();
 	uint32_t pullLeft();
+	void monitorBack();
+	uint32_t swapLeft();
+	bool onlyScreen();
+	bool noMonitor();
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
 	                     IOByteCount *length) override;
@@ -440,14 +446,53 @@ uint64_t AnathemaFB::uptimeMS()
 	return s * 1000ull + ns / 1000000;
 }
 
-// How long macOS still has to believe in a pulled monitor, ms. When its last display goes, loginwindow no longer locks for a
-// screen that turns dark: whoever put the monitor back had the open desktop. AnathemaPlatform sees the property go, sends the
-// screen dark within a second, and that locks; only then macOS hears of it
+// Is there no other display macOS could turn to? With the lid shut the laptop's own doesn't count, macOS is about to drop it.
+bool AnathemaFB::onlyScreen()
+{
+	IOPMrootDomain *root = getPMRootDomain();
+	OSObject *shut = root ? root->copyProperty(kAppleClamshellStateKey) : nullptr;
+	const bool lid = shut == kOSBooleanTrue;
+	OSSafeReleaseNULL(shut);
+	if (lid) return true;
+	OSDictionary *matching = IOService::serviceMatching("IODisplayConnect");
+	OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
+	OSSafeReleaseNULL(matching);
+	bool other = false;
+	while (IOService *e = it && !other ? OSDynamicCast(IOService, it->getNextObject()) : nullptr) other = e->getProvider() != this;
+	OSSafeReleaseNULL(it);
+	return !other;
+}
+
+// How long macOS still has to believe in a pulled monitor, ms (asked again then). When its last display goes, loginwindow no
+// longer locks for a screen that turns dark, also not for a lid shut later: whoever put the monitor back had the open desktop.
+// So the last one goes only when the screen has been dark, and with that locked, for some seconds
 uint32_t AnathemaFB::pullLeft()
 {
-	const uint64_t kLockFirst = 4000;
-	const uint64_t since = goneAt ? uptimeMS() - goneAt : kLockFirst;
-	return since < kLockFirst ? (uint32_t)(kLockFirst - since) : 0;
+	const uint64_t kLockFirst = 4000, kLocked = 3000, now = uptimeMS();
+	if (!goneAt) return 0;
+	if (now - goneAt < kLockFirst) return (uint32_t)(kLockFirst - (now - goneAt));
+	if (darkAt && now - darkAt >= kLocked) return 0;
+	return onlyScreen() ? 1000 : 0;
+}
+
+// A monitor is in the socket again, or another one. If macOS believed in the old one all the time it hears of the pull first
+void AnathemaFB::monitorBack()
+{
+	if (goneAt && uptimeMS() - goneAt >= 4000) swapAt = uptimeMS();
+	goneAt = 0;
+	irqClient[1].call();                                       // macOS asks getAttributeForConnection whether one is there
+}
+
+uint32_t AnathemaFB::swapLeft()
+{
+	const uint64_t kSwap = 1500, since = swapAt ? uptimeMS() - swapAt : kSwap;
+	return since < kSwap ? (uint32_t)(kSwap - since) : 0;
+}
+
+// what macOS is told
+bool AnathemaFB::noMonitor()
+{
+	return swapAt || (hw.intel && intelNoMonitor(&hw) && !pullLeft());
 }
 
 void AnathemaFB::startInterrupts()
@@ -538,8 +583,15 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	fb->plugAsked = false;
 	if (r == 1) fb->goneAt = fb->uptimeMS();
-	else if (r <= 3) fb->goneAt = 0;
-	const uint32_t left = fb->pullLeft(), ms = intelLookAgain(&fb->hw);
+	if (fb->swapAt && !fb->swapLeft()) {
+		fb->swapAt = 0;
+		fb->irqClient[1].call();
+	}
+	if (r == 3) {
+		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
+		fb->monitorBack();
+	}
+	const uint32_t swap = fb->swapLeft(), left = swap ? swap : fb->pullLeft(), ms = intelLookAgain(&fb->hw);
 	if (left || ms) fb->plugTimer->setTimeoutMS(left && (!ms || left < ms) ? left : ms);
 	if (r > 3 && fb->goneAt && !left) {                        // dark and locked by now
 		fb->goneAt = 0;
@@ -547,9 +599,6 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	}
 	if (r > 3) return;                                         // still no monitor, or nothing to tell
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "a monitor");
-	if (r <= 2) return;
-	fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
-	fb->irqClient[1].call();                                   // macOS asks getAttributeForConnection whether one is there
 }
 
 IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
@@ -995,6 +1044,7 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 			FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
 		}
 	}
+	if (attribute == kIOPowerAttribute) darkAt = value >= 2 ? 0 : darkAt ? darkAt : uptimeMS();
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
 	if (off) {
@@ -1055,7 +1105,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 	switch (attribute) {
 	case kConnectionEnable:
 	case kConnectionCheckEnable:
-		if (value) *value = !(hw.intel && intelNoMonitor(&hw)) || pullLeft();
+		if (value) *value = !noMonitor();
 		return kIOReturnSuccess;
 	case kConnectionFlags:
 		if (value) *value = builtIn() ? kIOConnectionBuiltIn : 0;

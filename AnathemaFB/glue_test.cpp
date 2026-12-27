@@ -82,6 +82,8 @@ static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
 static bool there = true;
 static bool intelMonitorThere(FBHW *) { return there; }
+static bool empty;
+static bool intelNoMonitor(FBHW *) { return empty; }
 #define kReportsUnplug "AnathemaReportsUnplug"
 static bool changed;
 static uint32_t lookIn;
@@ -117,7 +119,13 @@ struct AnathemaFB : IOFramebuffer {
 	void monitorSeen(bool there) { seen = there; }
 	uint64_t goneAt = 0, ms = 5000;
 	uint64_t uptimeMS() { return ms; }
+	uint64_t darkAt = 0, swapAt = 0;
+	bool only = false;
+	bool onlyScreen() { return only; }
 	uint32_t pullLeft();
+	void monitorBack();
+	uint32_t swapLeft();
+	bool noMonitor();
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	void setProperty(const char *, unsigned long long, int = 0) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
@@ -289,6 +297,50 @@ static void testPlugTold()
 	AnathemaFB::plugSettled(&fb, &t);
 	CHECK(!fb.seen);
 	fb.poweredOff = false;
+	// the only screen: macOS keeps it until it was dark for three seconds, however long that takes
+	fb.hw.intel = (decltype(fb.hw.intel))&fb;
+	int calls1 = l.calls;
+	auto look = [&](int says, uint64_t later) { replugSays = says; fb.ms += later; fb.plugAsked = true; AnathemaFB::plugSettled(&fb, &t); };
+	fb.only = empty = true;
+	there = false;
+	lookIn = 0;
+	look(1, 0);
+	look(4, 4000);
+	CHECK(l.calls == calls1 && !fb.noMonitor() && t.ms == 1000);
+	look(4, 600000);
+	CHECK(l.calls == calls1 && !fb.noMonitor() && t.ms == 1000);
+	fb.darkAt = fb.ms;
+	look(4, 2999);
+	CHECK(l.calls == calls1 && !fb.noMonitor());
+	look(4, 1);
+	CHECK(l.calls == calls1 + 1 && fb.noMonitor());
+	fb.darkAt = 0;                                             // lit by a key: it stays told
+	look(4, 1000);
+	CHECK(l.calls == calls1 + 1 && fb.noMonitor());
+	empty = false;
+	there = true;
+	look(3, 1000);
+	CHECK(l.calls == calls1 + 2 && !fb.noMonitor() && !fb.swapAt);
+	// back while macOS still believed in it: gone for a moment, then there, since it may be another one
+	empty = true;
+	look(1, 1000);
+	look(4, 9000);
+	CHECK(l.calls == calls1 + 2);
+	empty = false;
+	look(3, 1000);
+	CHECK(l.calls == calls1 + 3 && fb.noMonitor() && t.ms == 1500 && fb.seen);
+	look(5, 1499);
+	CHECK(l.calls == calls1 + 3 && fb.noMonitor() && t.ms == 1);
+	look(5, 1);
+	CHECK(l.calls == calls1 + 4 && !fb.noMonitor());
+	// another screen, or dark already: as before
+	fb.only = false;
+	empty = true;
+	look(1, 0);
+	look(4, 4000);
+	CHECK(l.calls == calls1 + 5 && fb.noMonitor());
+	fb.hw.intel = nullptr;
+	empty = false;
 	replugSays = 3;
 	fb.unregisterInterrupt(ref);
 }
