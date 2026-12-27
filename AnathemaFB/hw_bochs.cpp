@@ -76,21 +76,34 @@ bool bochsStart(FBHW *h)
 	return true;
 }
 
-static bool setMode(FBHW *h, uint32_t idx, uint16_t flags)
+// rowPixels: distance between rows. The memory is cleared only with EN_NOCLEAR missing from flags.
+static bool program(FBHW *h, const FBMode &m, uint32_t rowPixels, uint16_t flags)
 {
-	const FBMode &m = h->modes[idx];
 	dw(h, ENABLE, 0);
 	dw(h, XRES, (uint16_t)m.srcW);
 	dw(h, YRES, (uint16_t)m.srcH);
 	dw(h, BPP, 32);
-	dw(h, VIRT_W, (uint16_t)m.srcW);
+	dw(h, VIRT_W, (uint16_t)rowPixels);
 	dw(h, VIRT_H, (uint16_t)m.srcH);
 	dw(h, X_OFF, 0);
 	dw(h, Y_OFF, 0);
 	dw(h, ENABLE, EN_ON | EN_LFB | flags);
-	if (dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH) {
-		FB_LOG("bochs: mode %ux%u refused", m.srcW, m.srcH);
+	return dr(h, XRES) == m.srcW && dr(h, YRES) == m.srcH;
+}
+
+// The card says only after it was switched on whether it takes a mode. macOS goes on with the old one after a refusal, so the
+// old size, row length and picture have to be there again: nothing is cleared before the new mode is taken.
+static bool setMode(FBHW *h, uint32_t idx, uint16_t flags)
+{
+	const FBMode &m = h->modes[idx];
+	if (!program(h, m, m.srcW, EN_NOCLEAR)) {
+		const bool back = idx != h->curMode && program(h, h->modes[h->curMode], h->stride / 4, EN_NOCLEAR);
+		FB_LOG("bochs: mode %ux%u refused%s", m.srcW, m.srcH, back ? ", the previous one is back" : "");
 		return false;
+	}
+	if (!(flags & EN_NOCLEAR)) {
+		dw(h, ENABLE, 0);
+		dw(h, ENABLE, EN_ON | EN_LFB);
 	}
 	h->stride = m.srcW * 4;
 	h->curMode = idx;

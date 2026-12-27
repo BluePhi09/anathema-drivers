@@ -29,7 +29,8 @@ static void IOLog(const char *, ...) {}
 #define bzero(p, n) memset((void *)(p), 0, n)
 #define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
 #define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
-static void IODelay(unsigned) {}
+static uint64_t delayed;                    // microseconds waited with the processor held
+static void IODelay(unsigned us) { delayed += us; }
 static void IOSleep(unsigned) {}
 static void OSSynchronizeIO() {}
 static uint64_t mach_absolute_time() { static uint64_t t; return t += 1000; }
@@ -72,7 +73,21 @@ static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = 
 
 #include "hw_intel.cpp"
 namespace vga {                      // its register names are Intel's too
+static void cardWrite(FBHW *h, uint32_t off, uint16_t v);
+#define wr16 cardWrite
 #include "hw_bochs.cpp"
+#undef wr16
+// the card fits a mode into its memory when it is switched on, and clears the picture unless told not to
+static uint32_t cleared;
+static void cardWrite(FBHW *h, uint32_t off, uint16_t v)
+{
+	uint16_t *r = (uint16_t *)&h->mmio[DISPI];
+	r[(off - DISPI) / 2] = v;
+	if (off != DISPI + ENABLE * 2 || !(v & EN_ON)) return;
+	const uint32_t rows = r[VIRT_W] ? r[VMEM64K] * 65536u / (r[VIRT_W] * 4u) : 0;
+	if (r[YRES] > rows) r[YRES] = (uint16_t)rows;
+	if (!(v & EN_NOCLEAR)) cleared++;
+}
 }
 #include "edid_make.h"
 #include "svga_core.h"
@@ -253,6 +268,23 @@ static void testBochs()
 	CHECK(!vga::bochsProbe(&h));
 	bochs(&h, 1280, 65535, 1280);                           // 320 MB of picture in 16 MB
 	CHECK(!vga::bochsProbe(&h));
+
+	// a refused mode: the old one is back with its row length, and its picture was never cleared
+	using namespace vga;
+	for (uint32_t virt : {1280u, 1344u}) {
+		bochs(&h, 1280, 800, virt);
+		CHECK(vga::bochsProbe(&h) && h.stride == virt * 4);
+		h.modes[0] = h.native; h.modeCount = 3;
+		h.modes[1].srcW = 4096; h.modes[1].srcH = 2160;
+		h.modes[2].srcW = 1024; h.modes[2].srcH = 768;
+		cleared = 0;
+		const uint16_t *r = (const uint16_t *)&regs[0x500 / 4];
+		CHECK(!vga::bochsSetMode(&h, 1));
+		CHECK(!cleared && h.curMode == 0 && h.stride == virt * 4);
+		CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41);
+		CHECK(vga::bochsSetMode(&h, 2) && cleared == 1 && h.curMode == 2 && h.stride == 4096 && r[XRES] == 1024);
+		CHECK(vga::bochsWake(&h) && cleared == 1);
+	}
 }
 
 // a card that answers only some time after the wake gets its mode then; one that never answers is left alone after ten tries
