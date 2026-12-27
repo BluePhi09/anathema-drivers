@@ -8,17 +8,29 @@ static int bad;
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); bad++; } } while (0)
 
 struct Chip {
-	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; uint32_t oddAt; int odd; int pipe; uint64_t next; bool armed;
+	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; uint32_t oddAt; int odd; int pipe; uint64_t next, early; uint32_t earlyIn, highIs; bool armed, held;
 	uint32_t &hubp(uint32_t o) { return r[0x34c0 + o + 0xdc * pipe]; }
 	uint32_t &otg(uint32_t o) { return r[0x34c0 + o + 0x80 * pipe]; }
 };
+static void scanned(Chip *c)       // the first line of the new picture: the old one is out of use only now
+{
+	c->hubp(0x625) = (uint32_t)c->early; c->hubp(0x626) = (uint32_t)(c->early >> 32);
+}
 static void frame(Chip *c)
 {
+	scanned(c);
 	c->otg(0x1b4c) = (c->otg(0x1b4c) + 1) & 0xffffff;
-	if (c->armed && !c->deaf) { c->hubp(0x621) = (uint32_t)c->next; c->hubp(0x622) = (uint32_t)(c->next >> 32); c->hubp(0x61b) &= ~0x100u; c->armed = false; }
-	if (c->otg(0x1b68) & 1) { c->otg(0x1b6e) = c->hubp(0x621) * 3; c->otg(0x1b6f) = 7; }
+	if (c->armed && !c->deaf) { c->hubp(0x621) = (uint32_t)c->next; c->hubp(0x622) = (uint32_t)(c->next >> 32); c->hubp(0x61b) &= ~0x100u; c->armed = false; c->early = c->next; if (!c->earlyIn) scanned(c); }
+	// an empty window sees no picture: the number stands still
+	const bool sees = c->otg(0x1b6a) == 1920u << 16 && c->otg(0x1b6b) == 1080u << 16 && c->otg(0x1b6c) == 1920u << 16 && c->otg(0x1b6d) == 1080u << 16;
+	if (c->otg(0x1b68) & 1) { c->otg(0x1b6e) = sees ? c->hubp(0x621) * 3 : 0; c->otg(0x1b6f) = 7; }
 }
-static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; } return c->gone || o >= 0x6000 ? 0xffffffff : c->r[o]; }
+static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; }
+	if (c->gone || o >= 0x6000) return 0xffffffff;
+	// a low half read holds its high half still for the next read of that one
+	if (o == 0x34c0 + 0x621u + 0xdc * c->pipe) { c->highIs = c->hubp(0x622); c->held = true; }
+	if (o == 0x34c0 + 0x622u + 0xdc * c->pipe && c->held) { c->held = false; return c->highIs; }
+	return c->r[o]; }
 static void wr(void *x, uint32_t o, uint32_t v)
 {
 	Chip *c = (Chip *)x;
@@ -36,6 +48,7 @@ static void dly(void *x, uint32_t us)
 {
 	Chip *c = (Chip *)x;
 	for (c->us += us; !c->frozen && c->us - c->frameAt >= 16667; c->frameAt += 16667) frame(c);
+	if (!c->frozen && c->us - c->frameAt >= c->earlyIn) scanned(c);
 }
 static uint64_t now(void *x) { return ((Chip *)x)->us; }
 
@@ -47,7 +60,7 @@ static void lit(int pipe)          // 1920x1080, 2200x1125, as a firmware leaves
 	for (int i = 0; i < 4; i++) { c.pipe = i; c.hubp(0x5f3) = 1; }
 	c.pipe = pipe;
 	c.hubp(0x5f3) = 0; c.hubp(0x5e5) = 8; c.hubp(0x5ea) = 1080 << 16 | 1920; c.hubp(0x607) = 1919;
-	c.hubp(0x60a) = c.hubp(0x621) = 0x00100000; c.hubp(0x60b) = c.hubp(0x622) = 0xf4;
+	c.hubp(0x60a) = c.hubp(0x621) = 0x00100000; c.hubp(0x60b) = c.hubp(0x622) = 0xf4; c.hubp(0x625) = 0x00100000; c.hubp(0x626) = 0xf4; c.early = 0xf400100000ULL;
 	c.otg(0x1b41) = 1; c.otg(0x1b2a) = 2199; c.otg(0x1b2f) = 1124;
 	c.otg(0x1b2b) = 192 << 16 | 2112; c.otg(0x1b36) = 41 << 16 | 1121; c.otg(0x1b2c) = 44 << 16; c.otg(0x1b37) = 5 << 16;
 	memset(&d, 0, sizeof d);
@@ -182,6 +195,17 @@ int main()
 		adHome(&d);
 		CHECK(adFlipWait(&d, 50000) == kADOk && adState(&d, &s) == kADOk && s.inUse == 0xf400100000ULL);
 	}
+	// the flip has landed, but the panel still reads the old screen until the new picture's first line: not done, the old one isn't free
+	lit(0); adTakeOver(&d); c.earlyIn = 900;
+	CHECK(adFlip(&d, 0xf412346000ULL) == kADOk); dly(&c, 16667 - (uint32_t)(c.us - c.frameAt));
+	CHECK(!(c.hubp(0x61b) & 0x100) && c.hubp(0x621) == 0x12346000 && !adFlipDone(&d));
+	dly(&c, 900); CHECK(adFlipDone(&d));
+	// the two halves belong together, also when the last look was long ago
+	CHECK(adState(&d, &s) == kADOk); (void)rd(&c, 0x34c0 + 0x621);
+	CHECK(adFlip(&d, 0xf612347000ULL) == kADOk); dly(&c, 20000); CHECK(adState(&d, &s) == kADOk && s.inUse == 0xf612347000ULL);
+	// the check sum looks at the whole picture, and leaves the firmware's windows as they were
+	lit(0); adTakeOver(&d); c.otg(0x1b6a) = 5; c.otg(0x1b6d) = 6;
+	CHECK(adCrc(&d, &rg, &b) == kADOk && rg == 0x00300000 && c.otg(0x1b6a) == 5 && !c.otg(0x1b6b) && !c.otg(0x1b6c) && c.otg(0x1b6d) == 6 && !c.otg(0x1b68));
 	// a flip that never comes through: back to the firmware's address, then hands off
 	lit(1); adTakeOver(&d); c.deaf = true;
 	CHECK(adFlip(&d, 0xf412345000ULL) == kADOk && adFlipWait(&d, 100000) == kADStuck && c.hubp(0x60a) == 0x00100000 && c.hubp(0x60b) == 0xf4);

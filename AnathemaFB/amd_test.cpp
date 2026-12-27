@@ -50,7 +50,7 @@ static void pass(uint64_t us)
 	for (ns += us * 1000; ns - frameAt >= 16667000; frameAt += 16667000) {
 		if (gone || frozen) continue;
 		R(0x1b4c) = (R(0x1b4c) + 1) & 0xffffff;
-		if (!deaf) { R(0x621) = R(0x60a); R(0x622) = R(0x60b); }
+		if (!deaf) { R(0x621) = R(0x625) = R(0x60a); R(0x622) = R(0x626) = R(0x60b); }
 	}
 	if (oddUntil && ns >= oddUntil) { oddUntil = 0; R(0x1b4c) = oddWas; }
 	// no access is trapped here: "pending" is what isn't on the screen yet
@@ -114,7 +114,7 @@ static void up(bool give)
 	frozen = deaf = gone = false; oddUntil = 0;
 	logged.clear();
 	for (int i = 1; i < 4; i++) R(0x5f3 + 0xdc * i) = 1;
-	R(0x5e5) = 8; R(0x5ea) = H << 16 | W; R(0x607) = W; R(0x60a) = R(0x621) = HOME; R(0x60b) = R(0x622) = 0xf4;
+	R(0x5e5) = 8; R(0x5ea) = H << 16 | W; R(0x607) = W; R(0x60a) = R(0x621) = R(0x625) = HOME; R(0x60b) = R(0x622) = R(0x626) = 0xf4;
 	R(0x1b41) = 1; R(0x1b2a) = 2199; R(0x1b2f) = 1124; R(0x1b2b) = 192 << 16 | 2112; R(0x1b36) = 41 << 16 | 1121; R(0x1b2c) = 44 << 16; R(0x1b37) = 5 << 16;
 	R(0x493) = 0xf400; R(0x494) = 0xf41f;
 	h = {}; h.pci = &pci; h.kind = kFBAmd;

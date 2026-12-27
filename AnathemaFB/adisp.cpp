@@ -6,9 +6,9 @@
 enum {
 	kHubpStep = 0xdc, kOtgStep = 0x80,
 	kSurfConfig = 0x5e5, kTiling = 0x5e7, kVpStart = 0x5e9, kVpSize = 0x5ea, kHubpCntl = 0x5f3,
-	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kInUse = 0x621, kInUseHigh = 0x622,
+	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kInUse = 0x621, kEarliest = 0x625,
 	kHTotal = 0x1b2a, kHBlank = 0x1b2b, kHSync = 0x1b2c, kVTotal = 0x1b2f, kVBlank = 0x1b36, kVSync = 0x1b37,
-	kOtgCntl = 0x1b41, kFrame = 0x1b4c, kCrcCntl = 0x1b68, kCrcRG = 0x1b6e, kCrcB = 0x1b6f,
+	kOtgCntl = 0x1b41, kFrame = 0x1b4c, kCrcCntl = 0x1b68, kCrcWindow = 0x1b6a, kCrcRG = 0x1b6e, kCrcB = 0x1b6f,
 };
 enum : uint32_t {
 	kHubpBlank = 1, kUnderflow = 0x70000000, kUnderflowClear = 0x80000000,
@@ -131,12 +131,18 @@ ADResult adFlip(ADisp *d, uint64_t addr)
 	return kADOk;
 }
 
-static uint64_t inUse(ADisp *d) { return (uint64_t)(hr(d, kInUseHigh) & 0xffff) << 32 | hr(d, kInUse); }
+// the low half first: reading it holds the high half still (hubp1_is_flip_pending in dcn10_hubp.c, MIT, reads them so)
+static uint64_t pair(ADisp *d, uint32_t r)
+{
+	const uint32_t lo = hr(d, r);
+	return (uint64_t)(hr(d, r + 1) & 0xffff) << 32 | lo;
+}
 
 bool adFlipDone(ADisp *d)
 {
 	if (!d->taken || gone(d)) return false;
-	return !(hr(d, kFlipCntl) & kFlipPending) && inUse(d) == d->shown;
+	// "pending" ends when the address is taken over; the old screen is free only once nothing is read from it any more
+	return !(hr(d, kFlipCntl) & kFlipPending) && pair(d, kInUse) == d->shown && pair(d, kEarliest) == d->shown;
 }
 
 ADResult adFlipWait(ADisp *d, uint32_t us)
@@ -162,7 +168,7 @@ ADResult adState(ADisp *d, ADState *s)
 {
 	if (!d->taken) return kADNoPicture;
 	const uint32_t c = hr(d, kHubpCntl), otg = hr(d, kOtgCntl);
-	s->inUse = inUse(d);
+	s->inUse = pair(d, kInUse);
 	if (gone(d)) return kADGone;
 	s->frame = hr(d, kFrame);
 	s->blank = c & kHubpBlank;
@@ -185,6 +191,10 @@ ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b)
 	if (!d->taken) return kADNoPicture;
 	if (gone(d)) return kADGone;
 	const uint32_t was = sr(d, kCrcCntl);
+	// what the firmware left as the windows may see nothing: the whole picture in both, set while it's off
+	const uint32_t all[4] = {(uint32_t)d->mode.hActive << 16, (uint32_t)d->mode.vActive << 16, (uint32_t)d->mode.hActive << 16, (uint32_t)d->mode.vActive << 16};
+	uint32_t win[4];
+	if (!(was & kCrcEn)) for (uint32_t i = 0; i < 4; i++) { win[i] = sr(d, kCrcWindow + i); hw(d, kCrcWindow + i, all[i]); }
 	hw(d, kCrcCntl, was | kCrcEn | kCrcCont);
 	ADResult r = kADOk;
 	uint32_t f = hr(d, kFrame);
@@ -198,5 +208,6 @@ ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b)
 	*rg = hr(d, kCrcRG);
 	*b = hr(d, kCrcB);
 	hw(d, kCrcCntl, was);
+	if (!(was & kCrcEn)) for (uint32_t i = 0; i < 4; i++) hw(d, kCrcWindow + i, win[i]);
 	return r;
 }
