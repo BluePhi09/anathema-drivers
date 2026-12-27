@@ -11,11 +11,6 @@
  * again come behind later ones. Then a frame is a replay when its PN was seen, or lies 64 or more behind the highest, or
  * at or below where the key started. Only for that TID of a pairwise key: group frames are never aggregated.
  *
- * One wrong bit in a PN that is read (a card or a bus that fails) would put the counter far ahead, and everything genuine
- * would be a replay until the next key. So the counter goes back when ANX_CCMP_STRAY_RUN frames in a row lie, ascending, in
- * the gap that the last PN left: none of them was ever accepted. The PN that is given up stays refused, so still no
- * PN of a key is accepted twice.
- *
  * Plain C, no allocation and no locking (the caller serialises), so the kext and the host test build the same file.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
@@ -30,8 +25,6 @@ enum {
 	ANX_CCMP_CTR_NONQOS = 16,         /* data frames without a QoS control field */
 	ANX_CCMP_CTR_MGMT = 17,           /* protected management frames */
 	ANX_CCMP_NCTR = 18,
-	ANX_CCMP_STRAY_RUN = 3,
-	ANX_CCMP_STRAYS = 8,              /* so many times for one key */
 };
 
 /* the counters of one key (a pairwise key, or one group key index) */
@@ -39,11 +32,6 @@ struct anx_ccmp_replay {
 	uint64_t last[ANX_CCMP_NCTR];   /* the highest PN seen */
 	uint64_t floor[ANX_CCMP_NCTR];  /* strict minimum allowed PN (0 for PTK, RSC for GTK) */
 	uint64_t mask[ANX_CCMP_NCTR];   /* bit d = 1 if (last - d) has been seen, d in 0..63 */
-	uint64_t gap[ANX_CCMP_NCTR];    /* nothing between this and last was accepted */
-	uint64_t runAt[ANX_CCMP_NCTR];  /* the last one refused in there */
-	uint8_t run[ANX_CCMP_NCTR];
-	uint64_t stray[ANX_CCMP_STRAYS]; /* PNs that were accepted and given up again */
-	uint8_t strays;
 	uint32_t late;                  /* bit c = 1: counter c takes a late PN it has not seen */
 };
 
@@ -66,10 +54,7 @@ static inline void anx_ccmp_replay_reset(struct anx_ccmp_replay *r, uint64_t sta
 		r->last[i] = start;
 		r->floor[i] = start;
 		r->mask[i] = 0;
-		r->gap[i] = start;
-		r->run[i] = 0;
 	}
-	r->strays = 0;
 }
 
 /* six bytes, least significant first (the order of a key's RSC) */
@@ -109,48 +94,22 @@ static inline int anx_ccmp_replay_counter(const uint8_t *hdr, size_t len)
 	}
 }
 
-/* PN is refused because it isn't above the counter. 1: it is the counter that was wrong; it stands just below PN now */
-static inline int anx_ccmp_replay_stray(struct anx_ccmp_replay *r, int c, uint64_t pn)
-{
-	if (c < 0 || c >= ANX_CCMP_NCTR || pn <= r->gap[c] || pn >= r->last[c] || r->strays >= ANX_CCMP_STRAYS)
-		return 0;
-	if (r->run[c] && pn == r->runAt[c])        /* only sent again */
-		return 0;
-	r->run[c] = r->run[c] && pn > r->runAt[c] ? (uint8_t)(r->run[c] + 1) : 1;
-	r->runAt[c] = pn;
-	if (r->run[c] < ANX_CCMP_STRAY_RUN)
-		return 0;
-	r->run[c] = 0;
-	r->stray[r->strays++] = r->last[c];
-	r->last[c] = r->floor[c] = r->gap[c] = pn - 1;
-	r->mask[c] = 0;
-	return 1;
-}
-
 /* 1: PN is new for this counter, which now remembers it. 0: a replay, or too old to tell (or no such counter); nothing changes. */
 static inline int anx_ccmp_replay_check(struct anx_ccmp_replay *r, int counter, uint64_t pn)
 {
 	if (counter < 0 || counter >= ANX_CCMP_NCTR || pn <= r->floor[counter])
 		return 0;
-	for (int i = 0; i < r->strays; i++)
-		if (r->stray[i] == pn)
-			return 0;
 	uint64_t last = r->last[counter];
 	if (pn > last) {
-		r->gap[counter] = last;
-		r->run[counter] = 0;
 		uint64_t diff = pn - last;
 		r->mask[counter] = (diff >= 64) ? 1ULL : ((r->mask[counter] << diff) | 1ULL);
 		r->last[counter] = pn;
 		return 1;
 	}
 	uint64_t diff = last - pn;
-	if (!(r->late >> counter & 1) || diff >= 64)
-		return anx_ccmp_replay_stray(r, counter, pn) && anx_ccmp_replay_check(r, counter, pn);
-	if (r->mask[counter] & (1ULL << diff))
+	if (!(r->late >> counter & 1) || diff >= 64 || (r->mask[counter] & (1ULL << diff)))
 		return 0;
 	r->mask[counter] |= (1ULL << diff);
-	r->gap[counter] = last;           /* no longer empty */
 	return 1;
 }
 

@@ -1018,7 +1018,7 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	struct ieee80211_hdr *h = (void *)s->data;
 	u32 hl = ieee80211_hdrlen(h->frame_control);
 	const u8 *iv = s->data + hl;
-	struct anx_ccmp_replay *r;
+	const struct anx_ccmp_replay *r;
 	int c;
 	*pn = 0;
 	if (!ieee80211_has_protected(h->frame_control) && !S.secure)
@@ -1035,7 +1035,7 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	r = h->addr1[0] & 1 ? &S.rx_gtk[iv[3] >> 6] : &S.rx_ptk;
 	c = anx_ccmp_replay_counter(s->data, s->len);
 	*pn = anx_ccmp_hdr_pn(iv);
-	if (c >= 0 && (*pn > r->last[c] || anx_ccmp_replay_stray(r, c, *pn)))
+	if (c >= 0 && *pn > r->last[c])
 		return true;
 	S.st.rx_replayed++;
 	anx_replay_row_note(&S.row, h->addr1[0] & 1, c, 0);
