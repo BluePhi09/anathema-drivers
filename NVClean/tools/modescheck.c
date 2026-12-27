@@ -36,6 +36,9 @@ int main(void)
     IS(l.m[0].id, 5); IS(l.m[1].id, 6); IS(l.m[1].preferred, 1); IS(l.m[0].preferred, 0);           /* none is its own choice: the one near 60 */
     modes_clear(&l, 3); add(&l, 1920, 1080, 143900, 0, 0, 143900); add(&l, 1920, 1080, 60000, 0, 1, 143900); modes_number(&l);
     IS(l.m[0].id, 3); IS(l.m[1].id, 2);
+    /* what is lit is nearly its own choice: that one, not the one near 60 */
+    modes_clear(&l, 3); add(&l, 1920, 1080, 75000, 0, 0, 75000); add(&l, 1920, 1080, 75010, 0, 1, 75000); add(&l, 1920, 1080, 60000, 0, 0, 75000); modes_number(&l);
+    IS(l.n, 2); IS(l.m[0].preferred, 1); IS(l.m[1].preferred, 0);
     /* the same rate on another picture size is another mode */
     modes_clear(&l, 4); add(&l, 1280, 1080, 60000, 0, 0, 60000); modes_number(&l); IS(l.m[0].id, 7);
     /* a monitor of very many: 32, with the lit one and its own among them, no number twice */

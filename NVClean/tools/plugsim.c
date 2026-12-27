@@ -16,7 +16,7 @@ static void nap(int ms) { usleep((useconds_t)(ms * 1000 / SPEED)); }
 
 /* ---- the sockets */
 enum { SOCKETS = 4 };
-static volatile struct { int there, noedid; NvU32 w, h, more[6]; } sock[SOCKETS];       /* more: rates beside 60 Hz; 1 is an interlaced one */
+static volatile struct { int there, noedid; NvU32 w, h, more[7]; } sock[SOCKETS];       /* more: rates beside 60 Hz; 1 is an interlaced one, 2 another size */
 static volatile int asks, sets, fail_sets, lose_flips, pull_in_set = -1, freed;
 static volatile NvU32 no_mhz, fail_mhz, last_mhz;      /* a rate the core refuses when asked, one it takes and then fails on */
 static volatile int flying_in_set;
@@ -56,7 +56,7 @@ static int f_mode(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, NvU32 n, struct
 {
     const int i = which(x);
     (void)d;
-    if (n > 6 || (n && !sock[i].more[n - 1]) || sock[i].noedid || !sock[i].there) return 0;
+    if (n > 7 || (n && !sock[i].more[n - 1]) || sock[i].noedid || !sock[i].there) return 0;
     memset(m, 0, sizeof(*m));
     m->timings.hVisible = sock[i].w; m->timings.vVisible = sock[i].h; m->timings.refreshRate = 60000;
     m->timings.hTotal = sock[i].w + 160; m->timings.vTotal = sock[i].h + 40;
@@ -66,6 +66,7 @@ static int f_mode(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, NvU32 n, struct
         const NvU32 mhz = sock[i].more[n - 1];
         *p = 0;
         if (mhz == 1) m->timings.flags.interlaced = 1;
+        else if (mhz == 2) { m->timings.hVisible = 800; m->timings.vVisible = 600; m->timings.refreshRate = 72000; }
         else { m->timings.refreshRate = mhz; m->timings.pixelClockHz = (NvU32)((NvU64)m->timings.hTotal * m->timings.vTotal * mhz / 1000); }
         if (mhz == 200000) *v = 0;
     }
@@ -206,8 +207,8 @@ int main(int argc, char **argv)
     /* rates: what the monitor and the card can do, in the order of a real one; numbers from 2 */
     static nvc_modelist l;
     const nvc_listed *m;
-    static const NvU32 rates[] = { 59940, 144000, 1, 200000, 59945, 120000 };
-    for (i = 0; i < 6; i++) sock[1].more[i] = rates[i];
+    static const NvU32 rates[] = { 59940, 144000, 1, 200000, 59945, 120000, 2 };
+    for (i = 0; i < 7; i++) sock[1].more[i] = rates[i];
     IS(nvc_display_modes(&l, &d), 4);                                   /* no interlaced one, none the core calls bad, 59.945 is 59.94 */
     IS(l.m[0].t.mhz, 60000); IS(l.m[0].id, 2); IS(l.m[0].preferred, 1); IS(l.m[1].t.mhz, 144000); IS(l.m[2].t.mhz, 120000); IS(l.m[3].preferred, 0);
     /* a change with a flip under way: the head changes only when it is reported or given up, and the next ones are not taken for it */
