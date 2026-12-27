@@ -56,6 +56,31 @@ void AnxWiFiBus::stop(IOService *provider)
 	IOService::stop(provider);
 }
 
+/* IOKit calls these three with the arbitration lock held. Unlike the base class there may be two users, one per pipe. */
+bool AnxWiFiBus::handleOpen(IOService *forClient, IOOptionBits, void *)
+{
+	for (auto &u : user)
+		if (forClient && !u) {
+			u = forClient;
+			return true;
+		}
+	return false;
+}
+
+void AnxWiFiBus::handleClose(IOService *forClient, IOOptionBits)
+{
+	for (auto &u : user)
+		if (u == forClient) {
+			u = nullptr;
+			return;
+		}
+}
+
+bool AnxWiFiBus::handleIsOpen(const IOService *forClient) const
+{
+	return forClient ? user[0] == forClient || user[1] == forClient : user[0] || user[1];
+}
+
 void AnxWiFiBus::free()
 {
 	OSSafeReleaseNULL(wq);
@@ -129,8 +154,28 @@ bool AnxWiFiController::createWorkQueue()
  * CoreCapture objects (06 §3.1): logger and fault reporter, both required by the base start.
  * The pipes belong to the bus, not to the controller. A pipe holds its owner until it is freed, and the family holds our
  * log stream, and with it the pipe, until the controller is freed: owned by the controller, neither would ever go.
+ *
+ * As the bus's clients they are stopped by IOKit as soon as the card is gone, before our stop() runs, and a stopped pipe
+ * has no notify timer any more. The family still logs then, and it reports the lost network as a fault: the report's
+ * timer wrote into the stopped data pipe (page fault in CCDataPipe::enqueueBlob). So each pipe opens the bus. IOKit leaves
+ * a client that has its provider open alone until it closes it, and stopCoreCapture() does that when all is quiet.
  */
 enum { kPipeNotifyMs = 1000 };          /* 06 §3.2, +0x20 */
+
+static void holdPipe(IOService *bus, CCPipe *pipe)
+{
+	IOService *s = OSDynamicCast(IOService, pipe);
+	if (!s || !bus->open(s))
+		ALOG("a CoreCapture pipe could not be kept open");
+}
+
+static void letPipeGo(IOService *bus, CCPipe *pipe)
+{
+	if (IOService *s = OSDynamicCast(IOService, pipe)) {
+		bus->close(s);
+		s->terminate();
+	}
+}
 
 bool AnxWiFiController::createCoreCapture()
 {
@@ -161,6 +206,8 @@ bool AnxWiFiController::createCoreCapture()
 	/* started at once (06 §3.1 step 7; the bus already has the work loop for its timer): stopCoreCapture() can only take
 	 * back a pipe that was started */
 	logStarted = anx_CCPipe_startPipe(logPipe);
+	if (logStarted)
+		holdPipe(bus, logPipe);
 	if (!logStream || !logStarted) { ALOG("CoreCapture log stream failed"); return false; }
 
 	bzero(&po, sizeof po);
@@ -178,6 +225,8 @@ bool AnxWiFiController::createCoreCapture()
 	dataStream = anx_CCStream_withPipeAndName(dataPipe, "FaultReporter", &so);
 	/* an unstarted data pipe page-faulted at corecapture + 0x8aaf on the first fault report (runs clean-r2/r3) */
 	dataStarted = anx_CCPipe_startPipe(dataPipe);
+	if (dataStarted)
+		holdPipe(bus, dataPipe);
 	if (!dataStream || !dataStarted) { ALOG("CoreCapture data stream failed"); return false; }
 	return true;
 }
@@ -205,14 +254,12 @@ void AnxWiFiController::stopCoreCapture()
 	if (logStarted)                          /* its notify timer must not find it taken apart, see teardown() */
 		anxSleepOpen(wq, kPipeNotifyMs + 200);
 	if (dataStarted) {
-		if (IOService *s = OSDynamicCast(IOService, dataPipe))
-			s->terminate();
+		letPipeGo(bus, dataPipe);
 		anx_CCPipe_stopPipe(dataPipe);
 		dataStarted = false;
 	}
 	if (logStarted) {
-		if (IOService *s = OSDynamicCast(IOService, logPipe))
-			s->terminate();
+		letPipeGo(bus, logPipe);
 		anx_CCPipe_stopPipe(logPipe);
 		logStarted = false;
 	}

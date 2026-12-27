@@ -20,8 +20,13 @@ if [ "$1" = mutants ]; then
 log pipe owned by the controller|s/(logPipe = anx_CCPipe_withOwnerNameCapacity\()bus/${1}this/
 data pipe owned by the controller|s/(dataPipe = anx_CCPipe_withOwnerNameCapacity\()bus/${1}this/
 pipes only stopped, not terminated|s/\ts->terminate\(\);/\t(void)s;/g
-data pipe only stopped|s/\ts->terminate\(\);/\t(void)s;/
-terminated after the stop|s/(\t\tif \(IOService \*s = OSDynamicCast\(IOService, dataPipe\)\)\n\t\t\ts->terminate\(\);\n)(\t\tanx_CCPipe_stopPipe\(dataPipe\);\n)/$2$1/
+data pipe only stopped|s/\t\tletPipeGo\(bus, dataPipe\);\n//
+terminated after the stop|s/(\t\tletPipeGo\(bus, dataPipe\);\n)(\t\tanx_CCPipe_stopPipe\(dataPipe\);\n)/$2$1/
+data pipe not kept open|s/\t\tholdPipe\(bus, dataPipe\);/\t\t;/
+log pipe not kept open|s/\t\tholdPipe\(bus, logPipe\);/\t\t;/
+pipes never closed|s/\t\tbus->close\(s\);\n//
+the bus takes one user only|s/for \(auto &u : user\)\n\t\tif \(forClient && !u\)/for (auto &u : user)\n\t\tif (forClient \&\& !u \&\& !user[0])/
+the bus forgets no user|s/\t\t\tu = nullptr;\n//
 pipe not stopped|s/\t\tanx_CCPipe_stopPipe\(logPipe\);\n//
 pipes left after a failed base start|s/(start failed"\);\n)\t\tstopCoreCapture\(\);\n/$1/
 pipes left after a failed set-up|s/(setup failed"\);\n)\t\tstopCoreCapture\(\);\n/$1/
@@ -53,6 +58,7 @@ fi
 grep -v '^#' "$osrc" > "$t/sleep_open.inc"
 { grep '^enum { kPipeNotifyMs' "$src" || true; body "$isrc" 'static IOReturn emptyGlue(' || true; body "$isrc" 'static void endGlue(' || true; body "$isrc" 'void AnxStaInterface::stop('
   body "$src" 'static void terminatePipes(' || true
+  for f in 'bool AnxWiFiBus::handleOpen(' 'void AnxWiFiBus::handleClose(' 'bool AnxWiFiBus::handleIsOpen(' 'static void holdPipe(' 'static void letPipeGo('; do body "$src" "$f"; done
   body "$src" 'void AnxWiFiController::free('; body "$src" 'bool AnxWiFiController::createWorkQueue('; body "$src" 'bool AnxWiFiController::createCoreCapture('
   body "$src" 'void AnxWiFiController::stopCoreCapture(' || true
   body "$src" 'IO80211FaultReporter *AnxWiFiController::getFaultReporterFromDriver('

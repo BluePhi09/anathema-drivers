@@ -38,6 +38,7 @@ static uint64_t clockMs; static bool loopStuck;
 static void clock_interval_to_deadline(uint32_t ms, int, AbsoluteTime *t) { *t = clockMs + ms; }
 struct IOWorkLoop;
 static void sleepOn(IOWorkLoop *, uint32_t ms);
+static IOWorkLoop *theLoop;
 static void IOSleep(uint32_t ms);
 struct Obj {
 	const char *cls; int refs = 1;
@@ -111,11 +112,28 @@ struct IOService : Obj {
 	}
 	void mark() { inactive = true; for (auto *c : clients) c->mark(); }
 	virtual void canTerminate() {}
+	/* a client that has its provider open is not stopped until it closes it (xnu, IOService::didTerminate and close) */
+	virtual bool handleOpen(IOService *, unsigned, void *) { return false; }
+	virtual void handleClose(IOService *, unsigned) {}
+	virtual bool handleIsOpen(const IOService *) const { return false; }
+	bool open(IOService *c) { return !inactive && handleOpen(c, 0, nullptr); }
+	void close(IOService *c)
+	{
+		if (!handleIsOpen(c)) return;
+		handleClose(c, 0);
+		if (inactive) { c->retain(); stops.push_back(c); }
+	}
+	int depth() { int d = 0; for (auto *c : clients) d = std::max(d, 1 + c->depth()); return d; }
+	static std::vector<IOService *> stops;                           /* the terminating thread does them once it is back */
 	void finish()
 	{
 		retain();
-		auto l = clients;
+		auto l = clients;                                        /* leaves first: a pipe is stopped long before the controller */
+		std::stable_sort(l.begin(), l.end(), [](IOService *a, IOService *b) { return a->depth() < b->depth(); });
 		for (auto *c : l) c->finish();
+		while (!stops.empty()) { auto *c = stops.back(); stops.pop_back(); if (c->provider) c->finish(); c->release(); }
+		CHECK(clients.empty());                                  /* or it is never stopped: the card stays "going" for ever */
+		if (provider && provider->handleIsOpen(this)) { release(); return; }
 		if (provider) {                                          /* IOKit holds the gate of the provider's loop */
 			IOService *p = provider; IOWorkLoop *wl = p->getWorkLoop(); p->retain();
 			if (wl) { wl->retain(); wl->gate++; }
@@ -125,7 +143,8 @@ struct IOService : Obj {
 		}
 		release();
 	}
-	void terminate() { if (inactive) return; canTerminate(); mark(); finish(); }
+	static void (*announced)();                                      /* what still happens between the end's announcement and the first stop */
+	void terminate() { if (inactive) return; canTerminate(); mark(); if (announced) { auto f = announced; announced = nullptr; f(); } finish(); }
 };
 struct OSIterator : Obj {
 	std::vector<IOService *> all; size_t at = 0;
@@ -133,6 +152,7 @@ struct OSIterator : Obj {
 	OSObject *getNextObject() { return at < all.size() ? all[at++] : nullptr; }
 	void free() override { for (auto *s : all) s->release(); Obj::free(); }
 };
+std::vector<IOService *> IOService::stops; void (*IOService::announced)();
 OSIterator *IOService::getClientIterator() { return new OSIterator(clients); }
 struct IOPCIDevice : IOService { IOPCIDevice() : IOService("pci") {} };
 
@@ -153,16 +173,18 @@ struct CCPipe : IOService {
 	}
 };
 std::vector<CCPipe *> CCPipe::all;
+enum { kReportMs = 100 };
+static void reportsDue(IOWorkLoop *wl);
 static void sleepOn(IOWorkLoop *wl, uint32_t ms)
 {
 	if (wl) wl->turn();
-	clockMs += ms;
+	for (; ms > 100; ms -= 100) { clockMs += 100; reportsDue(theLoop); }
+	clockMs += ms; reportsDue(theLoop);
 	for (auto *p : CCPipe::all)
 		if (p->notifyAt && p->notifyAt <= clockMs && !(p->owner->getWorkLoop() && p->owner->getWorkLoop()->inGate())) {
 			p->notifyAt = 0; CHECK(!p->torn);                /* CCLogPipe::notifyTimeout: page fault */
 		}
 }
-static IOWorkLoop *theLoop;
 static void IOSleep(uint32_t ms) { sleepOn(theLoop, ms); }
 struct CCStream : IOService {
 	CCPipe *pipe;
@@ -170,12 +192,24 @@ struct CCStream : IOService {
 	void free() override { pipe->release(); IOService::free(); }
 };
 struct CCDataStream : CCStream { using CCStream::CCStream; };
+/* a fault is written into the data pipe a moment later, from a timer on the work loop */
 struct CCFaultReporter : Obj {
-	CCStream *stream;
-	explicit CCFaultReporter(CCStream *s) : Obj("reporter"), stream(s) { s->retain(); }
-	void freeResources() { OSSafeReleaseNULL(stream); }
+	CCStream *stream; uint64_t writeAt = 0; static std::vector<CCFaultReporter *> all;
+	explicit CCFaultReporter(CCStream *s) : Obj("reporter"), stream(s) { s->retain(); all.push_back(this); }
+	void raise() { if (stream) writeAt = clockMs + kReportMs; }
+	void freeResources() { writeAt = 0; all.erase(std::remove(all.begin(), all.end(), this), all.end()); OSSafeReleaseNULL(stream); }
 	void free() override { freeResources(); Obj::free(); }
 };
+std::vector<CCFaultReporter *> CCFaultReporter::all;
+static void reportsDue(IOWorkLoop *wl)
+{
+	if (wl && wl->inGate()) return;
+	for (auto *r : CCFaultReporter::all)
+		if (r->writeAt && r->writeAt <= clockMs) {
+			r->writeAt = 0; CHECK(r->stream->pipe->started && !r->stream->pipe->torn);  /* CCDataPipe::enqueueBlob: page fault */
+			r->stream->pipe->written();
+		}
+}
 struct IO80211FaultReporter : Obj {                                      /* never gives its reporter back: so seen in 27.3 */
 	CCFaultReporter *rep;
 	explicit IO80211FaultReporter(CCFaultReporter *r) : Obj("wrapper"), rep(r) { r->retain(); }
@@ -192,11 +226,20 @@ static IO80211FaultReporter *anx_IO80211FaultReporter_allocWithParams(CCFaultRep
 static bool anx_CCPipe_startPipe(CCPipe *p) { CHECK(p->owner->getWorkLoop()); p->started = p->timer = true; return true; }
 static void anx_CCPipe_stopPipe(CCPipe *p) { p->timer = false; p->detach(p->provider); }
 
+typedef unsigned IOOptionBits;
 struct AnxWiFiBus : IOService {
 	IOPCIDevice *pci; IO80211WorkQueue *wq = new IO80211WorkQueue;
 	explicit AnxWiFiBus(IOPCIDevice *p) : IOService("bus"), pci(p) { p->retain(); attach(p); registerService(); }
 	IOWorkLoop *getWorkLoop() override { return wq; }
-	void free() override { OSSafeReleaseNULL(wq); OSSafeReleaseNULL(pci); IOService::free(); }
+	void free() override
+	{
+		CHECK(!handleIsOpen(nullptr));                           /* a pipe that is gone but never closed: the next start finds no place */
+		OSSafeReleaseNULL(wq); OSSafeReleaseNULL(pci); IOService::free();
+	}
+	IOService *user[2] = {};
+	bool handleOpen(IOService *, IOOptionBits, void *) override;
+	void handleClose(IOService *, IOOptionBits) override;
+	bool handleIsOpen(const IOService *) const override;
 };
 struct Timer { void cancelTimeout() {} void disable() {} void release() {} };
 typedef Timer IOTimerEventSource;
@@ -316,15 +359,32 @@ static void round(const char *name, int failed, bool base, bool late, int make, 
 	}
 	if (thenGood) CHECK(match(bus, false));
 	theLoop = bus->wq; theLoop->retain();
-	IOSleep(2000);                                                   /* quiet before the unload: a write just before it is NOT covered */
+	IOSleep(2000);                                                   /* quiet: the family's own pipes are stopped by IOKit, and a write to one just before is NOT covered */
 	bus->terminate(); bus->release();                                /* unloaded, or the card pulled */
 	IOSleep(2000); OSSafeReleaseNULL(theLoop);
 	if (left()) { CHECK(!"the kext could not be unloaded"); show(); live.clear(); }
 	pci->release();
 }
 
+/* the card is pulled while in use: the family logs, and reports the lost network, when IOKit has already announced the end */
+static void lostNetwork()
+{
+	for (auto *r : CCFaultReporter::all) r->raise();
+	for (auto *p : CCPipe::all) if (!strcmp(p->cls, "log pipe")) p->written();
+}
+static void pulled(const char *name)
+{
+	now = name; auto *pci = new IOPCIDevice; auto *bus = new AnxWiFiBus(pci);
+	CHECK(match(bus, false)); theLoop = bus->wq; theLoop->retain(); IOSleep(2000);
+	IOService::announced = lostNetwork; bus->terminate(); bus->release();
+	IOSleep(2000); OSSafeReleaseNULL(theLoop);
+	if (left()) { CHECK(!"the card's driver could not go"); show(); live.clear(); }
+	pci->release();
+}
+
 int main()
 {
+	pulled("pulled while joined");
 	for (int i = 0; i < 5; i++) round("start, unload", 0, false, false, 0, true);
 	round("base start fails", 3, true, false, 0, false);
 	round("base start fails, then a good start", 1, true, false, 0, true);
