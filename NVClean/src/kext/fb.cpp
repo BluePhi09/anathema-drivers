@@ -271,6 +271,8 @@ bool NVCleanFB::start(IOService *provider)
                    s->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
     mk_log("desktop on the card: %s", s->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
     s->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1, s->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0)});
+    // read by the start-up job that greys Sleep out where the display refuses it (anathema-sleep-switch)
+    setProperty("AnathemaSystemSleep", s->sleeps ? kOSBooleanTrue : kOSBooleanFalse);
     if (s->sleeps) mk_log("nvc_sleep=1: the machine may sleep; the card is stopped before and started again after it (never tried on a real card)");
     persist_init(this);
     desktopOffered = desktopCard = s->offerPipe;
