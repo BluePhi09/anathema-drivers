@@ -1,7 +1,7 @@
 #!/bin/bash
 # unset.sh for the cards driven by C code (rtw89, rtw88, ath9k, ath10k): each one's own made-up card, built with MemorySanitizer and looked at in
 # all that it fetches (test/host/unset.h). RTW89_FW, RTW88_FW, ATH10K_FW=directories with their firmware, as for the run.sh of each; without one
-# that card is left out and the script says so. ONLY="ath10k": some of them. NO_MUTANTS=1: without taking the cures out again
+# that card is left out and the script says so. ONLY="ath10k": some of them. NO_MUTANTS=1: without taking the cures out again. NICE=0 on a busy PC: some checks count seconds
 cd "$(dirname "$0")/.." || exit 1
 t=$(mktemp -d) || exit 1
 trap 'rm -rf "$t"' EXIT
@@ -31,7 +31,7 @@ build() { # build TREE CARD: OUT/t
 	add "" test/host/unset.c
 	xargs -P "${J:-6}" -I% sh -c '% || exit 255' < "$O/list" && nice -n 39 clang $M "$O"/*.o $L -lpthread -o "$O/t"; }
 one() { # one CARD VARIANT; exit code 0: every byte written, the card content
-	MSAN_OPTIONS=halt_on_error=0:exitcode=0 RTW89_FW=$RTW89_FW RTW88_FW=$RTW88_FW ATH10K_FW=$t/fw CHIP=$2 CARD=$2 timeout 1200 nice -n 39 "$t/$1/t" > "$t/out" 2>/dev/null; local r=$?
+	MSAN_OPTIONS=halt_on_error=0:exitcode=0 RTW89_FW=$RTW89_FW RTW88_FW=$RTW88_FW ATH10K_FW=$t/fw CHIP=$2 CARD=$2 timeout 1200 nice -n ${NICE:-39} "$t/$1/t" > "$t/out" 2>/dev/null; local r=$?
 	grep -a "UNSET\|unset:\|^FAIL\|checks" "$t/out"; return $r; }
 mkdir -p "$t/fw" "$t/m/AnathemaWiFi"
 [ -z "$ATH10K_FW" ] || for f in "$ATH10K_FW"/*.bin; do n=$(basename "$f" | tr '[:upper:]_' '[:lower:]-'); ln -sf "$(realpath "$f")" "$t/fw/$n"; done
