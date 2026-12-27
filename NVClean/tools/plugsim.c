@@ -16,8 +16,10 @@ static void nap(int ms) { usleep((useconds_t)(ms * 1000 / SPEED)); }
 
 /* ---- the sockets */
 enum { SOCKETS = 4 };
-static volatile struct { int there, noedid; NvU32 w, h; } sock[SOCKETS];
+static volatile struct { int there, noedid; NvU32 w, h, more[6]; } sock[SOCKETS];       /* more: rates beside 60 Hz; 1 is an interlaced one */
 static volatile int asks, sets, fail_sets, lose_flips, pull_in_set = -1, freed;
+static volatile NvU32 no_mhz, fail_mhz, last_mhz;      /* a rate the core refuses when asked, one it takes and then fails on */
+static volatile int flying_in_set;
 static volatile NvU32 mask, last_sw, last_dw, last_dh, on_heads;
 static void (*volatile cb)(const struct NvKmsKapiEvent *);
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
@@ -54,11 +56,19 @@ static int f_mode(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, NvU32 n, struct
 {
     const int i = which(x);
     (void)d;
-    if (n || sock[i].noedid || !sock[i].there) return 0;
+    if (n > 6 || (n && !sock[i].more[n - 1]) || sock[i].noedid || !sock[i].there) return 0;
     memset(m, 0, sizeof(*m));
     m->timings.hVisible = sock[i].w; m->timings.vVisible = sock[i].h; m->timings.refreshRate = 60000;
     m->timings.hTotal = sock[i].w + 160; m->timings.vTotal = sock[i].h + 40;
+    m->timings.pixelClockHz = m->timings.hTotal * m->timings.vTotal * 60;
     *v = *p = 1;
+    if (n) {
+        const NvU32 mhz = sock[i].more[n - 1];
+        *p = 0;
+        if (mhz == 1) m->timings.flags.interlaced = 1;
+        else { m->timings.refreshRate = mhz; m->timings.pixelClockHz = (NvU32)((NvU64)m->timings.hTotal * m->timings.vTotal * mhz / 1000); }
+        if (mhz == 200000) *v = 0;
+    }
     return 1;
 }
 /* a monitor that says nothing of itself takes the standard mode; one that does only its own */
@@ -68,14 +78,17 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     NvU32 h = (NvU32)__builtin_ctz(q->headsMask);
     const struct NvKmsKapiHeadRequestedConfig *c = &q->headRequestedConfig[h];
     const struct NvKmsKapiLayerConfig *l = &c->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config;
-    (void)d; (void)commit;
+    (void)d;
     r->flipResult = NV_KMS_FLIP_RESULT_SUCCESS;
+    if (!commit) return c->modeSetConfig.mode.timings.refreshRate != no_mhz;
     if (c->flags.activeChanged) {
         if (!c->modeSetConfig.bActive) { on_heads &= ~(1u << h); return 1; }
         sets++;
         report(which(c->modeSetConfig.displays[0]));                    /* the link's training stirs up a report of its own */
         if (pull_in_set >= 0) { plugit(pull_in_set, 0); pull_in_set = -1; }
-        if (fail_sets) return 0;
+        if (flips_done != flips_asked) flying_in_set++;
+        if (fail_sets || c->modeSetConfig.mode.timings.refreshRate == fail_mhz) return 0;
+        last_mhz = c->modeSetConfig.mode.timings.refreshRate;
         on_heads |= 1u << h;
         last_sw = l->srcWidth; last_dw = l->dstWidth; last_dh = l->dstHeight;
         if ((NvU32)l->dstX + l->dstWidth > c->modeSetConfig.mode.timings.hVisible || (NvU32)l->dstY + l->dstHeight > c->modeSetConfig.mode.timings.vVisible) { printf("plugsim: a picture outside the monitor\n"); bad++; }
@@ -107,7 +120,8 @@ NvBool nvKmsKapiGetFunctionsTableInternal(struct NvKmsKapiFunctionsTable *t)
 
 /* ---- plugWatch without macOS */
 static volatile int leave, lit_count;
-static volatile NvU32 lit_w, lit_h, lit_edid;
+static volatile NvU32 lit_w, lit_h, lit_edid, keep;
+static nvc_display shown;                      /* what macOS was told last, under no lock: the test asks when nothing moves */
 static void *watch(void *x)
 {
     nvc_display *d = calloc(1, sizeof(*d));
@@ -115,8 +129,9 @@ static void *watch(void *x)
     while (!leave) {
         nvc_display_wait(nvc_display_seen() ? 10000000 : 2000000);
         if (leave) break;
-        if (!nvc_display_look(d, 0) || nvc_display_light(d) || d->serial != nvc_display_serial()) continue;
+        if (!nvc_display_look(d, 0, keep) || nvc_display_light(d) || d->serial != nvc_display_serial()) continue;
         lit_w = d->mode.width; lit_h = d->mode.height; lit_edid = d->edid_len;
+        shown = *d;
         lit_count++;
     }
     free(d);
@@ -188,12 +203,47 @@ int main(int argc, char **argv)
     sock[3].there = 0; sock[1].there = 1; sock[1].w = 1920; sock[1].h = 1080; __sync_fetch_and_add(&plug_events, 5); mk_wakeup((void *)&plug_events, 1);
     nap(3000); IS(asks, n);
     IS(nvc_display_start(&d), 0); IS(d.dark, 0); IS(d.serial, nvc_display_serial());
+    /* rates: what the monitor and the card can do, in the order of a real one; numbers from 2 */
+    static nvc_modelist l;
+    const nvc_listed *m;
+    static const NvU32 rates[] = { 59940, 144000, 1, 200000, 59945, 120000 };
+    for (i = 0; i < 6; i++) sock[1].more[i] = rates[i];
+    IS(nvc_display_modes(&l, &d), 4);                                   /* no interlaced one, none the core calls bad, 59.945 is 59.94 */
+    IS(l.m[0].t.mhz, 60000); IS(l.m[0].id, 2); IS(l.m[0].preferred, 1); IS(l.m[1].t.mhz, 144000); IS(l.m[2].t.mhz, 120000); IS(l.m[3].preferred, 0);
+    /* a change with a flip under way: the head changes only when it is reported or given up, and the next ones are not taken for it */
+    m = modes_find(&l, l.m[1].id); n = sets; i = (int)d.serial;
+    lose_flips = 1; IS(nvc_display_flip(1), 0); lose_flips = 0;
+    { const NvU64 t0 = mk_now_ns(); IS(nvc_display_set(&d, &l, m), 0); IS(mk_now_ns() - t0 >= 100000000ull, 1); IS(mk_now_ns() - t0 < 2000000000ull, 1); }
+    IS(last_mhz, 144000); IS(sets, n + 1); IS(d.mode.refresh_mhz, 144000); IS(d.shown.mhz, 144000); IS(d.serial, i); IS(lit_w, 1920);
+    IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 0);
+    nap(2000); IS(sets, n + 1);                                         /* its own report lights nothing again */
+    /* one the core refuses when asked: nothing is touched */
+    no_mhz = 120000; IS(nvc_display_set(&d, &l, &l.m[2]), -1); IS(sets, n + 1); IS(d.shown.mhz, 144000); no_mhz = 0;
+    /* one that fails when it is set: the last good one is back, and flips go on */
+    fail_mhz = 120000; IS(nvc_display_set(&d, &l, &l.m[2]), -2); IS(last_mhz, 144000); IS(d.shown.mhz, 144000); IS(sets, n + 3); IS(nvc_display_seen(), 1);
+    IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); fail_mhz = 0;
+    /* pulled and back: the rate that was chosen, and the numbers are the same */
+    keep = 144000; n = lit_count; plugit(1, 0); nap(900);
+    IS(nvc_display_set(&d, &l, &l.m[0]), -1);                           /* nobody there */
+    plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1); IS(last_mhz, 144000);
+    IS(nvc_display_set(&d, &l, &l.m[0]), -1);                           /* the list of before */
+    { const int id = m->id; d = shown; IS(nvc_display_modes(&l, &d), 4); IS(l.m[0].id, id); IS(l.m[0].t.mhz, 144000); IS(l.m[1].id, 2); IS(l.m[1].preferred, 1); }
+    /* it comes back but no longer takes that rate: the one near 60 Hz after the first try */
+    n = lit_count; fail_mhz = 144000; plugit(1, 0); nap(900); plugit(1, 1); IS(within(&lit_count, n + 1, 19000), 1); IS(last_mhz, 60000); fail_mhz = 0;
+    /* neither the new one nor the one before: dark, flips go on, and the watch lights it by itself */
+    nap(9000); d = shown; IS(nvc_display_modes(&l, &d), 4); keep = 0; n = lit_count;
+    fail_sets = 1; IS(nvc_display_set(&d, &l, &l.m[1]), -2); IS(nvc_display_seen(), 0); IS(nvc_display_flip(0), 0); fail_sets = 0;
+    IS(within(&lit_count, n + 1, 9500), 1); IS(last_mhz, 60000); IS(nvc_display_seen(), 1);
+    /* another monitor, scaled: its rates with macOS's size */
+    n = lit_count; plugit(1, 0); nap(900); sock[1].w = 1280; sock[1].h = 1024; plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1);
+    d = shown; IS(nvc_display_modes(&l, &d), 4); IS(l.m[0].w, 1920); IS(l.m[0].t.h, 1280); IS(d.mode.h_active, 1920);
+    IS(nvc_display_set(&d, &l, &l.m[1]), 0); IS(last_sw, 1920); IS(last_dw, 1280); IS(last_mhz, l.m[1].t.mhz); IS(d.mode.width, 1920);
     /* the driver goes with a report pending: the watch is out at once, and nothing is lit any more */
     nap(500); n = sets; plugit(1, 0); plugit(1, 1);
     leave = 1; nvc_display_leave();
     clock_gettime(CLOCK_MONOTONIC, &a); pthread_join(t, NULL); clock_gettime(CLOCK_MONOTONIC, &b);
     IS((b.tv_sec - a.tv_sec) * 1000 + (b.tv_nsec - a.tv_nsec) / 1000000 < 300, 1);
-    IS(nvc_display_look(&d, 0), 0); IS(sets, n);
+    IS(nvc_display_look(&d, 0, 0), 0); IS(sets, n);
     { const NvU64 t0 = mk_now_ns(); nvc_display_wait(20000000); nvc_display_wait(20000000); IS(mk_now_ns() - t0 < 5000000000ull, 1); }
     nvc_display_stop(); IS(cb == NULL, 1);
     printf(bad ? "plugsim: %d FAILED\n" : "plugsim: ok (%d)\n", bad ? bad : sets);

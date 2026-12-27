@@ -388,8 +388,9 @@ static int ask_display(NvKmsKapiDisplay display, struct NvKmsKapiDynamicDisplayP
 }
 
 /* The mode to light a monitor with, whose surface needs at most cap bytes: 1080p60 when it is wanted, else the monitor's preferred one, else its largest,
- * else 1080p60 if the modesetting core takes it. only_w (0: any) x only_h: no other size, and its rate nearest to 60 Hz. 0: none; 1: largest, 2: preferred, 3: 1080p60. */
-static int choose_mode(NvKmsKapiDisplay display, NvU32 align, NvU64 cap, NvU32 only_w, NvU32 only_h, struct NvKmsKapiDisplayMode *best)
+ * else 1080p60 if the modesetting core takes it. only_w (0: any) x only_h: no other size, and its rate keep_mhz
+ * if the monitor has that, else the one nearest to 60 Hz. 0: none; 1: largest, 2: preferred, 3: 1080p60. */
+static int choose_mode(NvKmsKapiDisplay display, NvU32 align, NvU64 cap, NvU32 only_w, NvU32 only_h, NvU32 keep_mhz, struct NvKmsKapiDisplayMode *best)
 {
     struct NvKmsKapiDisplayMode mode;
     const int want60 = !only_w && mk_boot_arg("nvc_60hz", 0) != 0;
@@ -403,7 +404,9 @@ static int choose_mode(NvKmsKapiDisplay display, NvU32 align, NvU64 cap, NvU32 o
         if (only_w) {
             const NvU32 hz = mode.timings.refreshRate, old = best->timings.refreshRate;
             if (mode.timings.hVisible != only_w || mode.timings.vVisible != only_h) continue;
-            if (!found || (hz > 60000 ? hz - 60000 : 60000 - hz) < (old > 60000 ? old - 60000 : 60000 - old)) { *best = mode; found = 1; }
+            if (mode.timings.flags.interlaced || mode.timings.flags.doubleScan) continue;
+            if (keep_mhz && modes_apart(hz, keep_mhz) < MODES_SAME_MHZ) { *best = mode; found = 1; break; }
+            if (!found || modes_apart(hz, 60000) < modes_apart(old, 60000)) { *best = mode; found = 1; }
             continue;
         }
         if (want60 && is_1080p60(&mode.timings)) { *best = mode; found = 3; break; }
@@ -422,9 +425,9 @@ static int choose_mode(NvKmsKapiDisplay display, NvU32 align, NvU64 cap, NvU32 o
     return found;
 }
 
-/* Lights display on head with this mode and surface. The request is left in req. */
+/* Lights display on head with this mode and surface; without commit NVKMS only says whether it could. The request is left in req. */
 static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
-                    const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface, NvU32 sw, NvU32 sh)
+                    const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface, NvU32 sw, NvU32 sh, NvBool commit)
 {
     const plug_rect at = plug_fit(sw, sh, best->timings.hVisible, best->timings.vVisible);
     struct NvKmsKapiHeadRequestedConfig *h = &req->headRequestedConfig[head];
@@ -461,7 +464,7 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
     l->config.dstWidth = (NvU16)at.w;
     l->config.dstHeight = (NvU16)at.h;
     l->config.minPresentInterval = 1;
-    return kapi.applyModeSetConfig(kdev, req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    return kapi.applyModeSetConfig(kdev, req, reply, commit) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
 }
 
 /* a flip is the same request with nothing changed but the primary layer's surface */
@@ -478,22 +481,35 @@ static void arm_flips(const struct NvKmsKapiRequestedModeSetConfig *req, NvU32 h
     flips_asked = flips_done = 0;
 }
 
-static void say_mode(nvc_display *out, const struct NvKmsKapiDisplayMode *best)
+static nvc_timing timing_of(const struct NvKmsKapiDisplayModeTimings *k)
 {
-    out->mode.width = best->timings.hVisible;
-    out->mode.height = best->timings.vVisible;
-    out->mode.refresh_mhz = best->timings.refreshRate;
-    out->mode.pclk_khz = best->timings.pixelClockHz / 1000;
-    out->mode.h_active = (NvU16)best->timings.hVisible;
-    out->mode.h_sync_start = (NvU16)best->timings.hSyncStart;
-    out->mode.h_sync_end = (NvU16)best->timings.hSyncEnd;
-    out->mode.h_total = (NvU16)best->timings.hTotal;
-    out->mode.v_active = (NvU16)best->timings.vVisible;
-    out->mode.v_sync_start = (NvU16)best->timings.vSyncStart;
-    out->mode.v_sync_end = (NvU16)best->timings.vSyncEnd;
-    out->mode.v_total = (NvU16)best->timings.vTotal;
-    out->mode.h_sync_pos = best->timings.flags.hSyncPos;
-    out->mode.v_sync_pos = best->timings.flags.vSyncPos;
+    nvc_timing t;
+    t.mhz = k->refreshRate; t.pclk_hz = k->pixelClockHz;
+    t.h = k->hVisible; t.h_sync_start = k->hSyncStart; t.h_sync_end = k->hSyncEnd; t.h_total = k->hTotal; t.h_skew = k->hSkew;
+    t.v = k->vVisible; t.v_sync_start = k->vSyncStart; t.v_sync_end = k->vSyncEnd; t.v_total = k->vTotal;
+    t.flags = (k->flags.interlaced ? MODE_INTERLACED : 0) | (k->flags.doubleScan ? MODE_DOUBLESCAN : 0) | (k->flags.hSyncPos ? MODE_HPOS : 0) |
+              (k->flags.hSyncNeg ? MODE_HNEG : 0) | (k->flags.vSyncPos ? MODE_VPOS : 0) | (k->flags.vSyncNeg ? MODE_VNEG : 0);
+    t.width_mm = k->widthMM; t.height_mm = k->heightMM;
+    return t;
+}
+
+static void mode_from(struct NvKmsKapiDisplayMode *m, const nvc_timing *t)
+{
+    struct NvKmsKapiDisplayModeTimings *k = &m->timings;
+    mk_memset(m, 0, sizeof(*m));
+    k->refreshRate = t->mhz; k->pixelClockHz = t->pclk_hz;
+    k->hVisible = t->h; k->hSyncStart = t->h_sync_start; k->hSyncEnd = t->h_sync_end; k->hTotal = t->h_total; k->hSkew = t->h_skew;
+    k->vVisible = t->v; k->vSyncStart = t->v_sync_start; k->vSyncEnd = t->v_sync_end; k->vTotal = t->v_total;
+    k->flags.interlaced = (t->flags & MODE_INTERLACED) != 0; k->flags.doubleScan = (t->flags & MODE_DOUBLESCAN) != 0;
+    k->flags.hSyncPos = (t->flags & MODE_HPOS) != 0; k->flags.hSyncNeg = (t->flags & MODE_HNEG) != 0;
+    k->flags.vSyncPos = (t->flags & MODE_VPOS) != 0; k->flags.vSyncNeg = (t->flags & MODE_VNEG) != 0;
+    k->widthMM = t->width_mm; k->heightMM = t->height_mm;
+}
+
+static void say_mode(nvc_display *out, const struct NvKmsKapiDisplayMode *best, NvU32 w, NvU32 h)
+{
+    out->shown = timing_of(&best->timings);
+    modes_tell(&out->mode, w, h, &out->shown);
 }
 
 static void say_edid(nvc_display *out, const struct NvKmsKapiDynamicDisplayParams *dyn)
@@ -590,12 +606,11 @@ int nvc_mock_display_start(nvc_display *out)
 
     STEP("mock: mode set");
     if (nvc_mock_at("modeset")) { DFAIL("display: mock: injected failure at stage modeset"); goto done; }
-    out->mode.width = w; out->mode.height = h; out->mode.refresh_mhz = 60000;
-    out->mode.h_active = (NvU16)w; out->mode.h_sync_start = (NvU16)(w + 48);
-    out->mode.h_sync_end = (NvU16)(w + 80); out->mode.h_total = (NvU16)(w + 160);
-    out->mode.v_active = (NvU16)h; out->mode.v_sync_start = (NvU16)(h + 3);
-    out->mode.v_sync_end = (NvU16)(h + 8); out->mode.v_total = (NvU16)(h + 45);
-    out->mode.pclk_khz = (NvU32)((NvU64)out->mode.h_total * out->mode.v_total * 60 / 1000);
+    out->shown.mhz = 60000;
+    out->shown.h = w; out->shown.h_sync_start = w + 48; out->shown.h_sync_end = w + 80; out->shown.h_total = w + 160;
+    out->shown.v = h; out->shown.v_sync_start = h + 3; out->shown.v_sync_end = h + 8; out->shown.v_total = h + 45;
+    out->shown.pclk_hz = out->shown.h_total * out->shown.v_total * 60;
+    modes_tell(&out->mode, w, h, &out->shown);
     out->va = mock_va;
     out->pitch = pitch;
     out->size = size;
@@ -691,7 +706,7 @@ static int display_start(nvc_display *out)
     if (found) {
         say_edid(out, dyn);
         DLOG("display: monitor 0x%x on head %u, EDID %u bytes", kdisplay, khead, dyn->edid.bufferSize);
-        found = choose_mode(kdisplay, align, ~0ULL, 0, 0, &best);
+        found = choose_mode(kdisplay, align, ~0ULL, 0, 0, 0, &best);
         if (!found) { DFAIL("display: no valid mode"); goto done; }
         mk_memset(&conn, 0, sizeof(conn));
         conn.type = NVKMS_CONNECTOR_TYPE_UNKNOWN;
@@ -804,14 +819,14 @@ again:
     if (dark) {
         dark_flip_at = 0;
     } else {
-        if (!set_mode(req, reply, khead, kdisplay, &best, ksurf, surf_w, surf_h)) {
+        if (!set_mode(req, reply, khead, kdisplay, &best, ksurf, surf_w, surf_h, NV_TRUE)) {
             DFAIL("display: mode set failed (flip result %d)", (int)reply->flipResult);
             goto done;
         }
         if (flip_req) arm_flips(req, khead);
     }
 
-    say_mode(out, &best);
+    say_mode(out, &best, best.timings.hVisible, best.timings.vVisible);
     out->va = kmem_va;
     out->pitch = pitch;
     out->size = size;
@@ -954,9 +969,10 @@ int nvc_display_seen(void) { return !dark && !plug.gone && !plug.late; }
 uint32_t nvc_display_serial(void) { return display_serial; }
 
 /* Looks at every socket. 1: a monitor is to be lit (nvc_display_light), out says with which mode and EDID;
- * without any_size the surfaces stay: a mode of their size, or the monitor's best one with the picture scaled to it.
+ * without any_size the surfaces stay: a mode of their size, or the monitor's best one with the picture scaled to it. keep_mhz: the rate somebody
+ * chose, for a monitor that comes back; not again when lighting it has failed.
  * 0: nothing to do. */
-int nvc_display_look(nvc_display *out, int any_size)
+int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
 {
     struct NvKmsKapiDynamicDisplayParams *dyn;
     struct NvKmsKapiStaticDisplayInfo st;
@@ -981,8 +997,8 @@ int nvc_display_look(nvc_display *out, int any_size)
     mk_memset(&st, 0, sizeof(st));
     next.scaled = 0;
     if (!ask_display(displays[at], dyn) || !kapi.getStaticDisplayInfo(kdev, displays[at], &st) || !st.headMask ||
-        (!choose_mode(displays[at], surf_align, surf_cap, any_size ? 0 : surf_w, surf_h, &next.mode) &&
-         (any_size || !(next.scaled = choose_mode(displays[at], surf_align, ~0ULL, 0, 0, &next.mode))))) {
+        (!choose_mode(displays[at], surf_align, surf_cap, any_size ? 0 : surf_w, surf_h, plug.tries[at] ? 0 : keep_mhz, &next.mode) &&
+         (any_size || !(next.scaled = choose_mode(displays[at], surf_align, ~0ULL, 0, 0, 0, &next.mode))))) {
         DLOG("display: a monitor in socket %d (0x%x, EDID %u bytes), but no mode for it yet", at, displays[at], dyn->edid.bufferSize);
         plug_tried(&plug, at, 0, now_ms());
         goto out;
@@ -991,7 +1007,7 @@ int nvc_display_look(nvc_display *out, int any_size)
     next.display = displays[at];
     next.head = (NvU32)__builtin_ctz(st.headMask);
     next_ok = rc = 1;
-    say_mode(out, &next.mode);
+    say_mode(out, &next.mode, next.mode.timings.hVisible, next.mode.timings.vVisible);
     say_edid(out, dyn);
     DLOG("display: a monitor in socket %d (0x%x, EDID %u bytes): %ux%u, %u.%03u Hz", at, next.display, dyn->edid.bufferSize, out->mode.width,
          out->mode.height, out->mode.refresh_mhz / 1000, out->mode.refresh_mhz % 1000);
@@ -1049,7 +1065,7 @@ int nvc_display_light(nvc_display *out)
         dark = 1;               /* until the new one is lit nobody reports a flip */
         dark_flip_at = mk_now_ns();
     }
-    if (!set_mode(req, reply, next.head, next.display, &next.mode, resize ? a : shown2 && ksurf2 ? ksurf2 : ksurf, w, h)) {
+    if (!set_mode(req, reply, next.head, next.display, &next.mode, resize ? a : shown2 && ksurf2 ? ksurf2 : ksurf, w, h, NV_TRUE)) {
         DFAIL("display: the monitor could not be lit (flip result %d)", (int)reply->flipResult);
         goto out;
     }
@@ -1077,13 +1093,8 @@ int nvc_display_light(nvc_display *out)
     out->serial = __sync_add_and_fetch(&display_serial, 1);
     if (next.scaled) {
         /* macOS goes on with the size there is; the blanks are the monitor's */
-        const NvU32 dw = w - out->mode.width, dh = h - out->mode.height;
         DLOG("display: the monitor has no %ux%u: scaled to its %ux%u", w, h, out->mode.width, out->mode.height);
-        out->mode.width = w; out->mode.height = h;
-        out->mode.h_active = (NvU16)w; out->mode.v_active = (NvU16)h;
-        out->mode.h_sync_start += dw; out->mode.h_sync_end += dw; out->mode.h_total += dw;
-        out->mode.v_sync_start += dh; out->mode.v_sync_end += dh; out->mode.v_total += dh;
-        out->mode.pclk_khz = (NvU32)((NvU64)out->mode.refresh_mhz * out->mode.h_total * out->mode.v_total / 1000000);
+        say_mode(out, &next.mode, w, h);
     }
     rc = 0;
     DLOG("display: lit %ux%u on head %u for a monitor that came later (%llu ms)", w, h, khead, (unsigned long long)ms_since(t0));
@@ -1092,6 +1103,106 @@ out:
     plug_own = mk_now_ns() + PLUG_OWN_NS;
     if (b) kapi.destroySurface(kdev, b);
     if (a) kapi.destroySurface(kdev, a);
+    mk_mutex_unlock(plug_lock);
+freed:
+    if (req) mk_free(req, sizeof(*req));
+    if (reply) mk_free(reply, sizeof(*reply));
+    return rc;
+}
+
+/* ---- the modes macOS may choose (src/kext/fb.cpp) ---- */
+
+int nvc_display_modes(nvc_modelist *l, const nvc_display *d)
+{
+    struct NvKmsKapiDisplayMode mode;
+    NvU32 i;
+    modes_clear(l, d->serial);
+    if (mock_va) {
+        /* the simulated card, for macOS's side: a monitor of four rates */
+        static const NvU32 more[] = { 59940, 120000, 144000 };
+        nvc_timing t = d->shown;
+        modes_add(l, d->mode.width, d->mode.height, &d->shown, 0, d->shown.mhz);
+        for (i = 0; mk_boot_arg("nvc_mock_modes", 0) && i < sizeof(more) / sizeof(more[0]); i++) {
+            t.mhz = more[i];
+            t.pclk_hz = (NvU32)((NvU64)t.h_total * t.v_total * t.mhz / 1000);
+            modes_add(l, d->mode.width, d->mode.height, &t, 0, d->shown.mhz);
+        }
+        modes_number(l);
+        return (int)l->n;
+    }
+    if (!plug_lock) return 0;
+    mk_mutex_lock(plug_lock);
+    if (!plug_over && kdev && ksurf && d->serial == display_serial && d->mode.width == surf_w && d->mode.height == surf_h) {
+        /* what is lit is in the list whatever NVKMS says: it may be the standard mode of a monitor that lists nothing */
+        modes_add(l, surf_w, surf_h, &d->shown, 0, d->shown.mhz);
+        for (i = 0; !dark; i++) {
+            NvBool valid = NV_FALSE, preferred = NV_FALSE;
+            nvc_timing t;
+            if (kapi.getDisplayMode(kdev, kdisplay, i, &mode, &valid, &preferred) <= 0) break;
+            t = timing_of(&mode.timings);
+            if (valid && t.h == d->shown.h && t.v == d->shown.v) modes_add(l, surf_w, surf_h, &t, preferred, d->shown.mhz);
+        }
+        modes_number(l);
+    }
+    mk_mutex_unlock(plug_lock);
+    return (int)l->n;
+}
+
+/* The picture's memory stays, so the display pipe goes on: its flips wait for plug_lock meanwhile. */
+int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want)
+{
+    struct NvKmsKapiRequestedModeSetConfig *req = mk_alloc(sizeof(*req));
+    struct NvKmsKapiModeSetReplyConfig *reply = mk_alloc(sizeof(*reply));
+    struct NvKmsKapiDisplayMode mode, before;
+    struct NvKmsKapiSurface *surface;
+    const NvU64 t0 = mk_now_ns();
+    int rc = -1, i;
+
+    if (mock_va) {
+        if (mk_boot_arg("nvc_mock_nomode", 0) == want->t.mhz / 1000) { DLOG("display: mock: no to %u mHz", want->t.mhz); goto freed; }
+        d->shown = want->t;
+        modes_tell(&d->mode, want->w, want->h, &d->shown);
+        DLOG("display: mock: %ux%u at %u mHz", want->w, want->h, want->t.mhz);
+        rc = 0;
+        goto freed;
+    }
+    if (!plug_lock || !req || !reply) goto freed;
+    mk_mutex_lock(plug_lock);
+    if (plug_over || !kdev || !ksurf || dark || plug.gone || nvc_card_given_up() || d->serial != display_serial || l->serial != display_serial ||
+        want->w != surf_w || want->h != surf_h) {
+        DLOG("display: %ux%u at %u mHz is not for what is on the card now: refused", want->w, want->h, want->t.mhz);
+        goto out;
+    }
+    mode_from(&mode, &want->t);
+    mode_from(&before, &d->shown);
+    surface = shown2 && ksurf2 ? ksurf2 : ksurf;
+    if (!set_mode(req, reply, khead, kdisplay, &mode, surface, surf_w, surf_h, NV_FALSE)) {
+        DLOG("display: the card says no to %ux%u at %u mHz (%d)", want->t.h, want->t.v, want->t.mhz, (int)reply->flipResult);
+        goto out;
+    }
+    /* A flip under way is reported before the head changes; its report after that would count for a later one. */
+    for (i = 0; i < 50 && flips_done != flips_asked; i++) mk_sleep_ms(2);
+    plug_own = ~0ULL;
+    if (set_mode(req, reply, khead, kdisplay, &mode, surface, surf_w, surf_h, NV_TRUE)) {
+        rc = 0;
+        say_mode(d, &mode, surf_w, surf_h);
+        DLOG("display: %ux%u at %u.%03u Hz (%llu ms)", mode.timings.hVisible, mode.timings.vVisible, want->t.mhz / 1000, want->t.mhz % 1000,
+             (unsigned long long)ms_since(t0));
+    } else {
+        rc = -2;
+        DFAIL("display: %ux%u at %u mHz could not be set (%d): back to %u mHz", want->t.h, want->t.v, want->t.mhz, (int)reply->flipResult, d->shown.mhz);
+        if (!set_mode(req, reply, khead, kdisplay, &before, surface, surf_w, surf_h, NV_TRUE)) {
+            DFAIL("display: nor that (%d): the monitor is looked for again", (int)reply->flipResult);
+            dark = 1;                                   /* flips go on without a report */
+            dark_flip_at = mk_now_ns();
+            plug_init(&plug, -1);
+            __sync_fetch_and_add(&plug_events, 1);
+            mk_wakeup((void *)&plug_events, 1);
+        }
+    }
+    if (flip_req && !dark) arm_flips(req, khead);
+    plug_own = mk_now_ns() + PLUG_OWN_NS;
+out:
     mk_mutex_unlock(plug_lock);
 freed:
     if (req) mk_free(req, sizeof(*req));
