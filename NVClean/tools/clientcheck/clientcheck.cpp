@@ -1310,6 +1310,10 @@ static void stuckDevice(int)
     CHECK(with >= before + (1 << 20) && !boEnd(h) && glimit_used(GL_SYSTEM) + 8192 >= with);
     for (int i = 0; i < 100; i++) CHECK(!newBo(AGPU_BO_DOMAIN_GART, 1 << 20) && refusedWith == (uint32_t)kIOReturnNotReady);
     CHECK(glimit_used(GL_SYSTEM) + 8192 >= with);
+    // The program ends: its memory stays, its task must not. launchd ends a login session when loginwindow's task is freed, and the next login waits for that
+    CHECK(!IOServiceClose(C));
+    CHECK(glimit_used(GL_SYSTEM) >= 1 << 20);
+    CHECK(!test_tasks);
     fflush(stdout);
     _exit(fails ? 1 : 0);                                   // what is kept is kept: nothing to look for afterwards
 }

@@ -12,7 +12,7 @@ ${CXX:-c++} $F desk_test.cpp -o "$B/desk_test"
 "$B/hgt_test" "$@"
 "$B/cut_test" "$@"
 "$B/accel_test"
-mkdir -p "$B/inc/IOKit" "$B/inc/sys"; for h in IOKit/IOLib IOKit/IOLocks IOKit/IOUserClient sys/kauth; do echo '#include "limit_kern.h"' > "$B/inc/$h.h"; done
+mkdir -p "$B/inc/IOKit" "$B/inc/sys"; for h in IOKit/IOLib IOKit/IOLocks IOKit/IOUserClient sys/kauth sys/proc; do echo '#include "limit_kern.h"' > "$B/inc/$h.h"; done
 ${CXX:-c++} $F -DAGPU_USER_QUARTERS=3 -DAGPU_USER_ID=hswUserOf -I"$B/inc" -I. limit_test.cpp -o "$B/limit_test"
 "$B/limit_test"
 
