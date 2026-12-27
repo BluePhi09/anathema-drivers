@@ -1,7 +1,7 @@
 #!/bin/bash
 # Is a byte handed to a card or sent into the air that nobody wrote? The drivers' own sources, built with clang's MemorySanitizer, looked at
 # at every doorbell (test/host/unset.h); then each header's sequence word is left out again, as in 0.1.3, and the test must say so.
-# A find is named with SENT_WHERE=1 MSAN_OPTIONS=halt_on_error=0.
+# A find is named with SENT_WHERE=1 MSAN_OPTIONS=halt_on_error=0:exitcode=0.
 cd "$(dirname "$0")/.." || exit 1
 t=$(mktemp -d) || exit 1
 trap 'rm -rf "$t"' EXIT
@@ -14,7 +14,7 @@ objs() { local n=$1 o= f; shift; for f in "$@"; do clang $M -Isrc/crypto -Isrc/i
 one() { # one TREE TEST OBJECTS...
 	local tree=$1 n=$2; shift 2
 	(cd "$tree" && clang++ -std=gnu++17 $M -fno-access-control -I"$t/inc" -Isrc/crypto -Isrc/iwl -Isrc/mt76 test/host/$n.cpp "$@" -o "$t/$n") || return 2
-	MSAN_OPTIONS=halt_on_error=0 "$t/$n" 2>&1 | tail -25; return ${PIPESTATUS[0]}; }
+	MSAN_OPTIONS=halt_on_error=0:exitcode=0 "$t/$n" 2>&1 | tail -25; return ${PIPESTATUS[0]}; }
 bad=0
 I=$(objs i $ws src/iwl/fw.c src/iwl/iwl_devices.c src/iwl/bss_params.c src/iwl/amrr.c src/iwl/gen3/pnvm.c) || exit 1
 T=$(objs t $ws src/mt76/mt76_fw.c src/mt76/mt76_air.c) || exit 1

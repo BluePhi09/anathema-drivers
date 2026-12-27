@@ -15,6 +15,7 @@ N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/
 	echo "rtw89_lnx $N -c src/rtw89/rtw89_lnx.c"
 	echo "os_host $N -c test/rtw89/os_host.c"
 	echo "test_card $N -c test/rtw88/test_card.c"
+	echo "unset -c test/host/unset.c"
 } | xargs -P "${J:-4}" -L 1 sh -c 'o=$O/$0.o; for s; do :; done; [ "$o" -nt "$s" ] && [ "$0" != test_card ] || nice -n 39 clang $F "$@" -o "$o"'
 nice -n 39 clang -fsanitize=address,undefined "$O"/*.o -lpthread -Wl,--wrap=ieee80211_stop_queue -o "$O/test_card"
 mkdir -p "$O/odd"; nice -n 39 clang $F $N -c test/rtw88/test_odd.c -o "$O/odd/test_odd.o"; objs=(); for f in "$O"/*.o; do [ "$f" = "$O/test_card.o" ] || objs+=("$f"); done

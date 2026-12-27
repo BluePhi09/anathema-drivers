@@ -6,6 +6,8 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#define SENT_EXTERN
+#include "../host/unset.h"
 #include "core.h"
 #include "hw.h"
 #include "ce.h"
@@ -294,8 +296,9 @@ static void htt_down(const u8 *p, u32 len)
 		const struct htt_data_tx_desc *d = (const void *)(p + 1);
 		u8 mode = d->flags0 >> 5, *f = NULL, tid = (u8)(le16_to_cpu(d->flags1) >> 6 & 0x1f); u32 n = le16_to_cpu(d->len), at = le32_to_cpu(d->frags_paddr);
 		if (mode == 3) f = ce_mem(at, n, "management frame");
-		else { const __le32 *g = (const void *)ce_mem(at, 16, "frame list"); if (g) { if (le32_to_cpu(g[1]) != n || g[2]) FAULT("a frame of %u in a piece of %u", n, le32_to_cpu(g[1])); f = ce_mem(le32_to_cpu(g[0]), n, "frame"); } }
+		else { const __le32 *g = (const void *)ce_mem(at, 16, "frame list"); if (g) { sentLook("frame list", g, 16); if (le32_to_cpu(g[1]) != n || g[2]) FAULT("a frame of %u in a piece of %u", n, le32_to_cpu(g[1])); f = ce_mem(le32_to_cpu(g[0]), n, "frame"); } }
 		if (!f) break;
+		sentLook(mode == 3 ? "management frame" : "frame", f, n);
 		on_air(mode == 3, mode, tid, d->flags0, f, n);
 		if (card_sw.lose_reports) { card_n.lost++; break; }
 		u8 e[8] = { HTT_TLV_T2H_MSG_TYPE_TX_COMPL_IND, (u8)(card_sw.report & 7), 1, 0 }; put_unaligned_le16(le16_to_cpu(d->id), e + 4); card_n.reports++; htt_up(e, 8); break; }
@@ -385,10 +388,12 @@ static void engine(int n)
 			if (!(d = ring(n, SR, SRN, at))) { R(CE(n) + SRRI) = R(CE(n) + SW); return; }
 			l = le16_to_cpu(d->nbytes); flags = le16_to_cpu(d->flags);
 			if (len + l > sizeof b || !(f = ce_mem(le32_to_cpu(d->addr), l, "sending"))) { R(CE(n) + SRRI) = R(CE(n) + SW); return; }
+			sentLook("descriptor", d, 8); if (up) sentLook("piece of a message", f, l);
 			memcpy(b + len, f, l); len += l; at = (at + 1) & (R(CE(n) + SRN) - 1);
 		} while (flags & 1);
 		R(CE(n) + SRRI) = at; raise(n);
 		if (up) SAY("engine %d takes %u bytes: %02x %02x %02x %02x | %08x", n, len, b[0], b[1], b[2], b[3], get_unaligned_le32(b + 8));
+		if (n != 0 || up) sentKind("message", b, len, 8, 4);
 		if (n == 0 && !up) bmi(b, len); else if (up) htc_down(n, b, len);
 	}
 }
@@ -515,3 +520,4 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	case IRQ_CLEAR: R(IRQ_CLEAR) = 0; break;
 	}
 }
+int card_unset(void) { return sentEnd("ath10k unset", 20); }

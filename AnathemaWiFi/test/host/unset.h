@@ -13,6 +13,15 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #pragma once
+#ifdef SENT_EXTERN	/* for tests that declare the C library themselves: the functions are in unset.c */
+void sentLook(const char *what, const void *mem, __SIZE_TYPE__ n);
+void sentKind(const char *what, const void *mem, __SIZE_TYPE__ n, __SIZE_TYPE__ at, __SIZE_TYPE__ k);
+void sentLookOver(const void *p, __SIZE_TYPE__ n);
+int sentEnd(const char *test, unsigned least);
+#else
+#ifndef SENT_FN
+#define SENT_FN static inline
+#endif
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -27,7 +36,7 @@
 static unsigned sentLooks, sentHoles;		/* pieces looked at; kinds of holes found */
 static unsigned long sentBytes;
 
-static inline void sentLook(const char *what, const void *mem, size_t n)
+SENT_FN void sentLook(const char *what, const void *mem, size_t n)
 {
 	const uint8_t *p = (const uint8_t *)mem;
 	sentLooks++; sentBytes += n;
@@ -57,18 +66,26 @@ static inline void sentLook(const char *what, const void *mem, size_t n)
 	putchar('\n');
 #endif
 }
+/* the same for a command, named after the N bytes at AT that say which one it is */
+SENT_FN void sentKind(const char *what, const void *mem, size_t n, size_t at, size_t k)
+{
+	char w[72]; size_t o = (size_t)snprintf(w, sizeof w, "%s", what);
+	for (size_t i = at; i < at + k && i < n && o + 4 < sizeof w; i++) o += (size_t)snprintf(w + o, sizeof w - o, " %02x", ((const uint8_t *)mem)[i]);
+	sentLook(w, mem, n);
+}
 /* the card has fetched it: from here on nothing of it may count as written */
-static inline void sentLookOver(const void *p, size_t n)
+SENT_FN void sentLookOver(const void *p, size_t n)
 {
 #ifdef SENT_MSAN
-	__msan_poison(p, n);
+	__msan_allocated_memory(p, n);
 #else
 	(void)p; (void)n;
 #endif
 }
-static inline int sentEnd(const char *test, unsigned least)
+SENT_FN int sentEnd(const char *test, unsigned least)
 {
 	if (sentLooks < least) { printf("%s: FAILED, only %u pieces reached the card, not %u\n", test, sentLooks, least); return 1; }
 	printf("%s: %u pieces, %lu bytes looked at, %u holes%s\n", test, sentLooks, sentBytes, sentHoles, sentHoles ? ": FAILED" : "");
 	return sentHoles != 0;
 }
+#endif

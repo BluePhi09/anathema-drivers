@@ -5,6 +5,11 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#endif
+#endif
 #include "rtw89_80211.h"
 #include "rtw89_sta.h"
 
@@ -364,6 +369,11 @@ struct sk_buff *dev_alloc_skb(unsigned int n)
 		s->os = (void *)(uintptr_t)c;
 	}
 	s->data = s->head + NET_SKB_PAD;
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+	__msan_allocated_memory(s->head, (size_t)(s->end - s->head));	/* host tests: what an older packet left in it isn't written by this one */
+#endif
+#endif
 	skb_out++;
 	return s;
 }

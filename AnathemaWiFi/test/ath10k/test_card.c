@@ -739,5 +739,5 @@ int main(void)
 	}
 	rtw_sta_remove(); gone(__LINE__); OK(master_on >= 3 && master_off >= 3);
 	printf("ath10k %s: %d checks, %d failed, %u complaints of the card; %u starts of the firmware, %u crashes\n", card_type->name, checks, bad, card_faults, card_n.boots, card_n.crashes);
-	exit(bad || card_faults);
+	exit(card_unset() || bad || card_faults);
 }

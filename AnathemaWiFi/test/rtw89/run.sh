@@ -15,6 +15,7 @@ for f in util cam efuse regd sar ps chan ser core mac80211 mac phy fw coex pci r
 done
 for f in rtw89_lnx rtw89_acpi rtw89_watch; do nice -n 39 clang $F -c $R/$f.c -o "$O/$f.o"; OBJ="$OBJ $O/$f.o"; done
 nice -n 39 clang -g -fsanitize=address -c test/rtw89/os_host.c -o "$O/os_host.o"
+nice -n 39 clang -g -c test/host/unset.c -o "$O/unset.o"; OBJ="$OBJ $O/unset.o"
 sh test/host/forward.sh "$O/inc"
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$O"
 bash ../AnxWiFi80211/test/test_unload.sh "$O"
