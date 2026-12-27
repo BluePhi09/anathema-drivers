@@ -211,10 +211,12 @@ void AnathemaPlatform::startSleep(void) {
     for (unsigned i = 0; i < gWakeCount; i++)
         IOLog("AnathemaACPI: %s can wake the machine (GPE 0x%x)%s\n", gWake[i].name, (unsigned)gWake[i].gpe, gWake[i].enabled ? ", enabled" : "");
     const OSSymbol *settings[kAlarms + 1];
-    for (int i = 0; i < kAlarms; i++) settings[i] = OSSymbol::withCString(gAlarms[i].setting);
+    bool all = true;
+    for (int i = 0; i < kAlarms; i++) all = (settings[i] = OSSymbol::withCString(gAlarms[i].setting)) && all;
     settings[kAlarms] = NULL;
-    getPMRootDomain()->registerPMSettingController(settings, alarmSet, this, 0, &gAlarmHandle);
-    for (int i = 0; i < kAlarms; i++) settings[i]->release();
+    if (all) getPMRootDomain()->registerPMSettingController(settings, alarmSet, this, 0, &gAlarmHandle);
+    else IOLog("AnathemaACPI: no memory for the alarms, the PC won't wake at a set time\n");
+    for (int i = 0; i < kAlarms; i++) OSSafeReleaseNULL(settings[i]);
 }
 
 bool anacpiCanSleep(void) { return gCanSleep; }

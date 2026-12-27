@@ -19,6 +19,7 @@ void     anacpiSetRsdp(uint64_t pa);
 uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg, unsigned width);
 void     anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, uint64_t value, unsigned width);
 void     anacpiSetEcam(uint64_t base, unsigned startBus, unsigned endBus);
+bool     anacpiPCIReady(void);
 
 // the CMOS clock and its alarm (platform.cpp), for sleep.cpp
 long     anacpiSeconds(long year, unsigned month, unsigned day, unsigned hour, unsigned minute, unsigned second);
@@ -260,7 +261,7 @@ public:
 
 private:
     bool     initACPI();
-    void     publishTables();
+    bool     publishTables();
     void     parseMADT(UInt32 *lapics, UInt32 *ncpus);
     void     startCPUs();
     void     publishNamespace();
