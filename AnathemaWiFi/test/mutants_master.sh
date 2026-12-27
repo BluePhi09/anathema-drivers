@@ -40,6 +40,11 @@ try REALTEK $R '*haxi = (was | 1u << 17) & ~(1u << 15 | 1u << 7);' ''
 try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 2
 try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 3
 try REALTEK $R 'on && card.polling' 'on'
+C='card.pci->configWrite16(kIOPCIConfigCommand, 0x400);'
+try REALTEK $R "$C" ''
+try REALTEK $R "$C" 'anaPCIQuiet(card.pci);'
+try REALTEK $R "$C" 'card.pci->configWrite16(kIOPCIConfigCommand, card.pci->configRead16(kIOPCIConfigCommand) | 0x400);'
+try REALTEK $R $'	if (card.polling)\n		card.poller->setTimeoutMS(storming' '		card.poller->setTimeoutMS(storming'
 # sleep, shutdown and restart while a start runs (start_gate.h)
 W=src/mlme/start_gate.h
 for m in INTEL MEDIATEK QUALCOMM; do

@@ -46,6 +46,39 @@ unsigned rtw_lnx_reserve(void) { return 0; } void rtw_skb_free_all(void) {} cons
 #include "power_gone.h"
 
 static IOPCIDevice *pci;
+#if defined(REALTEK)
+/* The driver goes while the card interrupts without end: afterwards the card can send nothing, by message or wire, whatever it
+ * answers meanwhile; polling is over, also when the timer runs at that moment; and the next start has its interrupt */
+static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt16), bool fromStart = false)
+{
+	enum { kMsi = 0x50 };
+	memset(pci->cfg, 0, sizeof pci->cfg);
+	pci->cfg[0x34] = 0x40; pci->cfg[0x40] = 1; pci->cfg[0x41] = kMsi; pci->cfg[kMsi] = 5;
+	pci->configWrite16(kMsi + 2, 0x80);
+	pci->configWrite16(kIOPCIConfigCommand, 2);
+	auto was = kitOnMsi;
+	kitOnMsi = [] { pci->cfg[kMsi + 2] |= 1; pci->cfg[kIOPCIConfigCommand + 1] |= 4; };
+	/* (what macOS 27.3 leaves behind: read from the card's configuration space after an unload) */
+	kitOnRemove = [](IOEventSource *s) { if (s == card.irq) { pci->cfg[kMsi + 2] &= ~1; pci->cfg[kIOPCIConfigCommand + 1] &= ~4; } };
+	if (fromStart) kitCfg = answers;
+	KIT_CHECK(rtw_xnu_attach(pci, [](void *) {}, nullptr), "%s: no card", name);
+	kitOnMsi = was;
+	KIT_CHECK(pci->cfg[kMsi + 2] & 1, "%s: no messages while the driver runs", name);
+	rtw_xnu_run(true); rtw_os_bus_master(nullptr, true);
+	if (storm) {
+		onIrq(nullptr, nullptr, 10000);
+		KIT_CHECK(card.storm.end && !(pci->cfg[kMsi + 2] & 1), "%s: the storm goes on", name);
+	}
+	kitCfg = answers;
+	rtw_xnu_run(false);
+	onTimer(nullptr, nullptr);              /* (it was past its look at POLLING when that came, and set itself once more) */
+	KIT_CHECK(!card.poller->due, "%s: polling goes on when the driver goes", name);
+	card.threads = 0; rtw_xnu_detach();
+	kitCfg = nullptr; kitOnRemove = nullptr;
+	uint16_t c = pci->configRead16(kIOPCIConfigCommand);
+	KIT_CHECK((c & 0x404) == 0x400, "%s: command %#x when the driver is gone: %s", name, c, c & 4 ? "transfers and messages" : "its wire");
+}
+#endif
 static int ons, offs, msis;
 static bool stopped;                    /* the card was reset (Realtek: its transfers stopped) and got nothing since */
 static uint32_t reg(uint32_t a) { uint32_t v; memcpy(&v, kitRegs + a, 4); return v; }
@@ -264,6 +297,17 @@ int MASTER_MAIN()
 	rtw_xnu_run(true); rtw_os_bus_master(nullptr, true);
 	card.threads = 0; rtw_xnu_detach();
 	OFF("when the driver goes");
+	auto ones = [](int, UInt16) -> UInt16 { return 0xffff; };
+	auto zero = [](int, UInt16) -> UInt16 { return 0; };
+	auto odd = [](int, UInt16) -> UInt16 { static uint32_t x = 1; x = x * 1103515245 + 12345; return (UInt16)(x >> 16); };
+	for (int storm = 0; storm < 2; storm++) {
+		quietAfter("a card that answers", storm, nullptr);
+		quietAfter("a card that is gone", storm, ones);
+		quietAfter("a card that answers zeros", storm, zero);
+		for (int i = 0; i < 20; i++) quietAfter("a card that answers nonsense", storm, odd);
+	}
+	quietAfter("nonsense from the start", false, odd, true);
+	quietAfter("gone from the start", false, ones, true);
 #endif
 	printf("test_master: ok (%d times on, %d times off)\n", ons, offs);
 	return 0;

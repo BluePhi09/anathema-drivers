@@ -194,11 +194,14 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 };
 struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
+struct IOEventSource;
+inline void (*kitOnRemove)(IOEventSource *) = nullptr;      /* a source leaves its work loop */
 inline void (*kitOnConfig)(int o, uint16_t v) = nullptr;   /* a word is about to be written to the configuration space */
+inline UInt16 (*kitCfg)(int o, UInt16 holds) = nullptr;     /* a card that answers something else than its configuration space holds */
 inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
-	UInt16 configRead16(int o) { return (uint16_t)(cfg[o] | cfg[o + 1] << 8); }
+	UInt16 configRead16(int o) { UInt16 v = (uint16_t)(cfg[o] | cfg[o + 1] << 8); return kitCfg ? kitCfg(o, v) : v; }
 	bool setProperty(const char *, const char *) { return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
@@ -209,7 +212,7 @@ struct IOPCIDevice : IOService {
 	bool setBusMasterEnable(bool on) { bool was = master(); cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~4) | (on ? 4 : 0); if (on != was && kitOnMaster) kitOnMaster(on); return was; }
 	bool setMemoryEnable(bool on) { cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~2) | (on ? 2 : 0); return true; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; }
-	uint8_t findPCICapability(uint8_t id, uint8_t *at) { for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
+	uint8_t findPCICapability(uint8_t id, uint8_t *at) { if (kitCfg && kitCfg(0, 0x10ec) != 0x10ec) return 0; for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
 	IODeviceMemory place;                   /* where macOS put it, whatever the card says */
 	IODeviceMemory *getDeviceMemoryWithRegister(int) { return &place; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
@@ -234,7 +237,7 @@ struct IOWorkLoop : OSObject {
 	int gate = 0;
 	typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
 	static IOWorkLoop *workLoop() { return new IOWorkLoop; }
-	IOReturn addEventSource(IOEventSource *) { return 0; } IOReturn removeEventSource(IOEventSource *) { return 0; }
+	IOReturn addEventSource(IOEventSource *) { return 0; } IOReturn removeEventSource(IOEventSource *s) { if (kitOnRemove) kitOnRemove(s); return 0; }
 	bool inGate() { return gate > 0; } bool onThread() { return gate > 0; }
 	void closeGate() { kitMayBlock("closeGate"); gate++; } void openGate() { gate--; }
 	IOReturn runAction(Action a, OSObject *o, void *b = 0, void *c = 0, void *d = 0, void *e = 0) { closeGate(); IOReturn r = a(o, b, c, d, e); openGate(); return r; }

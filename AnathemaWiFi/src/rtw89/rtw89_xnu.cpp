@@ -255,6 +255,11 @@ void rtw_xnu_detach(void)
 		IOSleep(10);
 	}
 	OSSafeReleaseNULL(card.soft);
+	/* With the source macOS switched the messages off and the card's wire on. Nobody answers there: a card that goes on interrupting
+	 * keeps two processors busy. So no wire, and without bus mastering neither messages nor transfers. Not made from what the card
+	 * answers, which may be nonsense by now; the next start switches on what it needs */
+	card.pci->configWrite16(kIOPCIConfigCommand, 0x400);
+	(void)card.pci->configRead16(kIOPCIConfigCommand);
 	if (card.lock) {
 		IOLockLock(card.lock);
 		rtw_skb_free_all();
