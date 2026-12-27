@@ -131,11 +131,18 @@ static void point(ADisp *d, uint64_t addr)
 	d->shown = addr;
 }
 
+// the pipe switched off under us (its timing, or the plane): a flip would wait there for ever. As good as gone, until it's looked at anew (apBack)
+static bool dark(ADisp *d)
+{
+	if ((sr(d, kOtgCntl) & 1) && !(sr(d, kHubpCntl) & kHubpBlank)) return false;
+	return d->dead = true;
+}
+
 ADResult adFlip(ADisp *d, uint64_t addr)
 {
 	if (!d->taken) return kADNoPicture;
 	if (!addr || (addr & 0xfff) || addr >> 48) return kADBadArg;
-	if (gone(d)) return kADGone;
+	if (gone(d) || dark(d)) return kADGone;
 	if ((hr(d, kFlipCntl) & kFlipPending) && (hr(d, kFlipCntl) & kFlipPending)) return kADBusy;
 	point(d, addr);
 	return kADOk;
@@ -171,7 +178,7 @@ ADResult adFlipWait(ADisp *d, uint32_t us)
 
 void adHome(ADisp *d)
 {
-	if (d->taken && !gone(d)) point(d, d->fwAddr);
+	if (d->taken && !gone(d) && !dark(d)) point(d, d->fwAddr);
 }
 
 ADResult adState(ADisp *d, ADState *s)
