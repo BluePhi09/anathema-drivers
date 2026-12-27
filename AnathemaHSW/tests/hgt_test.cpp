@@ -150,11 +150,11 @@ int main(int argc, char **)
 			if (v || r.h->lost) printf("  every read odd for 1 s, kind %u%s: resets %llu, lost %d, dead %d, says %u\n", kind, all ? ", the whole chip" : "", (unsigned long long)r.h->st.resets, r.h->lost, b->dead, cb.p()[512]);
 			CHECK(!r.h->lost && !b->dead && cb.p()[512] == 2 && r.s.t > r.s.wildUntil && !r.s.violations);
 		}
-		// and for good: given up within 8 s, not tried for ever
+		// and for good: given up after 20 s, not tried for ever
 		{
 			HgtSpace *c = open(r); Buf cc(r, c, 0x10000, 1); r.s.wildUntil = ~0ull; const uint64_t t0 = r.s.t;
 			cc.store(0x10800, 3); if (!cc.go(&q)) r.run();
-			CHECK(r.h->lost && c->dead && r.s.t - t0 < 8000000000ull && !r.s.violations);
+			CHECK(r.h->lost && c->dead && r.s.t - t0 > 18000000000ull && r.s.t - t0 < 23000000000ull && !r.s.violations);
 			if (v) printf("  given up, kind %u%s: ring on %u, memory kept %d\n", kind, all ? ", the whole chip" : "", r.s.reg[RING_CTL] & 1, r.h->stuck);
 		}
 		// the driver goes. The engine answers again: stopped, and only then its addresses and memory are taken. Or it never does: it keeps both
@@ -163,6 +163,17 @@ int main(int argc, char **)
 		hgtStop(r.h.get());
 		if (v || r.s.violations) printf("  then stopped, kind %u%s: ring %d -> %u, buffers left %d\n", kind, all ? ", the whole chip" : "", on, r.s.reg[RING_CTL] & 1, (int)r.s.allocs);
 		CHECK(!r.s.violations && (r.s.wildIn || (!(r.s.reg[RING_CTL] & 1) && !r.h->stuck)));
+	}
+	for (bool all : {false, true}) for (uint32_t s : {3u, 8u, 15u, 19u, 40u}) {   // no answer for s seconds: up to 20 everything goes on afterwards, but for the one who had the engine. In a sleep or on the way out of one nobody waits for longer than 5
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
+		{ Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+		  ca.store(0x10800, 1); ca.go(&q); r.run();
+		  r.s.wildKind = 1; r.s.wildAll = all; r.s.wildIn = 1; const uint64_t t0 = r.s.t; r.s.wildUntil = t0 + s * 1000000000ull;
+		  cb.store(0x10800, 2); CHECK(!cb.go(&q)); r.run(); const uint64_t ms = (r.s.t - t0) / 1000000;
+		  if (v) printf("  no answer for %u s%s: %s after %lu ms\n", s, all ? ", the whole chip" : "", r.h->lost ? "given up" : "goes on", ms);
+		  CHECK(r.h->lost == (s == 40) && b->dead == (s == 40) && ms < 22000 && (s == 40 || (cb.p()[512] == 2 && ms <= s * 1000 + 1100)) && !r.s.violations); }
+		if (s == 40) continue;
+		hgtSleep(r.h.get()); r.s.wildIn = 1; const uint64_t t0 = r.s.t; r.s.wildUntil = ~0ull; const int e = hgtWake(r.h.get()); CHECK(e == HGT_ELOST && r.h->lost && r.s.t - t0 < 8000000000ull);
 	}
 	{   // a chip whose engine doesn't wake up, whose main clock is off, or that isn't there: given up without touching the engine
 		for (int k = 0; k < 4; k++) {
@@ -246,14 +257,33 @@ int main(int argc, char **)
 			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 		}
 	}
-	{   // somebody comes late to a long job: it still gets its half second. A client that is gone doesn't. An unmap doesn't wait for jobs that wait
+	{   // a program that exits or is killed with one long dispatch on the engine: a dispatch can't be interrupted, so it gets the time that a living program's job has. No reset for it, and nobody else loses anything
+		struct { uint32_t turns; bool other; uint32_t ran, from, to; bool stopped; } t[] = {      // ran: ms before it leaves; from, to: ms from there
+			{2000000, false, 10, 1980, 2010, false}, {2000000, true, 10, 1980, 2010, false}, {6000000, false, 4000, 1990, 2020, false}, {0, false, 10, 3000, 3030, true}, {0, true, 10, 2980, 3010, true}, {0, true, 2500, 490, 520, true}, {0, false, 9000, 990, 1010, true},
+		};
+		for (auto &x : t) {
+			Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
+			{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); spinPage(ta.p(), x.turns);
+			  ca.at = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); CHECK(!ca.go(&q));
+			  if (x.other) { cb.store(0x10800, 9); CHECK(!cb.go(&q)); }
+			  for (uint64_t t0 = r.s.t; r.s.t - t0 < x.ran * 1000000ull; r.s.t += 500000) hgtPump(r.h.get());
+			  const uint64_t t0 = r.s.t; hgtLeave(r.h.get(), a); hgtLeave(r.h.get(), a);
+			  while (!hgtTryQuiesce(r.h.get(), a)) r.s.t += 500000;
+			  const uint64_t ms = (r.s.t - t0) / 1000000; if (v) printf("  left after %u ms, %u turns, %s: %lu ms more, %lu resets\n", x.ran, x.turns, x.other ? "another waits" : "alone", ms, r.h->st.resets);
+			  CHECK(ms >= x.from && ms <= x.to && r.h->st.hangs == x.stopped && r.h->st.resets == x.stopped);
+			  if (!x.other) { cb.store(0x10800, 9); CHECK(!cb.go(&q)); }
+			  r.run(); CHECK(!b->dead && cb.p()[512] == 9); }
+			hgtClose(r.h.get(), a); hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
+		}
+	}
+	{   // somebody comes late to a long job: it still gets its half second. A client that is gone too: closing waits for what runs. An unmap doesn't wait for jobs that wait
 		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
 		{ Buf ca(r, a, 0x10000, 1), ta(r, a, 0x20000, 1), cb(r, b, 0x10000, 1); spinPage(ta.p(), 1900000);
 		  uint32_t n = (uint32_t)(copyGroups(ca.p(), 0x20000, 0, 140) - ca.p()); ca.at = n; ca.go(&q); uint64_t t0 = r.s.t;
 		  while (r.s.t - t0 < 1500000000) { hgtPump(r.h.get()); r.s.t += 500000; }
 		  cb.store(0x10800, 1); cb.go(&q); r.run(); CHECK(!a->dead && cb.p()[512] == 1);
 		  r.s.t += 5000000000; ca.at = n; ca.go(&q); cb.store(0x10800, 2); cb.go(&q); t0 = r.s.t; CHECK(hgtTryQuiesce(r.h.get(), b) && r.s.t - t0 < 100000 && cb.p()[512] == 1);
-		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 < 210000000); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
+		  CHECK(!hgtTryQuiesce(r.h.get(), a)); hgtClose(r.h.get(), a); CHECK(r.s.t - t0 > 1890000000 && r.s.t - t0 < 1920000000 && !r.h->st.hangs); r.run(); CHECK(cb.p()[512] == 2 && !b->dead); }
 		hgtClose(r.h.get(), b); hgtStop(r.h.get()); CHECK(!r.s.allocs && !r.s.violations);
 	}
 	{   // more register loads than the ring holds: in parts, all done, in order, and the other client's job after it
@@ -298,7 +328,7 @@ int main(int argc, char **)
 		r.s.t += 95ull * 1000000000; ms = fresh(501, 1000000, &stop); CHECK(!stop);
 		// a browser whose helper is killed ten times in the middle of a frame of 30 ms, or of an endless one: nobody is held to anything for it
 		auto killed = [&](uint32_t us) { HgtSpace *a = hgtOpen(h, &e, {++pid, 501, {77}}); CHECK(a); { Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, ws, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.go(&q); w.store(0x30800, 1); w.go(&q);
-			for (int i = 0; i < 40; i++) { hgtPump(h); r.s.t += 500000; } hgtLeave(h, a); const uint64_t t0 = r.s.t; r.run(); CHECK(r.s.t - t0 < 60000000); } hgtClose(h, a); };
+			for (int i = 0; i < 40; i++) { hgtPump(h); r.s.t += 500000; } hgtLeave(h, a); const uint64_t t0 = r.s.t; r.run(); CHECK(r.s.t - t0 < (us ? 60000000 : 3000000000)); } hgtClose(h, a); };
 		r.s.t += 300ull * 1000000000; for (int i = 0; i < 10; i++) killed(i & 1 ? 0 : 30000);
 		fresh(501, 1000000, &stop); CHECK(!stop);
 		for (HgtSpace *s : {ws, user2, calm, known}) hgtClose(h, s);

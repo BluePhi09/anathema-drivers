@@ -85,6 +85,7 @@ struct HgtSpace {
 	HgtMem ctx, scratch, scratchPT;     // a scratch page of its own: a shared one would be a window between clients
 	HgtMem pt[512];
 	bool stale;                         // its directory has entries that the chip hasn't read: load it again before its next job
+	uint64_t leftNs;                    // when it left
 	bool hold, leaving;                 // hold: nothing more goes on the ring, someone waits for its end. leaving: nobody waits for its results
 	uint32_t hangs;
 	HgtOwner owner;
@@ -104,7 +105,8 @@ struct HgtSpace {
 // nobody could expect: longer than twice what the program's long jobs have taken lately, or than HGT_USUAL_NS if it had none. A second of it wears off in HGT_LOST_WEARS. With more than HGT_LOST_FREE
 // on it, the user's jobs are stopped when they take longer than that. Nobody is refused, and WindowServer has no such account
 static const uint64_t HGT_USUAL_NS = 100000000, HGT_LOST_FREE = 6ull * 1000000000, HGT_LOST_MOST = 9ull * 1000000000;       // two jobs stopped at the limit; it never grows over the second
-enum { HGT_LOST_WEARS = 30, HGT_JOB_MS = 3000, HGT_JOB_ALONE_MS = 10000, HGT_LEAVE_MS = 200, HGT_RING_JOBS = 4 };       // of a job alone; of one whose program is gone, alone; what is on the ring can't be taken back
+enum { HGT_LOST_WEARS = 30, HGT_JOB_MS = 3000, HGT_JOB_ALONE_MS = 10000, HGT_LEAVE_MS = 3000, HGT_RING_JOBS = 4,
+	HGT_BACK_MS = 20000, HGT_BACK_POWER_MS = 5000 };          // an engine that doesn't come back from a reset is asked for so long       // of a job alone; of one whose program is gone, alone; what is on the ring can't be taken back
 
 // A job of several dispatches or many draws goes on the ring in parts, and between two of them other programs may have the engine: nothing can be stopped inside of a command. A part has as many
 // pieces (hgt_parse.h, HP_MARK) as took so long the last time, at most four times as many as the last one, and at first a single one
@@ -161,6 +163,7 @@ struct Hgt {
 	bool up, lost;                      // lost: the engine no longer works; nothing runs until the next hgtStart
 	bool awake;                         // the chip has acknowledged forcewake: only then registers below 0x40000 are touched
 	bool swizzled;                      // TILECTL's swizzle bit was on when we came: put back when we go
+	bool power;                         // from the start of the engine, or the way into sleep, until it is in use (again)
 	bool toSleep;                       // in hgtSleep: what runs has to end soon
 	bool slept;                         // between hgtSleep and hgtWake: the chip isn't touched, jobs wait
 	bool stuck;                         // it didn't even answer the reset: it may still use its memory, so none is given back
@@ -184,7 +187,7 @@ struct Hgt {
 	uint32_t done, issued, put;
 	HgtPart part[HGT_RING_JOBS];        // what is on the ring: [partDone, partPut)
 	uint32_t partDone, partPut;
-	uint32_t jobMs, jobAloneMs, leaveMs;        // when a job is stopped: running for so long, counted from when somebody else began to wait; when nobody does; when its program is gone and nobody waits
+	uint32_t jobMs, jobAloneMs, leaveMs;        // when a job is stopped: running for so long, counted from when somebody else began to wait; when nobody does; when nobody waits and its program is gone, counted from then
 	uint64_t startNs, issueNs, waitNs;  // of the oldest part on the ring; when something last went there; since when somebody else waits (0: nobody)
 	uint64_t usedFloor;                 // HgtUser.used of whoever had the engine last: nobody saves up time while idle
 	HgtSpace *twice;                    // its directory wasn't loaded right: it gets one more try

@@ -307,13 +307,14 @@ bool lose(Hgt *h, bool down = false)                    // down: it has been res
 	return false;
 }
 
-// Everybody's work waits meanwhile and goes on afterwards, but for the client that had the engine. One that doesn't come back at once is asked again for 5 s: whoever gives it up here
-// takes WindowServer's device away, and what was a hiccup costs the user the session. rested: with the engine stopped again, in nobody's space
+// Everybody's work waits meanwhile and goes on afterwards, but for the client that had the engine. One that doesn't come back at once is asked again for HGT_BACK_MS: whoever gives it up
+// here takes WindowServer's device away, and what was a hiccup costs the user the session. While the PC starts, goes to sleep or wakes nobody can wait so long: HGT_BACK_POWER_MS. rested: with the engine stopped again, in nobody's space
 bool leave(Hgt *h);
 bool reset(Hgt *h, bool rested = false)
 {
-	static const uint32_t pauseMs[] = {1, 5, 20, 100, 400, 900, 1000, 1200, 1400};
-	const uint32_t most = sizeof pauseMs / sizeof *pauseMs;
+	static const uint32_t pauseMs[] = {1, 5, 20, 100, 400, 900, 1000};
+	const uint32_t last = sizeof pauseMs / sizeof *pauseMs - 1;
+	const uint64_t since = h->ops.now(h->ops.ctx), most = (h->power ? HGT_BACK_POWER_MS : HGT_BACK_MS) * 1000000ull;
 	for (uint32_t i = 0;; i++) {
 		bool answers = !i || !resetting(h), down = false;
 		if (i) h->awake = false;                        // that it's awake may have been one of the odd answers
@@ -324,17 +325,18 @@ bool reset(Hgt *h, bool rested = false)
 			answers = down = resetEngine(h);
 			if (answers) ((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
 			if (answers && forcewake(h, true) && !(down = false) && bringUp(h) && (!rested || leave(h))) {
-				if (i) LOG(h, "reset: the engine is back at try %u", i + 1);
+				if (i) LOG(h, "reset: the engine is back at try %u, after %llu ms", i + 1, (unsigned long long)((h->ops.now(h->ops.ctx) - since) / 1000000));
 				if (rested) h->cur = nullptr;
 				return true;
 			}
 		}
-		if (i == most) {
-			if (!answers) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
+		const uint32_t pause = pauseMs[i < last ? i : last];
+		if (h->ops.now(h->ops.ctx) - since + pause * 1000000ull > most) {
+			if (!answers) { LOG(h, "reset: no answer for %llu ms", (unsigned long long)((h->ops.now(h->ops.ctx) - since) / 1000000)); h->lost = h->stuck = true; return false; }
 			LOG(h, "reset: the engine doesn't come back");
 			return lose(h, down);
 		}
-		h->ops.delay(h->ops.ctx, pauseMs[i] * 1000);
+		h->ops.delay(h->ops.ctx, pause * 1000);
 	}
 }
 
@@ -728,7 +730,6 @@ uint64_t limit(Hgt *h, uint64_t t)
 {
 	const uint64_t most = h->jobMs * 1000000ull;
 	if (!h->cur || !h->cur->prog) return most;
-	if (h->cur->leaving) return HGT_LONG_NS;
 	if (lost(h, h->cur->prog->user, t) <= HGT_LOST_FREE) return most;
 	const uint64_t e = expected(h, h->cur->prog, t);
 	return e < most ? e : most;
@@ -847,6 +848,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	h->ops = *ops;
 	h->border = (uint32_t)(aperture >> 12);
 	if (aperture & 0x1fffff || h->border < 512 || h->border > HGT_GGTT_END - P_COPY - HGT_COPY_PAGES - 512) return HGT_EINVAL;
+	h->power = true;
 	h->jobMs = HGT_JOB_MS; h->jobAloneMs = HGT_JOB_ALONE_MS; h->leaveMs = HGT_LEAVE_MS;
 	h->looks = 500;
 	h->rest = 8;
@@ -893,6 +895,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	if (cap & 0xff) clock(h, cap & 0xff);                   // the fastest non-turbo step, as long as the driver runs
 	h->st = HgtStats{};
 	h->ops.delay(h->ops.ctx, 1000);
+	h->power = false;
 	LOG(h, "engine up: ring head %x, directory %x, clock step %u of %u (50 MHz each)", rd(h, RING_HEAD), rd(h, PP_DIR_BASE), rd(h, RPSTAT1) >> 7 & 0x7f, cap & 0xff);
 	return HGT_OK;
 }
@@ -930,7 +933,7 @@ static bool rest(Hgt *h, HgtSpace *s);
 void hgtSleep(Hgt *h)
 {
 	if (!h->up || h->slept) return;
-	h->toSleep = true;
+	h->toSleep = h->power = true;
 	if (!h->lost) {
 		if (h->cur && h->cur->idx) while (!rest(h, h->cur)) h->ops.delay(h->ops.ctx, 5);      // its registers are in its image, the kernel's space is loaded
 		while (!h->lost && h->issued != h->done) { retire(h); h->ops.delay(h->ops.ctx, 5); }
@@ -962,6 +965,7 @@ int hgtWake(Hgt *h)
 	if (uint32_t cap = steady(h, RP_STATE_CAP) & 0xff) clock(h, cap);
 	h->startNs = h->issueNs = h->wakeNs = h->ops.now(h->ops.ctx);
 	h->waitNs = 0;
+	h->power = false;
 	hgtPump(h);
 	return HGT_OK;
 }
@@ -1027,7 +1031,7 @@ static void retire(Hgt *h)
 		auto waited = [&](uint64_t from) { return h->waitNs ? t - (from > h->waitNs ? from : h->waitNs) : 0; };
 		if (waited(h->startNs) > limit(h, t)) { if (!gone && limit(h, t) < h->jobMs * 1000000ull) h->st.reined++; hang(h, gone ? "its program is gone" : "it ran too long"); }
 		else if (waited(h->issueNs) > h->jobMs * 1000000ull) hang(h, "what it had on the ring took too long");       // however many jobs that is: nobody waits for one after the other
-		else if (t - h->startNs > (gone ? h->leaveMs : h->jobAloneMs) * 1000000ull) hang(h, gone ? "its program is gone" : "it ran too long");
+		else if (t - h->startNs > h->jobAloneMs * 1000000ull || (gone && t - (h->startNs > h->cur->leftNs ? h->startNs : h->cur->leftNs) > h->leaveMs * 1000000ull)) hang(h, gone ? "its program is gone" : "it ran too long");
 	} else h->waitNs = 0;
 }
 
@@ -1138,6 +1142,7 @@ static bool rest(Hgt *h, HgtSpace *s)
 void hgtLeave(Hgt *h, HgtSpace *s)
 {
 	for (uint32_t i = h->issued; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
+	if (!s->leaving) s->leftNs = h->ops.now(h->ops.ctx);
 	s->leaving = true;
 }
 
