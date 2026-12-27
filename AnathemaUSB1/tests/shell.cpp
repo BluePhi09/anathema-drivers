@@ -19,7 +19,7 @@
 #include <vector>
 
 void modelNew(bool); uint8_t *modelPool(uint32_t *); uint32_t modelRead(unsigned, unsigned); void modelWrite(unsigned, unsigned, uint32_t); void modelMaster(bool); void modelTick();
-uint64_t modelNow(); bool modelLine(), modelRuns(); void modelPlug(), modelUnplug(), modelKey(uint8_t);
+uint64_t modelNow(); bool modelLine(), modelRuns(), modelWaits(); void modelPlug(), modelUnplug(), modelKey(uint8_t);
 #define DIE(...) do { printf("FAIL %s: ", gWhat.c_str()); printf(__VA_ARGS__); printf("\n"); for (auto &l : gLog) printf("  log: %s", l.c_str()); fflush(stdout); _exit(1); } while (0)
 #define CHECK(c) do { if (!(c)) DIE("line %d: %s", __LINE__, #c); } while (0)
 static std::string gWhat; static std::recursive_mutex gM; static std::vector<std::string> gLog; static std::mutex gLogLock;
@@ -82,7 +82,7 @@ static std::atomic<bool> gPin, gPinOff;     // our pin raised for no reason; swi
 struct IOPCIDevice : IOService {
 	bool isopen = false, master = false; std::map<int, uint32_t> c;
 	bool open(IOService *) { return isopen = true; } void close(IOService *) { isopen = false; }
-	uint32_t configRead32(int o) { return o == 0 ? 0x24d28086 : o == 8 ? (gOhci ? 0x0c031001 : 0x0c030001) : c[o]; } uint16_t configRead16(int o) { return o == 6 ? (gPin ? 8 : 0) : o == 4 ? master * 4 | (gPinOff ? 0x400 : 0) : (uint16_t)configRead32(o & ~3); } uint8_t configRead8(int o) { return (uint8_t)c[o]; }
+	uint32_t configRead32(int o) { return o == 0 ? 0x24d28086 : o == 8 ? (gOhci ? 0x0c031001 : 0x0c030001) : c[o]; } uint16_t configRead16(int o) { return o == 6 ? (gPin && modelWaits() ? 8 : 0) : o == 4 ? master * 4 | (gPinOff ? 0x400 : 0) : (uint16_t)configRead32(o & ~3); } uint8_t configRead8(int o) { return (uint8_t)c[o]; }
 	void configWrite32(int o, uint32_t v) { c[o] = v; } void configWrite16(int o, uint16_t v) { if (o == 4) gPinOff = v & 0x400; else c[o] = v; } void configWrite8(int o, uint8_t v) { c[o] = v; }
 	void setMemoryEnable(bool) {} void setIOEnable(bool) {} void setBusMasterEnable(bool on) { std::lock_guard<std::recursive_mutex> g(gM); master = on; modelMaster(on); }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return refuse("map") ? NULL : new IOMemoryMap; }
@@ -195,7 +195,9 @@ int main(int argc, char **)
 		LOCKED(gNoHid = false); wait(12000); CHECK(IOHIDDevice::keyboards == 1); types(9); end(true);
 		// the line of our pin never falls: ours is switched off, once; a neighbour's storm on the same line is left alone
 		for (int ours = 0; ours < 2; ours++) {
-			gWhat = std::string(o ? "ohci" : "uhci") + (ours ? ", pin stuck" : ", a busy neighbour"); fresh(); CHECK(begin()); LOCKED(modelPlug()); wait(1500); gLog.clear(); LOCKED(gPin = ours; gBurst = 400); wait(1000);
+			gWhat = std::string(o ? "ohci" : "uhci") + (ours ? ", pin stuck" : ", a busy neighbour"); fresh(); CHECK(begin()); LOCKED(modelPlug()); wait(1500); gLog.clear(); LOCKED(gPin = ours; gBurst = 2);
+			for (int i = 0; i < 60; i++) { LOCKED(modelKey(i & 1 ? 0 : 9)); wait(20); }       // in use; the pin is seen raised only while a report waits
+			wait(1000);
 			CHECK(gPinOff == (bool)ours); unsigned was = gBurstsSeen; types(10); wait(1000); CHECK((gBurstsSeen > was) == !ours); if (lines("pin is stuck") != (unsigned)ours || gLog.size() != (unsigned)ours) DIE("wrong lines in the log");
 			CHECK(drv->setPowerState(0, NULL) == 0); CHECK(drv->setPowerState(1, NULL) == 0); wait(1500); CHECK(gPinOff == (bool)ours); types(11); CHECK(gLog.size() == (unsigned)ours); LOCKED(gBurst = 0); types(12); end(true); gPin = false;
 		}

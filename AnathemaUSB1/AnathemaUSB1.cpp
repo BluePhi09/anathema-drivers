@@ -46,7 +46,8 @@ struct Host {
 	IOPCIDevice *ehci; IOMemoryMap *ehciMap; volatile uint32_t *ports; unsigned portCount;
 	HandPort hand[15];
 	uint64_t handAt; unsigned handSearches;
-	volatile uint32_t declined;     // interrupts on our pin's line we had no reason for, since the thread last looked
+	volatile uint32_t declined;     // interrupts on our pin's line we had no reason for, since declinedAt
+	uint64_t declinedAt;
 	bool pinOff;                    // our pin is switched off in the configuration space, for good
 	unsigned untaken;               // input devices macOS did not take
 
@@ -152,14 +153,20 @@ void hostSleep(Host *h, unsigned ms)
 		h->kick = false;
 		IOLockUnlock(h->lock);
 		h->storm = 0;
-		if (h->declined > 1000) h->watchPin();
-		h->declined = 0;
+		if (now >= h->declinedAt + 250) {       // by time, not by look: the thread looks every few milliseconds
+			if (h->declined > 100) h->watchPin();
+			h->declined = 0;
+			h->declinedAt = now;
+		}
 		if (kicked && (h->u->up || hostStopping(h))) return;
 	}
 }
 static bool noReason(Host *h)
 {
-	if (h->ohci) { uint32_t st = hostRead(h, OHCI_INTERRUPT_STATUS, 4); return st == 0xffffffff || !(st & hostRead(h, OHCI_INTERRUPT_ENABLE, 4)); }
+	if (h->ohci) {
+		uint32_t st = hostRead(h, OHCI_INTERRUPT_STATUS, 4), on = hostRead(h, OHCI_INTERRUPT_ENABLE, 4);
+		return st == 0xffffffff || !(on & OHCI_MIE) || !(st & on);      // without MIE a report that waits doesn't raise the pin
+	}
 	uint32_t st = hostRead(h, UHCI_STS, 2);
 	return st == 0xffff || !(st & UHCI_STS_ALLINTRS & ~UHCI_STS_HCH);
 }
