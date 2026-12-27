@@ -25,6 +25,8 @@ enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIORet
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
+// idisp.h
+static uint32_t idEvVblank(uint32_t num) { return num ? 32u << (num - 1) : 1u; }
 enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
 #define FB_LOG(...) do { char b[256]; snprintf(b, sizeof b, __VA_ARGS__); } while (0)
 
@@ -80,7 +82,8 @@ static const uint8_t *virtioEdidBlock(FBHW *, uint32_t) { return nullptr; }
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
-static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
+static uint32_t irqSays = kIDEvVblank, outputsN = 1;
+static uint32_t intelIrq(FBHW *) { return irqSays; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
 static bool there = true;
 static bool intelMonitorThere(FBHW *) { return there; }
@@ -119,7 +122,11 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
 	IOFilterInterruptEventSource *irqSource = nullptr;
-	bool hasVblank() { return irqSource != nullptr; }
+	bool hasVblank() { return irqSource || (first && first->irqSource); }
+	AnathemaFB *heads[2] = {}, *first = nullptr;
+	uint32_t headCount = 0;
+	uint32_t outputs() { return hw.kind == kFBVirtio ? scanouts : hw.intel ? outputsN : 1; }
+	void blanked() { vblanks++; vblankAt = 1; irqClient[0].call(); }
 	IOTimerEventSource *plugTimer = nullptr;
 	bool plugAsked = true;
 	uint32_t gtStorms = 0;
@@ -248,6 +255,43 @@ static void testClient()
 	end = true;
 	chip.join();
 	CHECK(deadCalls == 0);
+}
+
+// Intel, two outputs: numbers of their own, each hears only its own vblanks, through the one interrupt
+static void testTwoIntel()
+{
+	AnathemaFB a, b;
+	IOFilterInterruptEventSource src;
+	IOService pci;
+	int chip;
+	a.hw.kind = b.hw.kind = kFBIntelGen9;
+	a.hw.intel = b.hw.intel = &chip;
+	IOPCIDevice dev;
+	a.hw.pci = b.hw.pci = &dev;
+	CHECK(a.start(&pci) && a.accelIndex == -1);      // one output: as ever
+	outputsN = 2;
+	b.hw.head = 1;
+	b.first = &a;
+	CHECK(a.start(&pci) && b.start(&pci) && a.accelIndex == 0 && b.accelIndex == 1);
+	Listener la, lb;
+	void *ra = nullptr, *rb = nullptr;
+	CHECK(b.registerForInterruptType(kIOFBVBLInterruptType, vblank, &lb, nullptr, &rb) != kIOReturnSuccess);     // no interrupt, no vblanks
+	a.irqSource = &src;
+	a.heads[0] = &b;
+	a.headCount = 1;
+	CHECK(a.registerForInterruptType(kIOFBVBLInterruptType, vblank, &la, nullptr, &ra) == kIOReturnSuccess &&
+	      b.registerForInterruptType(kIOFBVBLInterruptType, vblank, &lb, nullptr, &rb) == kIOReturnSuccess);
+	irqSays = kIDEvVblank;
+	CHECK(!AnathemaFB::irqFilter(&a, nullptr) && a.vblanks == 1 && !b.vblanks && la.calls == 1 && !lb.calls);
+	irqSays = idEvVblank(1);
+	CHECK(!AnathemaFB::irqFilter(&a, nullptr) && a.vblanks == 1 && b.vblanks == 1 && la.calls == 1 && lb.calls == 1);
+	irqSays = kIDEvVblank | idEvVblank(1) | kIDEvHotplug;
+	CHECK(AnathemaFB::irqFilter(&a, nullptr) && a.vblanks == 2 && b.vblanks == 2);
+	CHECK(a.unregisterInterrupt(ra) == kIOReturnSuccess && b.unregisterInterrupt(rb) == kIOReturnSuccess);
+	irqSays = kIDEvVblank;
+	outputsN = 1;
+	free(a.cursorPlane);
+	free(b.cursorPlane);
 }
 
 static void testPlugAsleep()
@@ -470,6 +514,7 @@ int main()
 	testTakenOver();
 	testStartRefused();
 	testTwoOutputs();
+	testTwoIntel();
 	testPlugAsleep();
 	testPlugTold();
 	testEdidBlock();
