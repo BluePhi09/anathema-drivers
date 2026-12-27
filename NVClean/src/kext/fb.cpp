@@ -1085,7 +1085,7 @@ IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
     if (id == s->cur) return kIOReturnSuccess;
     if (const int rc = nvc_display_set(&s->now, s->list, listed(id))) {
         mk_log("display: mode %d not set (%d), mode %d stays", (int)id, rc, (int)s->cur);
-        return rc == -1 ? kIOReturnUnsupportedMode : kIOReturnIOError;
+        return rc == -1 ? kIOReturnUnsupportedMode : rc == -3 ? kIOReturnTimeout : kIOReturnIOError;
     }
     fill(s->native, s->now.mode, s->native.pitch, s->native.phys);
     s->cur = id;
@@ -1145,7 +1145,7 @@ struct SleepIo {
     bool lit()
     {
         for (unsigned i = 0; !s->startOver && i < 1200; i++) IOSleep(100);     // the start has a time limit of its own
-        return s->startOver && s->cur != kBootMode && s->gpu && s->gpu->isUp();
+        return s->startOver && s->cur != kBootMode && s->gpu && s->gpu->isUp() && nvc_display_free();
     }
     void hold() { mk_screen_hold_asleep(); }
     void release() { mk_screen_release(); }

@@ -18,6 +18,7 @@ int mk_vsnprintf(char *b, size_t n, const char *f, va_list ap) { return vsnprint
 mk_mutex *mk_mutex_alloc(void) { mk_mutex *m = calloc(1, sizeof(*m)); pthread_mutex_init(&m->m, NULL); pthread_cond_init(&m->c, NULL); return m; }
 void mk_mutex_free(mk_mutex *m) { free(m); }
 void mk_mutex_lock(mk_mutex *m) { pthread_mutex_lock(&m->m); }
+int mk_mutex_trylock(mk_mutex *m) { return !pthread_mutex_trylock(&m->m); }
 void mk_mutex_unlock(mk_mutex *m) { pthread_mutex_unlock(&m->m); }
 /* as in the kernel a wake-up that comes before the wait is lost, and the lock isn't needed to send one */
 int mk_mutex_sleep(mk_mutex *m, void *ev, uint64_t us)
@@ -83,3 +84,15 @@ void nvKmsClose(void *p) { (void)p; }
 NvBool nvKmsIoctl(void *p, NvU32 c, NvU64 a, const size_t n) { (void)p; (void)c; (void)a; (void)n; return 0; }
 void nvKmsKapiHandleEventQueueChange(struct NvKmsKapiDevice *d) { (void)d; }
 NvS32 os_string_compare(const char *a, const char *b) { return strcmp(a, b); }
+
+struct run { mk_thread_fn *fn; void *arg; };
+static void *run_it(void *x) { struct run r = *(struct run *)x; free(x); r.fn(r.arg); return NULL; }
+int mk_thread_start(mk_thread_fn *fn, void *arg)
+{
+    struct run *r = malloc(sizeof(*r));
+    pthread_t t;
+    r->fn = fn; r->arg = arg;
+    if (pthread_create(&t, NULL, run_it, r)) { free(r); return -1; }
+    pthread_detach(t);
+    return 0;
+}

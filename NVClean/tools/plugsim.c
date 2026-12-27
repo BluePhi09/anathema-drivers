@@ -19,7 +19,8 @@ enum { SOCKETS = 4 };
 static volatile struct { int there, noedid; NvU32 w, h, more[7]; } sock[SOCKETS];       /* more: rates beside 60 Hz; 1 is an interlaced one, 2 another size */
 static volatile int asks, sets, fail_sets, lose_flips, pull_in_set = -1, freed;
 static volatile NvU32 no_mhz, fail_mhz, last_mhz;      /* a rate the core refuses when asked, one it takes and then fails on */
-static volatile int flying_in_set;
+static volatile int flying_in_set, hangs;               /* hangs: the call for hang_mhz doesn't come back as long as this is set */
+static volatile NvU32 hang_mhz;
 static volatile NvU32 mask, last_sw, last_dw, last_dh, on_heads;
 static void (*volatile cb)(const struct NvKmsKapiEvent *);
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
@@ -85,6 +86,7 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     if (c->flags.activeChanged) {
         if (!c->modeSetConfig.bActive) { on_heads &= ~(1u << h); return 1; }
         sets++;
+        while (hangs && c->modeSetConfig.mode.timings.refreshRate == hang_mhz) nap(10);
         report(which(c->modeSetConfig.displays[0]));                    /* the link's training stirs up a report of its own */
         if (pull_in_set >= 0) { plugit(pull_in_set, 0); pull_in_set = -1; }
         if (flips_done != flips_asked) flying_in_set++;
@@ -139,6 +141,7 @@ static void *watch(void *x)
     return NULL;
 }
 static int within(volatile int *v, int want, int ms) { for (; ms > 0 && *v != want; ms -= 10) nap(10); return *v == want; }
+static void *unhang(void *x) { nap((int)(long)x); hangs = 0; return NULL; }
 static volatile int storming;
 static void *storm(void *x) { (void)x; while (storming) { report(1); usleep(50); } return NULL; }
 
@@ -239,6 +242,17 @@ int main(int argc, char **argv)
     n = lit_count; plugit(1, 0); nap(900); sock[1].w = 1280; sock[1].h = 1024; plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1);
     d = shown; IS(nvc_display_modes(&l, &d), 4); IS(l.m[0].w, 1920); IS(l.m[0].t.h, 1280); IS(d.mode.h_active, 1920);
     IS(nvc_display_set(&d, &l, &l.m[1]), 0); IS(last_sw, 1920); IS(last_dw, 1280); IS(last_mhz, l.m[1].t.mhz); IS(d.mode.width, 1920);
+    /* a call that is slow is waited for, and so is the flip behind it */
+    nap(9000); d = shown; IS(nvc_display_modes(&l, &d), 4);
+    m = &l.m[1]; hang_mhz = m->t.mhz; hangs = 1; pthread_create(&t2, NULL, unhang, (void *)3000L);
+    { const NvU64 t0 = mk_now_ns(); IS(nvc_display_set(&d, &l, m), 0); IS(mk_now_ns() - t0 >= 3000000000ull, 1); } pthread_join(t2, NULL); IS(d.shown.mhz, hang_mhz);
+    /* one that hangs: the gate is free after 10 s, nobody else waits longer; when it comes back after all, the mode macOS counts on is set again */
+    m = &l.m[2]; hang_mhz = m->t.mhz; hangs = 1; n = sets; i = (int)d.shown.mhz;
+    { const NvU64 t0 = mk_now_ns(); IS(nvc_display_set(&d, &l, m), -3); IS(mk_now_ns() - t0 >= 10000000000ull, 1); IS(mk_now_ns() - t0 < 11000000000ull, 1); }
+    IS(d.shown.mhz, i); IS(sets, n + 1); nap(300);
+    { static nvc_display d2; const NvU64 t0 = mk_now_ns(); IS(nvc_display_flip(1), -1); IS(nvc_display_look(&d2, 0, 0), 0); IS(nvc_display_set(&d, &l, &l.m[3]), -1); IS(mk_now_ns() - t0 < 500000000ull, 1); }
+    hangs = 0; nap(1000); IS(sets, n + 2); IS(last_mhz, i); IS(nvc_display_free(), 1);
+    IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); IS(nvc_display_set(&d, &l, m), 0); IS(last_mhz, hang_mhz);
     /* the driver goes with a report pending: the watch is out at once, and nothing is lit any more */
     nap(500); n = sets; plugit(1, 0); plugit(1, 1);
     leave = 1; nvc_display_leave();
@@ -247,6 +261,11 @@ int main(int argc, char **argv)
     IS(nvc_display_look(&d, 0, 0), 0); IS(sets, n);
     { const NvU64 t0 = mk_now_ns(); nvc_display_wait(20000000); nvc_display_wait(20000000); IS(mk_now_ns() - t0 < 5000000000ull, 1); }
     nvc_display_stop(); IS(cb == NULL, 1);
+    /* the PC sleeps while a call hangs: the display is given up, the card isn't stopped under the call and nothing is asked of it afterwards */
+    IS(nvc_display_start(&d), 0); IS(nvc_display_modes(&l, &d) > 1, 1);
+    m = &l.m[1]; hang_mhz = m->t.mhz; hangs = 1; IS(nvc_display_set(&d, &l, m), -3); n = sets; i = freed;
+    IS(nvc_display_free(), 0); nvc_display_stop(); IS(freed, i);
+    hangs = 0; nap(1000); IS(sets, n); IS(nvc_display_flip(0), -1); IS(nvc_display_set(&d, &l, &l.m[0]), -1); IS(nvc_display_start(&d), -1); IS(sets, n);
     printf(bad ? "plugsim: %d FAILED\n" : "plugsim: ok (%d)\n", bad ? bad : sets);
     return bad != 0;
 }

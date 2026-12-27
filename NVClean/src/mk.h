@@ -291,6 +291,7 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 void nvc_display_stop(void);
+int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
