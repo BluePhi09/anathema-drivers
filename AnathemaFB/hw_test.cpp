@@ -143,7 +143,7 @@ namespace vmw {
 }
 
 static std::vector<uint32_t> regs;
-static FBMode offered[2];
+static FBMode offered[128];
 static uint32_t offeredN;
 static uint32_t &reg(uint32_t a) { return regs[a / 4]; }
 static const uint32_t CLOCK = 0x46140;
@@ -164,6 +164,7 @@ static bool pipeAtStart = true;
 static uint32_t plugged = 2;
 static uint8_t monitorIn[4] = {0, 1, 0, 0};      // the EDID's first byte, 0: says nothing
 static int sets, setsFail;
+static uint32_t setSizes[4];                     // the PIPESRC of the last sets, the newest first
 static bool lightsUp(IDisp *d) { sets++; return d->on = !(setsFail && setsFail--); }
 bool idProbe(IDisp *d)
 {
@@ -190,16 +191,35 @@ bool idReadSink(IDisp *d)
 	d->sink.edid[0] = monitorIn[d->ddi];
 	return true;
 }
-uint32_t idEdidModes(const uint8_t *, uint32_t len, FBMode *m, uint32_t) { memcpy((void *)m, offered, sizeof offered); return len ? offeredN : 0; }
+uint32_t idEdidModes(const uint8_t *, uint32_t len, FBMode *m, uint32_t, IDEdidWork *) { memcpy((void *)m, offered, sizeof offered); return len ? offeredN : 0; }
 static void sockets(uint32_t p, uint8_t b, uint8_t c, uint8_t dd) { plugged = p; monitorIn[1] = b; monitorIn[2] = c; monitorIn[3] = dd; }
 bool idModeOK(const IDisp *, const FBMode &) { return true; }
-bool idCompute(const IDisp *, const FBMode &, const IDSurface &, IDState *) { return true; }
-bool idSetMode(IDisp *d, IDState *) { return lightsUp(d); }
-bool idSetPower(IDisp *d, bool on) { if (on == d->on) return true; if (!on) { d->on = false; return true; } return lightsUp(d); }
+bool idCompute(const IDisp *, const FBMode &m, const IDSurface &, IDState *s) { *s = IDState{}; s->pipesrc = (uint32_t)m.srcW << 16 | m.srcH; s->pclkKHz = m.pclkKHz; return true; }
+static int armed, powers;
+static bool powerFails;
+bool idSetPower(IDisp *d, bool on)
+{
+	powers++;
+	if (on == d->on || (d->gen == kIDGen9 && !d->g9.armed && !d->cold)) return true;
+	if (d->g9.armed) return !powerFails && ((d->on = on), true);
+	if (!on) { d->on = false; return true; }
+	return lightsUp(d);
+}
+bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
+bool idResume(IDisp *) { return true; }
+bool idSetMode(IDisp *d, IDState *s)
+{
+	for (int i = 3; i; i--) setSizes[i] = setSizes[i - 1];
+	setSizes[0] = s->pipesrc;
+	if (!lightsUp(d)) return false;
+	d->cur = *s;
+	return true;
+}
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
-void idIrqEnable(IDisp *, bool, bool) {}
-void idIrqDisable(IDisp *) {}
+static int irqsOn;
+void idIrqEnable(IDisp *, bool, bool) { irqsOn++; }
+void idIrqDisable(IDisp *) { irqsOn--; }
 bool idIrqCheck(IDisp *) { return false; }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
@@ -717,6 +737,78 @@ static void testSvgaWake()
 	}
 }
 
+// Gen9 with its flag: only the output's power, and nothing touches the pipe's registers while it is off
+static void testGen9Off()
+{
+	for (uint32_t flag : {0u, (uint32_t)kANFBGen9Off}) {
+		FBHW h;
+		firmware(&h, 1920, 1080, 1920 * 4 / 64);
+		h.kind = kFBIntelGen9;
+		h.deviceID = 0x1912;
+		h.flags = kANFBEnable | kANFBScaled | flag;
+		reg(PLANE_CTL) = ENABLE | 4u << 24;
+		reg(PLANE_SIZE) = 1079u << 16 | 1919;
+		armed = powers = 0;
+		CHECK(intelProbe(&h) && intelStart(&h) && !intelSetsModes(&h));
+		CHECK(armed == !!flag && intelSwitches(&h) == !!flag && !intelDark(&h));
+		// the chip's vertical blank, but nobody who goes round the sockets: the firmware's output stays where it is
+		const int irqs = irqsOn;
+		intelIrqEnable(&h, true);
+		CHECK(irqsOn == irqs + !!flag && intelInterrupts(&h) == !!flag && !intelLookAgain(&h));
+		intelIrqEnable(&h, false);
+		CHECK(irqsOn == irqs);
+		if (!flag) {
+			CHECK(intelPower(&h, false) && intelPower(&h, true) && !powers && I(&h)->d.on);
+			intelStop(&h);
+			CHECK(!powers);
+			intelFree(&h);
+			continue;
+		}
+		CHECK(intelPower(&h, false) && !I(&h)->d.on && intelDark(&h));
+		const std::vector<uint32_t> was = regs;
+		intelCursorState(&h, 10, 10, true);
+		CHECK(regs == was);
+		powerFails = true;                                        // the monitor isn't there: no mode set on a dark output
+		CHECK(!intelSetMode(&h, 0) && regs == was && intelDark(&h));
+		I(&h)->d.g9.onFails = 6;
+		CHECK(!intelDark(&h));                                     // no more tries
+		I(&h)->d.g9.onFails = 0;
+		powerFails = false;
+		CHECK(intelSetMode(&h, 0) && I(&h)->d.on && !intelDark(&h));
+		CHECK(intelPower(&h, false));
+		intelStop(&h);
+		CHECK(I(&h)->d.on);
+		intelFree(&h);
+	}
+}
+
+// Gen9 with nothing on screen (handed to a VM): started from nothing with the same flag, without it left alone
+static void testGen9Cold()
+{
+	pipeAtStart = false;
+	for (uint32_t flag : {0u, (uint32_t)kANFBGen9Off, (uint32_t)kANFBModes})
+		for (bool monitor : {true, false}) {
+			FBHW h;
+			firmware(&h, 1920, 1080, 1920 * 4 / 64);
+			h.kind = kFBIntelGen9;
+			h.deviceID = 0x1912;
+			h.flags = kANFBEnable | flag;
+			sockets(monitor ? 2 : 0, monitor, 0, 0);
+			offered[0] = mode(1440, 900);
+			offeredN = 1;
+			armed = powers = sets = 0;
+			CHECK(intelProbe(&h) == !!flag);
+			if (!flag) { intelFree(&h); continue; }
+			CHECK(intelStart(&h) && intelSetsModes(&h) && !armed && I(&h)->d.cold);
+			CHECK(monitor == I(&h)->d.on && sets == monitor);
+			if (monitor) CHECK(intelPower(&h, false) && !I(&h)->d.on && intelPower(&h, true) && I(&h)->d.on);
+			intelStop(&h);
+			intelFree(&h);
+		}
+	pipeAtStart = true;
+	sockets(2, 1, 0, 0);
+}
+
 // A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
 // is back soon after the card works again, however long that took.
 static void testSvgaBusy()
@@ -795,6 +887,161 @@ static void testNoMemory()
 	printf("no memory: %d places, %d starts refused\n", places, unstarted);
 }
 
+static FBMode rate(uint32_t w, uint32_t h, uint32_t mHz)
+{
+	FBMode m = mode(w, h);
+	m.pclkKHz = (uint32_t)(((uint64_t)(w + 160) * (h + 40) * mHz + 999999) / 1000000);
+	return m;
+}
+
+// a switch that fails: the mode before it is back, not the firmware's; and that one only if nothing else comes up
+static void testLastGood()
+{
+	FBHW h;
+	up(&h);
+	sockets(2, 1, 0, 0);
+	offered[0] = rate(2560, 1440, 59940);
+	offered[1] = rate(1920, 1080, 60000);
+	offered[2] = rate(1280, 720, 60000);
+	offeredN = 3;
+	monitorIn[1] = 8;
+	CHECK(intelReplug(&h) == 3);
+	uint32_t at[3] = {};
+	for (uint32_t i = 0; i < h.modeCount; i++) for (int k = 0; k < 3; k++) if (h.modes[i].hActive == offered[k].hActive && h.modes[i].srcW == offered[k].srcW) at[k] = i;
+	I(&h)->d.cold = false;                                  // as with the firmware's picture
+	CHECK(intelSetMode(&h, at[1]) && h.curMode == at[1]);
+	sets = 0;
+	setsFail = 1;
+	CHECK(!intelSetMode(&h, at[0]) && sets == 2 && h.curMode == at[1] && I(&h)->d.on && I(&h)->ours && setSizes[0] == (1920u << 16 | 1080) && setSizes[1] == (2560u << 16 | 1440));
+	CHECK(h.surfMax == I(&h)->fbBytes && h.stride == 1920 * 4);
+	sets = 0;
+	setsFail = 2;
+	CHECK(!intelSetMode(&h, at[2]) && sets == 2 && h.curMode == I(&h)->fwMode && !I(&h)->ours);
+	setsFail = 0;
+	CHECK(intelSetMode(&h, at[2]) && h.curMode == at[2]);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// 59.94 beside 60: the firmware's mode is recognized as the one it is, and another monitor goes on at the nearest rate
+static void testNearRates()
+{
+	FBHW h;
+	for (uint32_t fw : {59940u, 60000u}) {
+		sockets(2, 1, 0, 0);
+		pipeAtStart = true;
+		firmware(&h, 1920, 1080, 7680);
+		offered[0] = rate(1920, 1080, 60000);
+		offered[1] = rate(1920, 1080, 59940);
+		offered[2] = rate(1920, 1080, 120000);
+		offered[3] = rate(1920, 1080, 119880);
+		offeredN = 4;
+		CHECK(intelProbe(&h));
+		I(&h)->d.fwMode = rate(1920, 1080, fw);
+		CHECK(intelStart(&h) && h.modeCount == 4 && I(&h)->fwMode == (fw == 60000 ? 0u : 1u));
+		CHECK(intelSetMode(&h, 3));
+		offered[1] = rate(1920, 1080, 119880);
+		offered[2] = rate(1920, 1080, 59940);
+		offered[3] = rate(1920, 1080, 120000);
+		monitorIn[1] = 9;
+		CHECK(intelReplug(&h) == 3 && h.modes[h.curMode].refreshMilliHz() / 10 == 11988);
+		intelStop(&h);
+		intelFree(&h);
+	}
+}
+
+// more modes than there is room for: the small ones go, never the preferred one or the firmware's
+static void testManyModes()
+{
+	FBHW h;
+	sockets(2, 1, 0, 0);
+	pipeAtStart = true;
+	firmware(&h, 648, 480, 2624);
+	offeredN = 0;
+	offered[offeredN++] = rate(640, 480, 60000);            // the preferred one is the smallest
+	offered[offeredN++] = rate(648, 480, 60000);            // the firmware's the second
+	for (uint32_t i = 0; i < 100; i++) offered[offeredN++] = rate(800 + 8 * i, 600, 60000);
+	CHECK(intelProbe(&h) && intelStart(&h));
+	CHECK(h.modeCount == FB_MAX_MODES - 1 && h.modes[0].hActive == 640 && I(&h)->fwMode == 1 && h.modes[1].hActive == 648);
+	uint32_t least = 9999, most = 0;
+	for (uint32_t i = 2; i < h.modeCount; i++) { least = h.modes[i].hActive < least ? h.modes[i].hActive : least; most = h.modes[i].hActive > most ? h.modes[i].hActive : most; }
+	CHECK(most == 800 + 8 * 99 && least == 800 + 8 * (100 - (FB_MAX_MODES - 3)));
+	intelStop(&h);
+	intelFree(&h);
+	// the firmware's further down, and the small ones last: they don't push a larger one out
+	firmware(&h, 700, 600, 2816);
+	offeredN = 0;
+	offered[offeredN++] = rate(1920, 1080, 60000);
+	for (uint32_t i = 0; i < 100; i++) { offered[offeredN++] = rate(i == 5 ? 700 : 1600 - 8 * i, 600, 60000); }
+	CHECK(intelProbe(&h) && intelStart(&h) && I(&h)->fwMode == 6 && h.modes[6].hActive == 700);
+	least = 9999;
+	for (uint32_t i = 0; i < h.modeCount; i++) if (i != 6) least = h.modes[i].hActive < least ? h.modes[i].hActive : least;
+	CHECK(h.modeCount == FB_MAX_MODES - 1 && least == 1600 - 8 * (FB_MAX_MODES - 3));
+	offered[offeredN++] = rate(2048, 1080, 60000);
+	offered[offeredN++] = rate(2056, 1080, 60000);
+	for (uint32_t i = 0; i < 60; i++) offered[offeredN < 127 ? offeredN++ : 126] = rate(2064 + 8 * i, 1080, 60000);
+	intelStop(&h);
+	intelFree(&h);
+	firmware(&h, 700, 600, 2816);
+	CHECK(intelProbe(&h) && intelStart(&h) && I(&h)->fwMode == 6 && h.modes[6].hActive == 700 && h.modes[0].hActive == 1920);
+	intelStop(&h);
+	intelFree(&h);
+	offeredN = 102;
+	// none is the firmware's: its own one has the last place
+	firmware(&h, 1000, 700, 4032);
+	CHECK(intelProbe(&h) && intelStart(&h) && h.modeCount == FB_MAX_MODES && I(&h)->fwMode == FB_MAX_MODES - 1 && h.modes[FB_MAX_MODES - 1].hActive == 1000);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// "looks like" sizes for a large monitor: entries of their own behind the monitor's, which all stay as they are
+static void testSharp()
+{
+	struct { uint32_t w, h, n; uint32_t src[4]; } T[] = {
+		{3840, 2160, 3, {3840, 3360, 3200, 0}}, {2880, 1800, 1, {2880, 0, 0, 0}}, {2560, 1440, 0, {}}, {3440, 1440, 0, {}}, {1920, 1080, 0, {}}};
+	for (auto &t : T) {
+		FBHW h;
+		sockets(2, 1, 0, 0);
+		pipeAtStart = true;
+		firmware(&h, t.w, t.h, t.w * 4);
+		offered[0] = rate(t.w, t.h, 30000);
+		offered[1] = rate(t.w, t.h, 60000);
+		offered[2] = rate(1280, 720, 60000);
+		offered[3] = rate(4096, 2160, 24000);           // cinema's size: larger, and nothing is made from it
+		offeredN = 4;
+		CHECK(intelProbe(&h));
+		I(&h)->d.fwMode = offered[1];
+		CHECK(intelStart(&h) && I(&h)->fwMode == 1 && !h.modes[h.curMode].sharp && h.modeCount == 4 + t.n);
+		for (uint32_t i = 0; i < 4; i++) CHECK(!h.modes[i].sharp && !h.modes[i].scaled && h.modes[i].srcW == offered[i].srcW);
+		for (uint32_t i = 0; i < t.n; i++) {
+			const FBMode &m = h.modes[4 + i];
+			CHECK(m.sharp && !m.preferred && m.srcW == t.src[i] && m.srcH == (t.src[i] * t.h + t.w / 2) / t.w && m.hActive == t.w && m.vActive == t.h);
+			CHECK(m.scaled == (i > 0) && m.refreshMilliHz() / 10 == 6000 && !(m.srcW & 7) && !(m.srcH & 1));
+			CHECK(intelSetMode(&h, 4 + i) && h.stride >= m.srcW * 4);
+		}
+		intelStop(&h);
+		intelFree(&h);
+	}
+}
+
+// Metal's screens: three while the monitor's modes leave room for them, two for 4K, none that is smaller than a mode
+static void testFlipRoom()
+{
+	static const struct { uint32_t w, h; int n; } t[] = {{1920, 1080, 3}, {3440, 1440, 3}, {3840, 2160, 2}, {4096, 2304, 2}};
+	for (auto &x : t) {
+		FBHW h;
+		sockets(2, 1, 0, 0);
+		pipeAtStart = true;
+		firmware(&h, 1024, 768, 4096);
+		offered[0] = rate(x.w, x.h, 30000);
+		offeredN = 1;
+		CHECK(intelProbe(&h) && intelStart(&h) && intelSetMode(&h, 0));
+		CHECK(intelFlipMemory(&h) && I(&h)->flip.n == x.n && I(&h)->flipBytes >= (uint64_t)strideFor(h.modes[0]) * x.h);
+		intelStop(&h);
+		intelFree(&h);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -813,5 +1060,12 @@ int main(int argc, char **argv)
 	if (!only || only == 13) testBochsAddresses();
 	if (!only || only == 14) testSvgaAddresses();
 	if (!only || only == 7) { testSilentHome(true); testSilentHome(false); }
+	if (!only || only == 15) testGen9Off();
+	if (!only || only == 16) testGen9Cold();
+	if (!only || only == 17) testLastGood();
+	if (!only || only == 18) testNearRates();
+	if (!only || only == 19) testManyModes();
+	if (!only || only == 21) testSharp();
+	if (!only || only == 20) testFlipRoom();
 	printf("hw: ok\n");
 }

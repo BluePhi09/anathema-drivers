@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Copyright (c) 2006-2020 Intel Corporation (the parts from i915, see below)
 //
-// Gen9 (Skylake, Kaby Lake, Coffee Lake, Comet Lake) numbers for idisp: the seam where its mode sets go.
-// NOT TESTED ON HARDWARE and not used by the driver: idCanSetModes() is false for Gen9. What idisp.cpp still needs for it:
-// DPLL_CTRL1/2 and CFGCR1/2 in place of WRPLL and PORT_CLK_SEL, watermarks with a data buffer split (DDB), PLANE_* and
-// PS_* registers for plane and scaler, bit 8+ interrupts (GEN8_DE_*), and the DDI buffer "iboost" from the VBT.
+// Gen9 (Skylake, Kaby Lake, Coffee Lake, Comet Lake) numbers for idisp_gen9.cpp.
+// The PLL maths agrees with what the firmware of a real HD 530 set for 106.5 MHz (idisp_gen9_test.cpp).
 // PLL maths and buffer table follow i915's intel_dpll_mgr.c and intel_ddi_buf_trans.c (MIT, notice in idisp.cpp).
 #pragma once
 #include <stdint.h>

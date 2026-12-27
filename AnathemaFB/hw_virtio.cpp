@@ -952,7 +952,7 @@ static void readEdid(FBHW *h)
 	RespEdid *r = IONew(RespEdid, 1);
 	if (!r) return;
 	if (command(g, &rq, sizeof rq, sizeof(RespEdid), OK_EDID, "edid", r)) {
-		uint32_t n = r->size < sizeof h->edid ? r->size : sizeof h->edid;
+		uint32_t n = r->size < 256 ? r->size : 256;
 		memcpy(h->edid, r->edid, n);
 		if (edidValid(h->edid)) {
 			h->edidLen = n >= 256 && h->edid[126] ? 256 : 128;

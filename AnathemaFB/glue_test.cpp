@@ -84,6 +84,9 @@ static bool there = true;
 static bool intelMonitorThere(FBHW *) { return there; }
 static bool empty;
 static bool intelNoMonitor(FBHW *) { return empty; }
+static bool setsModes = true;
+static bool intelSetsModes(FBHW *) { return setsModes; }
+static bool intelSeesUnplug(FBHW *) { return true; }
 #define kReportsUnplug "AnathemaReportsUnplug"
 static bool changed;
 static uint32_t lookIn;
@@ -417,11 +420,31 @@ static void testClose()
 	CHECK(painted == 1 && !fb.fFrameBuffer);
 }
 
+// the firmware's picture taken over: its vertical blank comes from the chip, a hot plug nobody would ever tell
+static void testTakenOver()
+{
+	AnathemaFB fb;
+	IOFilterInterruptEventSource src;
+	IOTimerEventSource t;
+	fb.irqSource = &src;
+	fb.plugTimer = &t;
+	Listener l;
+	void *ref = nullptr;
+	setsModes = false;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnUnsupported && !ref);
+	CHECK(fb.registerForInterruptType(kIOFBVBLInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess);
+	AnathemaFB::irqFilter(&fb, nullptr);
+	CHECK(l.calls == 1 && fb.unregisterInterrupt(ref) == kIOReturnSuccess);
+	setsModes = true;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess && fb.unregisterInterrupt(ref) == kIOReturnSuccess);
+}
+
 int main()
 {
 	testClose();
 	testCursor();
 	testClient();
+	testTakenOver();
 	testStartRefused();
 	testPlugAsleep();
 	testPlugTold();

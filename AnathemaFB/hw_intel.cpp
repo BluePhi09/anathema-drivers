@@ -51,6 +51,8 @@ struct Intel {
 	uint32_t fbGGTT;
 	uint64_t fbBytes;
 	uint32_t fwMode;                       // index of the mode the firmware left
+	FBMode all[128];                       // listModes: everything the monitor says
+	IDEdidWork edidWork;
 	FBMode pref;                           // the timing the monitor likes best of those this output can make
 	bool none;                             // no monitor yet: a screen in memory, the output off
 	bool asleep;                           // macOS has turned the output off
@@ -228,7 +230,7 @@ bool intelProbe(FBHW *h)
 	in->d.ultULX = h->kind == kFBIntelHSW && (h->deviceID & 0xff00) == 0x0a00;
 	if (!idProbe(&in->d)) {
 		// nothing on screen: a chip handed to a VM. Turning it on writes registers, so that waits for start()
-		in->d.cold = h->kind == kFBIntelHSW && !in->d.ultULX && (h->flags & kANFBModes);
+		in->d.cold = h->kind == kFBIntelHSW ? !in->d.ultULX && (h->flags & kANFBModes) : h->flags & (kANFBModes | kANFBGen9Off);
 		FB_LOG("intel: the firmware left no pipe running%s", in->d.cold ? ": starting one" : "");
 		return in->d.cold;
 	}
@@ -292,14 +294,69 @@ bool intelProbe(FBHW *h)
 }
 
 static uint32_t strideFor(const FBMode &m) { return (m.srcW * 4 + 63) & ~63u; }
+static uint64_t screenBytes(const FBMode &m) { return (uint64_t)strideFor(m) * m.srcH; }
+static uint32_t rateApart(const FBMode &x, const FBMode &y)
+{
+	const uint32_t a = x.refreshMilliHz(), b = y.refreshMilliHz();
+	return a > b ? a - b : b - a;
+}
+
+// more modes than macOS is told of: which one goes. Never the preferred one (0) and the one the firmware shows
+static uint32_t smallest(const FBHW *h)
+{
+	uint32_t s = I((FBHW *)h)->fwMode == 1 ? 2 : 1;
+	for (uint32_t i = s + 1; i < h->modeCount; i++)
+		if (i != I((FBHW *)h)->fwMode && screenBytes(h->modes[i]) <= screenBytes(h->modes[s])) s = i;
+	return s;
+}
+
+// Sizes for text drawn sharp, at twice the size ("looks like" 1920x1080 on a 4K monitor): macOS makes none itself. Entries of their
+// own, because macOS no longer gives programs an entry with this flag at one to one: System Settings still has the monitor's 1:1
+// size then, a program's list of screen modes doesn't, so only where the sharp size is a desktop (900 lines). The monitor's largest
+// size, and two below it: with a timing of the monitor's own where there's one as fast, else scaled up to the largest timing. None
+// above it: Haswell's scaler can't make a picture that much smaller. all has room for SHARP_SIZES more
+enum { SHARP_SIZES = 3 };
+static uint32_t sharpSizes(const IDisp *d, FBMode *all, uint32_t n)
+{
+	const FBMode *big = nullptr;
+	const auto better = [](const FBMode &x, const FBMode *y) {      // larger, or as large and faster
+		const uint64_t a = screenBytes(x), b = y ? screenBytes(*y) : 0;
+		return a > b || (a == b && x.refreshMilliHz() > y->refreshMilliHz());
+	};
+	for (uint32_t i = 0; i < n; i++) {
+		if (all[i].hActive == 4096 && all[i].vActive == 2160) continue;      // cinema's size: the TVs that list it have 3840 pixels
+		if (idModeOK(d, all[i]) && better(all[i], big)) big = &all[i];
+	}
+	uint32_t k = n;
+	static const uint8_t part[SHARP_SIZES][2] = {{1, 1}, {7, 8}, {5, 6}};
+	for (auto &p : part) {
+		if (!big) break;
+		FBMode m = *big;
+		m.srcW = (big->hActive * p[0] / p[1] + 4) & ~7u;
+		m.srcH = (big->vActive * p[0] / p[1] + 1) & ~1u;
+		if (p[0] == p[1]) { m.srcW = big->hActive; m.srcH = big->vActive; }
+		if (m.srcH < 1800) break;
+		for (uint32_t i = 0; i < n; i++)
+			if (all[i].srcW == m.srcW && all[i].srcH == m.srcH && all[i].refreshMilliHz() >= m.refreshMilliHz() && idModeOK(d, all[i])) m = all[i];
+		m.scaled = m.srcW != m.hActive || m.srcH != m.vActive;
+		if (!idModeOK(d, m)) continue;
+		m.sharp = 1;
+		m.preferred = 0;
+		all[k++] = m;
+	}
+	return k;
+}
 
 // the monitor's modes that this output can make, the preferred one first, and where the firmware's is among them
 static void listModes(FBHW *h)
 {
 	Intel *in = I(h);
-	FBMode all[FB_MAX_MODES - 1];
-	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, all, FB_MAX_MODES - 1);
-	const FBMode &fw = h->native;
+	const FBMode *all = in->all;
+	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, in->all, sizeof(in->all) / sizeof(in->all[0]) - SHARP_SIZES, &in->edidWork);
+	n = sharpSizes(&in->d, in->all, n);
+	FBMode fw = h->native;
+	if (in->d.fwMode.pclkKHz) fw.pclkKHz = in->d.fwMode.pclkKHz;      // intelProbe had to take 60 Hz for granted
+	uint32_t near = 500;
 	// the screen memory is as large as the first monitor's modes needed: another one gets what fits into it
 	const uint64_t room = in->fb ? in->fbBytes : h->apertureLen / 4;
 	h->modeCount = 0;
@@ -309,10 +366,17 @@ static void listModes(FBHW *h)
 		const bool can = idModeOK(&in->d, all[i]);
 		if (can && !in->pref.hActive) in->pref = all[i];
 		if (!can || (uint64_t)strideFor(all[i]) * all[i].srcH > room) continue;
-		uint32_t a = all[i].refreshMilliHz(), b = fw.refreshMilliHz();
-		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && (a > b ? a - b : b - a) < 500 && !in->d.cold)
-			in->fwMode = h->modeCount;
-		h->modes[h->modeCount++] = all[i];
+		uint32_t at = h->modeCount;
+		if (at == FB_MAX_MODES - 1) {             // one place stays free for the firmware's
+			at = smallest(h);
+			if (screenBytes(all[i]) <= screenBytes(h->modes[at])) continue;
+		} else h->modeCount++;
+		h->modes[at] = all[i];
+		const uint32_t apart = rateApart(all[i], fw);     // 59.94 and 60 are both there: the nearer one
+		if (!fw.scaled && !all[i].sharp && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && apart < near && !in->d.cold) {
+			in->fwMode = at;
+			near = apart;
+		}
 	}
 	if (in->fwMode == ~0u) {
 		in->fwMode = h->modeCount;
@@ -322,12 +386,12 @@ static void listModes(FBHW *h)
 }
 
 // what a monitor plugged in later may need at least: the screen memory can't grow under a running WindowServer
-static const uint64_t LATER = 2560 * 1600 * 4;
+static const uint64_t LATER = 4096 * 2304 * 4;
 
 static bool startModeSets(FBHW *h)
 {
 	Intel *in = I(h);
-	if (!(h->flags & kANFBModes)) return false;
+	if (!(h->flags & kANFBModes) && !in->d.cold) return false;
 	// the firmware's picture with nothing in any socket: it stays as it is, and the first monitor that says what it is takes over
 	const bool alone = !in->d.sink.edidLen && !in->d.cold && idCanSetModes(&in->d) && !idPlugged(&in->d);
 	if (!idCanSetModes(&in->d) || (!in->d.sink.edidLen && !in->none && !alone)) {
@@ -338,7 +402,7 @@ static bool startModeSets(FBHW *h)
 	listModes(h);
 	if (in->none) h->modes[h->modeCount++] = h->native;
 	if (h->modeCount < (in->d.cold || alone ? 1u : 2u)) return false;
-	if (LATER <= h->apertureLen / 4) in->fbBytes = LATER;
+	in->fbBytes = LATER <= h->apertureLen / 4 ? LATER : h->apertureLen / 4;
 	for (uint32_t i = 0; i < h->modeCount; i++) {
 		uint64_t b = (uint64_t)strideFor(h->modes[i]) * h->modes[i].srcH;
 		if (b > in->fbBytes) in->fbBytes = b;
@@ -436,6 +500,9 @@ bool intelStart(FBHW *h)
 		h->curMode = 0;
 	}
 
+	if (h->kind == kFBIntelGen9 && h->flags & kANFBGen9Off && !in->setsModes)
+		FB_LOG("intel: the output %s while the display sleeps", idGen9Arm(&in->d) ? "goes off" : "stays on");
+
 	if (h->kind == kFBIntelHSW && !(h->flags & kANFBNoCursor)) {
 		h->curBuf = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task,
 		    kIOMemoryPhysicallyContiguous | kIOMapInhibitCache, FB_CURSOR_DIM * FB_CURSOR_DIM * 4,
@@ -465,7 +532,7 @@ static void showing(FBHW *h, bool ours, uint32_t idx, uint32_t stride)
 }
 
 // ---- the display pipe's frames (flip.h): Haswell only
-static bool planeRuns(FBHW *h) { return !I(h)->setsModes || (I(h)->d.on && idClockOn(&I(h)->d)); }
+static bool planeRuns(FBHW *h) { return I(h)->setsModes ? I(h)->d.on && idClockOn(&I(h)->d) : I(h)->d.on; }
 // Another CPU may turn the display off at any time, and a register of a pipe without a clock may never answer: the look at the
 // clock and the access are one, under the lock
 static uint32_t planeRd(FBHW *h, uint32_t r) { RegLock l(h); return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : (uint32_t)h->surfOffset; }
@@ -494,7 +561,15 @@ static bool flipMake(FBHW *h)          // flipLock held
 	if (in->flip.n) return true;
 	if (h->kind != kFBIntelHSW || in->flipBytes) return false;            // tried before
 	if (!in->flipLine && !(in->flipLine = (uint32_t *)IOMalloc(FLIP_LINE))) return false;
-	const uint64_t bytes = in->flipBytes = round_page(in->setsModes ? in->fbBytes : h->surfMax);
+	// as large as this monitor's largest mode (4K fits twice, anything up to 3840x1600 three times); one plugged in later that needs
+	// more gets its frames through software's screen
+	uint64_t bytes = h->surfMax;
+	if (in->setsModes) {
+		bytes = 2560 * 1600 * 4;
+		for (uint32_t i = 0; i < h->modeCount; i++) if (screenBytes(h->modes[i]) > bytes) bytes = screenBytes(h->modes[i]);
+		if (bytes > in->fbBytes) bytes = in->fbBytes;
+	}
+	bytes = in->flipBytes = round_page(bytes);
 	const int n = bytes + 2 * SCREEN_GUARD * 4096 <= 28ull << 20 ? 3 : 2;        // 87 MiB are free there
 	const uint64_t room = (n == 3 ? 28ull : 40ull) << 20;
 	// behind idisp's own screen, below the cursor
@@ -656,7 +731,11 @@ static bool setReal(FBHW *h, uint32_t idx)
 	if (!wasOurs || was != idx) fbClearSurface(h, (uint64_t)stride * m.srcH);
 	h->curVisible = false;
 	if (idSetMode(&in->d, &st)) return true;
-	if (!in->d.cold) { showing(h, false, in->fwMode, in->fwStride); return false; }
+	if (!in->d.cold) {                             // idisp shows the firmware's mode now; the one before is what the user had
+		if (wasOurs && wasOn && was != idx && idSetMode(&in->d, &old)) showing(h, true, was, strideFor(h->modes[was]));
+		else showing(h, false, in->fwMode, in->fwStride);
+		return false;
+	}
 	// no firmware mode to go back to: the one before
 	showing(h, true, was, strideFor(h->modes[was]));
 	if (wasOn && !idSetMode(&in->d, &old)) FB_LOG("intel: the mode before doesn't come back either: the output is off");
@@ -671,12 +750,16 @@ static void gaveUp(FBHW *h)
 }
 
 bool intelSetsModes(FBHW *h) { return I(h) && I(h)->setsModes; }
+bool intelSwitches(FBHW *h) { return I(h) && I(h)->d.g9.armed; }
+bool intelInterrupts(FBHW *h) { return intelSetsModes(h) || intelSwitches(h); }
+bool intelDark(FBHW *h) { return intelSwitches(h) && !I(h)->d.on && !I(h)->d.dead && I(h)->d.g9.onFails < 6; }
 
 // the output off (monitor sleeps) and on again. false: it came back at the firmware's mode, not at the current one
 bool intelPower(FBHW *h, bool on)
 {
 	Intel *in = I(h);
-	if (!in || !in->setsModes) return true;
+	if (!in) return true;
+	if (!in->setsModes) return !in->d.g9.armed || idSetPower(&in->d, on);
 	intelFlipHome(h, false);
 	h->curVisible = false;
 	in->asleep = !on;
@@ -689,17 +772,29 @@ bool intelPower(FBHW *h, bool on)
 	return false;
 }
 
+bool intelWake(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in && in->setsModes && !idResume(&in->d)) { FB_LOG("intel: the display engine doesn't start after the sleep"); return false; }
+	return intelPower(h, true);
+}
+
 void intelIrqEnable(FBHW *h, bool on)
 {
-	if (!intelSetsModes(h)) return;
+	if (!intelInterrupts(h)) return;
 	RegLock l(h);                                  // intelIrqCheck looks at the same registers
 	if (on) idIrqEnable(&I(h)->d, true, true);
-	else idIrqDisable(&I(h)->d);
+	else {
+		idIrqDisable(&I(h)->d);
+		I(h)->d.gtOff = 0;                         // a sleep: the 3D driver sets its own up again, nothing is put back into it
+	}
 }
 
 uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context
 
 bool intelIrqCheck(FBHW *h) { RegLock l(h); return I(h) && idIrqCheck(&I(h)->d); }
+uint32_t intelDry(FBHW *h) { return I(h) ? I(h)->d.dry : 0; }
+const uint32_t *intelIrqSaw(FBHW *h) { return I(h)->d.irqSaw; }
 
 // the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
 bool intelIrqOff(FBHW *h) { return I(h) && I(h)->d.irqOff; }
@@ -743,6 +838,7 @@ static bool pulled(FBHW *h)
 uint32_t intelLookAgain(FBHW *h)
 {
 	Intel *in = I(h);
+	if (!in->setsModes) return 0;                  // the firmware's output stays on its socket
 #ifdef IDISP_TEST_AWAY                             // no interrupt tells of that one
 	return 1000;
 #endif
@@ -767,11 +863,10 @@ static uint32_t modeFor(FBHW *h, const FBMode &was)
 {
 	Intel *in = I(h);
 	if (in->none) return 0;
-	for (int pass = 0; pass < 2; pass++)
-		for (uint32_t i = 0; i < h->modeCount; i++) {
-			const FBMode &m = h->modes[i];
-			if (m.srcW == was.srcW && m.srcH == was.srcH && (pass || m.refreshMilliHz() / 1000 == was.refreshMilliHz() / 1000)) return i;
-		}
+	uint32_t best = ~0u;
+	for (uint32_t i = 0; i < h->modeCount; i++)
+		if (h->modes[i].srcW == was.srcW && h->modes[i].srcH == was.srcH && (best == ~0u || rateApart(h->modes[i], was) < rateApart(h->modes[best], was))) best = i;
+	if (best != ~0u) return best;
 	// macOS still draws in the old size until it has asked for the new list: scaled up to the monitor's own timing
 	FBMode m = in->pref;
 	if (!m.hActive || was.srcW > m.hActive || was.srcH > m.vActive) return 0;
@@ -880,6 +975,7 @@ bool intelSetMode(FBHW *h, uint32_t idx)
 {
 	intelFlipHome(h, !I(h)->setsModes);
 	if (I(h)->setsModes) return setReal(h, idx);
+	if (!I(h)->d.on && !intelPower(h, true)) return false;         // else the output would come back with the old mode's registers
 	const FBMode &m = h->modes[idx];
 	uint32_t po = pipeOff(h->pipe), pf = (uint32_t)h->pipe * 0x800;
 	uint32_t stride = idx == 0 ? h->modes[0].srcW * 4 : m.srcW * 4;
@@ -923,7 +1019,7 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	if (!h->hwCursor) return;
 	Intel *in = I(h);
 	RegLock l(h);                                  // the clock must not go between the look at it and the last access
-	if (in->setsModes && (!in->d.on || !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
+	if (!in->d.on || (in->setsModes && !idClockOn(&in->d))) return;         // monitor off: the pipe has no clock
 	uint32_t po = pipeOff(h->pipe);
 	if (visible && !h->curVisible && !in->ours) hswSafeWatermarks(h);     // ours count the cursor in
 	uint32_t pos = 0;
@@ -965,6 +1061,7 @@ void intelStop(FBHW *h)
 		idIrqDisable(&in->d);
 		if (in->ours && idRestoreFirmware(&in->d)) showing(h, false, in->fwMode, in->fwStride);
 	}
+	else if (in->d.g9.armed && !in->d.on) idSetPower(&in->d, true);                  // Gen9: whoever draws next expects a picture
 	// memory the pipe may still read stays
 	if (in->fb && (!in->ours || !in->d.on)) {
 		ggttUnbind(h, in->fbGGTT, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);
