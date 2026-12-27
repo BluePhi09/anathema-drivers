@@ -73,8 +73,10 @@ static bool intelStart(FBHW *h) { h->hwCursor = !(h->flags & kANFBNoCursor); ret
 static bool svgaStart(FBHW *) { return true; }
 static bool bochsStart(FBHW *) { return true; }
 static bool virtioStart(FBHW *) { return true; }
-static uint32_t virtioScanouts(FBHW *) { return 1; }
+static uint32_t scanouts = 1;
+static uint32_t virtioScanouts(FBHW *) { return scanouts; }
 static void virtioCursorHide(FBHW *) {}
+static const uint8_t *virtioEdidBlock(FBHW *, uint32_t) { return nullptr; }
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
@@ -84,6 +86,7 @@ static bool there = true;
 static bool intelMonitorThere(FBHW *) { return there; }
 static bool empty;
 static bool intelNoMonitor(FBHW *) { return empty; }
+static bool virtioNoMonitor(FBHW *) { return empty; }
 static bool setsModes = true;
 static bool intelSetsModes(FBHW *) { return setsModes; }
 static bool intelSeesUnplug(FBHW *) { return true; }
@@ -135,7 +138,9 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t swapLeft();
 	bool noMonitor();
 	IOWorkLoop *getWorkLoop() { return &loop; }
-	void setProperty(const char *, unsigned long long, int = 0) {}
+	int accelIndex = -1;
+	void setProperty(const char *key, unsigned long long v, int = 0) { if (!strcmp(key, "IOAccelIndex")) accelIndex = (int)v; }
+	void setLocation(const char *) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
 	uint64_t deskAt = 1;
 	void *deskTask = this;
@@ -194,6 +199,23 @@ static void testStartRefused()
 	vm.hw.kind = kFBSvga;
 	stops = 0;
 	CHECK(!vm.start(&pci) && stops == 100);
+}
+
+// Two outputs on one card: each says its number, else macOS takes both monitors for the same one (unit 0) and forgets how they were arranged.
+static void testTwoOutputs()
+{
+	IOPCIDevice card;
+	IOService pci;
+	scanouts = 2;
+	for (uint32_t head = 0; head < 2; head++) {
+		AnathemaFB fb;
+		fb.hw.kind = kFBVirtio;
+		fb.hw.head = head;
+		fb.hw.pci = &card;
+		CHECK(fb.start(&pci) && fb.accelIndex == (int)head);
+		free(fb.cursorPlane);
+	}
+	scanouts = 1;
 }
 
 struct Listener : OSObject { std::atomic<bool> alive{true}; std::atomic<int> calls{0}; };
@@ -446,6 +468,7 @@ int main()
 	testClient();
 	testTakenOver();
 	testStartRefused();
+	testTwoOutputs();
 	testPlugAsleep();
 	testPlugTold();
 	testEdidBlock();

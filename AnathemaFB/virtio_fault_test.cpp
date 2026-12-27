@@ -3,6 +3,7 @@
 // in for the kernel; its clock is the test's, so "2 seconds" cost nothing. V=1 prints the driver's log.
 #include "hosttest/kit.h"
 #include "hw_virtio.cpp"
+#include "../shared/tests/edid_build.h"
 #include <signal.h>
 #include <sys/mman.h>
 #include <ucontext.h>
@@ -32,7 +33,11 @@ static volatile bool gone;             // every read is `nobody`, writes go nowh
 static uint8_t nobody = 0xff;          // (QEMU: a missing card ones, an address nothing is mapped at zeros)
 static bool answers = true, blobs, refuseBlob;
 static uint32_t served, scanouts = 1;
+static EB monitor[2];                  // blocks 0: the device has no EDID
+static bool shown[2] = {true, false};  // which outputs the host shows
 static uint32_t loseType;              // commands of this type are never answered
+static uint32_t odd;                   // not 0: the seed of random answers about the monitors
+static uint32_t rnd() { odd ^= odd << 13; odd ^= odd >> 17; odd ^= odd << 5; return odd; }
 
 static void fault(int sig, siginfo_t *si, void *c)
 {
@@ -58,6 +63,7 @@ template <typename T> static void reg(uint32_t o, T v) { memcpy(bar + o, &v, siz
 static VGPU *dev;
 static uint16_t seen;
 static uint32_t gen;
+static volatile uint32_t &reg32(uint32_t at) { return *(volatile uint32_t *)(bar + at); }
 static void serve()
 {
 	VGPU *g = dev;
@@ -76,8 +82,24 @@ static void serve()
 		if (rq->type == GET_DISPLAY_INFO) {
 			auto *i = (RespDisplayInfo *)rs;
 			i->h.type = OK_DISPLAY_INFO;
-			i->pm[0].enabled = 1; i->pm[0].r.w = 1280; i->pm[0].r.h = 800;
-		} else if (rq->type == GET_EDID) rs->type = ERR_UNSPEC;
+			for (int k = 0; k < 2; k++) if (shown[k]) { i->pm[k].enabled = 1; i->pm[k].r.w = 1280; i->pm[k].r.h = 800; }
+			if (odd) for (int k = 0; k < 16; k++) { i->pm[k].enabled = rnd() % 3 ? rnd() : 0; i->pm[k].r.w = rnd(); i->pm[k].r.h = rnd(); }
+			if (reg32(DEVCFG + 4) & 1) { reg32(DEVCFG) = 0; reg32(DEVCFG + 4) = 0; }       // events_clear
+		} else if (rq->type == GET_EDID) {
+			const EB &m = monitor[((ReqEdid *)rq)->scanout & 1];
+			if (!m.blocks) rs->type = ERR_UNSPEC;
+			else { rs->type = OK_EDID; ((RespEdid *)rs)->size = 128u * m.blocks; memcpy(((RespEdid *)rs)->edid, m.b, 128u * m.blocks); }
+			if (odd && m.blocks) {
+				RespEdid *a = (RespEdid *)rs;
+				const uint32_t how = rnd() % 6;
+				if (how == 0) a->size = rnd();                                                    // a length beyond the answer
+				if (how == 1) for (auto &x : a->edid) x = (uint8_t)rnd();                         // noise
+				if (how == 2) a->edid[8 + rnd() % 10] ^= (uint8_t)(1 + rnd() % 255);               // wrong sum
+				if (how == 3) { for (int k = 0; k < 6; k++) a->edid[8 + rnd() % 118] = (uint8_t)rnd(); ebSum(a->edid); }   // odd values, right sum
+				if (how == 4) { a->edid[126] = 255; ebSum(a->edid); }                             // more blocks than there are
+				if (how == 5) rs->type = rnd();
+			}
+		}
 		else if (rq->type == SET_SCANOUT_BLOB && refuseBlob) rs->type = ERR_UNSPEC;
 		volatile uint16_t *ui = usedIdx(g);
 		usedRing(g)[2 * (*ui % g->qsize)] = head;
@@ -382,6 +404,85 @@ static void flipOutlivesOutput()
 	scanouts = 1; kit::args.erase("anapipeflip");
 }
 
+// a window of QEMU's: its size and rate as QEMU writes them (vendor RHT, one timing)
+static void window(EB &e, int w, int h, int hz)
+{
+	const int hb = w * 35 / 100, vb = h * 35 / 1000;
+	ebBase(&e, 0); e.b[8] = 0x49; e.b[9] = 0x14; e.b[10] = 0x34; e.b[11] = 0x12;
+	ebBaseDtd(&e, (int)((int64_t)(w + hb) * (h + vb) * hz / 1000), w, w / 4, w * 3 / 100, hb, h, h * 5 / 1000, h * 5 / 1000, vb, 0x18);
+	ebStd(&e, 0, 1280, 0, 60); ebStd(&e, 1, 1024, 1, 60); ebDone(&e);
+}
+static bool offers(const FBHW &h, uint32_t w, uint32_t hh, uint32_t hz)
+{
+	for (uint32_t i = 0; i < h.modeCount; i++) if (h.modes[i].srcW == w && h.modes[i].srcH == hh && (h.modes[i].refreshMilliHz() + 500) / 1000 == hz) return true;
+	return false;
+}
+
+// the rates are the monitor's; 75 Hz from a QEMU whose window said nothing is nobody's and not offered
+static void rates()
+{
+	const struct { int hz; bool other; uint32_t first; } t[] = {{75, false, 60}, {144, false, 144}, {60, false, 60}, {75, true, 75}, {30, false, 30}};
+	for (auto &x : t) {
+		blobs = false; plug(); window(monitor[0], 1920, 1080, x.hz);
+		if (x.other) { monitor[0].b[9] = 0x15; ebSum(monitor[0].b); }
+		FBHW h;
+		CHECK(beginServed(h) && virtioStart(&h), "start");
+		CHECK((h.modes[0].refreshMilliHz() + 500) / 1000 == x.first && h.native.preferred, "%d Hz said: %u mHz first", x.hz, h.modes[0].refreshMilliHz());
+		{ AnMode m[1]; AnEdidInfo i; CHECK(edidValid(h.edid) && anEdidModes(h.edid, h.edidLen, m, 1, &i) == 1 && (anMilliHz(&m[0].t) + 500) / 1000 == x.first, "%d Hz: the EDID macOS reads says %u (valid %d)", x.hz, anMilliHz(&m[0].t), edidValid(h.edid)); }
+		CHECK(offers(h, 1920, 1080, 60) && offers(h, 1920, 1080, (uint32_t)x.hz) == (x.first == (uint32_t)x.hz) && offers(h, 1280, 800, 60), "60 and %d", x.hz);
+		for (uint32_t i = 0; i < h.modeCount; i++) for (uint32_t k = 0; k < i; k++)
+			CHECK(h.modes[i].srcW != h.modes[k].srcW || h.modes[i].srcH != h.modes[k].srcH || h.modes[i].refreshMilliHz() != h.modes[k].refreshMilliHz(), "twice");
+		end(h);
+	}
+	monitor[0].blocks = 0;
+}
+
+// a monitor pulled, put back, another one put in; the only screen never goes
+static void monitors()
+{
+	blobs = false; scanouts = 2; shown[0] = true; shown[1] = false; plug();
+	window(monitor[0], 1280, 800, 60); window(monitor[1], 1280, 800, 60);
+	FBHW h, h2 = {};
+	CHECK(beginServed(h) && virtioStart(&h) && virtioAttachHead(&h2, &h, 1) && virtioStart(&h2), "start");
+	CHECK(!virtioNoMonitor(&h) && virtioNoMonitor(&h2), "at the start");
+	const auto host = [&](bool a, bool b) { shown[0] = a; shown[1] = b; reg32(DEVCFG) = 1; kit::pass(300000000); };
+	const auto look = [&](FBHW &x) { virtioPlugLook(&h); return virtioPlugLook(&x) ? virtioReplug(&x) : -1; };
+	CHECK(look(h) == -1 && look(h2) == -1, "nothing happened");
+	host(true, true);
+	CHECK(look(h2) == kVPlugIn && !virtioNoMonitor(&h2) && look(h) == kVPlugSame, "put in");
+	CHECK(reg32(DEVCFG) == 0 && look(h) == -1 && look(h2) == -1, "said once");
+	CHECK(offers(h2, 1024, 768, 60) && virtioSetMode(&h2, 1), "a mode");
+	const uint32_t w = headOf(&h2)->modeW;
+	host(true, false);
+	CHECK(look(h2) == kVPlugOut && virtioNoMonitor(&h2) && !virtioNoMonitor(&h), "pulled");
+	host(true, true);
+	CHECK(look(h2) == kVPlugIn && h2.modes[h2.curMode].srcW == w, "back, the mode is still the one that runs");
+	// the window resized: not another monitor
+	window(monitor[1], 1600, 900, 60); host(true, true);
+	CHECK(look(h2) == kVPlugSame && !offers(h2, 1600, 900, 60), "resized");
+	// another one in between two looks, larger than the first
+	window(monitor[1], 2560, 1440, 100); monitor[1].b[11] = 0x77; ebSum(monitor[1].b); host(true, true);
+	CHECK(look(h2) == kVPlugIn && h2.modes[0].srcW == 2560 && offers(h2, 2560, 1440, 100) && offers(h2, 2560, 1440, 60), "another one");
+	CHECK(virtioSetMode(&h2, 0) && headOf(&h2)->modeW == 2560, "its first mode");
+	// output 0 goes while the other one is there, and comes back when that one goes too
+	host(false, true);
+	CHECK(look(h) == kVPlugOut && virtioNoMonitor(&h), "the first one pulled");
+	host(false, false);
+	CHECK(look(h) == kVPlugIn && !virtioNoMonitor(&h), "the last screen stays");
+	host(true, true); look(h); look(h2);
+	// pulled while asleep
+	virtioSleep(&h2); virtioSleep(&h); powerUp(); shown[1] = false;
+	CHECK(virtioWake(&h) && virtioWake(&h2), "wake");
+	kit::pass(300000000);
+	CHECK(look(h2) == kVPlugOut, "pulled while asleep");
+	// a host that says nothing to the question: later, and nobody waits for long
+	shown[1] = true; reg32(DEVCFG) = 1; loseType = GET_DISPLAY_INFO; kit::pass(300000000); look(h2); loseType = 0;
+	for (int i = 0; i < 40 && virtioNoMonitor(&h2); i++) { kit::pass(300000000); virtioRefresh(&h, nullptr); look(h2); }
+	CHECK(!virtioNoMonitor(&h2), "asked again");
+	virtioStop(&h2); virtioFree(&h2); end(h);
+	scanouts = 1; shown[0] = true; shown[1] = false; monitor[0].blocks = monitor[1].blocks = 0;
+}
+
 // nothing goes to a device that sleeps or was stopped, and nobody waits for it
 static void asleep()
 {
@@ -589,13 +690,53 @@ static void noMemory()
 	end(h);
 }
 
+// case 6 with two outputs: random answers about which monitors there are and what they are, over and over (a storm of plug events). What
+// macOS is offered stays whole: modes that fit the memory, a running mode, one EDID and not halves of two; and a true answer ends it
+static void oddMonitors()
+{
+	for (uint32_t seed = 1; seed <= 12 && !kit::bad; seed++) {
+		blobs = seed & 1; scanouts = 2; shown[0] = shown[1] = true; plug();
+		window(monitor[0], 1280, 800, 60); window(monitor[1], 1600, 900, 60);
+		FBHW h, h2 = {};
+		CHECK(beginServed(h) && virtioStart(&h) && virtioAttachHead(&h2, &h, 1) && virtioStart(&h2), "start %u", seed);
+		odd = seed * 2654435761u;
+		for (int i = 0; i < 80 && !kit::bad; i++) {
+			reg32(DEVCFG) = 1; kit::pass(300000000);
+			for (FBHW *x : {&h, &h2}) {
+				if (virtioPlugLook(x)) virtioReplug(x);
+				virtioRefresh(x, nullptr);
+				const VHead *v = headOf(x);
+				CHECK(x->modeCount && x->modeCount <= FB_MAX_MODES && x->curMode < x->modeCount, "seed %u.%d: mode %u of %u", seed, i, x->curMode, x->modeCount);
+				for (uint32_t k = 0; k < x->modeCount; k++)
+					CHECK(x->modes[k].srcW && x->modes[k].srcH && (uint64_t)virtioStride(x->modes[k].srcW) * x->modes[k].srcH <= v->fbLen, "seed %u.%d: mode %u is %ux%u", seed, i, k, x->modes[k].srcW, x->modes[k].srcH);
+				CHECK(x->edidLen && edidValid(x->edid) && v->rawLen <= sizeof v->raw && !memcmp(x->edid + 8, v->raw + 8, 4), "seed %u.%d: output %u's EDID is of two monitors", seed, i, v->index);
+			}
+			CHECK(!(virtioNoMonitor(&h) && virtioNoMonitor(&h2)), "seed %u.%d: no screen left", seed, i);
+		}
+		odd = 0; reg32(DEVCFG) = 1; kit::pass(300000000);
+		for (FBHW *x : {&h, &h2}) if (virtioPlugLook(x)) virtioReplug(x);
+		CHECK(!virtioNoMonitor(&h) && !virtioNoMonitor(&h2) && h2.modes[0].srcW == 1600, "seed %u: a true answer, first mode %u", seed, h2.modes[0].srcW);
+		virtioStop(&h2); virtioFree(&h2); end(h);
+	}
+	// a number of outputs nobody has
+	for (uint32_t n : {0u, 17u, 0x80000000u, ~0u}) {
+		scanouts = n; plug();
+		FBHW h, x = {};
+		if (!beginServed(h)) continue;
+		CHECK(virtioStart(&h), "%u outputs: start", n);
+		CHECK(!virtioAttachHead(&x, &h, 16) && !virtioAttachHead(&x, &h, ~0u), "%u outputs: one that can't be", n);
+		end(h);
+	}
+	blobs = false; scanouts = 1; shown[0] = true; shown[1] = false; monitor[0].blocks = monitor[1].blocks = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *only = argc > 1 ? argv[1] : "";
 	struct { const char *n; std::function<void()> f; } t[] = {
 		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion}, {"unfinished", unfinishedWork},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
-		{"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"lostawake", [] { lostAwake(1, true); lostAwake(5, false); lostAwake(40, false); lostAwake(5, false, 0); }}, {"nomem", noMemory}};
+		{"rates", rates}, {"monitors", monitors}, {"oddmonitors", oddMonitors}, {"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"lostawake", [] { lostAwake(1, true); lostAwake(5, false); lostAwake(40, false); lostAwake(5, false, 0); }}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	for (auto &x : t) {
 		if (*only && strcmp(only, x.n)) continue;

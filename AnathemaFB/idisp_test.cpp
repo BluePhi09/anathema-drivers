@@ -231,15 +231,14 @@ static void testPll()
 
 static void testEdid(FBMode *m, uint32_t *n)
 {
-	// the list i915 offers for this monitor, but for 832x624, 640x480 at 67 and 720x400, which shared/edid_modes.h leaves out;
-	// and 1280x1024, which it squeezes into its 1440x900
+	// the list i915 offers for this monitor, and 1280x1024, which it squeezes into its 1440x900
 	static const uint16_t want[][3] = {
 		{1440, 900, 60}, {1440, 900, 75}, {1152, 864, 75}, {1024, 768, 75}, {1024, 768, 70}, {1024, 768, 60}, {1280, 1024, 60}, {1280, 1024, 75},
 		{800, 600, 75}, {800, 600, 72}, {800, 600, 60}, {800, 600, 56}, {640, 480, 75}, {640, 480, 73},
-		{640, 480, 60},
+		{640, 480, 60}, {832, 624, 75}, {640, 480, 67}, {720, 400, 70},
 	};
 	*n = idEdidModes(kEdid, 128, m, FB_MAX_MODES);
-	CHECK(*n == 15, "%u modes", *n);
+	CHECK(*n == 18, "%u modes", *n);
 	CHECK(m[0].hActive == 1440 && m[0].preferred && m[0].pclkKHz == 106500 && m[0].vSyncPos && !m[0].hSyncPos, "preferred");
 	for (auto &w : want) {
 		bool found = false;
