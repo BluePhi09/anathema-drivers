@@ -63,6 +63,8 @@ static void light(const char *sw)
 	chip = cez_new(&ops, nullptr, mem.p, 0x3f0000000ULL);
 	cez_firmware_picture(chip);
 	cez_panel_surfaces(chip, OFF, ROOM, 3);
+	static const char *const panel = getenv("PANEL");             // PANEL=panel=1: all of it on another panel
+	if (panel) OK(cez_panel_set(chip, panel) == 0);
 	if (*sw) OK(cez_panel_set(chip, sw) == 0);
 	h = {}; h.pci = &pci; h.kind = kFBAmd;
 	RadeonScreens s = {OFF, ROOM, 3, kRadeonScreensVersion};
