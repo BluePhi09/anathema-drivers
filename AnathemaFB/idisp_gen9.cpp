@@ -373,7 +373,8 @@ bool mail(IDisp *d, uint32_t what, uint32_t value, uint32_t wanted)
 		wr(d, MAIL_HI, 0);
 		wr(d, MAIL, ON | what);
 		if (!wait(d, MAIL, ON, 0, 1000)) return false;
-		if (!wanted || rd(d, MAIL_LO) & wanted) return true;
+		const uint32_t v = rd(d, MAIL_LO);
+		if (v != ~0u && (!wanted || v & wanted)) return true;
 		usleep_(d, 100);
 	}
 	return false;
@@ -385,6 +386,7 @@ void memoryClock(IDisp *d, bool two)
 {
 	IDChip *c = idChip(d);
 	if (!shared(d) || c->sagvNone || two == c->sagvOff) return;
+	c->sagvOff = false;                                           // also if the answer gets lost: the next one asks again
 	if (!mail(d, MAIL_SAGV, two ? 0 : 3, two ? 1 : 0)) {
 		if (!two || gone(d)) return;
 		c->sagvNone = true;
@@ -573,8 +575,8 @@ bool idi::gen9AllOff(IDisp *d)
 bool idi::gen9Cold(IDisp *d)
 {
 	uint32_t v, asked;
-	d->g9 = IDGen9Out{};
 	if (!steady(d, at(d, LCPLL1), &v)) { LOG(d, "gen9: no answer from the chip"); return false; }
+	d->g9 = IDGen9Out{};                                          // not before: with it gen9Back() finds a picture that still runs
 	if ((v & LOCKED) != LOCKED) {                                 // a sleep: whatever another output believes, it is off
 		for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = other(d, i)) o->on = false;
 		idChip(d)->sagvOff = false;
@@ -706,7 +708,9 @@ bool idi::gen9Back(IDisp *d)
 	if (!steady(d, at(d, LCPLL1), &v) || (v & LOCKED) != LOCKED || !steady(d, at(d, WELLS), &v)) return false;
 	d->dead = false;
 	LOG(d, "gen9: the chip answers again");
-	if (!d->g9.armed || (v & wellBits(d)) != wellBits(d)) { d->on = false; return true; }
+	if ((v & wellBits(d)) != wellBits(d)) { d->on = false; return true; }
+	// it went away in the middle of a start from nothing: the pipe may still run, and its PLL mustn't go before it
+	if (!d->g9.armed) return !d->on || gen9Cold(d);
 	d->on = idRunning(d, nullptr) && lit(d);
 	if (!d->on && !down(d)) LOG(d, "gen9: pipe %c doesn't stop", 'A' + d->pipe);
 	return !d->dead;
