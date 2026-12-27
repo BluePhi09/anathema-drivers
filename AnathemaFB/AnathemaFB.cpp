@@ -107,6 +107,8 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
+	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
+	uint32_t gtStormsSaid;
 	volatile bool plugAsked;       // by the interrupt; else a look of our own
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
@@ -388,6 +390,10 @@ void AnathemaFB::stop(IOService *provider)
 void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (fb->gtStorms != fb->gtStormsSaid) {
+		fb->gtStormsSaid = fb->gtStorms;
+		if (fb->gtStormsSaid <= 8) FB_LOG("intel: the 3D interrupt didn't stop: off for a while (%u)", fb->gtStormsSaid);
+	}
 	if (!fb->poweredOff) {
 		intelFlipCheck(&fb->hw);
 		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) FB_LOG("intel: interrupts had stopped: on again");
@@ -450,6 +456,7 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 		fb->vblankAt = mach_absolute_time();
 		fb->irqClient[0].call();
 	}
+	if (ev & kIDEvGTStorm) fb->gtStorms++;
 	return ev & (kIDEvHotplug | kIDEvStorm);
 }
 

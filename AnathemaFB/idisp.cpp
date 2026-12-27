@@ -1104,6 +1104,7 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 	post(d, DEIER);
 	d->gt = fn;
 	d->gtCtx = ctx;
+	d->gtOff = d->gtPause = 0;
 	if (fn) {
 		wr(d, GTIMR, rd(d, GTIMR) & ~GT_RENDER_USER);
 		wr(d, GTIER, rd(d, GTIER) | GT_RENDER_USER);
@@ -1120,11 +1121,15 @@ bool idIrqCheck(IDisp *d)
 {
 	const uint32_t want = d->irqBits | gtMaster(d), de = d->irqBits & ~DE_MASTER;
 	if (d->gen != kIDHaswell || !want) return false;
+	if (d->gt && d->gtOff && !--d->gtOff) {        // whole words, as below
+		wr(d, GTIMR, ~GT_RENDER_USER);
+		wr(d, GTIER, GT_RENDER_USER);
+	}
 	const uint32_t ier = rd(d, DEIER);
 	if (ier == ~0u) return false;                  // no chip answers: next time
 	bool bad = ier != want || (rd(d, DEIIR) & want & ~DE_MASTER);
 	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || rd(d, SDEIMR) != ~(d->irqHpd << 20) || rd(d, SDEIER) != d->irqHpd << 20;
-	if (d->gt) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
+	if (d->gt && !d->gtOff) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
 	if (!bad) return false;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
@@ -1133,7 +1138,7 @@ bool idIrqCheck(IDisp *d)
 		wr(d, SDEIMR, ~(d->irqHpd << 20));
 		wr(d, SDEIER, d->irqHpd << 20);
 	}
-	if (d->gt) {                                   // whole words, nothing made from what was read
+	if (d->gt && !d->gtOff) {                      // whole words, nothing made from what was read
 		wr(d, GTIMR, ~GT_RENDER_USER);
 		wr(d, GTIER, GT_RENDER_USER);
 	}
@@ -1162,7 +1167,16 @@ uint32_t idIrq(IDisp *d, uint64_t ms)
 		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
 	}
 	if (d->gt && !gone) d->gt(d->gtCtx);
-	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = 0; }
+	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = d->irqAll = 0; }
+	// A 3D interrupt that doesn't stop: its cause off, the 3D driver looks by itself when none come. Not for good, since very many
+	// very short jobs could look the same: another try after 1 s, then 2, 4 up to 64
+	if (d->gt && !gone && ++d->irqAll > 30000 && !d->gtOff) {
+		wr(d, GTIER, 0);
+		wr(d, GTIMR, ~0u);
+		d->gtOff = d->gtPause = d->gtPause ? d->gtPause < 64 ? d->gtPause * 2 : 64 : 1;
+		d->irqAll = 0;
+		ev |= kIDEvGTStorm;
+	}
 	if (iir && !gone && ++d->irqCount > 5000) {    // vblanks come 240 times a second at most: rather none than a CPU that does nothing else
 		idIrqDisable(d);
 		d->irqOff = true;

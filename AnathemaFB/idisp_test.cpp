@@ -545,6 +545,20 @@ static void testIrq()
 	CHECK(idIrq(&d) == 0 && inGT == was, "events of a chip that is gone");
 	s.gone = false;
 	CHECK(s.r[0x4400C] == 0x90000001, "off for ever: %08x", s.r[0x4400C]);
+	// a 3D cause that doesn't stop: off, the display's go on, and each new try comes later than the last
+	for (uint32_t t = 1, ms = 10000; t <= 256; t *= 2) {
+		uint32_t n = 0, e = 0;
+		ms += 1000;
+		while (n < 200000 && !((e = idIrq(&d, ms)) & kIDEvGTStorm)) n++;
+		CHECK(n > 20000 && n < 40000 && s.r[0x44014] == ~0u && !s.r[0x4401C] && s.r[0x4400C] == 0x90000001, "%u interrupts", n);
+		s.r[0x44008] = 1;
+		CHECK(idIrq(&d, ms) == kIDEvVblank, "the display's interrupts went with the 3D ones");
+		uint32_t secs = 1;
+		for (; secs < 100 && (idIrqCheck(&d), s.r[0x44014] != ~1u); secs++) CHECK(!s.r[0x4401C], "on too early");
+		CHECK(secs == (t < 64 ? t : 64) && s.r[0x4401C] == 1, "%u s, not %u", secs, t);
+	}
+	for (uint32_t ms = 900000; ms < 960000; ms += 1000) for (int i = 0; i < 20000; i++) CHECK(!(idIrq(&d, ms) & kIDEvGTStorm), "20000 a second aren't a storm");
+	inGT = 0;
 	idIrqDisable(&d);
 	CHECK(s.r[0x4400C] == 1u << 31 && s.r[0x44004] == ~0u, "the 3D driver's interrupt went with the display's");
 	CHECK(idIrq(&d) == 0 && inGT == 1 && !masterThen && s.r[0x4400C] == 1u << 31, "%u calls", inGT);
