@@ -53,9 +53,26 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	void *getBytesNoCopy() { return b.data(); }
 };
 struct IOMemoryMap : OSObject { uint64_t getLength() { return 0; } uint64_t getVirtualAddress() { return 0; } };
+typedef uint32_t IOOptionBits;
+struct IOWorkLoop { template <class F> void runAction(F, OSObject *, void *) {} };
+enum { kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2, kIOPCIConfigVendorID = 0, kIOPCIConfigCommand = 4, kIOPCIConfigSubSystemVendorID = 0x2c,
+       kIOPCIMSICapability = 5, kIOPCIPCIExpressCapability = 0x10, kIOPCIMSIXCapability = 0x11 };
+static uint32_t cfg[64];                   // the card's config space, and whether anything answers there
+static bool cfgGone;
+static int cfgUsed;
 struct IODeviceMemory : OSObject { uint64_t pa = 0xd0000000, len = 256u << 20; uint64_t getPhysicalAddress() { return pa; } uint64_t getLength() { return len; } };
-struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } void setMemoryEnable(bool) {}
-	void setIOEnable(bool) {} uint32_t configRead32(int) { return 0; } IOMemoryMap *mapDeviceMemoryWithRegister(int, int) { return nullptr; } };
+struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } 
+	void bit(uint32_t b, bool on) { if (!cfgGone) cfg[1] = on ? cfg[1] | b : cfg[1] & ~b; }
+	void setMemoryEnable(bool on) { bit(2, on); }
+	void setIOEnable(bool on) { bit(1, on); }
+	void setBusMasterEnable(bool on) { bit(4, on); }
+	uint32_t configRead32(int at) { cfgUsed++; return cfgGone ? ~0u : cfg[at / 4]; }
+	uint16_t configRead16(int at) { return (uint16_t)(configRead32(at & ~3) >> (at & 2) * 8); }
+	void configWrite32(int at, uint32_t v) { if (!cfgGone) cfg[at / 4] = v; }
+	void configWrite16(int at, uint16_t v) { const int s = (at & 2) * 8; configWrite32(at, (cfg[at / 4] & ~(0xffffu << s)) | (uint32_t)v << s); }
+	void configWrite8(int at, uint8_t v) { const int s = (at & 3) * 8; configWrite32(at, (cfg[at / 4] & ~(0xffu << s)) | (uint32_t)v << s); }
+	uint32_t findPCICapability(uint8_t, uint8_t *) { return 0; }
+	IOMemoryMap *mapDeviceMemoryWithRegister(int, int = 0) { return nullptr; } };
 
 struct IOLock {};
 static IOLock aLock;
@@ -71,12 +88,17 @@ static void IOSimpleLockFree(IOSimpleLock *) {}
 static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { CHECK(!l->held); l->held = true; return 0; }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = false; if (otherCPU) otherCPU(); }
 
+#include "../shared/pci_back.h"
 #include "hw_intel.cpp"
 namespace vga {                      // its register names are Intel's too
 static void cardWrite(FBHW *h, uint32_t off, uint16_t v);
+static void (*bus)();                // before each read: is the card there again?
+static uint16_t cardRead(FBHW *h, uint32_t off) { if (bus) bus(); return rd16(h, off); }
 #define wr16 cardWrite
+#define rd16 cardRead
 #include "hw_bochs.cpp"
 #undef wr16
+#undef rd16
 // the card fits a mode into its memory when it is switched on, and clears the picture unless told not to
 static uint32_t cleared;
 static void cardWrite(FBHW *h, uint32_t off, uint16_t v)
@@ -94,15 +116,16 @@ static void cardWrite(FBHW *h, uint32_t off, uint16_t v)
 #include <new>
 struct PE_Video { uint64_t v_baseAddr, v_width, v_height; };
 struct IOPlatformExpert { int getConsoleInfo(PE_Video *) { return 1; } };
-struct IOService { static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
+class IOService { public: static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
 #define IOMallocPageable(n, a) malloc(n)
 #define IOFreePageable(p, n) free(p)
-static const int page_size = 4096;
+enum { page_size = 4096 };
 // a VMware card behind its two ports; away: it answers with ones, as one that has no power yet
 static uint32_t cardReg[1024], cardAt;
-static bool cardAway;
-static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!cardAway) cardReg[cardAt] = v; } else cardAt = v; }
-static uint32_t in32(uint16_t) { return cardAway ? ~0u : cardAt == kSvgaRegStride ? cardReg[kSvgaRegWidth] * 4 : cardReg[cardAt]; }
+static bool cardAway, needsAddresses;       // the second: it answers once its config space is filled in again
+static bool away() { return cardAway && !(needsAddresses && cfg[4] == 0xc0000008 && (cfg[1] & 1)); }
+static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!away()) cardReg[cardAt] = v; } else cardAt = v; }
+static uint32_t in32(uint16_t) { return away() ? ~0u : cardAt == kSvgaRegStride ? cardReg[kSvgaRegWidth] * 4 : cardReg[cardAt]; }
 #define SVGA_TEST_PORTS
 namespace vmw {
 #include "hw_svga.cpp"
@@ -304,8 +327,102 @@ static void testBochs()
 			regs.assign(0x1000 / 4, 0);
 			((uint16_t *)r)[ID] = 0xB0C5; ((uint16_t *)r)[VMEM64K] = 256;
 			vga::bochsLook(&h);
-			CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41 && !cleared);
+			CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41 && cleared == asleep);      // the desktop is not shown on a locked screen
 		}
+		vga::bochsStop(&h);
+	}
+}
+
+// config space as macOS sets it up, and as it is after the card had no power
+static void config(uint32_t id, bool addresses)
+{
+	memset(cfg, 0, sizeof(cfg));
+	cfg[0] = id; cfg[0x2c / 4] = 0x11001af4;
+	if (addresses) { cfg[1] = 7; cfg[4] = 0xc0000008; cfg[5] = 0xd0000008; cfg[6] = 0xe0000000; }
+}
+
+// The card is off the bus, asleep or not, and comes back without addresses, which nobody but the driver writes back.
+static void testBochsAddresses()
+{
+	using namespace vga;
+	for (bool asleep : {true, false}) for (bool late : {false, true}) {
+		FBHW h;
+		config(0x11111234, true);
+		bochs(&h, 1280, 800, 1280);
+		uint16_t *r = (uint16_t *)&regs[0x500 / 4];
+		CHECK(vga::bochsProbe(&h) && vga::bochsStart(&h) && vga::bochsAnswers(&h));
+		cfgUsed = 0;
+		vga::bochsLook(&h);
+		CHECK(!cfgUsed);                                    // all is well: nothing in config space
+		if (asleep) vga::bochsSleep(&h);
+		regs.assign(0x1000 / 4, 0xffffffff);
+		cfgGone = true;
+		cfgUsed = 0;
+		if (asleep) { vga::bochsLook(&h); CHECK(!cfgUsed); }     // nor while the machine sleeps
+		if (late) {
+			if (asleep) CHECK(!vga::bochsWake(&h));
+			CHECK(!vga::bochsAnswers(&h));
+			vga::bochsLook(&h);
+			CHECK(!vga::bochsAnswers(&h));
+		}
+		cfgGone = false;
+		cleared = 0;
+		config(0x11111234, false);
+		// the registers are there once the addresses are
+		struct Bus { static void on() { if (cfg[6] == 0xe0000000 && (cfg[1] & 2) && regs[0x500 / 4] == ~0u) {
+			regs.assign(0x1000 / 4, 0); uint16_t *q = (uint16_t *)&regs[0x500 / 4]; q[ID] = 0xB0C5; q[VMEM64K] = 256; } } };
+		bus = Bus::on;
+		if (asleep && !late) CHECK(vga::bochsWake(&h)); else vga::bochsLook(&h);
+		bus = nullptr;
+		CHECK(cfg[4] == 0xc0000008 && cfg[6] == 0xe0000000 && (cfg[1] & 3) == 3);
+		CHECK(vga::bochsAnswers(&h) && r[XRES] == 1280 && (r[vga::ENABLE] & 0x41) == 0x41);
+		CHECK(cleared == (asleep && late));                 // no desktop on a locked screen, no black one on a running desktop
+		// another card in its place gets nothing
+		regs.assign(0x1000 / 4, 0xffffffff);
+		config(0x22222222, false);
+		vga::bochsLook(&h);
+		CHECK(!cfg[4] && !cfg[6] && !cfg[1]);
+		vga::bochsStop(&h);
+	}
+}
+
+static void testSvgaAddresses()
+{
+	static uint32_t ring[65536 / 4];
+	for (bool asleep : {true, false}) for (uint32_t late : {0u, 200u, 5000u}) {
+		FBHW h = FBHW{};
+		vmw::Svga s;
+		config(0x040515ad, true);
+		memset(cardReg, 0, sizeof(cardReg));
+		cardReg[kSvgaRegMaxWidth] = 2560; cardReg[kSvgaRegMaxHeight] = 1600; cardReg[kSvgaRegVramSize] = 16 << 20;
+		cardReg[kSvgaRegMemSize] = sizeof(ring); cardReg[kSvgaRegMemRegs] = 293;
+		s.io.port = 0x10; s.io.fifo = ring; s.io.fifoBytes = sizeof(ring); s.lock = &aLock; s.card.vram = 16 << 20;
+		h.kind = kFBSvga; h.pci = &pci; h.svga = &s; h.native.srcW = 640; h.native.srcH = 480; h.surfMax = 16 << 20;
+		CHECK(vmw::svgaStart(&h) && vmw::svgaAnswers(&h));
+		bool sent = false;
+		static uint8_t picture[640 * 480 * 4];
+		memset(picture, 0x55, sizeof(picture));
+		s.vram = picture;
+		if (asleep) vmw::svgaSleep(&h);
+		cardReg[kSvgaRegEnable] = cardReg[kSvgaRegWidth] = 0;
+		cardAway = cfgGone = true;
+		cfgUsed = 0;
+		if (asleep) { for (int i = 0; i < 100; i++) vmw::svgaRefresh(&h, &sent); CHECK(!cfgUsed); }
+		if (late) {
+			if (asleep) CHECK(!vmw::svgaWake(&h) && !vmw::svgaAnswers(&h));
+			for (uint32_t i = 0; i < late; i++) vmw::svgaRefresh(&h, &sent);
+			CHECK(!s.card.up);
+		}
+		cfgGone = false;
+		config(0x040515ad, false);
+		needsAddresses = true;
+		if (asleep && !late) CHECK(vmw::svgaWake(&h));
+		for (uint32_t i = 0; i < 130; i++) vmw::svgaRefresh(&h, &sent);        // about 2 s
+		needsAddresses = cardAway = false;
+		CHECK(cfg[4] == 0xc0000008 && cfg[5] == 0xd0000008 && (cfg[1] & 7) == 7);
+		CHECK(s.card.up && cardReg[kSvgaRegWidth] == 640 && cardReg[kSvgaRegEnable] & 1 && !s.wakes && !s.away);
+		CHECK(picture[0] == (asleep && late ? 0 : 0x55) && picture[sizeof(picture) - 1] == picture[0]);
+		if (s.shadow) free(s.shadow);
 	}
 }
 
@@ -377,5 +494,7 @@ int main(int argc, char **argv)
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
 	if (!only || only == 7) testSvgaBusy();
+	if (!only || only == 8) testBochsAddresses();
+	if (!only || only == 9) testSvgaAddresses();
 	printf("hw: ok\n");
 }

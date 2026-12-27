@@ -147,6 +147,10 @@ public:
 	void free() override;
 
 	IOReturn enableController() override;
+	// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the
+	// function belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
+	IOReturn setPowerState(unsigned long state, IOService *who) override { return IOFramebuffer::setPowerState(state, who); }
+	bool cardAnswers() { return hw.kind == kFBBochs ? bochsAnswers(&hw) : hw.kind == kFBSvga ? svgaAnswers(&hw) : true; }
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -914,7 +918,14 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 	}
 	handleEvent(kIOFBNotifyWillWake);
 	hardwareWake();
+	// The family now writes the whole picture into the card's memory. With no card at that address every write of a VM ends in
+	// the host: 40 s with the controller's gate held, and past 45 s a panic. Without the pointer it leaves the picture out
+	// (restoreFramebuffer). Everybody else asks for null first, and waits for the gate this thread holds.
+	volatile unsigned char *const picture = fFrameBuffer;
+	const bool there = cardAnswers();
+	if (!there) { FB_LOG("wake: output %u: no card, no picture written", hw.head); fFrameBuffer = nullptr; }
 	handleEvent(kIOFBNotifyDidWake, (void *)true);
+	if (!there && !fFrameBuffer) fFrameBuffer = picture;
 	return kIOReturnSuccess;
 }
 
