@@ -38,7 +38,7 @@ static inline void anaPCIQuiet(IOPCIDevice *pci) { anaPCIMaster(pci, false); }
 static inline bool anaPCIOff(IOPCIDevice *pci)
 {
 	pci->configWrite16(kIOPCIConfigCommand, 0x400);
-	const UInt16 is = pci->configRead16(kIOPCIConfigCommand), id = pci->configRead16(kIOPCIConfigVendorID);
+	const uint16_t is = pci->configRead16(kIOPCIConfigCommand), id = pci->configRead16(kIOPCIConfigVendorID);
 	return !(is & ~0x400) && id && id != 0xffff;
 }
 
