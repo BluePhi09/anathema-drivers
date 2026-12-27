@@ -41,7 +41,8 @@ void mk_log(const char *, ...) {}
 uint32_t nvc_accel_limit_ms(void) { return 1000; }
 int nvc_accel_ready(void) { return 1; }
 int nvc_accel_chan_push(nvc_accel_chan *, const struct agpu_exec_push *, uint32_t, uint64_t *seq) { pushed = mk_now_ns(); *seq = ++seqs; return 0; }
-uint64_t nvc_accel_chan_completed(nvc_accel_chan *) { return late && mk_now_ns() - pushed >= late * 1000000 ? seqs : seqs - 1; }
+static int awayMs;      // once: this thread doesn't run for so long while the copy is out
+uint64_t nvc_accel_chan_completed(nvc_accel_chan *) { if (awayMs) { usleep(awayMs * 1000); awayMs = 0; } return late && mk_now_ns() - pushed >= late * 1000000 ? seqs : seqs - 1; }
 int nvc_accel_chan_error(nvc_accel_chan *) { return lost && mk_now_ns() - pushed >= lost * 1000000; }
 /* not called here: they belong to making the copy and its slots */
 int nvc_accel_open(nvc_accel_conn **out) { return -1; }
@@ -58,6 +59,9 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
 void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch) {  }
 void nvc_accel_chan_dump(nvc_accel_chan *, const char *) {}
 }
+
+static int asked;
+void nvc_card_busy(char *out, size_t n) { asked++; strlcpy(out, "somebody", n); }
 
 /* one picture; how long it took in ms */
 static bool once(CardCopy *c, uint64_t isLate, uint64_t isLost, uint64_t *ms)
@@ -91,7 +95,14 @@ int main()
     CHECK(once(&c, 900, 0, &ms) && ms >= 890);              // behind a draw of 0.9 s
     CHECK(once(&c, 2300, 0, &ms) && ms >= 2290);            // behind several programs' first draws
     CHECK(!card_copy_dead(&c));
-    CHECK(once(&c, 1, 0, &ms) && ms < 200);                 // and the next one is by the card again
+    // why it was late: behind somebody's draw this thread looked all the time; and one that did not run itself
+    uint64_t away = 0;
+    char who[32];
+    CHECK(card_copy_long(&c, &away, who, sizeof(who)) >= 2290000000ull && away < 200000000ull && !strcmp(who, "somebody") && asked == 2);
+    CHECK(!card_copy_long(&c, &away, who, sizeof(who)) && !*who);
+    awayMs = 500;
+    CHECK(once(&c, 1, 0, &ms) && ms >= 490 && card_copy_long(&c, &away, who, sizeof(who)) >= 490000000ull && away >= 490000000ull);
+    CHECK(once(&c, 1, 0, &ms) && ms < 200 && !card_copy_long(&c, &away, who, sizeof(who)));                 // and the next one is by the card again
     CHECK(!once(&c, 0, 50, &ms) && ms < 1000 && card_copy_dead(&c));       // a lost channel: at once
     make(&silent);
     CHECK(!once(&silent, 0, 0, &ms) && ms >= 2900 && ms < 6000 && card_copy_dead(&silent));      // a card that never answers: not for ever

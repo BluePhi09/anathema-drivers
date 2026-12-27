@@ -7,6 +7,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include "../accel.h"
 #include "../mk.h"
+#include "kext.h"
 #include "cardcopy.h"
 
 // the connection's address space: the push, the lit surface, the surfaces' slots, then the channel's own range
@@ -42,6 +43,8 @@ struct CardCopy {
     bool pushMapped, litMapped, dead;
     uint64_t litSize;
     uint64_t failAt, copies;        // boot arg nvc_pipecopy_fail
+    uint64_t longNs, awayNs;        // card_copy_long
+    char who[96];
 };
 
 static int pagesOf(nvc_accel_conn *conn, IOMemoryDescriptor *md, uint64_t size, nvc_accel_bo **bo)
@@ -253,13 +256,37 @@ static bool copyLocked(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64
     uint64_t seq = 0;
     const bool asked = c->failAt && ++c->copies == c->failAt;      // a test: this copy fails
     int e = asked ? AGPU_EINVAL : nvc_accel_chan_push(c->chan, &push, 1, &seq);
+    uint64_t seen = now, away = 0;
+    bool asks = false;
     while (!e && nvc_accel_chan_completed(c->chan) < seq) {
+        const uint64_t t = mk_now_ns();
+        if (t - seen > away) away = t - seen;
+        seen = t;
+        if (!asks && t - now >= kCopyLongNs) { asks = true; nvc_card_busy(c->who, sizeof(c->who)); }
         if (nvc_accel_chan_error(c->chan)) e = AGPU_ENODEV;
         else if (mk_now_ns() - now > card_copy_limit_ns()) { nvc_accel_chan_dump(c->chan, "a frame's copy"); e = AGPU_EBUSY; }
         else IOSleep(0), IODelay(20);
     }
+    const uint64_t end = mk_now_ns();
+    if (end - seen > away) away = end - seen;
+    if (end - now >= kCopyLongNs) {
+        if (!asks) strlcpy(c->who, "not seen", sizeof(c->who));
+        c->longNs = end - now;
+        c->awayNs = away;
+    }
     if (e) { mk_log("card copy: failed (%d): from here the processor copies the frames", e); c->dead = true; }
     return !e;
+}
+
+uint64_t card_copy_long(CardCopy *c, uint64_t *awayNs, char *who, size_t n)
+{
+    IOLockLock(c->lock);
+    const uint64_t ns = c->longNs;
+    *awayNs = c->awayNs;
+    strlcpy(who, ns ? c->who : "", n);
+    c->longNs = 0;
+    IOLockUnlock(c->lock);
+    return ns;
 }
 
 bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t to, bool *twin)

@@ -198,6 +198,25 @@ static bool shareRunning;
 static int shareEvent;
 
 static bool workOut(const Chan *c) { return !c->lost && c->busyFrom && c->jobDone < c->submitted; }
+void nvc_card_busy(char *out, size_t n)
+{
+    size_t at = 0;
+    uint32_t more = 0;
+    *out = 0;
+    if (!pollLock || !n) return;
+    IOLockLock(pollLock);
+    const uint64_t now = mk_now_ns();
+    for (int round = 0; round < 2; round++)
+        for (const Chan *c = liveChans; c; c = c->nextLive) {
+            if ((c == holder) != !round || !workOut(c)) continue;
+            if (at + 40 > n) { more++; continue; }
+            at += snprintf(out + at, n - at, "%s%s[%d] %llu ms", at ? ", " : "", c->name, c->pid, (unsigned long long)((now - c->busyFrom) / 1000000));
+            if (at >= n) at = n - 1;
+        }
+    IOLockUnlock(pollLock);
+    if (more && at + 12 < n) snprintf(out + at, n - at, ", %u more", more);
+    if (!at) strlcpy(out, "nobody", n);
+}
 static void blocksLocked(Chan *c)
 {
     if (!c->blocks) mk_log("work: %s[%d] of user %u keeps WindowServer waiting: takes turns from now on", c->name, c->pid, c->uid);

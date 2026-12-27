@@ -57,6 +57,8 @@ void program_id(uint8_t id[20], uint64_t *process); // the calling program: the 
 void nvc_restart(void);                             // the whole PC, in order if launchd still can (gpu.cpp)
 int nvc_server_lost(void);                          // the WindowServer whose channel RM killed (gpuclient.cpp), 0: none
 uint64_t nvc_server_jobs(void);                     // WindowServer's work on the card (accelJobsUnpack)
+void nvc_card_busy(char *out, size_t n);            // for the log: the programs with work out on the card, the one that keeps others waiting first
+void nvc_link_now(uint32_t *gen, uint32_t *lanes);  // the desktop's card, from its configuration space: PCIe generation (1: 2.5 GT/s) and lanes; 0: not known
 bool nvc_desktop_card(void);                        // a card the desktop is, or was to be, drawn on in this start
 bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed);
 IOReturn nvc_metal_off(bool noAnswer, bool *did);   // the same for the Metal layer's gate (AGPU_METAL_OFF); no desktop on this card: an error
