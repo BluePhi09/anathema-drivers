@@ -4,7 +4,7 @@
 #include "colour_screen.cpp"
 #include <assert.h>
 
-namespace kit { void (*sync)(); uint64_t now = 1, slow; int failAt, live, refuse; bool keep; unsigned lines; int task, bootArg = -1; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
+namespace kit { void (*sync)(); uint64_t now = 1, slow; int failAt, live, refuse; bool keep; unsigned lines; int task, bootArg = -1; void (*drawing)(); IOMemoryMap *fault; bool soon; void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
 std::set<IOMemoryMap *> IOMemoryMap::all; int IOMemoryMap::made; IOMemoryMap *IOMemoryMap::last;
 std::vector<Mem> IODeviceMemory::cards;
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -116,6 +116,13 @@ int main()
 		kit::drawing = [] { drawn->draw(drawn->ws, 1, 1, drawn->owner->shown ? 0x445566 : 0x102030); };
 		s.table(true); s.run(1000); CHECK(s.card(1, 1) == 0xefdfcf);
 		s.table(false); s.run(1000); CHECK(!s.owner->shown && s.card(1, 1) == 0x445566);
+		kit::drawing = nullptr;
+	}
+	for (int who = 0; who < 4; who++) {   // a page fault of WindowServer, or of the kernel's cursor, that began just before the block and ends in the exchange (0, 1) or before it
+		Screen s; drawn = &s; static IOMemoryMap *m; m = who & 1 ? s.cursor : s.ws; kit::soon = who > 1; s.draw(m, 1, 1, 0x102030);
+		kit::drawing = [] { m->inTable = false; kit::fault = m; };
+		s.table(true); s.run(1000); CHECK(s.owner->shown && !kit::fault); s.draw(m, 2, 1, 0x102030); s.run(100); CHECK(s.card(2, 1) == 0xefdfcf);
+		s.table(false); s.run(1000); CHECK(!s.owner->shown && !kit::fault); s.draw(m, 3, 1, 0x445566); CHECK(s.card(3, 1) == 0x445566 && s.card(1, 1) == 0x102030);
 		kit::drawing = nullptr;
 	}
 	{   // the kernel asks for the size of the video memory; a picture elsewhere in it: the range as it is

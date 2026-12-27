@@ -42,6 +42,21 @@ void AnathemaFBAperture::free()
 	IOMemoryDescriptor::free();
 }
 
+// Empties the page tables of all mappings; who touches one again gets it back by a page fault. The flag that does it is taken
+// back at once, and for a task: without one xnu faults the kernel's mappings in with its memory lock held, and with its block
+// standing that waits for itself for ever.
+void AnathemaFBAperture::flush()
+{
+	bool seen = false;
+	for (uint32_t i = 0; i <= gaves; i++) {
+		IOMemoryDescriptor *d = i < gaves ? gave[i] : now();     // the last exchange may have given `mine` one that nobody else got
+		if (i == gaves && seen) break;
+		seen |= d == now();
+		d->redirect(nullptr, true);
+		d->redirect(kernel_task, false);
+	}
+}
+
 addr64_t AnathemaFBAperture::getPhysicalSegment(IOByteCount offset, IOByteCount *length, IOOptionBits options)
 {
 	return plain->getPhysicalSegment(offset, length, options);
@@ -183,17 +198,16 @@ bool AnathemaFBColourScreen::onCard()
 
 // Puts `with` behind every mapping of the aperture. Everybody who draws waits meanwhile; readBack: what the screen shows is
 // copied into `sent` and the RAM in that time.
-// The order matters. The flag on the descriptors (block) empties the page tables of all their mappings, which xnu's own block
-// does not do for a card's memory; what was touched again until that one stands is emptied a second time. Taking the flag back
-// faults the kernel's mappings in at once, with xnu's memory lock held: with the block standing that waits for itself for ever.
+// The order matters. xnu's own block comes first: who touches the memory from then on waits without holding anything. It does
+// not empty the page tables for a card's memory, flush does. The flag on the descriptors that flush uses must never stand
+// while others run: a page fault that got past xnu's block sleeps on it and holds the memory object, the exchange waits for
+// that fault without end, and the flag was to be taken back only after the exchange. Nobody could draw any more.
+// Such a fault can still enter the old memory into a page table until the exchange, hence the last flush.
 bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 {
 	IOLockLock(aper->lock);
-	aper->block(true);
 	aper->mine->redirect((IOMemoryDescriptor *)nullptr, 0, 0ULL);
-	aper->block(true);
-	// xnu's block empties the page tables of `mine` only while that belongs to the physical range, which ends with the first try
-	if (aper->now() != aper->plain) { aper->now()->redirect(nullptr, true); aper->now()->redirect(nullptr, false); }
+	aper->flush();
 	if (readBack) {
 		const uint8_t *from = (const uint8_t *)screen->getVirtualAddress();
 		uint8_t *to = (uint8_t *)ram->getBytesNoCopy();      // the RAM until the exchange, the card's memory after it
@@ -202,10 +216,11 @@ bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 			memcpy(to + (size_t)y * stride, sent + (size_t)y * w, (size_t)w * 4);
 		}
 	}
+	aper->flush();
 	aper->mine->retain();
 	const IOReturn rc = aper->mine->redirect(with, 0, 0ULL);
 	if (rc == kIOReturnSuccess) aper->mine->release();    // else xnu's makeMapping has let go of it once
-	aper->block(false);
+	aper->flush();
 	IOLockUnlock(aper->lock);
 	const bool done = onCard() != (with == ram);
 	if (done) aper->out = with == ram;

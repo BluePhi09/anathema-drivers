@@ -17,8 +17,9 @@ enum { kernel_task = 0, kIODirectionNone = 0, kIODirectionInOut = 3, kIOMemoryTy
 #define OSDefineMetaClassAndStructors(c, s)
 #define OSTypeAlloc(T) (kit::may() ? new T() : nullptr)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
+struct IOMemoryMap;
 namespace kit {
-extern void (*sync)(); extern uint64_t now, slow; extern int failAt, live; extern bool keep; extern int refuse; extern unsigned lines; extern int task; extern int bootArg; extern void (*drawing)();   // drawing: somebody draws just before the block
+extern void (*sync)(); extern uint64_t now, slow; extern int failAt, live; extern bool keep; extern int refuse; extern unsigned lines; extern int task; extern int bootArg; extern void (*drawing)(); extern ::IOMemoryMap *fault; extern bool soon;   // fault: a page fault on it is past the block and not done; soon: it is done when the flag goes, else in the exchange; drawing: somebody draws just before the block
 [[noreturn]] void broke(const char *what);
 inline bool may() { if (failAt < 0) return false; if (failAt > 0 && !--failAt) { if (keep) failAt = -1; return false; } return true; }
 }
@@ -58,8 +59,8 @@ typedef std::shared_ptr<Obj> ObjRef;
 struct IOMemoryMap;
 struct IOMemoryDescriptor : OSObject {
 	IOOptionBits _flags = 0; IOByteCount _length = 0;
-	ObjRef obj; std::set<IOMemoryMap *> maps; bool flagged = false;
-	std::shared_ptr<int> pager = std::make_shared<int>(0);     // a card's memory is faulted in through the descriptor it was made for
+	ObjRef obj; std::set<IOMemoryMap *> maps; 
+	std::shared_ptr<int> pager = std::make_shared<int>(0);     // a card's memory is faulted in through the descriptor it was made for; 1: its flag stands, a fault sleeps on it
 	ObjRef made;                               // the object the pager was made with: xnu destroys that one when the descriptor goes, exchanged or not
 	void free() override { if (made && made->pager.lock() != pager) kit::broke("a pager goes whose object was exchanged: xnu destroys another's memory"); OSObject::free(); }
 	static IOMemoryDescriptor *withAddressRange(IOVirtualAddress at, uint64_t n, IOOptionBits, task_t);
@@ -71,7 +72,7 @@ struct IOMemoryDescriptor : OSObject {
 	virtual IOReturn doUnmap(vm_map_t, IOVirtualAddress, IOByteCount) { return 0; }
 	virtual IOMemoryMap *makeMapping(IOMemoryDescriptor *, task_t, IOVirtualAddress, IOOptionBits, IOByteCount, IOByteCount);
 	IOMemoryMap *createMappingInTask(task_t t, IOVirtualAddress a, IOOptionBits o) { return makeMapping(this, t, a, o, 0, _length); }
-	IOReturn redirect(void *safe, bool yes);
+	IOReturn redirect(void *safe, bool yes); IOReturn redirect(task_t safe, bool yes);
 	void writeBytes(IOByteCount, const void *, IOByteCount) { kit::broke("writeBytes of memory that is not wired: xnu panics"); }
 };
 struct IODeviceMemory : IOMemoryDescriptor {
@@ -96,12 +97,12 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	}
 };
 struct IOMemoryMap : OSObject {
-	IOMemoryDescriptor *of; ObjRef obj; task_t task; bool inTable = false, holds = false; std::shared_ptr<int> pager; int nr = ++made; static int made; IOOptionBits how = 0;
+	IOMemoryDescriptor *of; ObjRef obj; task_t task; bool inTable = false, holds = false, old = false, late = false; std::shared_ptr<int> pager; int nr = ++made; static int made; IOOptionBits how = 0;
 	static std::set<IOMemoryMap *> all;
 	IOMemoryMap() { all.insert(this); } ~IOMemoryMap() { all.erase(this); if (last == this) last = nullptr; }
 	IOMemoryDescriptor *getMemoryDescriptor() { return of; }
 	uint64_t getLength() { return of->_length; }
-	static IOMemoryMap *last; uint8_t *touch() { last = this; if (!inTable && obj->blocked) kit::broke("waits for its own block: macOS hangs"); if (!inTable && obj->card && obj->pager.expired()) kit::broke("the card's memory lost its pager"); inTable = true; return obj->mem->data(); }
+	static IOMemoryMap *last; uint8_t *touch() { last = this; if (inTable && old) kit::broke("draws into the memory that was exchanged"); if (!inTable && obj->card && !obj->pager.expired() && *obj->pager.lock()) kit::broke("a page fault sleeps on the flag and holds the object, the exchange waits for it: nobody can draw any more"); if (!inTable && obj->blocked) kit::broke("waits for its own block: macOS hangs"); if (!inTable && obj->card && obj->pager.expired()) kit::broke("the card's memory lost its pager"); inTable = true; old = false; return obj->mem->data(); }
 	uint64_t getVirtualAddress() { return (uint64_t)touch(); }
 	IOReturn redirect(IOMemoryDescriptor *to, IOOptionBits, uint64_t)
 	{
@@ -114,9 +115,13 @@ struct IOMemoryMap : OSObject {
 		if (to->phys()) kit::broke("exchanged for a physical range: waits for itself, macOS hangs");
 		to->retain();
 		for (IOMemoryMap *m : all) if (m->inTable && m->obj == obj && obj->card) kit::broke("a mapping still goes to the card");
+		if (IOMemoryMap *f = kit::fault) {                                  // the exchange waits for the page fault, which enters the old memory
+			if (f->obj == obj && obj->card && *obj->pager.lock()) kit::broke("a page fault sleeps on the flag, the exchange waits for it: nobody can draw any more");
+			kit::fault = nullptr; f->late = f->obj == obj;
+		}
 		std::swap(of->obj, to->obj);                                        // the descriptors swap their entries in any case
 		if (kit::refuse != 1 && obj->size == of->obj->size) { std::swap(obj->mem, of->obj->mem); std::swap(obj->card, of->obj->card); std::swap(obj->pager, of->obj->pager); }   // the objects their contents
-		for (IOMemoryMap *m : all) if (m->obj == obj) m->inTable = false;
+		for (IOMemoryMap *m : all) if (m->obj == obj) m->inTable = m->old = m->late, m->late = false;
 		of->maps.erase(this); of->release(); of = to; of->maps.insert(this);
 		return 0;
 	}
@@ -144,8 +149,15 @@ inline IOMemoryDescriptor *IOMemoryDescriptor::withAddressRange(IOVirtualAddress
 }
 inline IOReturn IOMemoryDescriptor::redirect(void *, bool yes)
 {
-	flagged = yes;
-	for (IOMemoryMap *m : maps) { m->inTable = false; if (!yes && phys() && m->task == kernel_task) m->touch(); }   // populateDevicePager
+	*pager = yes;
+	for (IOMemoryMap *m : maps) { m->inTable = m->old = false; if (!yes && phys() && m->task == kernel_task) m->touch(); }   // populateDevicePager
+	return 0;
+}
+inline IOReturn IOMemoryDescriptor::redirect(task_t safe, bool yes)        // the task's own mappings stay, and nothing is faulted in
+{
+	*pager = yes;
+	for (IOMemoryMap *m : maps) if (m->task != safe) m->inTable = m->old = false;
+	if (IOMemoryMap *f = kit::fault; f && !yes && kit::soon && f->obj->pager.lock() == pager) { f->inTable = true; kit::fault = nullptr; }
 	return 0;
 }
 struct IOTimerEventSource : OSObject {

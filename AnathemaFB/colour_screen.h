@@ -30,7 +30,7 @@ class AnathemaFBAperture : public IOMemoryDescriptor
 	friend class AnathemaFBColourScreen;
 	friend struct Screen;           // colour_screen_test.cpp
 	IOMemoryDescriptor *now() { return mine->getMemoryDescriptor(); }
-	void block(bool yes) { for (uint32_t i = 0; i < gaves; i++) gave[i]->redirect(nullptr, yes); }
+	void flush();
 public:
 	static AnathemaFBAperture *make(IOMemoryDescriptor *range, IOByteCount bytes);
 	void free() override;
