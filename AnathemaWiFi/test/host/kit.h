@@ -217,17 +217,24 @@ inline void (*kitOnConfig)(int o, uint16_t v) = nullptr;   /* a word is about to
 inline UInt16 (*kitCfg)(int o, UInt16 holds) = nullptr;     /* a card that answers something else than its configuration space holds */
 inline bool kitCfgDeaf = false;                  /* ... and takes nothing written there */
 inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
+struct IOPCIAddressSpace { uint32_t bits; };
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
-	UInt16 configRead16(int o) { UInt16 v = (uint16_t)(cfg[o] | cfg[o + 1] << 8); return kitCfg ? kitCfg(o, v) : v; }
+	IOPCIAddressSpace space = { 0x20000 };
+	/* once macOS has ended the device, only the form with an address reaches the card (IOPCIFamily, configAccess()) */
+	UInt16 configRead16(IOPCIAddressSpace, UInt8 o) { return read16(o); }
+	void configWrite16(IOPCIAddressSpace, UInt8 o, UInt16 v) { write16(o, v); }
+	UInt16 configRead16(int o) { return inactive ? 0xffff : read16(o); }
+	void configWrite16(int o, UInt16 v) { if (!inactive) write16(o, v); }
+	UInt16 read16(int o) { UInt16 v = (uint16_t)(cfg[o] | cfg[o + 1] << 8); return kitCfg ? kitCfg(o, v) : v; }
 	bool setProperty(const char *, const char *) { return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
-	void configWrite16(int o, UInt16 v) { if (kitCfgDeaf) return; if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
+	void write16(int o, UInt16 v) { if (kitCfgDeaf) return; if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
 	UInt32 extendedConfigRead8(int o) { return cfg[o & 255]; } UInt32 extendedConfigRead16(int o) { return configRead16(o & 254); } UInt32 extendedConfigRead32(int o) { return configRead32(o & 252); }
 	void extendedConfigWrite8(int o, UInt32 v) { cfg[o & 255] = (uint8_t)v; } void extendedConfigWrite16(int o, UInt32 v) { configWrite16(o & 254, (UInt16)v); } void extendedConfigWrite32(int o, UInt32 v) { configWrite32(o & 252, v); }
 	bool master() { return cfg[kIOPCIConfigCommand] & 4; }
-	bool setBusMasterEnable(bool on) { bool was = master(); cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~4) | (on ? 4 : 0); if (on != was && kitOnMaster) kitOnMaster(on); return was; }
+	bool setBusMasterEnable(bool on) { bool was = master(); if (inactive) return false; cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~4) | (on ? 4 : 0); if (on != was && kitOnMaster) kitOnMaster(on); return was; }
 	bool setMemoryEnable(bool on) { cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~2) | (on ? 2 : 0); return true; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; }
 	uint8_t findPCICapability(uint8_t id, uint8_t *at) { if (kitCfg && kitCfg(0, 0x10ec) != 0x10ec) return 0; for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }

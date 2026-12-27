@@ -49,7 +49,7 @@ static IOPCIDevice *pci;
 #if defined(REALTEK)
 /* The driver goes while the card interrupts without end: afterwards the card can send nothing, by message or wire, whatever it
  * answers meanwhile; polling is over, also when the timer runs at that moment; and the next start has its interrupt */
-static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt16), bool fromStart = false, bool runs = true, bool deaf = false)
+static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt16), bool fromStart = false, bool runs = true, bool deaf = false, bool ended = false)
 {
 	enum { kMsi = 0x50 };
 	memset(pci->cfg, 0, sizeof pci->cfg);
@@ -77,11 +77,11 @@ static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt
 	rtw_xnu_run(false);
 	onTimer(nullptr, nullptr);              /* (it was past its look at POLLING when that came, and set itself once more) */
 	KIT_CHECK(!card.poller->due, "%s: polling goes on when the driver goes", name);
-	kitCfgDeaf = deaf;
+	kitCfgDeaf = deaf; pci->inactive = ended;       /* (ended: taken out in order, and the card still has power) */
 	card.threads = 0; rtw_xnu_detach();
-	kitCfgDeaf = false;
+	kitCfgDeaf = pci->inactive = false;
 	/* only a card that says it is off the bus gives its memory back: another one may still write to it */
-	bool keeps = answers && runs;
+	bool keeps = (answers || deaf) && runs;
 	KIT_CHECK(kitDmaLive == live + keeps, "%s: its memory was %s", name, keeps ? "given away" : "lost");
 	kitCfg = nullptr; kitOnRemove = nullptr;
 	uint16_t c = pci->configRead16(kIOPCIConfigCommand);
@@ -89,7 +89,8 @@ static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt
 	KIT_CHECK((c & 0x404) == 0x400, "%s: command %#x when the driver is gone: %s", name, c, c & 4 ? "transfers and messages" : "its wire");
 }
 #else
-/* The same for the other three. MAKE gives a driver whose card RUNS (it was told where our memory is) or never did */
+/* The same for the other three, each also with a card that is taken out in order (macOS has ended its device: the driver's own
+ * way to the configuration space is closed, the card has power). MAKE gives a driver whose card RUNS (it was told where our memory is) or never did */
 template <class M> static void goes(const char *maker, M make)
 {
 	static auto ones = [](int, UInt16) -> UInt16 { return 0xffff; };
@@ -104,7 +105,7 @@ template <class M> static void goes(const char *maker, M make)
 	};
 	auto master = kitOnMaster;
 	for (auto &c : cases)
-		for (int runs = 0; runs < 2; runs++) {
+		for (int runs = 0; runs < 2; runs++) for (int ended = 0; ended < 2; ended++) {
 			long before = kitDmaLive;
 			auto *b = make(runs);
 			long has = kitDmaLive;
@@ -113,11 +114,12 @@ template <class M> static void goes(const char *maker, M make)
 			/* (what macOS 27.3 leaves behind: messages off, the wire on) */
 			kitOnRemove = [](IOEventSource *) { pci->cfg[kIOPCIConfigCommand + 1] &= ~4; };
 			kitOnMaster = nullptr;
-			kitCfg = c.answers; kitCfgDeaf = c.deaf;
+			kitCfg = c.answers; kitCfgDeaf = c.deaf; pci->inactive = ended;
 			delete b;
+			pci->inactive = false;
 			kitCfg = nullptr; kitCfgDeaf = false; kitOnRemove = nullptr; kitOnMaster = master;
 			long want = runs && !c.off ? has : before;
-			KIT_CHECK(kitDmaLive == want, "%s, %s, %s: %ld pieces of memory left, not %ld", maker, c.name, runs ? "ran" : "never ran", kitDmaLive, want);
+			KIT_CHECK(kitDmaLive == want, "%s, %s, %s%s: %ld pieces of memory left, not %ld", maker, c.name, runs ? "ran" : "never ran", ended ? ", taken out" : "", kitDmaLive, want);
 			uint16_t v = pci->configRead16(kIOPCIConfigCommand);
 			KIT_CHECK(c.deaf || (v & 0x404) == 0x400, "%s, %s: command %#x when the driver is gone: %s", maker, c.name, v, v & 4 ? "transfers and messages" : "its wire");
 		}
@@ -398,6 +400,12 @@ int MASTER_MAIN()
 	quietAfter("gone from the start", false, ones, true);
 	quietAfter("gone and never started", false, ones, true, false);
 	quietAfter("a card that takes no orders", false, ones, false, true, true);
+	for (int storm = 0; storm < 2; storm++) {
+		quietAfter("taken out, a card that answers", storm, nullptr, false, true, false, true);
+		quietAfter("taken out, a card that is gone", storm, ones, false, true, false, true);
+		for (int i = 0; i < 20; i++) quietAfter("taken out, a card that answers nonsense", storm, odd, false, true, false, true);
+	}
+	quietAfter("taken out, a card that takes no orders", false, nullptr, false, true, true, true);
 #endif
 	printf("test_master: ok (%d times on, %d times off)\n", ons, offs);
 	return 0;

@@ -155,9 +155,12 @@ struct OSDictionary : OSObject { static OSDictionary *withCapacity(unsigned) { i
 
 struct IOWorkLoop;
 struct IOService : OSObject {
+	bool inactive = false; bool isInactive() const { return inactive; }
 	virtual IOService *probe(IOService *, SInt32 *) { return this; }
 	virtual bool start(IOService *) { return true; }
 	virtual void stop(IOService *) {}
+	virtual bool attach(IOService *) { return true; } virtual void detach(IOService *) {}
+	IOService *getProvider() { return NULL; } void *getChildEntry(const void *) { return NULL; } UInt32 getPowerState() { return 0; } IOReturn getResources() { return 0; }   // shared/pci_again.h: its driver never is inactive here
 	virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
 	virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
 	virtual void close(IOService *) {} virtual bool isOpen(IOService * = NULL) { return false; }
@@ -204,11 +207,15 @@ struct IODMACommand : OSObject {
 struct IOMemoryMap : OSObject { uint64_t va, len; uint64_t getVirtualAddress() { return va; } uint64_t getAddress() { return va; } uint64_t getLength() { return len; } };
 struct IODeviceMemory : IOMemoryDescriptor {};
 
+enum { kIOPCIDeviceOnState = 2 }; static const void *const gIOServicePlane = NULL;
+struct IOPCIAddressSpace { UInt32 bits; };
 struct IOPCIDevice : IOService {
+	IOPCIAddressSpace space = {}; UInt16 configRead16(IOPCIAddressSpace, UInt8 o) { return cfg(o, 2); } void configWrite16(IOPCIAddressSpace, UInt8 o, UInt16 v) { cfgw(o, v, 2); }   // to the bridge, also once the device is ended
 	uint32_t cfg(unsigned off, int size); void cfgw(unsigned off, uint32_t v, int size);
-	UInt32 configRead32(int o) { return cfg(o, 4); } UInt16 configRead16(int o) { return cfg(o, 2); } UInt8 configRead8(int o) { return cfg(o, 1); }
-	void configWrite32(int o, UInt32 v) { cfgw(o, v, 4); } void configWrite16(int o, UInt16 v) { cfgw(o, v, 2); } void configWrite8(int o, UInt8 v) { cfgw(o, v, 1); }
-	UInt32 extendedConfigRead32(uint64_t o) { return cfg(o, 4); } void extendedConfigWrite32(uint64_t o, UInt32 v) { cfgw(o, v, 4); }
+	uint32_t mine(unsigned o, int n) { return inactive ? ~0u : cfg(o, n); } void minew(unsigned o, uint32_t v, int n) { if (!inactive) cfgw(o, v, n); }   // IOPCIFamily, configAccess()
+	UInt32 configRead32(int o) { return mine(o, 4); } UInt16 configRead16(int o) { return mine(o, 2); } UInt8 configRead8(int o) { return mine(o, 1); }
+	void configWrite32(int o, UInt32 v) { minew(o, v, 4); } void configWrite16(int o, UInt16 v) { minew(o, v, 2); } void configWrite8(int o, UInt8 v) { minew(o, v, 1); }
+	UInt32 extendedConfigRead32(uint64_t o) { return mine(o, 4); } void extendedConfigWrite32(uint64_t o, UInt32 v) { minew(o, v, 4); }
 	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool on, bool exclusive = false);
 	bool hasPCIPowerManagement(IOOptionBits = 0) { return true; } unsigned sleepState = 0; IOReturn enablePCIPowerManagement(IOOptionBits s) { sleepState = s; return 0; }   // what IOPCIFamily writes at sleep
 	bool isopen = false; bool open(IOService *) { return isopen = true; } void close(IOService *) override { isopen = false; } bool isOpen(IOService * = NULL) override { return isopen; }

@@ -227,11 +227,11 @@ void IOBufferMemoryDescriptor::free() {
 }
 uint32_t IOPCIDevice::cfg(unsigned o, int s) { access(); uint32_t v = ccfg(o, s); return fault == kOnes || fault == kRandom ? mangle(0xff000000u | o, v, s) : v; }
 void IOPCIDevice::cfgw(unsigned o, uint32_t v, int s) { access(); if (fault == kOnes || fault == kRandom) return; noteCfg(o, v, s); ccfgw(o, v, s); }
-bool IOPCIDevice::setBusMasterEnable(bool on) { uint32_t c = ccfg(4, 2); cfgw(4, on ? c | 4 : c & ~4u, 2); return c & 4; }
-bool IOPCIDevice::setMemoryEnable(bool on) { uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
-UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
+bool IOPCIDevice::setBusMasterEnable(bool on) { if (inactive) return false; uint32_t c = ccfg(4, 2); cfgw(4, on ? c | 4 : c & ~4u, 2); return c & 4; }
+bool IOPCIDevice::setMemoryEnable(bool on) { if (inactive) return false; uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
+UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { if (inactive) return 0; for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
 IOMemoryMap *IOPCIDevice::mapDeviceMemoryWithRegister(int reg, IOOptionBits) { if (fakeFail()) return NULL; int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IOMemoryMap; m->va = (uint64_t)bar[b]; m->len = barLen[b]; return m; }
-bool IOPCIDevice::setIOEnable(bool on, bool) { uint32_t c = ccfg(4, 2); if ((c & 1) != on) cfgw(4, on ? c | 1 : c & ~1u, 2); return c & 1; }
+bool IOPCIDevice::setIOEnable(bool on, bool) { if (inactive) return false; uint32_t c = ccfg(4, 2); if ((c & 1) != on) cfgw(4, on ? c | 1 : c & ~1u, 2); return c & 1; }
 IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg - 0x10) / 4; uint32_t v = ccfg(reg, 4); if (v & 1) { auto *m = new IODeviceMemory; m->pa = v & ~3u; m->len = 64; return m; }
 	if (!bar[b]) return NULL; auto *m = new IODeviceMemory; m->len = barLen[b]; return m; }
 IOReturn IOTimerEventSource::setTimeoutMS(UInt32 ms) { due = now + ms * 1000000ull + 1; return 0; }

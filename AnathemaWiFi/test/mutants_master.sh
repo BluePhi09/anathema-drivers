@@ -47,12 +47,16 @@ try REALTEK $R '!anaPCIOff(card.pci) && card.ran' '(anaPCIQuiet(card.pci), false
 # the last word at unload, and the memory of a card that doesn't confirm it (shared/pci_quiet.h, the last thing in the destructors)
 P=../shared/pci_quiet.h
 for m in INTEL MEDIATEK QUALCOMM REALTEK; do
-	C='pci->configWrite16(kIOPCIConfigCommand, 0x400);'
+	C='anaPCICommand(pci, 0x400);'
 	try $m $P "$C" ''
 	try $m $P "$C" 'anaPCIQuiet(pci);'
-	try $m $P "$C" 'pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 0x400);'
+	try $m $P "$C" 'anaPCICommand(pci, anaPCIRead16(pci, kIOPCIConfigCommand) | 0x400);'
 	try $m $P 'return !(is & ~0x400) && id && id != 0xffff;' 'return is != 0xffff;'
 	try $m $P ' && id && ' ' && '
+	# a card taken out in order: asked through the bridge, and believed no more than any other
+	try $m $P 'return pci->isInactive() ? pci->configRead16(pci->space, reg) : pci->configRead16(reg);' 'return pci->configRead16(reg);'
+	try $m $P 'if (pci->isInactive()) pci->configWrite16(pci->space, kIOPCIConfigCommand, command);' 'if (pci->isInactive()) ;'
+	try $m $P 'return !(is & ~0x400)' 'return pci->isInactive() || !(is & ~0x400)'
 done
 for m in INTEL MEDIATEK QUALCOMM; do try $m $P '(is & ~0x400)' '(is ^ 0x400)'; done
 for m in "INTEL $I" "MEDIATEK $M" "QUALCOMM $Q"; do

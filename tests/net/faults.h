@@ -157,6 +157,17 @@ static void noMemory() {
 	fresh(); powerCycle(); check(startIt(), "start() with memory again"); if (!drv) return; upDown(true); check(works(), "works with memory again");
 	for (int i = 0; i < 40; i++) { inject(serial + 500000 + i); failAt = 1 + i % 2; go(4); usleep(500); } failAt = 0; check(works(), "works after frames without memory"); alarm(0);
 }
+// taken out in order: macOS has ended the card's device, so its config space says ones to the driver and takes nothing, but the
+// card still has power and its rings. No memory may be given back with bus mastering on (the check in IOBufferMemoryDescriptor)
+static void takenOut() {
+	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u;
+	for (int up = 1; up >= 0; up--) {
+		if (!drv) { powerCycle(); if (!startIt()) return check(false, "start()"); upDown(true); }
+		if (!up) upDown(false);
+		nub->inactive = true; stopIt(up ? "taken out in use" : "taken out, interface down", true); nub->inactive = false; fresh();
+	}
+	powerCycle(); check(startIt(), "the card is back"); if (!drv) return; upDown(true); check(works(), "the card is back and works"); alarm(0);
+}
 static void twice() {
 	guards = true; signal(SIGALRM, noEnd); command = ccfg(4, 2) & ~4u; if (!drv) { powerCycle(); if (!startIt()) return check(false, "start()"); upDown(true); }
 	drv->stop(nub); stopIt("stop() twice, in use"); powerCycle(); fresh();
@@ -253,5 +264,5 @@ static void slowFirmware() {
 	slowTill = 0; worst.clear(); alarm(0);
 }
 static const struct { const char *name; std::function<void()> run; } faults[] = {
-	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"empties", empties}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"slowfw", slowFirmware}, {"storage", permanent},
+	{"gone", [] { failing(kOnes, "all ones"); }}, {"frozen", [] { failing(kFrozen, "nothing changes"); }}, {"blank", blankConfig}, {"taken-out", takenOut}, {"storm", stormy}, {"idleloss", idleLoss}, {"flaky", flaky}, {"settings", settings}, {"held", heldLine}, {"flood", flood}, {"stale", [] { failing(kStale, "old values"); }}, {"odd", [] { failing(kRandom, "nonsense"); }}, {"dear", dearAccess}, {"nomem", noMemory}, {"twice", twice}, {"empties", empties}, {"baddma", badDma}, {"stuckbit", stuckBit}, {"quietlink", quietLink}, {"slowfw", slowFirmware}, {"storage", permanent},
 };
