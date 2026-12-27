@@ -29,6 +29,12 @@ OSDefineMetaClassAndStructors(AnathemaBootScreen, IONDRVFramebuffer)
 IOService *AnathemaBootScreen::probe(IOService *provider, SInt32 *score)
 {
 	if (!AnathemaFBColourScreen::wanted()) return nullptr;     // Apple's class itself, as before
+	// `colours` would lie on top of Apple's members if its class had grown since the header was published
+	if (IONDRVFramebuffer::metaClass->getClassSize() != sizeof(IONDRVFramebuffer)) {
+		IOLog("AnathemaBootScreen: Apple's class is %u bytes, not %u: left alone, no colour tables\n",
+		      IONDRVFramebuffer::metaClass->getClassSize(), (unsigned)sizeof(IONDRVFramebuffer));
+		return nullptr;
+	}
 	return IONDRVFramebuffer::probe(provider, score);
 }
 
