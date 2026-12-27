@@ -154,6 +154,7 @@ void amdStop(FBHW *h);
 void amdFree(FBHW *h);
 void amdSleep(FBHW *h);
 bool amdWake(FBHW *h);
+bool amdPower(FBHW *h, bool on);          // display sleep and back
 IOMemoryDescriptor *amdFlipMemory(FBHW *h);                        // not retained; null: AnathemaRadeon gave no screens
 IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool amdFlipDone(FBHW *h, uint64_t seq);

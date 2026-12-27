@@ -23,6 +23,7 @@ struct ADisp {
 	uint32_t strideBytes;
 	uint64_t fwAddr;          // the firmware's picture, address as the GPU sees it
 	uint32_t fwFlip;          // its FLIP_CONTROL
+	uint32_t fwLamp;          // the backlight's switch as the firmware left it (PWRSEQ_CNTL)
 	uint64_t shown;           // asked for last
 	bool taken;               // adTakeOver went well
 	bool dead;                // gone, or doesn't do what it is told: no more writes
@@ -39,4 +40,5 @@ void adHome(ADisp *d);                                          // the firmware'
 struct ADState { uint64_t inUse; uint32_t frame; bool blank, running, underflow; };
 ADResult adState(ADisp *d, ADState *s);
 void adUnderflowClear(ADisp *d);
+void adLamp(ADisp *d, bool on);                                 // the backlight off, or as the firmware had it. The level isn't touched
 ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b);            // of a whole frame as it leaves for the encoder

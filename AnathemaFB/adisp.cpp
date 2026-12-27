@@ -9,10 +9,12 @@ enum {
 	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kEarliest = 0x625,
 	kHTotal = 0x1b2a, kHBlank = 0x1b2b, kHSync = 0x1b2c, kVTotal = 0x1b2f, kVBlank = 0x1b36, kVSync = 0x1b37,
 	kOtgCntl = 0x1b41, kFrame = 0x1b4c, kCrcCntl = 0x1b68, kCrcWindow = 0x1b6a, kCrcRG = 0x1b6e, kCrcB = 0x1b6f,
+	kLamp = 0x2883,                          // LVTMA_PWRSEQ_CNTL: one for all pipes
 };
 enum : uint32_t {
 	kHubpBlank = 1, kUnderflow = 0x70000000, kUnderflowClear = 0x80000000,
 	kFlipLock = 1, kFlipImmediate = 2, kFlipPending = 0x100, kCrcEn = 1, kCrcCont = 0x10, kGone = 0xffffffff,
+	kLampOn = 1u << 24, kLampOurs = 1u << 25,
 };
 
 static uint32_t hr(ADisp *d, uint32_t r) { return d->io.rd(d->io.ctx, d->base + r + (uint32_t)d->pipe * (r < 0x1000 ? kHubpStep : kOtgStep)); }
@@ -33,6 +35,13 @@ static uint32_t sr(ADisp *d, uint32_t r)
 {
 	uint32_t v = hr(d, r), w;
 	for (int i = 0; i < 8 && (w = hr(d, r)) != v; i++) v = w;
+	return v;
+}
+
+static uint32_t lamp(ADisp *d)
+{
+	uint32_t v = d->io.rd(d->io.ctx, d->base + kLamp), w;
+	for (int i = 0; i < 8 && (w = d->io.rd(d->io.ctx, d->base + kLamp)) != v; i++) v = w;
 	return v;
 }
 
@@ -77,6 +86,7 @@ ADResult adTakeOver(ADisp *d)
 	d->strideBytes = (((pitch & 0x3fff) + 1) & ~63u) * 4;        // linear rows are whole 64 pixels; some firmware leaves pixels there, not pixels - 1
 	d->fwAddr = (uint64_t)(sr(d, kAddrHigh) & 0xffff) << 32 | sr(d, kAddr);
 	d->fwFlip = sr(d, kFlipCntl);
+	d->fwLamp = lamp(d);
 	if (gone(d)) return kADGone;
 	if (m.srcW < 640 || m.srcH < 400 || m.hActive < 640 || m.vActive < 400 || d->strideBytes < m.srcW * 4 || !d->fwAddr || (d->fwAddr & 0xff))
 		return kADNotPlain;
@@ -184,6 +194,14 @@ void adUnderflowClear(ADisp *d)
 	if (c == kGone) return;
 	hw(d, kHubpCntl, c | kUnderflowClear);
 	hw(d, kHubpCntl, c & ~kUnderflowClear);
+}
+
+void adLamp(ADisp *d, bool on)
+{
+	if (!d->taken || gone(d)) return;
+	const uint32_t c = lamp(d), ours = kLampOn | kLampOurs;
+	if (c == kGone || d->fwLamp == kGone) return;
+	d->io.wr(d->io.ctx, d->base + kLamp, (c & ~ours) | (on ? d->fwLamp & ours : kLampOurs));
 }
 
 ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b)

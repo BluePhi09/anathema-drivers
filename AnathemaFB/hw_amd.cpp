@@ -20,6 +20,7 @@ struct Amd {
 	IOBufferMemoryDescriptor *wire;                 // the accelerator family wants pages it can wire, and copies frames there that we don't take (amdFlipPush)
 	uint32_t *line;
 	bool stopped, tried;                            // tried: there are no screens to be had, said once
+	uint64_t backNS;                                // when a card that was given up was asked last
 	uint64_t said, softNS;                          // softNS: when WindowServer said that software draws now
 	uint32_t row, from, to;                         // the copy into the screen shown (amdLook)
 };
@@ -40,7 +41,7 @@ static void wr(void *c, uint32_t r, uint32_t v)
 }
 static void wait(void *, uint32_t us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }
 static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
-static const uint64_t kLateFrameNS = 500000000, kLookNS = 5000000;
+static const uint64_t kLateFrameNS = 500000000, kLookNS = 5000000, kBackNS = 1000000000;
 static uint64_t nowUs(void *) { return nowNS() / 1000; }
 
 static IOMemoryMap *window(FBHW *h, uint64_t off, uint64_t len)
@@ -131,8 +132,11 @@ static APDone look(Amd *a)       // lock held
 	const bool home = a->p.front < 0;
 	const APDone d = apLook(&a->p, nowNS());
 	if (d != kAPStuck) return d;
+	ADState s;
+	const bool known = adState(&a->p.d, &s) == kADOk;
 	if (home) FB_LOG("radeon: the way back to the firmware's screen never came: software's picture is copied into the one shown");
-	else FB_LOG("radeon: frame %llu never came on the screen (%d. time): frames are drawn into the picture shown", frame, a->p.gaveUp);
+	else FB_LOG("radeon: frame %llu never came on the screen (%d. time, %d count): frames are drawn into the picture shown (0x%llx, panel's frame %u)", frame,
+	            a->p.gaveUps, a->p.gaveUp, known ? s.inUse : 0ull, known ? s.frame : 0u);
 	return d;
 }
 
@@ -150,7 +154,7 @@ static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, ui
 	}
 	// a last frame that comes after software took over would hide everything software draws from then on
 	if (a->stopped || (a->softNS && nowNS() - a->softNS < kLateFrameNS)) return true;
-	apAgain(&a->p);
+	apAgain(&a->p, nowNS());
 	// a card that is gone takes frames and shows none: nothing waits for it
 	for (int i = 0; i < 2 && apTarget(&a->p, &to); i++) {
 		bool busy;
@@ -239,6 +243,10 @@ uint32_t amdLook(FBHW *h)
 	Amd *a = A(h);
 	uint32_t ms = 200, from, to;
 	IOLockLock(a->lock);
+	if (!a->stopped && a->p.d.dead && nowNS() - a->backNS >= kBackNS) {
+		a->backNS = nowNS();
+		if (apBack(&a->p, a->backNS)) FB_LOG("radeon: the card answers again: the picture goes on");
+	}
 	if (!a->stopped) {
 		look(a);
 		if (a->p.going) ms = 10;
@@ -270,9 +278,46 @@ IOMemoryDescriptor *amdFlipMemory(FBHW *h)
 	return md;
 }
 
+static void settle(Amd *a)       // lock held, but not all the time: until the flip under way is there or given up
+{
+	while (!a->stopped && look(a) == kAPWait && !a->p.stuck) {
+		IOLockUnlock(a->lock);
+		IOSleep(1);
+		IOLockLock(a->lock);
+	}
+}
+
+// Display sleep and back. What the firmware set stays as it is: timing, clocks, link, brightness
+bool amdPower(FBHW *h, bool on)
+{
+	Amd *a = A(h);
+	uint32_t to;
+	if (!a || !a->lock) return false;
+	IOLockLock(a->lock);
+	if (!a->stopped && a->p.off == on) settle(a);
+	bool ok = !a->stopped && a->p.off == on;
+	if (ok && on) {
+		apOn(&a->p, nowNS());
+		settle(a);                              // the lamp once the newest picture is there
+		adLamp(&a->p.d, true);
+	} else if (ok) {
+		screens(h);
+		if ((ok = apTarget(&a->p, &to))) {
+			if (apBlack(&a->p, to)) memset(at(h, to), 0, h->surfMax);
+			__asm__ volatile("sfence" ::: "memory");
+			apOff(&a->p, to, nowNS());
+			settle(a);
+		}
+	}
+	ok = ok && !a->p.d.dead;
+	IOLockUnlock(a->lock);
+	return ok;
+}
+
 void amdSleep(FBHW *h)
 {
 	amdFlipHome(h);
+	amdPower(h, true);                              // the lamp as the firmware had it
 	IOLockLock(A(h)->lock);
 	A(h)->stopped = true;
 	IOLockUnlock(A(h)->lock);
@@ -293,7 +338,7 @@ bool amdWake(FBHW *h)
 		a->p.front = -1;
 		a->p.stuck = a->p.homeNext = false;
 		a->p.going = true;                      // the way home from before may still be under way: the chip takes one at a time
-		a->p.askedNS = nowNS();
+		apAsked(&a->p, nowNS());
 		a->p.gaveUp = 0;                        // it starts afresh
 		a->p.newest = a->p.home;
 	}

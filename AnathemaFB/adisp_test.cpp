@@ -103,7 +103,7 @@ static void panel()
 	const uint32_t seen = at;
 	c.deaf = true;
 	CHECK(apTarget(&p, &at)); q = apShow(&p, at, ns(), &busy);
-	dly(&c, 99000); CHECK(apDone(&p, q, ns()) == kAPWait);
+	for (int i = 0; i < 99; i++) { dly(&c, 1000); CHECK(apDone(&p, q, ns()) == kAPWait); }
 	dly(&c, 2000); CHECK(apDone(&p, q, ns()) == kAPStuck && p.stuck && apDone(&p, q, ns()) == kAPDone);
 	CHECK(apTarget(&p, &at) && at == seen && apShow(&p, at, ns(), &busy) == 0 && !busy);
 	uint32_t from = 0, to = 0;
@@ -113,10 +113,11 @@ static void panel()
 	CHECK(apLook(&p, ns()) == kAPDone && apBehind(&p, &from, &to) && from == seen && to == p.home);
 	apCopied(&p, to); CHECK(!apBehind(&p, &from, &to));
 	for (int i = 2; i <= kAPGiveUps + 1; i++) {                 // flips again, but not for ever
-		apAgain(&p); CHECK(p.stuck == (i > kAPGiveUps));
+		apAgain(&p, ns()); CHECK(p.stuck == (i > kAPGiveUps));
 		if (p.stuck) break;
 		CHECK(apTarget(&p, &at) && at != p.home); q = apShow(&p, at, ns(), &busy); CHECK(q);
-		c.deaf = true; dly(&c, 101000); CHECK(apDone(&p, q, ns()) == kAPStuck && p.gaveUp == i);
+		c.deaf = true; for (int k = 0; k < 9; k++) { dly(&c, 11000); CHECK(apDone(&p, q, ns()) == kAPWait); }
+		dly(&c, 2000); CHECK(apDone(&p, q, ns()) == kAPStuck && p.gaveUp == i);
 		c.deaf = false; dly(&c, 17000); CHECK(apLook(&p, ns()) == kAPDone);
 	}
 	// a flip while one is on its way, waited for by nobody: the frame goes where the chip looks
@@ -126,7 +127,7 @@ static void panel()
 	dly(&c, 17000);
 	panelUp(&p); c.deaf = true; adFlip(&p.d, VRAM + p.scr[1]);  // the same with nothing under way that we know of
 	CHECK(!p.going && apShow(&p, p.scr[0], ns(), &busy) == 0 && busy && apLook(&p, ns()) == kAPWait);
-	apAgain(&p); CHECK(p.stuck);                                // no flip before the way home came through
+	apAgain(&p, ns()); CHECK(p.stuck);                                // no flip before the way home came through
 	c.deaf = false; dly(&c, 17000);
 	// software draws and the way home never comes through: its screen is to be copied, again and again; the way home is asked for once a second
 	panelUp(&p);
@@ -134,10 +135,11 @@ static void panel()
 	const uint32_t last = at;
 	c.deaf = true; apHome(&p, ns());
 	CHECK(apLook(&p, ns()) == kAPWait && !apBehind(&p, &from, &to));
-	dly(&c, 101000); CHECK(apLook(&p, ns()) == kAPStuck);
+	for (int i = 0; i < 9; i++) { dly(&c, 11000); CHECK(apLook(&p, ns()) == kAPWait); }
+	dly(&c, 2000); CHECK(apLook(&p, ns()) == kAPStuck);
 	for (int i = 0; i < 3; i++) { CHECK(apBehind(&p, &from, &to) && from == p.home && to == last); apCopied(&p, to); }
 	const int n0 = c.writes;
-	for (int i = 0; i < 30; i++) { dly(&c, 100000); CHECK(apLook(&p, ns()) == kAPWait); }
+	for (int i = 0; i < 300; i++) { dly(&c, 10100); CHECK(apLook(&p, ns()) == kAPWait); }
 	CHECK(c.writes == n0 + 6);                                  // two registers each time
 	c.deaf = false; dly(&c, 17000); CHECK(apLook(&p, ns()) == kAPDone && !apBehind(&p, &from, &to));
 

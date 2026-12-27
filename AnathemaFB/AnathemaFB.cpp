@@ -920,6 +920,10 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 			FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
 		}
 	}
+	if (attribute == kIOPowerAttribute && value && !poweredOff && hw.kind == kFBAmd) {
+		if (value >= 2) displayOn = true;
+		if (displayOn && amdPower(&hw, value >= 2)) FB_LOG("radeon: display %s", value >= 2 ? "on" : "asleep");
+	}
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
 	if (off) {

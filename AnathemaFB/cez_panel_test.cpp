@@ -12,13 +12,13 @@ static const uint64_t VRAM = 0xf400000000ULL;
 static uint32_t regs[1];
 static struct { uint8_t *p; uint8_t *data() { return p; } } mem;
 static uint64_t ns = 1000000000;
-static uint32_t tick = 1, writes;
+static uint32_t tick = 1, writes, stallAt, stallMS;        // the stallAt. register write from now takes stallMS: a virtual machine's host is busy
 static struct cez *chip;
 static void pass(uint64_t us) { ns += us * 1000; }
 struct Reg {
 	uint32_t o;
 	operator uint32_t() const { return cez_mmio_read(chip, o * 4); }
-	void operator=(uint32_t v) const { writes++; cez_mmio_write(chip, o * 4, v); }
+	void operator=(uint32_t v) const { writes++; if (stallAt && !--stallAt) pass(stallMS * 1000); cez_mmio_write(chip, o * 4, v); }
 };
 #define AMD_REG(h, r) (Reg{r})
 #include "amd_kit.h"
@@ -48,6 +48,7 @@ static bool seen(uint32_t c)          // the picture on the panel, by its rows a
 	}
 	return true;
 }
+static bool black() { const struct cez_panel p = panel(); for (uint64_t i = 0; i < (uint64_t)H * p.stride; i += 4096 - 4) if (mem.data()[p.offset + i]) return false; return true; }
 static AnaScanoutFrame frame(uint32_t c)
 {
 	draw(surf->p, c);
@@ -128,6 +129,58 @@ int main()
 		amdFlipServer(&h, true); live(1200); for (int i = 20; i < 24; i++) { OK(show(i)); live(300); OK(seen(i)); }
 		down();
 	}
+
+	// a host that is busy for a while in the middle of a flip is no dead flip: no give-up, as often as it happens
+	OK(up("busy host"));
+	for (int i = 1; i <= 60; i++) { stallAt = 1 + i % 2; stallMS = 90 + i * 7; AnaScanoutFrame f = frame(i); OK(!amdFlipShow(&h, &f)); while (!amdFlipDone(&h, f.seq)) IOSleep(1); OK(seen(i)); live(i % 9); }
+	OK(!A(&h)->p.gaveUps && !A(&h)->p.stuck);
+	down();
+
+	// flips that are lost now and then are forgiven after good ones; five in a row end the flips for a minute, not for good
+	OK(up("now and then"));
+	for (int k = 0; k < 12; k++) { sw("noflip=1"); OK(show(5000 + k)); live(1200); OK(seen(5000 + k)); for (int i = 0; i < 610; i++) { AnaScanoutFrame f = {}; f.w = W; f.h = H; f.stride = W * 4; f.format = 'BGRA'; f.md = surf; OK(!amdFlipShow(&h, &f)); while (!amdFlipDone(&h, f.seq)) IOSleep(1); } }
+	OK(A(&h)->p.gaveUps == 12 && !A(&h)->p.stuck); down();
+	OK(up("a bad minute"));
+	for (int k = 0; k < 5; k++) { sw("noflip=1"); OK(show(k)); live(1200); OK(show(k + 100)); }
+	OK(A(&h)->p.stuck); OK(show(200)); live(300); OK(seen(200) && A(&h)->p.stuck);
+	live(61500); OK(show(201) && show(202)); OK(seen(202) && !A(&h)->p.stuck); down();
+
+	// display sleep: dark, no flips, and the newest picture when it comes back, whoever drew it
+	for (int k = 0; k < 6; k++) {
+		OK(up("screen off")); const uint32_t l0 = panel().lamp;
+		for (int i = 1; i < 4 + k; i++) OK(show(i));
+		if (k & 1) OK(show(50, false));                                        // one on its way
+		OK(amdPower(&h, false)); OK(!amdPower(&h, false)); OK(black() && !panel().lamp);
+		live(300);
+		for (int i = 60; i < 60 + k; i++) { OK(show(i)); live(k * 9); }        // drawn while it is off
+		uint32_t want = k ? 59 + k : 3;
+		if (k == 3) { amdFlipServer(&h, false); software(want = 77); live(100); }
+		if (k == 4) { amdFlipServer(&h, false); software(76); amdFlipServer(&h, true); live(600); OK(show(want = 78)); }
+		OK(black() && !panel().lamp);
+		if (k == 5) sw("noflip=-1");
+		OK(amdPower(&h, true)); OK(panel().lamp == l0); live(300); OK(seen(want));
+		if (k == 3) amdFlipServer(&h, true);
+		if (k == 5) { sw("noflip=0"); live(1500); }
+		for (int i = 90; i < 99; i++) { OK(show(i)); OK(seen(i)); }
+		if (k & 1) amdPower(&h, false);                                        // unloaded while it is off: the panel is left lit
+		amdStop(&h); OK(panel().lamp == l0); down();
+	}
+	OK(up("asleep while the screen is off")); OK(show(1)); OK(amdPower(&h, false)); amdSleep(&h); OK(amdWake(&h)); OK(panel().lit && panel().lamp); OK(!amdPower(&h, true)); amdFlipServer(&h, true); OK(show(2) && seen(2)); down();
+	OK(up("gone while the screen is off")); OK(show(1)); OK(amdPower(&h, false)); sw("gone=1"); show(2); OK(!amdPower(&h, true)); show(3); live(200); down();
+	OK(up("counter stands still when it comes back")); OK(show(1)); OK(amdPower(&h, false)); sw("nocount=1"); amdPower(&h, true); OK(panel().lamp); down();
+
+	// no answer for a while, then the same card again: the picture goes on, whatever was drawn meanwhile and wherever it stopped
+	const char *away[] = {"gone=1", "goneflip=1", "goneflip=2", "gonehalf=1"};
+	for (const char *n : away) for (int k = 0; k < 2; k++) {
+		OK(up("away for a while")); for (int i = 1; i < 5; i++) OK(show(i)); sw(n);
+		for (int i = 5; i < 9; i++) { show(i); live(30); } live(1500); OK(A(&h)->p.d.dead);
+		if (k) amdFlipServer(&h, false);
+		sw("gone=0"); if (k) software(20); live(1500); OK(!A(&h)->p.d.dead);
+		if (k) { live(700); OK(seen(20)); amdFlipServer(&h, true); }
+		for (int i = 30; i < 40; i++) { OK(show(i)); OK(seen(i)); } down();
+	}
+	// it comes back dark: nothing is written to it
+	OK(up("back, but dark")); OK(show(1)); sw("gone=1"); show(2); live(1500); sw("gone=0"); sw("dark=1"); { const uint32_t w = writes; live(3000); show(3); OK(writes == w && A(&h)->p.d.dead); } down();
 
 	// the card gone: before a flip, between its halves, right after, for good and for a moment
 	const char *lost[] = {"gone=1", "goneflip=1", "goneflip=2", "gonehalf=1"};
