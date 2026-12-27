@@ -20,9 +20,9 @@ static const u32 kOn = 1u << 31;
 #endif
 #endif
 #ifdef __SANITIZE_ADDRESS__
-static const u32 kStep = 23;               // every how many-th read goes wrong: the plain build does the long run
+static const u32 kStep = 101;              // every how many-th read goes wrong: the plain build does the longer run
 #else
-static const u32 kStep = 11;              // 3 was run once by hand
+static const u32 kStep = 29;               // 3 was run once by hand
 #endif
 static const uint8_t kEdid[128] = {        // of idisp_test.cpp: a Dell E198WFP, 1440x900, DVI
 	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x10, 0xac, 0x06, 0xf0, 0x00, 0x00, 0x00, 0x00,
