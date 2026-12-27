@@ -312,6 +312,7 @@ bool AnxWiFiController::start(IOService *provider)
 	}
 	if (!be) {
 		ALOG("no backend");
+		startAgain = !useMock;          /* a card that answers only ones has not even a chip number */
 		goto fail;
 	}
 	{

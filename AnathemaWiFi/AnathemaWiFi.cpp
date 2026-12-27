@@ -235,6 +235,7 @@ bool AnathemaWiFi::start(IOService *provider)
 	be = anxwifi_backend_create(this, pci, &client);
 	if (!be) {
 		LOG("no backend for this device");
+		startAgain = true;              /* a card that answers only ones has not even a chip number */
 		goto fail;
 	}
 	/* the firmware is booted here so the MAC address is known before the interface is attached */
