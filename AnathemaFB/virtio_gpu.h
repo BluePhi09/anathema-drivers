@@ -81,6 +81,10 @@ struct VGPU {
 	bool parking;                    // asleep, but on its way to rest with its state: what is sent still goes out (under lock)
 	bool parked;                     // it rests with its state: whoever has something to send waits (under lock)
 	bool keptState;                  // the last wake found the state still there
+	struct AnaPCIBack *back;         // its config space as it was while it ran (shared/pci_back.h)
+	uint8_t regBar;                  // the config register of the BAR with the common registers
+	uint64_t lookedAt;               // when its status was last looked at, and how often it was lost (under wakeLock)
+	uint32_t losses;
 	struct VHostMap { IOMemoryDescriptor *md; VHostMap *next; } *hostMaps;   // host blobs programs may have mapped (under lock)
 	bool mapsHeld;                   // their mappings are held: the device's memory is not there (under lock; virtio_park.h)
 	IOLock *wakeLock;

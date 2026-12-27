@@ -17,7 +17,8 @@ typedef int task_t;
 enum { kIOReturnSuccess = 0, kIOReturnError = 0x2bc, kIOReturnUnsupported = 0x2c7, kIOReturnBadArgument = 0x2c2,
        kIOReturnNotReady = 0x2d8, kIOReturnNotResponding = 0x2ed, kIOReturnBusy = 0x2d5, kIOReturnNoMemory = 0x2bd };
 enum { kernel_task = 0, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryMapperNone = 1, kIOMapInhibitCache = 1 };
-enum { kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigCommand = 4, kIOPCICommandMemorySpace = 2, kIOPCIConfigClassCode = 9 };
+enum { kIOPCIConfigVendorID = 0, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIMSICapability = 5, kIOPCIPCIExpressCapability = 0x10, kIOPCIMSIXCapability = 0x11,
+       kIOPCIConfigCommand = 4, kIOPCICommandMemorySpace = 2, kIOPCIConfigClassCode = 9 };
 enum { THREAD_UNINT = 0, kMicrosecondScale = 1000, kMillisecondScale = 1000000 };
 #define PAGE_SIZE 4096ul
 #define round_page(x) (((x) + PAGE_SIZE - 1) & ~(PAGE_SIZE - 1))
@@ -131,17 +132,30 @@ struct IOPCIDevice {
 	uint8_t configRead8(int o) { return cfg[o & 255]; }
 	uint16_t configRead16(int o) { uint16_t v; memcpy(&v, cfg + (o & 254), 2); return v; }
 	uint32_t configRead32(int o) { uint32_t v; memcpy(&v, cfg + (o & 252), 4); return v; }
+	void configWrite8(int o, uint8_t v) { cfg[o & 255] = v; }
 	void configWrite16(int o, uint16_t v) { memcpy(cfg + (o & 254), &v, 2); }
+	void configWrite32(int o, uint32_t v) { memcpy(cfg + (o & 252), &v, 4); }
+	int space; bool isInactive() { return false; }
+	uint16_t configRead16(int, int o) { return configRead16(o); }
+	void configWrite16(int, int o, uint16_t v) { configWrite16(o, v); }
+	bool findPCICapability(uint8_t id, uint8_t *at)
+	{
+		uint8_t p = cfg[0x34];
+		for (int i = 0; p && p != 0xff && i < 48; i++, p = cfg[p + 1]) if (cfg[p] == id) { *at = p; return true; }
+		return false;
+	}
 	bool setMemoryEnable(bool) { return true; }
 	bool setBusMasterEnable(bool on) { bool was = master; master = on; return was; }
-	IOMemoryMap *mapDeviceMemoryWithRegister(int, int)
+	IOMemoryMap *mapDeviceMemoryWithRegister(int, int = 0)
 	{
 		if (!kit::may("mapped")) return nullptr;
 		auto *m = new IOMemoryMap; m->p = bar; m->len = barLen; return m;
 	}
 	IODeviceMemory *getDeviceMemoryWithRegister(int) { return nullptr; }
 };
-struct IOService; struct IOWorkLoop; struct IOFilterInterruptEventSource;
+struct IOService; struct IOFilterInterruptEventSource; struct IOWorkLoop { template <class... A> IOReturn runAction(A...) { return 0; } };
+enum { kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart };
+// IOFilterInterruptEventSource;
 static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
 {
 	auto i = kit::args.find(n);

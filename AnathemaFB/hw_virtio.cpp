@@ -30,6 +30,7 @@
 #include "virtio_gpu.h"
 #include "probe_policy.h"
 #include "virtio_park.h"
+#include "../shared/pci_back.h"
 #include <pexpert/pexpert.h>
 // The SDK's IOPMAssertionTypes.h is empty but for its licence, and RootDomain.h needs these names. The widths are those in
 // the kernel's own symbols (createPMAssertion(y, j, ...), setPMAssertionLevel(y, j)); on is 255 as in the public IOPMLib.h
@@ -140,7 +141,7 @@ struct VHead {
 	uint64_t cursorPa;
 	thread_call_t cursorCall;
 	thread_call_t hideCall;          // a hide that waits a moment (see cursorShow)
-	uint32_t wakes;                  // tries left for a device that did not come back after a sleep (under g->wakeLock)
+	uint32_t wakes;                  // tries left for a device that did not come back after a sleep or went away (under g->wakeLock); 1 stays
 	uint64_t wokeAt;                 // the last try
 	VGPU *g;
 };
@@ -246,7 +247,7 @@ static bool findCaps(VGPU *g)
 		if (id == 0x09) {
 			uint8_t type = g->pci->configRead8(p + 3), bar = g->pci->configRead8(p + 4);
 			uint32_t off = g->pci->configRead32(p + 8);
-			if (type == CAP_COMMON && !g->common) mapCap(g, bar, off, 0x38, &g->common);
+			if (type == CAP_COMMON && !g->common) { if (mapCap(g, bar, off, 0x38, &g->common)) g->regBar = (uint8_t)(kIOPCIConfigBaseAddress0 + bar * 4); }
 			else if (type == CAP_DEVICE && !g->devcfg) mapCap(g, bar, off, 16, &g->devcfg);
 			else if (type == CAP_ISR && !g->isr) mapCap(g, bar, off, 1, &g->isr);
 			else if (type == CAP_NOTIFY && !g->notify && mapCap(g, bar, off, 2, &g->notify, &g->notifyRoom))
@@ -906,6 +907,8 @@ bool virtioProbe(FBHW *h)
 	g->scanouts = *(volatile uint32_t *)(g->devcfg + 8);
 	if (g->scanouts > MAX_HEADS) g->scanouts = MAX_HEADS;
 	if (!displayInfo(g)) return false;
+	g->back = IONew(AnaPCIBack, 1);
+	if (g->back) { g->back->saved = false; anaPCIBack(g->back, g->pci, g->regBar, true); }
 	if (g->virgl) vg3dDeviceUp(g);
 	FB_LOG("virtio: %u scanouts, edid %d, blob %d, virgl %d, context init %d, %u capsets, host-visible %llu MiB, "
 	       "queue %u%s, scanout 0 %ux%u (%s)", g->scanouts, g->edid, g->blob, g->virgl, g->ctxInit, g->numCapsets,
@@ -1187,11 +1190,13 @@ static bool ownScanout(VGPU *g, VHead *v);
 static bool refreshHead(VGPU *g, VHead *v);
 
 static void wakeAgain(FBHW *h);
+static void lookLost(VGPU *g);
 
 bool virtioRefresh(FBHW *h, bool *sent)
 {
 	VHead *v = headOf(h);
 	const uint32_t before = v ? v->sends : 0;
+	if (v && !v->wakes) lookLost((VGPU *)h->virt);
 	if (v && v->wakes) wakeAgain(h);
 	const bool ok = refreshHead((VGPU *)h->virt, v);
 	if (sent) *sent = v && v->sends != before;
@@ -1826,10 +1831,12 @@ static bool wakeHead(FBHW *h, bool retry)
 	if (retry && (!ok || !v->wakes)) { IOLockUnlock(g->wakeLock); return false; }     // asleep again, or stopped
 	// macOS sets no mode after a wake, so without another try the screen stayed black until the next sleep
 	v->wakes = retry ? v->wakes - 1 : ok ? 10 : 0;
-	const uint32_t left = v->wakes;
 	v->wokeAt = mach_absolute_time();
 	if (ok && g->asleep && !(g->keptState = unpark(g))) {
 		g->pci->setMemoryEnable(true);
+		// (not at the wake itself: macOS is still giving out the addresses then)
+		if (retry && c8(g, C_STATUS) == 0xff && g->back && anaPCIBack(g->back, g->pci, g->regBar, false))
+			FB_LOG("virtio: the device had lost its addresses, written back");
 		resetDevice(g);                                  // before the pages of what was on the queue are used again
 		g->pci->setBusMasterEnable(true);
 		IOLockLock(g->lock);
@@ -1843,12 +1850,19 @@ static bool wakeHead(FBHW *h, bool retry)
 		g->asleep = !ok;                                 // still true: nothing is sent, so nobody waits for an answer
 		g->stuck = g->silent = false;
 		IOLockUnlock(g->lock);
+		if (ok && !retry && g->back) {                   // the addresses may be others after a sleep
+			anaPCIBackForget(g->back);
+			anaPCIBack(g->back, g->pci, g->regBar, true);
+		}
+		if (ok) v->wakes = 10;                           // for the mode below
+		else if (!v->wakes) v->wakes = 1;                // never the end: nobody else would bring the picture back
 		if (ok && g->virgl) vg3dDeviceUp(g);
 		// whether it is up or not: their contexts are gone, and nobody may wait for the memory for good
 		IOLockLock(g->lock);
 		vgHoldMaps(g, false);
 		IOLockUnlock(g->lock);
 	}
+	const uint32_t left = v->wakes;
 	IOLockUnlock(g->wakeLock);
 	if (!ok) return false;
 	if (!g->keptState) createBlob(g, v);
@@ -1874,16 +1888,38 @@ static bool wakeHead(FBHW *h, bool retry)
 
 bool virtioWake(FBHW *h) { return wakeHead(h, false); }
 
-// from the refresh: once a second, ten times
+// from the refresh: once a second, ten times, then every five seconds for as long as the device is away
 static void wakeAgain(FBHW *h)
 {
 	VHead *v = headOf(h);
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - v->wokeAt, &ns);
-	if (ns < 1000000000ull) return;
-	const bool last = v->wakes == 1;
-	if (wakeHead(h, true)) FB_LOG("virtio: output %u: the device is back after the sleep", v->index);
-	else if (last && !v->wakes) FB_LOG("virtio: output %u: the device did not come back after the sleep", v->index);
+	const uint32_t before = v->wakes;
+	if (ns < (before > 1 ? 1000000000ull : 5000000000ull)) return;
+	if (wakeHead(h, true)) FB_LOG("virtio: output %u: the device is back", v->index);
+	else if (before == 2 && v->wakes == 1) FB_LOG("virtio: output %u: the device did not come back, still asked", v->index);
+}
+
+// from the refresh, once a second: a device that lost its power or was reset while the machine ran has forgotten everything, answers
+// nothing and says nothing. Its status byte tells: ours has DRIVER_OK, a reset one is 0, one that is not there reads all ones.
+static bool statusLost(VGPU *g) { const uint8_t s = c8(g, C_STATUS); return s == 0xff || !(s & ST_DRIVER_OK); }
+
+static void lookLost(VGPU *g)
+{
+	if (!g || g->asleep || g->stopped) return;
+	uint64_t ns = 0;
+	const uint64_t now = mach_absolute_time();
+	absolutetime_to_nanoseconds(now - g->lookedAt, &ns);
+	if (ns < 1000000000ull || !IOLockTryLock(g->wakeLock)) return;   // (taken: it goes to sleep or is being set up)
+	g->lookedAt = now;
+	if (!g->asleep && !g->stopped && statusLost(g) && statusLost(g)) {
+		if (g->losses++ < 8) FB_LOG("virtio: the device is gone or was reset (status %02x), asked again every second", c8(g, C_STATUS));
+		IOLockLock(g->lock);
+		g->asleep = true;                                // nothing is sent, nobody waits for an answer
+		IOLockUnlock(g->lock);
+		for (VHead *v : g->heads) if (v) { v->wakes = 10; v->wokeAt = now; }
+	}
+	IOLockUnlock(g->wakeLock);
 }
 
 void virtioFree(FBHW *h)
@@ -1942,5 +1978,6 @@ void virtioFree(FBHW *h)
 	if (g->awakeLock) IOLockFree(g->awakeLock);
 	if (g->shares) IODelete(g->shares, VGPU::SyncShare, 4096);
 	if (g->blobAt) IODelete(g->blobAt, VGPU::VBlobAt, 1024);
+	if (g->back) IODelete(g->back, AnaPCIBack, 1);
 	IODelete(g, VGPU, 1);
 }
