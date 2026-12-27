@@ -35,7 +35,9 @@ static void *memory(uint64_t n) { if (no()) return nullptr; void *p = malloc(n);
 static void IODelay(unsigned) {}
 static void IOSleep(unsigned) {}
 static void OSSynchronizeIO() {}
-static uint64_t mach_absolute_time() { static uint64_t t; return t += 1000; }
+static uint64_t clockNs;
+static uint64_t mach_absolute_time() { return clockNs += 1000; }
+static void later(double s) { clockNs += (uint64_t)(s * 1e9); }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int aThread;
 static thread_t current_thread() { return (thread_t)&aThread; }
@@ -128,6 +130,7 @@ bool idProbe(IDisp *d)
 bool idCanSetModes(const IDisp *) { return true; }
 bool idColdStart(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
 uint32_t idPlugged(IDisp *) { return plugged; }
+const IDPlug *idPlug(const IDisp *) { static const IDPlug p = {}; return &p; }
 bool idFindMonitor(IDisp *d, uint32_t at)
 {
 	for (int p = 1; p <= 3; p++)
@@ -305,7 +308,7 @@ static void testSockets()
 	Intel *in = I(&h);
 	sets = 0;
 	sockets(0, 0, 0, 0);
-	CHECK(intelReplug(&h) == 1 && !sets && in->d.on);
+	CHECK(intelReplug(&h) == 4 && !sets && in->d.on && !intelNoMonitor(&h));     // moving a cable takes a moment: macOS isn't told yet
 	sockets(4, 0, 1, 0);                                    // the same monitor, one socket further
 	const uint32_t size = h.modes[h.curMode].srcW;
 	CHECK(intelReplug(&h) >= 2 && sets == 1 && in->d.on && in->d.ddi == 2 && h.ddi == 2 && h.modes[h.curMode].srcW == size);
@@ -318,7 +321,7 @@ static void testSockets()
 	// the screen goes off, the monitor is pulled, the screen comes on and fails, the monitor comes back
 	CHECK(intelPower(&h, false) && !in->d.on);
 	sockets(0, 0, 0, 0);
-	CHECK(intelReplug(&h) == 1);
+	CHECK(intelReplug(&h) == 4);
 	setsFail = 1;
 	CHECK(!intelPower(&h, true) && !in->d.on);
 	sockets(4, 0, 1, 0);
@@ -328,6 +331,72 @@ static void testSockets()
 	sockets(2, 6, 0, 0);
 	CHECK(intelReplug(&h) == 3 && !in->d.on && in->d.ddi == 1);
 	CHECK(intelPower(&h, true) && in->d.on);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// a pulled monitor: macOS is told once, when it is sure, and told again when one comes, whichever
+static void testPulled()
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	Intel *in = I(&h);
+	const uint32_t own = 1u << in->d.ddi, was[4] = {plugged, monitorIn[1], monitorIn[2], monitorIn[3]};
+	auto back = [&] { sockets(was[0], was[1], was[2], was[3]); };
+	CHECK(plugged & own && !intelNoMonitor(&h));
+	later(60);
+	intelReplug(&h);                                        // the firmware's link here isn't what the search finds
+	CHECK(intelReplug(&h) == 2 && intelSeesUnplug(&h));
+	sets = 0;
+	sockets(0, 0, 0, 0);
+	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4 && intelLookAgain(&h) == 1000 && !intelNoMonitor(&h));
+	later(1);
+	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4);
+	later(1);
+	CHECK(intelReplug(&h) == 1 && intelNoMonitor(&h) && !sets && in->d.on);      // the picture runs on
+	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4 && intelLookAgain(&h) == 2000);
+	back();
+	CHECK(intelReplug(&h) == 3 && !intelNoMonitor(&h) && in->d.on);              // the same one, and macOS has to hear of it
+	CHECK(intelReplug(&h) == 2);
+	// out and in again before anybody was told
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 4);
+	back();
+	CHECK(intelReplug(&h) == 2);
+	later(5);
+	sockets(0, 0, 0, 0);                                    // the time counts from this one
+	CHECK(intelReplug(&h) == 4);
+	back();
+	CHECK(intelReplug(&h) == 2);
+	// it leaves its socket while the screen is off and takes six seconds after it comes on: never gone
+	CHECK(intelPower(&h, false));
+	sockets(0, 0, 0, 0);
+	for (int i = 0; i < 20; i++) { CHECK(intelReplug(&h) == 4 && !intelNoMonitor(&h)); later(30); }
+	CHECK(intelPower(&h, true));
+	for (int i = 0; i < 6; i++) { CHECK(intelReplug(&h) == 4 && !intelNoMonitor(&h)); later(1); }
+	back();
+	CHECK(intelReplug(&h) == 2 && in->d.on);
+	// really pulled while the screen was off: told after it comes on
+	CHECK(intelPower(&h, false));
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 4 && intelPower(&h, true) && intelReplug(&h) == 4);
+	later(11);
+	CHECK(intelReplug(&h) == 1 && intelNoMonitor(&h));
+	// macOS turns the output off, and something is plugged in that doesn't talk at once: then the same monitor
+	CHECK(intelPower(&h, false));
+	sockets(own, 0, 0, 0);
+	CHECK(intelReplug(&h) == 4 && intelNoMonitor(&h));
+	back();
+	CHECK(intelReplug(&h) == 3 && !intelNoMonitor(&h) && !in->d.on && intelPower(&h, true) && in->d.on);
+	// another one, after macOS was told
+	later(11);
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 4);
+	later(2);
+	CHECK(intelReplug(&h) == 1);
+	sockets(8, 0, 0, 9);
+	CHECK(intelReplug(&h) == 3 && !intelNoMonitor(&h) && in->d.ddi == 3 && intelSeesUnplug(&h));
 	intelStop(&h);
 	intelFree(&h);
 }
@@ -343,7 +412,10 @@ static void testFirmwareAlone()
 	offered[0] = mode(1920, 1080);
 	offeredN = 0;
 	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && !intelNoMonitor(&h) && h.modeCount == 1 && !sets && I(&h)->d.on);
-	CHECK(intelReplug(&h) == 1 && !sets);
+	later(60);
+	CHECK(intelReplug(&h) == 4 && !sets && !intelNoMonitor(&h));      // no socket ever showed one: nothing was pulled
+	later(60);
+	CHECK(intelReplug(&h) == 4 && !intelNoMonitor(&h) && !intelSeesUnplug(&h));
 	plugged = 2;
 	CHECK(intelReplug(&h) == 4 && !sets && I(&h)->d.on);
 	monitorIn[1] = 3;
@@ -487,6 +559,7 @@ int main(int argc, char **argv)
 	if (!only || only == 3) testClockRace();
 	if (!only || only == 8) testNoMonitor();
 	if (!only || only == 9) testSockets();
+	if (!only || only == 9) testPulled();
 	if (!only || only == 10) testFirmwareAlone();
 	if (!only || only == 11) testNoMemory();
 	if (!only || only == 4) testStride();

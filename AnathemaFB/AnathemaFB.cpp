@@ -405,6 +405,9 @@ void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 	t->setTimeoutMS(1000);
 }
 
+// AnathemaPlatform looks for it (laptop_glue.h): macOS hears of a pulled monitor from here
+#define kReportsUnplug "AnathemaReportsUnplug"
+
 void AnathemaFB::startInterrupts()
 {
 	// MSI if the device offers it: index 0 is the legacy line, shared with others
@@ -433,6 +436,7 @@ void AnathemaFB::startInterrupts()
 		FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
 		setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
 	}
+	if (intelSeesUnplug(&hw)) setProperty(kReportsUnplug, true);
 	if (uint32_t ms = intelLookAgain(&hw)) plugTimer->setTimeoutMS(ms);
 }
 
@@ -488,12 +492,12 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	fb->plugAsked = false;
 	if (uint32_t ms = intelLookAgain(&fb->hw)) fb->plugTimer->setTimeoutMS(ms);
-	if (r > 3) return;                                         // still no monitor, or nothing has changed
-	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
-	if (r == 3) {
-		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
-		fb->irqClient[1].call();
-	}
+	if (r > 3) return;                                         // still no monitor, or nothing to tell
+	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "a monitor");
+	if (r == 2) return;
+	fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
+	if (intelSeesUnplug(&fb->hw)) fb->setProperty(kReportsUnplug, true);
+	fb->irqClient[1].call();                                   // macOS asks getAttributeForConnection whether one is there
 }
 
 IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc proc, OSObject *target, void *ref,
@@ -856,6 +860,7 @@ void AnathemaFB::hardwareWake()
 	          intelSetsModes(&hw) && intelPower(&hw, true);
 	if (hw.intel) intelIrqEnable(&hw, true);
 	poweredOff = false;
+	if (plugTimer) plugTimer->setTimeoutMS(2000);              // pulled during the sleep: no interrupt told
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }
 
