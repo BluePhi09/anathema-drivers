@@ -112,6 +112,17 @@ static uint64_t nowNs()
 	return ns;
 }
 static uint64_t nowMs() { return nowNs() / 1000000; }
+/* A wait that took this much longer than asked: the machine itself stood still (a paused VM, firmware that keeps every CPU).
+ * What the card said meanwhile still lies in its rings, so that time is no silence of the card */
+static const uint64_t kStandMs = 500;
+/* sleep for 2 ms; how many ms the machine stood still in it */
+static uint64_t napMs()
+{
+	uint64_t t = nowMs();
+	IOSleep(2);
+	t = nowMs() - t;
+	return t > kStandMs ? t : 0;
+}
 
 /* errno from the chip code (positive) -> the interface's codes */
 static int wifiErr(int e)
@@ -409,6 +420,12 @@ int qwx_os_tsleep(void *ctx, void *chan, const char *what, uint64_t ns)
 		return EWOULDBLOCK;
 	if (IOLockSleepDeadline(be->cardLock, chan, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
 		return 0;
+	if (nowNs() - since > ns + kStandMs * 1000000) {        /* the machine stood still: the whole time once more */
+		since = nowNs();
+		clock_absolutetime_interval_to_deadline(dt, &deadline);
+		if (IOLockSleepDeadline(be->cardLock, chan, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
+			return 0;
+	}
 	/* a second or more without the answer to a command, nor anything else: the firmware is gone */
 	if (be->up && ns >= 1000000000ULL && be->heardAt < since) {
 		LOG("no answer from the firmware (%s)", what);
@@ -1094,12 +1111,16 @@ void QwxBackend::post(uint32_t ev)
 
 uint32_t QwxBackend::waitEvents(uint32_t mask, uint32_t ms)
 {
-	uint64_t deadline;
+	uint64_t deadline, start = nowMs();
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask) && !givesUp()) {
-		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+	for (bool again = false; !(events & mask) && !givesUp();) {
+		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
+			continue;
+		if (again || (events & mask) || nowMs() - start <= ms + kStandMs)
 			break;
+		again = true;           /* the machine stood still: once more */
+		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	}
 	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
@@ -1527,6 +1548,11 @@ int QwxBackend::start()
 	poller->setTimeoutMS(5);
 	uint64_t t0 = nowMs();
 	int r = qwx_card_up(card, userMacSet ? userMac : nullptr);
+	if (!r && qwx_card_is_dead(card)) {     /* it failed after its last answer: ctlLoop() drops that news while the card is not up */
+		LOG("the firmware failed while it was being started");
+		qwx_card_down(card);
+		r = EIO;
+	}
 	if (!r) {
 		memcpy(permMac, qwx_card_mac(card), 6);
 		memcpy(mac, userMacSet ? userMac : permMac, 6);
@@ -1534,6 +1560,7 @@ int QwxBackend::start()
 		fiveGHz = qwx_card_has_5ghz(card);
 		snprintf(fwName, sizeof fwName, "%s 0x%08x", qwx_card_name(card), qwx_card_fwver(card));
 		txFull = txSpace = false;
+		up = true;                      /* before the lock goes: the next interrupt may bring the news that it failed */
 	}
 	unlock();
 	if (r) {
@@ -1544,7 +1571,6 @@ int QwxBackend::start()
 	}
 	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
 	    irq ? "MSI" : "no MSI", irqs, pollFinds);
-	up = true;
 	return kWiFiOK;
 }
 
@@ -2037,7 +2063,9 @@ bool QwxBackend::txDrained(uint32_t ms)
 		was = n;
 		if (now - moved >= 300 || now - start >= ms)
 			return false;
-		IOSleep(2);
+		uint64_t stood = napMs();
+		start += stood;
+		moved += stood;
 	}
 }
 
@@ -2063,9 +2091,9 @@ bool QwxBackend::txFlush()
 		return false;
 	bool sent = false;
 	uint32_t mark = 0;
-	uint64_t start = nowMs(), moved = start;
-	for (int was = -1; nowMs() - start < 600; IOSleep(2)) {
-		uint64_t now = nowMs();
+	uint64_t start = nowMs(), moved = start, stood = 0;
+	for (int was = -1; start + stood + 600 > nowMs(); stood += napMs()) {
+		uint64_t now = nowMs() - stood;         /* (without the time the machine stood still) */
 		lock();
 		int all = qwx_card_tx_waiting(card), old = qwx_card_tx_before(card, mark);
 		if (all != was)
@@ -2083,7 +2111,8 @@ bool QwxBackend::txFlush()
 				LOG("%d sent frames were never reported done", lost);
 			return true;
 		} else if (now - moved >= 200) {
-			start = 0;                      /* nothing comes any more */
+			unlock();
+			return false;                   /* nothing comes any more */
 		}
 		unlock();
 	}

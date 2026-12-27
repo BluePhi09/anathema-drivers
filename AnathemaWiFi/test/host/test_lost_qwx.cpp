@@ -106,6 +106,7 @@ void qwx_card_timeouts(struct qwx_softc *, uint64_t now_ms) { }
 uint64_t qwx_card_tx_errors(struct qwx_softc *) { return {}; }
 int qwx_card_tx_rate(struct qwx_softc *) { return {}; }
 int (*cardUp)();	/* test_master.cpp */
+bool cardDead; int qwx_card_is_dead(struct qwx_softc *) { return cardDead; }
 int qwx_card_up(struct qwx_softc *, const uint8_t *mac) { return cardUp ? cardUp() : 0; }
 uint8_t *qwx_frame_data(struct mbuf *, int *len) { *len = 0; return {}; }
 void qwx_frame_free(struct mbuf *) { }

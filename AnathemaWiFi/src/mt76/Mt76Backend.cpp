@@ -85,6 +85,7 @@ enum {
 	kApWcid = 1,                /* the access point's */
 	kBssIdx = 0, kOmacIdx = 0, kWmmIdx = 0, kBandIdx = 0,
 	kBeaconLossMs = 8000,
+	kStandMs = 500,                 /* a wait that took this much longer than asked: the machine stood still */
 	kBssMaxAgeMs = 6000,
 	kExtKeyingMs = 10000,
 	kJoinRocMs = 1000,          /* stay on the AP's channel; renewed while the AP is asked again (join_tries.h) */
@@ -157,6 +158,7 @@ enum : uint32_t {
 	EV_SLOT = 1u << 10,        /* the access point changed the slot time */
 	EV_WOKE = 1u << 11,        /* the machine slept, and the card was in use before */
 	EV_NUMBERS = 1u << 12,     /* the packet numbers are lost (replay_row.h) */
+	EV_BEACON_LOSS = 1u << 13, /* the firmware hears no beacons any more */
 	EV_QUIT = 1u << 31,
 };
 
@@ -228,6 +230,7 @@ public:
 	AnxMt76Target *target = nullptr;
 	int irqIndex = -1;
 	volatile bool up = false;
+	bool fwDied = false;                    /* it said so before the card was up; under evLock */
 	uint32_t chipId = 0, chipRev = 0;
 	const struct anx_mt76_fw_image *patchFile = nullptr, *ramFile = nullptr;
 	char fwVersion[64] = {};
@@ -419,7 +422,7 @@ public:
 	 * driver's own check (kBeaconLossMs) saw them arrive. Believe it only when we hear none either. */
 	bool firmwareBeaconLossIsReal()
 	{
-		const uint64_t heard = nowMs() - lastBeaconMs;
+		const uint64_t heard = silence();
 		const bool real = !lastBeaconMs || heard > kBeaconLossMs / 2;
 		if (real || beaconLossIgnored++ < 8)
 			LOG("the firmware lost the access point's beacons (ours heard %llu ms ago, %u counted): %s", heard,
@@ -427,6 +430,31 @@ public:
 		return real;
 	}
 	unsigned beaconLossIgnored = 0;
+	/* Time in which the machine itself stood still (a paused VM, firmware that keeps every CPU) is no silence of the
+	 * access point: nobody listened, and what the card has to say still lies in the rings. waitEvents() notices it, as a
+	 * wait that took far longer than it was asked to */
+	uint64_t stood = 0, stoodFor = 0, stoodUntil = 0;       /* ms since the beacon of stoodFor; the last stand's end */
+	void noteStand(uint64_t due)
+	{
+		const uint64_t now = nowMs(), beacon = lastBeaconMs;
+		if (stoodFor != beacon) {
+			stoodFor = beacon;
+			stood = 0;
+		}
+		uint64_t from = due > beacon ? due : beacon;
+		if (from < stoodUntil)
+			from = stoodUntil;              /* two threads waited: it counts once */
+		if (now > from)
+			stood += now - from;
+		stoodUntil = now;
+	}
+	uint64_t silence()      /* ms of listening without a beacon */
+	{
+		IOLockLock(evLock);
+		const uint64_t beacon = lastBeaconMs, gone = nowMs() - beacon, still = stoodFor == beacon ? stood : 0;
+		IOLockUnlock(evLock);
+		return gone > still ? gone - still : 0;
+	}
 	void handleData(const uint8_t *f, uint32_t len, bool decrypted, int keyId, uint64_t pn, bool havePn);
 	void deliver(const uint8_t *eth, uint32_t len, bool multicast, uint8_t tid, bool qos, bool decrypted, int keyId,
 	    uint64_t pn, bool havePn);
@@ -1048,12 +1076,22 @@ void Mt76Backend::post(uint32_t ev)
 
 uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 {
-	uint64_t deadline;
+	uint64_t deadline, start = nowMs();
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask) && !givesUp())
-		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+	for (bool again = false; !(events & mask) && !givesUp();) {
+		const bool over = IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT;
+		const bool still = nowMs() - start > ms + kStandMs;
+		if (still)
+			noteStand(start + ms);
+		if (!over)
+			continue;
+		if (!still || again || (events & mask))
 			break;
+		again = true;           /* the answer may have come meanwhile, with nobody to take it: once more */
+		start = nowMs();
+		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
+	}
 	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
@@ -1685,6 +1723,9 @@ int Mt76Backend::start()
 		goto out;
 	ran = true;
 	resetRings();
+	IOLockLock(evLock);
+	fwDied = false;
+	IOLockUnlock(evLock);
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
 	anaStormOver(&storm, pci, irq);
@@ -1705,7 +1746,14 @@ int Mt76Backend::start()
 			return kWiFiErrRadioOff;
 		}
 	}
-	up = true;
+	IOLockLock(evLock);
+	up = !fwDied;                           /* in one step: an assert is either seen here or posted by handleEvent() */
+	IOLockUnlock(evLock);
+	if (!up) {
+		LOG("the firmware failed while it was being started");
+		r = kWiFiErrIO;
+		goto out;
+	}
 	LOG("%s ready (chip 0x%04x rev 0x%02x)", chipId == 0x7922 ? "MT7922" : "MT7921", chipId, chipRev);
 	return kWiFiOK;
 out:
@@ -1962,17 +2010,23 @@ void Mt76Backend::handleEvent(const uint8_t *p, uint32_t len)
 			post(EV_SCAN_DONE);
 		return;
 	case MCU_EVENT_BSS_BEACON_LOSS:
-		if (linkState == kLinkUp && firmwareBeaconLossIsReal()) {
-			deauthReason = 4;                       /* inactivity */
-			post(EV_DEAUTH);
-		}
+		if (linkState == kLinkUp)
+			post(EV_BEACON_LOSS);           /* the control thread knows whether the machine stood still */
 		return;
 	case MCU_EVENT_COREDUMP:
-		if (up) {
+	{
+		IOLockLock(evLock);
+		bool tell = up || !fwDied;              /* a dump comes in many pieces */
+		if (up)
+			events |= EV_FW_ERROR;
+		else
+			fwDied = true;                  /* start() looks at it before the card counts as up */
+		IOLockWakeup(evLock, &events, false);
+		IOLockUnlock(evLock);
+		if (tell)
 			LOG("firmware assert: %.*s", (int)(n > 80 ? 80 : n), (const char *)d);
-			post(EV_FW_ERROR);
-		}
 		return;
+	}
 	case MCU_EVENT_SCHED_SCAN_DONE: case MCU_EVENT_DBG_MSG: case MCU_EVENT_TX_DONE: case MCU_EVENT_RSSI_NOTIFY:
 	case MCU_EVENT_LP_INFO:
 		return;
@@ -3139,7 +3193,7 @@ int Mt76Backend::doJoin(const WiFiJoinParams &p)
 	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
 	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
 	IOLockLock(evLock);
-	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS);
+	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS | EV_BEACON_LOSS);
 	assocDone = false;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
@@ -3411,6 +3465,7 @@ bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
 {
 	uint64_t start = nowMs(), nullAt = 0, emptyAt = 0;
 	unsigned nulls = 0;
+	bool again = false;
 	for (;;) {
 		uint32_t mgmt = 0, data = 0, lost = 0;
 		IOSimpleLockLock(txLock);
@@ -3443,7 +3498,13 @@ bool Mt76Backend::txDrained(uint32_t ms, bool mgmtToo)
 			nulls++;
 			nullAt = now;
 		}
+		now = nowMs();
 		IOSleep(2);
+		if (nowMs() - now > kStandMs && !again) {       /* the machine stood still: the reports get their time anew */
+			again = true;
+			start = nowMs();
+			nullAt = emptyAt = 0;
+		}
 	}
 }
 
@@ -3509,7 +3570,7 @@ void Mt76Backend::ctlLoop()
 {
 	while (!quitting) {
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_COUNTRY | EV_SLOT |
-		    EV_WOKE, 1000);
+		    EV_WOKE | EV_BEACON_LOSS, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
 		if ((got & EV_WOKE) && !up && !parked)
@@ -3545,7 +3606,8 @@ void Mt76Backend::ctlLoop()
 			ctlBusy = false;
 			continue;
 		}
-		checkTx();
+		if (nowMs() - stoodUntil >= 1000)       /* right after a stand every frame looks old */
+			checkTx();
 		if (nowMs() - radioPollAt > kRadioSwitchMs)
 			pollRadioSwitch();
 		if (radioOff) {
@@ -3570,8 +3632,10 @@ void Mt76Backend::ctlLoop()
 			doDisconnect(15, true);
 			client->wifiLinkChanged(kLinkDown, kWiFiErrTimeout);
 		}
-		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
+		if ((got & EV_BEACON_LOSS) && linkState == kLinkUp && firmwareBeaconLossIsReal())
+			doDisconnect(4 /* inactivity */, false);
+		if (linkState == kLinkUp && lastBeaconMs && silence() > kBeaconLossMs) {
+			LOG("no beacon from the access point for %llu ms: link lost", silence());
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
