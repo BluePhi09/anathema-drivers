@@ -18,6 +18,20 @@ struct Wpa3 : Ap {
 		if (h) xe = xe3 = B({ 244, 1, 0x20 });
 		first = [this](uint8_t sub, const uint8_t *q, uint32_t n) { return sub == 0xb0 && auth(q, n); };
 	}
+	/* mixed(): the kind of authentication says what the station wants; DEAD: WPA2 gets no answer either */
+	unsigned sae = 0; bool dead = false; uint8_t psk[32];
+	void mixedAp()
+	{
+		anx_wpa_pmk_from_passphrase(psk, "correct horse", (const uint8_t *)"net", 3);
+		first = [this](uint8_t sub, const uint8_t *q, uint32_t n) {
+			if (sub != 0xb0) return false;
+			const bool s3 = q[0] == 3;
+			akm = s3 ? 8 : 2;
+			if (s3) { sae++; return auth(q, n); }
+			memcpy(pmk, psk, 32);
+			return dead;
+		};
+	}
 	~Wpa3() { kitBootArg2 = nullptr; }
 	void say(const uint8_t *p, size_t n) { clear(0xb0, Bytes((const char *)p, n)); }
 	bool auth(const uint8_t *q, uint32_t n)
@@ -163,6 +177,71 @@ static void nonsense(const FakeCard &c, bool h)
 	}
 }
 
+/* WPA2 beside WPA3 with one password. HOW: what goes wrong with WPA3; macOS may hear one result, and the network has to come up */
+static void mixed(const FakeCard &c)
+{
+	struct { const char *what; int how; Net net; unsigned sae, assoc; bool wpa3; unsigned refuse; } const k[] = {
+		{ "nothing wrong", 0, kOptional, 2, 1, true, 0 },
+		{ "no answer to WPA3", kNoCommit, kOptional, 3, 1, false, 0 },
+		{ "no answer, protection required", kNoCommit, kRequired, 3, 1, false, 0 },
+		{ "the confirm is never answered", kNoConfirm, kOptional, 4, 1, false, 0 },
+		{ "tokens without end", kTokens, kOptional, 3, 1, false, 0 },
+		{ "WPA3 without protected management frames", 0, kPlain, 0, 1, false, 0 },
+		{ "the association is refused after WPA3", 0, kOptional, 2, 2, false, 1 },
+	};
+	for (auto &m : k) {
+		Wpa3 a(c, false, m.how, m.net, "correct horse", -1, false);
+		a.both = true;
+		if (m.how & kTokens) a.tokens = 100;
+		if (m.refuse) { a.refuse = m.refuse; a.refuseSt = 43; }
+		a.mixedAp();
+		kitAllLog[0] = 0;
+		int r = a.go();
+		T(r == kWiFiOK && a.joined(), "%s: %d, %s", m.what, r, kitLastLog);
+		T(a.sae >= m.sae && (m.sae || !a.sae) && a.count(0x00) == m.assoc, "%s: %u SAE frames, %u association requests", m.what, a.sae, a.count(0x00));
+		WiFiLinkInfo li; a.b->getLinkInfo(&li);
+		T(li.security == (m.wpa3 ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK), "%s: joined with %x", m.what, li.security);
+		T(a.b->pmfOn() == (m.wpa3 || m.net == kRequired), "%s: protection %d", m.what, a.b->pmfOn());
+		T(!a.cl.downs, "%s: macOS hears of a failure %u times", m.what, a.cl.downs);
+		T(nowMs() - a.t0 < 13000, "%s: %llu ms", m.what, (unsigned long long)(nowMs() - a.t0));
+		a.clean(m.what);
+		/* the next join: WPA2 at once where WPA3 has failed, for ten minutes; then WPA3 has another chance */
+		a.b->doDisconnect(3, true); a.sae = 0; a.there = false; a.how = 0; a.tokens = 0;
+		T(a.go() == kWiFiOK && !!a.sae == m.wpa3, "%s: the next join has %u SAE frames", m.what, a.sae);
+		a.b->doDisconnect(3, true); a.sae = 0; a.there = false;
+		a.b->saeFails.at -= 600001;
+		T(a.go() == kWiFiOK && !!a.sae == (m.net != kPlain), "%s: ten minutes later %u SAE frames", m.what, a.sae);
+		T(!a.b->saeFails.points || m.net == kPlain, "%s: not forgotten after a success", m.what);
+	}
+	{       /* a wrong password is told as one, twice; the third time WPA2 has its say */
+		Wpa3 a(c, false, kSay15, kOptional, "wrong horse", -1, false); a.both = true; a.mixedAp();
+		for (int i = 0; i < 3; i++) {
+			a.sae = 0; a.there = false;
+			int r = a.go();
+			T(i == 2 ? r == kWiFiOK && a.joined() : r == kWiFiErrAuth && a.cl.reason == 1 && a.cl.downs == 1u + i, "refused password %d: %d, reason %d, %u times", i, r, a.cl.reason, a.cl.downs);
+		}
+	}
+	{       /* nothing works: one result, WPA3's reason */
+		Wpa3 a(c, false, kNoCommit, kOptional, "correct horse", -1, false); a.both = true; a.dead = true; a.mixedAp();
+		int r = a.go();
+		T(r == 16 && a.cl.downs == 1 && a.cl.reason == 16 && !a.joined(), "nothing works: %d, reason %d, told %u times", r, a.cl.reason, a.cl.downs);
+		T(nowMs() - a.t0 < 15000, "nothing works: %llu ms", (unsigned long long)(nowMs() - a.t0));
+		a.clean("nothing works");
+	}
+	{       /* called off in the middle: no second try, and it isn't held against the network */
+		Wpa3 a(c, false, kNoCommit, kOptional, "correct horse", -1, false); a.both = true; a.mixedAp();
+		a.in(300, [&a] { a.b->post(EV_QUIT); });
+		T(a.go() == kWiFiErrNotUp && nowMs() - a.t0 < 1000 && !a.count(0x00) && !a.b->saeFails.points, "quitting in between");
+		a.clean("a mixed network, quit");
+	}
+	{       /* WPA3 alone: never in another way, however often it fails */
+		Wpa3 a(c, false, kNoCommit, kRequired, "correct horse", -1, false);
+		for (int i = 0; i < 4; i++) T(a.go() == 16 && !a.count(0x00) && a.b->linkState == kLinkDown, "WPA3 alone, try %d", i);
+		a.how = 0; a.there = false;
+		T(a.go() == kWiFiOK && a.b->pmfOn(), "WPA3 alone after failures: %s", kitLastLog);
+	}
+}
+
 int main()
 {
 	kitQuiet = !getenv("LOUD");
@@ -177,14 +256,17 @@ int main()
 			bad_(c, h, kTokens, 76, "tokens without end"); bad_(c, h, 0, kWiFiErrInval, "no password", "");
 			if (&c == &kCards[0]) nonsense(c, h);    /* the same code for every card */
 		}
+		mixed(c);
 		{ Wpa3 a(c, false, 0, kPlain); T(a.go() == kWiFiErrUnsupported && !a.count(0xb0), "SAE without protected management frames"); }
 		{ Wpa3 a(c, false, 0); a.akm = 2; a.first = nullptr; WiFiJoinParams p; memset(&p, 0, sizeof p); a.join(); a.b->doDisconnect(3, true); unsigned n = a.count(0xb0);
 		  memcpy(p.ssid, "net", 3); p.ssidLen = 3; p.security = kWiFiSecWPA3SAE; strlcpy(p.passphrase, "correct horse", sizeof p.passphrase);
 		  T(a.b->doJoin(p) == kWiFiErrUnsupported && a.count(0xb0) == n, "SAE where it is not offered"); }
-		for (int sw = -1; sw < 2; sw++) {       /* only with both switches */
-			Wpa3 a(c, false, 0, kRequired, "correct horse", sw, sw < 1);
-			T(a.go() == kWiFiErrUnsupported && !a.count(0xb0), "without the switches (%d)", sw);
-			WiFiCapabilities q; a.b->getCapabilities(&q); T(!(q.securities & kWiFiSecWPA3SAE), "announced without the switches (%d)", sw);
+		for (int sw = 0; sw < 2; sw++) {        /* either switch at 0 turns it off */
+			Ap::swName = sw ? "anxwifi_sae" : "anxwifi_pmf";
+			Wpa3 a(c, false, 0, kRequired, "correct horse", 0, !sw);
+			Ap::swName = "anxwifi_pmf";
+			T(a.go() == kWiFiErrUnsupported && !a.count(0xb0), "switched off (%d)", sw);
+			WiFiCapabilities q; a.b->getCapabilities(&q); T(!(q.securities & kWiFiSecWPA3SAE), "announced though switched off (%d)", sw);
 		}
 		{ Wpa3 a(c, false, 0); a.xe3 = B({ 244, 1, 0x20 }); T(a.go() == kWiFiErrAuth && !a.joined(), "the offer of hash-to-element was taken out of the beacon"); a.clean("downgrade"); }
 		{ Wpa3 a(c, true, 0); a.xe3.clear(); T(a.go() == kWiFiErrAuth && !a.joined(), "message 3 has no such offer though the beacon had one"); a.clean("forged offer"); }

@@ -58,6 +58,8 @@ int anx_sae_offers_h2e(const uint8_t *ies, size_t len, int *only);
 /* does this RSN element (48) offer SAE with CCMP for pairs and groups? *MUST: it takes only clients that insist on protected
  * management frames */
 int anx_sae_offered(const uint8_t *rsn, size_t len, int *must);
+/* does it offer WPA2-Personal with CCMP too? */
+int anx_rsn_offers_psk(const uint8_t *rsn, size_t len);
 
 /* exposed for the tests */
 int anx_sae_pt(uint8_t pt[65], const uint8_t *ssid, size_t ssid_len, const char *pass, size_t pass_len, const char *id,

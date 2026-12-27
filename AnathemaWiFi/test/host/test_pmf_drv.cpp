@@ -28,6 +28,7 @@ struct Cmd { uint16_t id; Bytes b; };
 
 struct Ap {
 	static Ap *it;
+	static const char *swName;                      /* the boot argument that SW is the value of, -1: not given */
 	FakeClient cl;
 	IOPCIDevice *pci;
 	IwlBackend *b;
@@ -45,12 +46,13 @@ struct Ap {
 	uint32_t from = 0;
 	bool busy = false, answers = true, up = false, refuseIgtk = false, mute = false;     /* mute: no word about keys */
 	int akm = 2;                                    /* 8: WPA3 (test_sae_drv.cpp), with this RSN extension element */
+	bool both = false;                              /* ... and WPA2 beside it: the kind of join decides which it is */
 	Bytes xe, xe3;
 	std::function<bool(uint8_t, const uint8_t *, uint32_t)> first;          /* hears a frame before the access point; true: it was for him */
 
 	Ap(const FakeCard &c, Net n, int sw) : gen1(c.device == 0x2526), net(n)
 	{
-		kitBootArg = sw >= 0 ? "anxwifi_pmf" : nullptr; kitBootVal = (uint32_t)sw;
+		kitBootArg = sw >= 0 ? swName : nullptr; kitBootVal = (uint32_t)sw;
 		srand(1);
 		pci = fakePci(c);
 		it = this;
@@ -64,7 +66,7 @@ struct Ap {
 		memset(pmk, 0x11, 32); memset(igtk[0], 0x41, 16); memset(igtk[1], 0x51, 16);
 		kitOnSleep = [] { it->tick(); };
 	}
-	~Ap() { kitOnSleep = nullptr; delete b; pci->release(); kitBootArg = nullptr; }
+	~Ap() { kitOnSleep = nullptr; b->ctlThread = nullptr; delete b; pci->release(); kitBootArg = nullptr; }
 
 	/* ---- what the card delivers ---- */
 	void rx(const Bytes &f, uint32_t status = 3)
@@ -94,7 +96,7 @@ struct Ap {
 	/* ---- the access point ---- */
 	Bytes rsn()
 	{
-		Bytes r = B({ 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, akm, net == kRequired ? 0xc0 : net ? 0x80 : 0, 0 });
+		Bytes r = B({ 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4 }) + (both ? B({ 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8 }) : B({ 1, 0, 0, 0x0f, 0xac, akm })) + B({ net == kRequired ? 0xc0 : net ? 0x80 : 0, 0 });
 		if (net) r += B({ 0, 0, 0, 0x0f, 0xac, 6 });
 		return B({ 48, (int)r.size() }) + r;
 	}
@@ -236,7 +238,7 @@ struct Ap {
 		memset(&p, 0, sizeof p);
 		memcpy(p.ssid, "net", 3); p.ssidLen = 3; p.security = kWiFiSecWPA2PSK; p.flags = flags; p.hasPMK = true;
 		memcpy(p.pmk, pmk, 32);
-		if (pass) { p.hasPMK = false; p.security = akm == 8 ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK; strlcpy(p.passphrase, pass, sizeof p.passphrase); }
+		if (pass) { p.hasPMK = false; p.security = akm == 8 || both ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK; strlcpy(p.passphrase, pass, sizeof p.passphrase); }
 		up = false; replay = 0; kid = 0;
 		return b->doJoin(p);
 	}
@@ -246,6 +248,7 @@ struct Ap {
 	const Sent *last(uint8_t sub) { for (size_t i = sent.size(); i--;) if (sent[i].sub == sub) return &sent[i]; return nullptr; }
 };
 Ap *Ap::it;
+const char *Ap::swName = "anxwifi_pmf";
 
 static const Bytes kReason7 = B({ 7, 0 }), kReason4 = B({ 4, 0 }), kSwitch = B({ 0, 4, 37, 3, 1, 11, 5 });      /* go to channel 11 */
 
@@ -274,10 +277,20 @@ static Bytes plain(const FakeCard &c, Net n, int sw)
 static void joins(const FakeCard &c)
 {
 	{
-		Ap a(c, kRequired, -1);
-		T(a.join() == kWiFiErrUnsupported && a.sent.empty() && a.cmds.empty(), "a network that requires protection is joined without the switch");
+		Ap a(c, kRequired, 0);
+		T(a.join() == kWiFiErrUnsupported && a.sent.empty() && a.cmds.empty(), "a network that requires protection is joined with anxwifi_pmf=0");
 		WiFiCapabilities q; a.b->getCapabilities(&q);
-		T(!(q.flags & kCapProtectedMgmt), "announced without the switch");
+		T(!(q.flags & kCapProtectedMgmt), "announced with anxwifi_pmf=0");
+	}
+	{       /* by itself: protection where the network insists, and nowhere else */
+		Ap a(c, kRequired, -1);
+		WiFiCapabilities q; a.b->getCapabilities(&q);
+		T((q.flags & kCapProtectedMgmt) && (q.securities & kWiFiSecWPA3SAE), "not announced by itself");
+		T(a.join() == kWiFiOK && a.joined() && a.b->pmfOn(), "a network that requires protection: %s", kitLastLog);
+	}
+	{
+		Ap a(c, kOptional, -1);
+		T(a.join() == kWiFiOK && a.joined() && !a.b->pmf.on, "protection that is only offered is taken without the switch");
 	}
 	{
 		Ap a(c, kRequired, 1);
@@ -506,7 +519,8 @@ int main()
 		Bytes off = plain(c, kPlain, -1);
 		T(off.size() > 2000 && off == plain(c, kPlain, 1), "a plain network sees the switch");
 		T(off == plain(c, kPlain, 0), "anxwifi_pmf=0");
-		T(plain(c, kOptional, -1).size() == off.size(), "a network with optional protection, switch off");
+		T(plain(c, kOptional, 0).size() == off.size(), "a network with optional protection, switch off");
+		T(plain(c, kOptional, -1) == plain(c, kOptional, 0), "a network with optional protection sees that we could");
 		joins(c); silence(c); forged(c); group(c); leaving(c); forgotten(c); scanning(c); again(c); refused(c); station(c);
 #endif
 	}

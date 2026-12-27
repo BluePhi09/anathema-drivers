@@ -64,12 +64,12 @@ static uint64_t le48(const uint8_t *p)
 	return v;
 }
 
-int anx_pmf_negotiate(const uint8_t *r, size_t len, int can, int must)
+/* the capabilities of an RSN element; *OK becomes 0 for a group management cipher we can't check */
+static unsigned rsn_caps(const uint8_t *r, size_t len, int *ok)
 {
 	static const uint8_t bip[4] = { 0x00, 0x0f, 0xac, 6 };
 	size_t o = 2 + 2 + 4, n;
 	unsigned caps = 0;
-	int ok = can;
 
 	if (r && len >= 2 && r[0] == 48 && 2 + (size_t)r[1] <= len) {
 		len = 2 + (size_t)r[1];
@@ -83,10 +83,24 @@ int anx_pmf_negotiate(const uint8_t *r, size_t len, int can, int must)
 			if (o + 2 <= len) {                     /* PMKIDs, then the cipher for group management frames */
 				o += 2 + 16 * (size_t)le16(r + o);
 				if (o + 4 <= len && memcmp(r + o, bip, 4) != 0)
-					ok = 0;                 /* one that we can't check: as good as none */
+					*ok = 0;                /* one that we can't check: as good as none */
 			}
 		}
 	}
+	return caps;
+}
+
+int anx_pmf_required(const uint8_t *r, size_t len)
+{
+	int ok = 1;
+	return !!(rsn_caps(r, len, &ok) & RSNCAP_MFPR);
+}
+
+int anx_pmf_negotiate(const uint8_t *r, size_t len, int can, int must)
+{
+	int ok = can;
+	const unsigned caps = rsn_caps(r, len, &ok);
+
 	/* "required" without "capable" is not allowed (table 12-3); it asks for protection all the same */
 	if (caps & (RSNCAP_MFPC | RSNCAP_MFPR)) {
 		if (ok && (caps & RSNCAP_MFPC))

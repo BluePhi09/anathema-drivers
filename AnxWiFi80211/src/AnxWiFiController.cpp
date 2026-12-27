@@ -888,7 +888,10 @@ void AnxWiFiController::onLink(uint32_t state, int reason)
 		iface->post(kEvConnectComplete, &c, sizeof c);
 		phase = kConnected;
 		joinTimer->cancelTimeout();
-		ALOG("joined (%s)", !joinSecured ? "open" : joinSAE ? "WPA3" : "WPA2-PSK");
+		WiFiLinkInfo now;
+		bzero(&now, sizeof now);
+		be->getLinkInfo(&now);                  /* a driver may take WPA2 where macOS asked for WPA3 */
+		ALOG("joined (%s)", !joinSecured ? "open" : now.security == kWiFiSecWPA2PSK ? "WPA2-PSK" : joinSAE ? "WPA3" : "WPA2-PSK");
 		lqmStart();
 		moving = false;
 		back.joined(joinName, testJoined ? 0 : joinNameLen, !joinSecured, joinBssid, uptimeMs());
@@ -1153,7 +1156,7 @@ IOReturn AnxWiFiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
 	/* protected management frames (802.11w). Never announced for a card whose driver does not check them */
 	if (caps.flags & kCapProtectedMgmt)
 		d->caps[52 / 8] |= 1 << (52 % 8);
-	/* WPA3-Personal: only a driver that does the authentication itself, which so far needs a boot argument (anxwifi_sae=1) */
+	/* WPA3-Personal: only a driver that does the authentication itself, so far Intel's (off with anxwifi_sae=0) */
 	if ((caps.securities & kWiFiSecWPA3SAE) && (caps.flags & kCapProtectedMgmt))
 		d->caps[75 / 8] |= 1 << (75 % 8);
 	return kIOReturnSuccess;

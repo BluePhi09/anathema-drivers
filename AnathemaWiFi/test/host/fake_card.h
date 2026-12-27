@@ -49,10 +49,10 @@ static IOPCIDevice *fakePci(const FakeCard &c)
 }
 
 struct FakeClient : WiFiBackendClient {
-	unsigned packets = 0, fatal = 0; uint32_t state = 0; int reason = 0; uint8_t last[4096]; size_t lastLen = 0;
+	unsigned packets = 0, fatal = 0, downs = 0; uint32_t state = 0; int reason = 0; uint8_t last[4096]; size_t lastLen = 0;
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
-	void wifiLinkChanged(uint32_t s, int r) override { state = s; reason = r; }
+	void wifiLinkChanged(uint32_t s, int r) override { state = s; reason = r; downs += s == kLinkDown; }
 	void wifiRxPacket(const uint8_t *f, size_t n) override { packets++; lastLen = n; memcpy(last, f, n < sizeof last ? n : sizeof last); }
 	void wifiFatalError(int) override { fatal++; }
 };

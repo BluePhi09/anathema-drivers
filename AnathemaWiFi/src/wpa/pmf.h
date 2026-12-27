@@ -35,6 +35,7 @@ struct anx_pmf {
 /* 1 if both ends will protect, 0 if not, -1 if this network must not be joined. AP_RSN: its RSN element (48, length,
  * ...) or NULL. CAN: this card and driver do it. MUST: we insist (WPA3) */
 int anx_pmf_negotiate(const uint8_t *ap_rsn, size_t len, int can, int must);
+int anx_pmf_required(const uint8_t *ap_rsn, size_t len);            /* does the network take nobody without? */
 
 void anx_pmf_start(struct anx_pmf *p, const uint8_t own[6], const uint8_t bssid[6], int on); /* a new association */
 void anx_pmf_keyed(struct anx_pmf *p);                              /* the pairwise key went in */

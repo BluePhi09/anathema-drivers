@@ -454,9 +454,10 @@ int anx_sae_offers_h2e(const uint8_t *d, size_t len, int *only)
 	return h2e;
 }
 
-int anx_sae_offered(const uint8_t *r, size_t len, int *must)
+static int offers(const uint8_t *r, size_t len, uint8_t akm, int *must)
 {
-	static const uint8_t ccmp[4] = { 0x00, 0x0f, 0xac, 4 }, sae[4] = { 0x00, 0x0f, 0xac, 8 };
+	static const uint8_t ccmp[4] = { 0x00, 0x0f, 0xac, 4 };
+	const uint8_t want[4] = { 0x00, 0x0f, 0xac, akm };
 	size_t o = 8;
 	int found[2] = { 0, 0 };
 
@@ -472,9 +473,12 @@ int anx_sae_offered(const uint8_t *r, size_t len, int *must)
 		if (n > (len - o) / 4)
 			return 0;
 		for (; n; n--, o += 4)
-			found[k] |= !memcmp(r + o, k ? sae : ccmp, 4);
+			found[k] |= !memcmp(r + o, k ? want : ccmp, 4);
 	}
 	if (o + 2 <= len)
 		*must = le16(r + o) >> 6 & 1;
 	return found[0] && found[1];
 }
+
+int anx_sae_offered(const uint8_t *r, size_t len, int *must) { return offers(r, len, 8, must); }
+int anx_rsn_offers_psk(const uint8_t *r, size_t len) { int must; return offers(r, len, 2, &must); }

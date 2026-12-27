@@ -14,6 +14,10 @@ try() {         # FILE, WHAT, the line, what it becomes
 	elif ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > /dev/null 2>&1; then echo "NOT caught: $2"; bad=1; fi
 	cp "$1" "$t/$1"
 }
+try $B 'off without the switch' 'pmfCan = !said || arg;' 'pmfCan = said && arg;'
+try $B 'WPA2 changes by itself' '!pmfWide && !anx_pmf_required(rsn, rsnLen)' 'false'
+try $B 'the switch at 1 does nothing' '	pmfWide = said && arg;' '	pmfWide = false;'
+try $B 'not even where it is required' '!pmfWide && !anx_pmf_required(rsn, rsnLen)' '!pmfWide'
 try $B 'the switch does nothing' 'pmfCan && !(p.flags & kJoinExternalSupplicant)' 'true'
 try $B 'the switch is on by itself' '(pmfCan ? kCapProtectedMgmt : 0)' 'kCapProtectedMgmt'
 try $B 'never announced' '(pmfCan ? kCapProtectedMgmt : 0)' '0'

@@ -63,6 +63,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/sae.h"
+#include "../wpa/sae_fails.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/replay_row.h"
 
@@ -363,6 +364,7 @@ public:
 	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
 	uint16_t lastSeq[ANX_RX_SEQ_COUNTS];
 	bool openNet = false;                 /* joined without encryption */
+	bool saeLink = false;                 /* ... or with WPA3 */
 	volatile bool eapolProtected = false; /* the last EAPOL frame came protected: the answer goes the same way */
 	/* the keys in the firmware: the same one again is not installed a second time (pairwise, then group 0-3) */
 	struct { uint8_t key[32]; bool valid; } keyIn[5] = {};
@@ -370,9 +372,18 @@ public:
 	volatile bool ctlBusy = false;        /* the control thread is running a request */
 	volatile bool tlcSet = false;         /* TLC_MNG_CONFIG accepted: data frames use the firmware's rates */
 	struct anx_wpa wpa;
-	/* protected management frames (802.11w, wpa/pmf.h), off unless booted with anxwifi_pmf=1. The RX path judges the
-	 * frames, the control thread starts and ends it and sends what it has to say: all of it under evLock */
-	bool saeCan = false;        /* WPA3-Personal, only with the boot argument anxwifi_sae=1 on top of anxwifi_pmf=1 */
+	/* protected management frames (802.11w, wpa/pmf.h). The RX path judges the frames, the control thread starts and
+	 * ends it and sends what it has to say: all of it under evLock. Boot argument anxwifi_pmf: 0 = none, and no WPA3
+	 * either; without it for WPA3 and for WPA2 networks that require them, so that every other WPA2 join is what it
+	 * always was; 1 = for WPA2 wherever the network offers them */
+	bool saeCan = false;        /* WPA3-Personal, not with anxwifi_sae=0 */
+	bool pmfWide = false;       /* anxwifi_pmf=1 */
+	/* a network with WPA2 beside WPA3 (SaeFails): what the running attempt has come to, and what macOS has not heard yet */
+	enum SaeStep { kSaeNone, kSaeTried, kSaeDone } saeStep = kSaeNone;
+	bool pskToo = false, saeHold = false, saeHeld = false, saeTold = false;
+	int saeReason = 0;
+	SaeFails saeFails;
+	int joinOnce(const WiFiJoinParams &p, bool psk);
 	struct anx_sae sae;         /* a join's, wiped when its authentication is over. Control thread */
 	struct { uint16_t len; uint8_t body[ANX_SAE_FRAME_MAX]; } saeIn[4];     /* the access point's: commit and confirm may come at once. evLock */
 	uint8_t saeGot = 0;
@@ -966,9 +977,11 @@ bool IwlBackend::attach()
 	txLock = IOSimpleLockAlloc();
 	pnLock = IOSimpleLockAlloc();
 	uint32_t arg = 0;
-	pmfCan = PE_parse_boot_argn("anxwifi_pmf", &arg, sizeof arg) && arg;
+	bool said = PE_parse_boot_argn("anxwifi_pmf", &arg, sizeof arg);
+	pmfCan = !said || arg;
+	pmfWide = said && arg;
 	arg = 0;
-	saeCan = pmfCan && PE_parse_boot_argn("anxwifi_sae", &arg, sizeof arg) && arg;
+	saeCan = pmfCan && (!PE_parse_boot_argn("anxwifi_sae", &arg, sizeof arg) || arg);
 	if (!cmdLock || !evLock || !txLock || !pnLock)
 		return false;
 
@@ -3388,6 +3401,16 @@ void IwlBackend::setLink(uint32_t state, int reason)
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	txGateFor(state, openNet, keysSet);
+	if (state == kLinkDown && saeHold && saeStep != kSaeNone && !saeTold) { /* doJoin() may try again, and says it if that fails too */
+		if (!saeHeld)
+			saeReason = reason;
+		saeHeld = true;
+		return;
+	}
+	if (state == kLinkKeying || state == kLinkUp) {
+		saeTold = true;
+		saeHeld = false;
+	}
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -3427,7 +3450,58 @@ bool IwlBackend::joinCancelled()
 	return r || !up;
 }
 
+/*
+ * A join. On a network that offers WPA2 beside WPA3 (same password) WPA3 is tried first, twice; when it fails for another
+ * reason than the password, or has done so lately (sae_fails.h), the join goes on with WPA2: a router whose WPA3 does not work
+ * with us must not cost the network. That is no less than such a network gave before we could do WPA3, but somebody who
+ * disturbs the exchange can bring it about. A network with WPA3 alone is never joined in another way.
+ */
 int IwlBackend::doJoin(const WiFiJoinParams &p)
+{
+	if (p.security != kWiFiSecWPA3SAE)
+		return joinOnce(p, false);
+	const uint64_t t0 = nowMs();
+	int r = 0, first = 0;
+	bool psk = saeFails.tired(p.ssid, p.ssidLen, t0);
+	saeHeld = saeTold = false;
+	for (int attempt = 0;; attempt++) {
+		saeHold = true;
+		if (!psk)
+			saeStep = kSaeNone;
+		pskToo = false;
+		r = joinOnce(p, psk);
+		saeHold = false;
+		if (!r) {
+			if (!psk && saeStep == kSaeDone)
+				saeFails.good();
+			return r;
+		}
+		if (!first || saeTold)
+			first = r;
+		if (psk || saeStep == kSaeNone || r == kWiFiErrNotUp || joinCancelled() || fwDead)
+			break;                          /* WPA3 had no part in it */
+		const bool password = saeStep == kSaeTried && r == kWiFiErrAuth;
+		saeFails.failed(p.ssid, p.ssidLen, nowMs(), password ? 2 : saeStep == kSaeDone ? SaeFails::kEnough : 3);
+		const bool tired = saeFails.tired(p.ssid, p.ssidLen, nowMs());
+		/* macOS allows a join 15 s; what comes too late here is made good by the next request */
+		if ((password && !tired) || !pskToo || saeTold || nowMs() - t0 > kSaeLastMs)
+			break;
+		psk = tired || attempt || nowMs() - t0 > kSaeTwiceMs;
+		for (auto &s : bss)                     /* silence made it forgotten; its beacon was heard a moment ago: no new search */
+			if (s.r.ssidLen == p.ssidLen && !memcmp(s.r.bssid, cur.r.bssid, 6)) {
+				s.valid = true;
+				s.seenAt = nowMs();
+			}
+		LOG("WPA3 failed (%d) on a network that offers WPA2 as well: again with %s", r, psk ? "WPA2" : "WPA3");
+	}
+	if (saeHeld) {
+		saeHeld = false;
+		client->wifiLinkChanged(kLinkDown, saeReason);
+	}
+	return first;
+}
+
+int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
 {
 	if (linkState != kLinkDown)
 		doDisconnect(3 /* leaving */, true);
@@ -3446,7 +3520,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
-	const bool wpa3 = p.security == kWiFiSecWPA3SAE;
+	bool wpa3 = p.security == kWiFiSecWPA3SAE;
 	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK && !(wpa3 && saeCan && !p.hasPMK && !(p.flags & kJoinExternalSupplicant)))
 		return kWiFiErrUnsupported;
 	int protect = 0, h2e = 0, must = 0;
@@ -3456,14 +3530,26 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		for (uint32_t i = 0; !rsn && i + 2 <= n && i + 2 + b->ies[i + 1] <= n; i += 2 + b->ies[i + 1])
 			if (b->ies[i] == 48)
 				rsn = b->ies + i;
+		const size_t rsnLen = rsn ? 2u + rsn[1] : 0;
+		if (wpa3) {
+			const size_t pw = strnlen(p.passphrase, sizeof p.passphrase);
+			pskToo = anx_sae_offered(rsn, rsnLen, &must) && anx_rsn_offers_psk(rsn, rsnLen) && pw >= 8 && pw <= 63;
+			/* WPA3 without protected management frames is none: such a router can only be joined with WPA2 */
+			if (pskToo && (psk || anx_pmf_negotiate(rsn, rsnLen, pmfCan, 1) < 0)) {
+				LOG("join: this network's WPA2 is taken, not its WPA3 (%s)", psk ? "that failed before" : "without protected management frames");
+				wpa3 = false;
+			}
+		}
 		/* the front end's own supplicant would have to know the management key */
-		protect = anx_pmf_negotiate(rsn, rsn ? 2u + rsn[1] : 0, pmfCan && !(p.flags & kJoinExternalSupplicant), wpa3);
+		protect = anx_pmf_negotiate(rsn, rsnLen, pmfCan && !(p.flags & kJoinExternalSupplicant), wpa3);
+		if (protect > 0 && !wpa3 && !pmfWide && !anx_pmf_required(rsn, rsnLen))
+			protect = 0;
 		if (protect < 0) {
 			LOG("join: the network requires protected management frames, which %s: refused", pmfCan ? "we cannot agree on" : "are switched off here");
 			return kWiFiErrUnsupported;
 		}
 		if (wpa3) {
-			if (!anx_sae_offered(rsn, rsn ? 2u + rsn[1] : 0, &must)) {
+			if (!anx_sae_offered(rsn, rsnLen, &must)) {
 				LOG("join: the access point does not offer WPA3: refused");
 				return kWiFiErrUnsupported;
 			}
@@ -3475,6 +3561,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	openNet = p.security == kWiFiSecOpen;
+	saeLink = wpa3;
 	keysSet = false;
 	bzero(keyIn, sizeof keyIn);
 	eapolProtected = false;
@@ -3544,7 +3631,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 
 	bool ok = false;
 	if (wpa3) {
+		saeStep = kSaeTried;
 		r = saeAuth();
+		if (!r)
+			saeStep = kSaeDone;
 		IOLockLock(evLock);
 		saeWanted = false;
 		IOLockUnlock(evLock);
@@ -4372,6 +4462,7 @@ void IwlBackend::getLinkInfo(WiFiLinkInfo *i) const
 	i->band = cur.r.band;
 	i->rssi = cur.r.rssi;
 	i->aid = aid;
+	i->security = openNet ? kWiFiSecOpen : saeLink ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK;
 	i->txRateKbps = i->rxRateKbps = cur.r.channel <= 14 ? 1000 : 6000;
 }
 

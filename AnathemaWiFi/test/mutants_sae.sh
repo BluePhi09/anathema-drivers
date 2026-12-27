@@ -51,6 +51,23 @@ try $W 'required, not said' '	if (required)' '	if (0)'
 try $W 'the MIC of WPA2' '	if (sae) {
 		AES_CMAC' '	if (0) {
 		AES_CMAC'
+try $B 'off without the switch' 'saeCan = pmfCan && (!PE' 'saeCan = pmfCan && !(!PE'
+try $B 'a failure is told before the second try' 'if (state == kLinkDown && saeHold && ' 'if (0 && '
+try $B 'the failure is never told' '	if (saeHeld) {
+		saeHeld = false;' '	if (0) {
+		saeHeld = false;'
+try $B 'no way back to WPA2' 'psk = tired || attempt || nowMs() - t0 > kSaeTwiceMs;' 'psk = false;'
+try $B 'WPA2 after one refused password' 'password ? 2 : ' 'password ? 6 : '
+try $B 'refused passwords are not counted' 'password ? 2 : ' 'password ? 0 : '
+try $B 'a refused association is forgotten' 'saeStep == kSaeDone ? SaeFails::kEnough : 3' 'saeStep == kSaeDone ? 0 : 3'
+try $B 'the failures are not remembered' 'bool psk = saeFails.tired(p.ssid, p.ssidLen, t0);' 'bool psk = false;'
+try $B 'a success is not remembered' '				saeFails.good();' '				;'
+try src/wpa/sae_fails.h 'WPA2 for good' ' && now - at < kForget' ''
+try $B 'goes on after being called off' 'r == kWiFiErrNotUp || joinCancelled()' 'false'
+try $B 'WPA3 without protected management frames' '(psk || anx_pmf_negotiate(rsn, rsnLen, pmfCan, 1) < 0)' '(psk)'
+try $B 'WPA2 where only WPA3 is offered' '&& anx_rsn_offers_psk(rsn, rsnLen) &&' '&&'
+try $B 'WPA2 taken for WPA3' 'saeLink ? kWiFiSecWPA3SAE' 'false ? kWiFiSecWPA3SAE'
+try $B 'the silent access point is looked for again' '				s.valid = true;' '				;'
 try $B 'the switch does nothing' 'wpa3 && saeCan' 'wpa3'
 try $B 'announced without the switch' '(saeCan ? kWiFiSecWPA3SAE : 0)' 'kWiFiSecWPA3SAE'
 try $B 'without the other switch' 'saeCan = pmfCan && ' 'saeCan = '
