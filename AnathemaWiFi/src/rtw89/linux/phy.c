@@ -8266,7 +8266,7 @@ void rtw89_phy_dm_reinit(struct rtw89_dev *rtwdev)
 	rtw89_physts_parsing_init(rtwdev);
 }
 
-static void __rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev, struct rtw89_bb_ctx *bb)
+static int __rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev, struct rtw89_bb_ctx *bb)
 {
 	struct rtw89_env_monitor_info *env = &bb->env_monitor;
 	const struct rtw89_chip_info *chip = rtwdev->chip;
@@ -8276,7 +8276,7 @@ static void __rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev, struct rtw89_bb_c
 	u8 idx;
 
 	if (!chip->support_noise)
-		return;
+		return 0;
 
 	for (band = 0; band < NUM_NL80211_BANDS; band++) {
 		sband = rtwdev->hw->wiphy->bands[band];
@@ -8287,20 +8287,30 @@ static void __rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev, struct rtw89_bb_c
 		env->nhm_his[hw_band] =
 			devm_kcalloc(rtwdev->dev, sband->n_channels,
 				     sizeof(*env->nhm_his[0]), GFP_KERNEL);
+		if (!env->nhm_his[hw_band])
+			return -ENOMEM;	/* Anathema: was written to all the same */
 
 		for (idx = 0; idx < sband->n_channels; idx++)
 			INIT_LIST_HEAD(&env->nhm_his[hw_band][idx].list);
 
 		INIT_LIST_HEAD(&env->nhm_rpt_list);
 	}
+
+	return 0;
 }
 
-void rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev)
+int rtw89_phy_dm_init_data(struct rtw89_dev *rtwdev)
 {
 	struct rtw89_bb_ctx *bb;
+	int ret;
 
-	rtw89_for_each_capab_bb(rtwdev, bb)
-		__rtw89_phy_dm_init_data(rtwdev, bb);
+	rtw89_for_each_capab_bb(rtwdev, bb) {
+		ret = __rtw89_phy_dm_init_data(rtwdev, bb);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
 }
 
 void __rtw89_phy_set_bss_color(struct rtw89_dev *rtwdev, u8 bss_color, u16 aid,

@@ -1232,6 +1232,7 @@ static void dies_leaving(struct rtw_sta_bss *b)
 	rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); gone(__LINE__); walk();
 }
 
+#include "nomem.h"
 int main(void)
 {
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 1, .ies = beacon + 36, .ies_len = 36 };
@@ -1248,6 +1249,11 @@ int main(void)
 	if (getenv("RTW89_TRACE")) {
 		trace_run(getenv("RTW89_TRACE"));
 		printf("rtw89 trace: %d of %d checks failed, %u complaints\n", bad, checks, faults);
+		exit(bad || faults);
+	}
+	if (getenv("NOMEM_ONLY")) {
+		memcpy(b.bssid, ap, 6); test_nomem(&b);
+		printf("rtw89 no memory: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
 		exit(bad || faults);
 	}
 	test_download();
@@ -1287,6 +1293,7 @@ int main(void)
 	rtw_sta_poll(); rtw_sta_stop(); rtw_os_bus_master(NULL, false);
 	rtw_sta_remove(); gone(__LINE__); walk(); OK(master_on >= 3 && master_off >= 3);
 	vanished = false; last_irqs = 0;
+	if (!getenv("WORKS")) test_nomem(&b);
 	{ int only = getenv("WORKS") ? *getenv("WORKS") - 48 : 0;	/* 1, 2, 3: one of them */
 	if (!only || only == 1) crash_sending(&b);
 	if (!only || only == 2) works_left(&b);
