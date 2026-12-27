@@ -79,6 +79,10 @@ static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
+static bool changed;
+static uint32_t lookIn;
+static bool intelSocketsChanged(FBHW *) { return changed; }
+static uint32_t intelLookAgain(FBHW *) { return lookIn; }
 static bool intelCursorImage(FBHW *, const uint32_t *p) { memcpy(plane, p, sizeof plane); shown++; return true; }
 
 struct IOFramebuffer : IOService {
@@ -101,6 +105,7 @@ struct AnathemaFB : IOFramebuffer {
 #include "fb_client.inc"
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	IOTimerEventSource *plugTimer = nullptr;
+	bool plugAsked = true;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
 	bool poweredOff = false;
@@ -205,6 +210,15 @@ static void testPlugAsleep()
 	t.ms = 0;
 	AnathemaFB::plugSettled(&fb, &t);
 	CHECK(replugs == 1 && !t.ms);
+	// no interrupt: a look of our own every now and then, and work only when a socket has changed
+	lookIn = 2000;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(replugs == 1 && t.ms == 2000);
+	changed = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(replugs == 2 && t.ms == 2000);
+	changed = false;
+	lookIn = 0;
 }
 
 static void testEdidBlock()

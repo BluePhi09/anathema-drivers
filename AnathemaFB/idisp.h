@@ -76,7 +76,9 @@ struct IDisp {
 	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
 	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool cursor;                      // watermarks cover a 64 pixel cursor
-	uint32_t irqBits, irqHpd;         // enabled interrupt bits: DEIMR, SDEIMR
+	uint32_t irqBits;                 // enabled interrupt bits: DEIMR
+	uint32_t irqHpd;                  // the sockets whose hot plug interrupt is on, as a mask (IDPlug)
+	uint32_t plugSeen;                // sockets with an event nobody has looked at yet
 	uint64_t irqSince;             // a cause that doesn't clear: events since then (ms), too many a second turn the interrupt off
 	uint32_t irqCount;
 	bool irqOff;
@@ -85,6 +87,16 @@ struct IDisp {
 };
 
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8 };
+
+// ---- which socket has a monitor now, per generation. Sockets are a mask: bit n = port n (1 = B, 2 = C, 3 = D), as in ddi
+struct IDPlug {
+	uint32_t (*live)(IDisp *d);                 // sockets with something in them now. Reads only
+	void     (*watch)(IDisp *d, uint32_t on);   // detection and its interrupt on at exactly these sockets, old events cleared; 0: off.
+	                                            // Called with the chip's master interrupt off, and leaves that bit alone
+	uint32_t (*event)(IDisp *d);                // in the interrupt: sockets that changed since, acknowledged. 0: none
+};
+const IDPlug *idPlug(const IDisp *d);           // nullptr: not known, the socket found at the start counts as plugged for ever
+const uint32_t kIDSockets = 0xe;
 
 // ---- pure maths (unit tested against i915's values)
 struct IDPll { uint32_t ctl, kHz; };
@@ -104,8 +116,13 @@ uint8_t idVic(const FBMode &m);                                                 
 
 // ---- the output
 bool idProbe(IDisp *d);                    // finds the running output, reads its state back; writes nothing
-bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough): turns off what is half
-                                           // on, finds a port with a monitor and reads it; no mode is set yet
+bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough, or no monitor was on): turns
+                                           // off what is half on, finds a port with a monitor and reads it; no mode is set yet.
+                                           // true with sink.edidLen 0: no monitor now. false: the chip can't be used
+uint32_t idPlugged(IDisp *d);              // the sockets with something in them now, as a mask
+bool idFindMonitor(IDisp *d, uint32_t sockets);   // the first of these with a monitor that says what it is: ddi, link and sink are
+                                           // its. For a copy of the output while that still runs elsewhere; false: d as before
+void idTake(IDisp *d, const IDisp *found); // the output, off, goes to the socket found. The firmware's mode belonged to another monitor: gone
 void idAllOff(IDisp *d);                   // every pipe, port B..D and their PLLs off, whoever set them
 bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD
 bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, Gen9, ULT,
