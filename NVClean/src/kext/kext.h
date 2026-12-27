@@ -55,6 +55,7 @@ void persist_close(void);
 void program_id(uint8_t id[20], uint64_t *process); // the calling program: the hash of its code (strikes.h)
 void nvc_restart(void);                             // the whole PC, in order if launchd still can (gpu.cpp)
 int nvc_server_lost(void);                          // the WindowServer whose channel RM killed (gpuclient.cpp), 0: none
+uint64_t nvc_server_jobs(void);                     // WindowServer's work on the card (accelJobsUnpack)
 bool nvc_desktop_card(void);                        // a card the desktop is, or was to be, drawn on in this start
 bool nvc_accel_mark_off(IOPCIDevice *pci, const char *failed);
 IOReturn nvc_metal_off(bool noAnswer, bool *did);   // the same for the Metal layer's gate (AGPU_METAL_OFF); no desktop on this card: an error
