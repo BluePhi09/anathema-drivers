@@ -178,8 +178,13 @@ screen, or twice within a day: off until the user presses "Try again" in the com
 monitor that comes is lit with that picture. It keeps 1920x1080 until the next start, even if it could do more. A PC whose other graphics chip shows a picture, or that has one
 at all, keeps using that one: `no usable boot screen` in the log, and the card is left alone for that start.
 
+**A monitor that is pulled, plugged in again or swapped**: the driver asks NVIDIA's modesetting core for its reports about the sockets. Half a second after the last one it looks, and lights the monitor again
+with the picture macOS has kept drawing. A pull so short that the monitor was never seen missing counts too. One without a mode of the running size gets the picture scaled into its best mode, in
+proportion, until the next start. A loose cable gets one mode set a second at first, then every 2, 4 and 8 s, never more. One monitor at a time: a second one stays dark. `tools/plugsim.c` runs
+`src/nvos/kms.c` on the build machine against sockets that misbehave; it proves nothing about a card.
+
 `NVC_TEST_MONITOR=1 bash build.sh` builds a driver for test machines without a monitor (`src/nvos/testmon.h`): `nvc_testmon=S` hands NVIDIA's display core a made-up EDID
-S seconds after the display starts (0: it is there from the start), `nvc_testmon_off=S` pulls that monitor S seconds later for 20 s, `nvc_testmon_1440=1` lets it prefer 2560x1440. Every start of such a build says `TEST BUILD`. Never ship it.
+S seconds after the display starts (0: it is there from the start), `nvc_testmon_off=S` pulls that monitor S seconds later for 20 s, `nvc_testmon_1440=1` lets it prefer 2560x1440. `nvc_testmon_again`, `_swap` and `_storm`: see that file. Every start of such a build says `TEST BUILD`. Never ship it.
 
 On a system whose shared cache or `com.apple.CoreDisplay.plist` keeps WindowServer on the processor, it opens the pipe all the same and draws without it. The driver sees
 that in the lit surface, leaves it alone, and nothing counts against the card.
