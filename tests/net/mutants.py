@@ -43,6 +43,12 @@ def of(drv, tree):
             ("large receive while forwarding", "!promisc && !forwarding", "!promisc"))]
     if "anaNetShutdown(this" in main:
         out.append(("nothing at shutdown", [(f"{d}/{d}.cpp", "anaNetShutdown(this, workLoop, specifier);", ";")]))
+    if "anaPCISleepD3(pci)" in main:
+        out.append(("sleep: left in D0", [("shared/pci_d3.h", "d3 ? kPCIPMCSPowerStateD3 : kPCIPMCSPowerStateD0", "kPCIPMCSPowerStateD0")]))
+        out.append(("S3 changed: D3 there too", [("shared/pci_d3.h", 'platform->getProperty("AnathemaIdleSleep") == kOSBooleanTrue', "true")]))
+        for old, new in {"RE": [("if (asleep && sleepsD3) {", "if (0) {"), ("if (enabled) re_stop(&sc);", ";"), ("if (enabled && !(asleep && sleepsD3)) {\n        re_init", "if (enabled) {\n        re_init"),
+                                ("    if (!state && !asleep && sleepsD3 && workLoop && attached)", "    if (0)")]}.get(drv, []):
+            out.append(("sleep: " + old.split("\n")[0].strip(), [(f"{d}/{d}.cpp", old, new)]))
     if "registerPowerDriver" in main:
         out.append(("no part in sleep", [(f"{d}/{d}.cpp", "return policyMaker->registerPowerDriver(this, states, 2);", "return kIOReturnUnsupported;")]))
     if "txWatch.stalled" in main:

@@ -20,6 +20,7 @@
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_back.h"
+#include "../shared/pci_d3.h"
 #include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -115,6 +116,7 @@ private:
     bool touched;        /* rge_attach has written to the chip */
     bool attached;       /* the chip is set up: power changes before that have nothing to do */
     bool asleep;
+    bool sleepsD3, shutdown;
     struct rge_lostintr lost;
     bool lossyLogged, noneLogged;
     uint32_t pollTicks;
@@ -462,7 +464,7 @@ bool AnathemaRGE::start(IOService *provider) {
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
-    pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     /* bus mastering stays off until rge_attach has reset the chip: firmware or Windows may have left its receiver on
      * with ring addresses that now belong to somebody else */
     pci->setBusMasterEnable(false);
@@ -631,12 +633,14 @@ IOReturn AnathemaRGE::registerWithPolicyMaker(IOService *policyMaker) {
     return policyMaker->registerPowerDriver(this, states, 2);
 }
 
-/* The chip loses its setup and microcode when the machine sleeps: stop it before, set it up again after. */
+/* The chip loses its setup and microcode when the machine sleeps: stop it before, set it up again after. Without S3 it goes
+ * to D3 with its PHY off (shared/pci_d3.h); rge_chipinit switches that on again. */
 IOReturn AnathemaRGE::powerGated(void *up, void *, void *, void *) {
     anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
     if (!attached || asleep == !up) return kIOReturnSuccess;
     if (!up) {
         quiesce();
+        if (sleepsD3 && !shutdown) rge_phy_off(&sc);
         asleep = true;
         linkSpeed = 0;
         setLinkStatus(kIONetworkLinkValid);
@@ -665,7 +669,10 @@ IOReturn AnathemaRGE::setPowerState(unsigned long state, IOService *) {
 
 /* Receive DMA left running would write into the next system's memory after a restart. */
 void AnathemaRGE::systemWillShutdown(IOOptionBits specifier) {
-    if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) setPowerState(0, this);
+    if (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart) {
+        shutdown = true;    /* the PHY stays on: the next system may look for a link at once */
+        setPowerState(0, this);
+    }
     super::systemWillShutdown(specifier);
 }
 
