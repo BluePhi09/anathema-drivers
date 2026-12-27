@@ -359,6 +359,9 @@ public:
 
 	bool allocDma(DmaBlock &b, size_t len);
 	void freeDma(DmaBlock &b);
+	bool ran = false;               /* the card was told where our memory is */
+	bool loose = false;             /* and may go on writing there after we left */
+	uint32_t kept = 0;              /* KB left to it */
 	bool allocBufs(BufPool &p, uint32_t n, uint32_t size);
 	void freeBufs(BufPool &p);
 	bool allocRings();
@@ -563,6 +566,11 @@ bool Mt76Backend::allocDma(DmaBlock &b, size_t len)
 
 void Mt76Backend::freeDma(DmaBlock &b)
 {
+	if (loose) {
+		kept += b.va ? (uint32_t)(b.len >> 10) : 0;
+		b = {};
+		return;
+	}
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md) { b.md->complete(); b.md->release(); b.md = nullptr; }
 	b.va = nullptr;
@@ -746,11 +754,13 @@ Mt76Backend::~Mt76Backend()
 	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	loose = !anaPCIOff(pci) && ran;
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	for (auto &r : rx) { freeBufs(r.bufs); freeDma(r.desc); }
 	freeBufs(tokenBufs); freeBufs(fwdlBufs); freeBufs(mcuBufs); freeDma(txDesc); freeDma(descPool);
+	if (kept)
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	OSSafeReleaseNULL(map);
 	if (mcuLock) IOLockFree(mcuLock);
 	if (evLock) IOLockFree(evLock);
@@ -1670,6 +1680,7 @@ int Mt76Backend::start()
 	wr(MT_PCIE_MAC_INT_ENABLE, 0xff);
 	if (!dmaDisable())
 		goto out;
+	ran = true;
 	resetRings();
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);

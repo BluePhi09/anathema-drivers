@@ -387,6 +387,13 @@ public:
 	virtual bool allocRings();
 	bool noFiles = false;                 /* this start ends for want of the firmware files: another one follows */
 	void freeDma(DmaBlock &b);
+	/* blocks of a derived class, whose destructor runs while the card may still be on the bus: ~IwlBackend() frees them */
+	void leave(DmaBlock &b) { if (b.va) { left[nLeft++] = b; b = {}; } }
+	DmaBlock left[40]{};
+	unsigned nLeft = 0;
+	bool ran = false;               /* the card was told where our memory is */
+	bool loose = false;             /* and may go on writing there after we left */
+	uint32_t kept = 0;              /* KB left to it */
 
 	virtual bool transInit();
 	virtual void transStop();
@@ -823,6 +830,11 @@ bool IwlBackend::allocDma(DmaBlock &b, size_t len)
 
 void IwlBackend::freeDma(DmaBlock &b)
 {
+	if (loose) {
+		kept += b.va ? (uint32_t)(b.len >> 10) : 0;
+		b = {};
+		return;
+	}
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md && noFiles && b.va && b.len >= kKeepFrom && keepMem(b.md))
 		b.md = nullptr;
@@ -1018,7 +1030,7 @@ IwlBackend::~IwlBackend()
 	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	loose = !anaPCIOff(pci) && ran;
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
@@ -1032,6 +1044,10 @@ IwlBackend::~IwlBackend()
 		freeDma(*b);
 	for (auto &b : pnvmSeg)
 		freeDma(b);
+	for (auto &b : left)
+		freeDma(b);
+	if (kept)
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
@@ -1105,6 +1121,7 @@ bool IwlBackend::transInit()
  * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
+	ran = true;
 	anaPCIMaster(pci, !gate.late());
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)

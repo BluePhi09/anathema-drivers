@@ -193,6 +193,7 @@ public:
 	volatile bool asleep = false;
 	bool slept = false;                                     /* went to sleep with the card in use */
 	StartGate gate;                                         /* powerOn() or powerOff() runs */
+	bool ran = false;                                       /* the card was told where our memory is */
 	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 
@@ -455,6 +456,19 @@ static DmaMem *takeKept(size_t size, size_t align, bool any)
 		}
 	IOSimpleLockUnlock(poolLock);
 	return d;
+}
+
+static bool leftLoose;                  /* what is kept there may still be written to by a card that is gone from here */
+static uint32_t keptKB()
+{
+	size_t n = 0;
+	if (!poolLock)
+		return 0;
+	IOSimpleLockLock(poolLock);
+	for (DmaMem *d = keptDma; d; d = d->next)
+		n += d->size;
+	IOSimpleLockUnlock(poolLock);
+	return (uint32_t)(n >> 10);
 }
 
 static DmaMem *newDma(size_t size, size_t align)
@@ -780,7 +794,7 @@ void qwx_glue_scan_done(void *os, int failed)
 }
 void qwx_glue_reg_changed(void *os) { report((QwxBackend *)os, EV_REG); }
 void qwx_glue_beacon_miss(void *os) { report((QwxBackend *)os, EV_BEACON_MISS); }
-void qwx_glue_bus_master(void *os) { QwxBackend *b = (QwxBackend *)os; anaPCIMaster(b->pci, !b->gate.late()); }
+void qwx_glue_bus_master(void *os) { QwxBackend *b = (QwxBackend *)os; b->ran = true; anaPCIMaster(b->pci, !b->gate.late()); }
 
 void qwx_glue_fw_crash(void *os) { report((QwxBackend *)os, EV_FW_ERROR); }
 
@@ -931,7 +945,8 @@ QwxBackend::~QwxBackend()
 	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	const bool off = anaPCIOff(pci), loose = !off && (ran || leftLoose);
+	leftLoose = loose;
 	OSSafeReleaseNULL(wl);
 	if (card) {
 		lock();
@@ -939,8 +954,13 @@ QwxBackend::~QwxBackend()
 		card = nullptr;
 		unlock();
 	}
-	while (DmaMem *d = takeKept(0, 0, true))
-		dropDma(d);
+	/* A card that doesn't confirm it is off the bus may still write there: what it was told about stays where it is, until a card
+	 * does confirm it, else until the restart. The reserve and the frames always do */
+	if (!loose)
+		while (DmaMem *d = takeKept(0, 0, true))
+			dropDma(d);
+	else if (uint32_t kept = keptKB())
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	while (rxHead) {
 		struct mbuf *m = rxHead;
 		rxHead = qwx_frame_next(m);
