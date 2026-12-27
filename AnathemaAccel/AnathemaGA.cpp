@@ -1073,8 +1073,8 @@ static bool dp_mapVRAM(DPState &p)
 }
 
 // What the pipe shows, uncapped but rate-limited (the per-call logs stop after the first few transactions):
-// each surface's first appearance and every change of its look (black, or a sample of its pixels), and a summary
-// every 5 s while transactions flow: count, surfaces seen, and where the time goes (submit to perform, which
+// each surface's first appearance and every change of its look (black, or a sample of its pixels), and, with boot-arg
+// anapipelog=2 (or 1, below), a summary every 5 s while transactions flow: count, surfaces seen, and where the time goes (submit to perform, which
 // includes the family's prepare; mapping the surface; copying it; flushing to the host).
 struct DPSeen { uint32_t id, w, h, fmt, sample; bool black; };
 static DPSeen gSeen[16];
@@ -1315,12 +1315,9 @@ static void dp_noteTiming(uint64_t t0, uint64_t t1, uint64_t t2, uint64_t t3)
 	gTxCount++;
 	dp_summary(t3);
 }
-static void dp_summary(uint64_t t3)
+// The display path waits while a log line goes out, on a serial port 87 us a character: only with anapipelog
+static void dp_logTimes(uint64_t ns)
 {
-	uint64_t ns = 0;
-	if (!gWinStart) gWinStart = t3;
-	absolutetime_to_nanoseconds(t3 - gWinStart, &ns);
-	if (ns < 5000000000ull) return;
 	uint64_t q = 0, m = 0, c = 0, f = 0, n = gTxCount ? gTxCount : 1;
 	absolutetime_to_nanoseconds(gSumQ / n, &q);
 	absolutetime_to_nanoseconds(gSumMap / n, &m);
@@ -1338,11 +1335,19 @@ static void dp_summary(uint64_t t3)
 	IOLog("anathema-dp: start to completion: %llu us each, worst %llu us (%llu transactions, %llu over 300 ms); %llu held "
 	      "for the GPU, %llu us each, %llu over 100 ms, %llu at the 250 ms bound\n", da / 1000, dm / 1000, gDoneN, gSlow,
 	      gHeld, gHeld ? gHeldNs / gHeld / 1000 : 0, gHeldLong, gHeldLimit);
+}
+static void dp_summary(uint64_t t3)
+{
+	uint64_t ns = 0;
+	if (!gWinStart) gWinStart = t3;
+	absolutetime_to_nanoseconds(t3 - gWinStart, &ns);
+	if (ns < 5000000000ull) return;
+	if (gPipeLog) dp_logTimes(ns);
 	gDoneN = gDoneSum = gDoneMax = 0;
 	gHeld = gHeldNs = gHeldLimit = gHeldLong = gSlow = 0;
 	gTxCount = gSumQ = gSumMap = gSumCopy = gSumFlush = gFlips = gFlipNs = gFlipWaits = gFlipWaitNs = 0;
 	gWinStart = t3;
-	if (gPipeLog) dp_logSummary();
+	if (gPipeLog & 1) dp_logSummary();
 }
 static void dp_show(void *self, void *sfc)         // the pipe's surface for plane 0, with the pipe's showLock
 {
@@ -1378,7 +1383,7 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 	if (!md)
 		return;
 	bool inBlob = false;
-	const bool track = gPipeLog && sc->depthBytes == 4;
+	const bool track = (gPipeLog & 1) && sc->depthBytes == 4;
 	if (track) dp_logBefore(sc);
 	if (dp_flip(p, sfc, md, off, w, h, bpr, &inBlob)) {
 		if (track && !inBlob) dp_logAfter(sc, sfc, true);       // (a host blob's pages are far too slow to read)
