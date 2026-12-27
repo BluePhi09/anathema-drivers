@@ -335,7 +335,10 @@ void AnathemaMSK::second() {
     interrupt(NULL, 0);   /* anything a lost interrupt left behind, before the watchdog judges the ring */
     if (!running()) return;
     /* in place of OpenBSD's if_timer */
-    if (txWatch.stalled(sc_if.sk_cdata.sk_tx_prod != sc_if.sk_cdata.sk_tx_cons, sc_if.sk_cdata.sk_tx_cons, !linkUp)) {
+    /* a new ring begins with a descriptor that goes out together with the first frame: alone it is nothing to send */
+    const struct msk_chain_data &c = sc_if.sk_cdata;
+    bool none = c.sk_tx_prod == c.sk_tx_cons || (c.sk_tx_prod == 1 && c.sk_tx_cons == 0 && !c.sk_tx_busy[0]);
+    if (txWatch.stalled(!none, c.sk_tx_cons, !linkUp)) {
         if (stats) stats->outputErrors++;
         fault("sending stands still");
         return;
