@@ -22,9 +22,12 @@ enum { kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress1 = 0x14, kIOPCIC
        kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryIncoherentIOFlush = 1, kIOMemoryMapperNone = 0 };
 static const task_t kernel_task = 0;
 static void IOLog(const char *, ...) {}
-#define IONew(T, n) ((T *)malloc(sizeof(T) * (n)))
+static int asked, refuse;                               // requests for memory: the refuse-th is refused, negative: and all later ones, 0: none
+static bool no() { asked++; return refuse && (refuse < 0 ? asked >= -refuse : asked == refuse); }
+static void *memory(uint64_t n) { if (no()) return nullptr; void *p = malloc(n); memset(p, 0xa5, n); return p; }
+#define IONew(T, n) ((T *)memory(sizeof(T) * (n)))
 #define IODelete(p, T, n) free(p)
-#define IOMalloc(n) malloc(n)
+#define IOMalloc(n) memory(n)
 #define IOFree(p, n) free(p)
 #define bzero(p, n) memset((void *)(p), 0, n)
 #define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
@@ -48,7 +51,7 @@ class IOMemoryDescriptor : public OSObject { public:
 	void performOperation(int, uint64_t, uint64_t) {}
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
-	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, int, uint64_t n, uint64_t) { auto *m = new IOBufferMemoryDescriptor; m->b.resize(n); return m; }
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, int, uint64_t n, uint64_t) { if (no()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->b.resize(n); return m; }
 	void *getBytesNoCopy() { return b.data(); }
 };
 struct IOMemoryMap : OSObject { uint64_t getLength() { return 0; } uint64_t getVirtualAddress() { return 0; } };
@@ -58,15 +61,16 @@ struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegi
 
 struct IOLock {};
 static IOLock aLock;
-static IOLock *IOLockAlloc() { return &aLock; }
-static void IOLockFree(IOLock *) {}
+static int locks;
+static IOLock *IOLockAlloc() { return no() ? nullptr : (locks++, &aLock); }
+static void IOLockFree(IOLock *) { locks--; }
 static void IOLockLock(IOLock *) {}
 static void IOLockUnlock(IOLock *) {}
 struct IOSimpleLock { bool held; };
 static IOSimpleLock aSpin;
 static void (*otherCPU)();           // runs whenever the registers are free
-static IOSimpleLock *IOSimpleLockAlloc() { return &aSpin; }
-static void IOSimpleLockFree(IOSimpleLock *) {}
+static IOSimpleLock *IOSimpleLockAlloc() { return no() ? nullptr : (locks++, &aSpin); }
+static void IOSimpleLockFree(IOSimpleLock *) { locks--; }
 static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { CHECK(!l->held); l->held = true; return 0; }
 static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->held = false; if (otherCPU) otherCPU(); }
 
@@ -428,6 +432,53 @@ static void testSvgaWake()
 	}
 }
 
+// no memory: each request refused once, alone and with all later ones. The driver may do without its part, the picture must not go
+static void testNoMemory()
+{
+	IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+	surface->b.resize(1920 * 1080 * 4);
+	int places = 0, unstarted = 0;
+	for (int all = 0; all < 2; all++) for (int at = 1;; at++) {
+		FBHW h;
+		firmware(&h, 1920, 1080, 7680);
+		pipeAtStart = true;
+		setsFail = 0;
+		sockets(2, 7, 0, 0);
+		offered[0] = mode(1920, 1080);
+		offered[1] = mode(1280, 720);
+		offeredN = 2;
+		const int before = locks;
+		asked = 0;
+		refuse = all ? -at : at;
+		if (intelProbe(&h) && intelStart(&h)) {
+			CHECK(h.modeCount && h.curMode < h.modeCount);
+			const bool lit = intelSetMode(&h, h.curMode);
+			CHECK(lit || !intelSetsModes(&h));
+			AnaScanoutFrame f = {};
+			f.md = surface; f.w = 1920; f.h = 1080; f.stride = 7680;
+			const bool shown = intelFlipShow(&h, &f) == kIOReturnSuccess;
+			CHECK(!shown || f.seq == intelFlipFrames(&h));
+			if (intelSetsModes(&h)) {
+				sockets(8, 0, 0, 5);                    // the monitor goes into another socket
+				intelReplug(&h);
+				refuse = 0;                             // there is memory again: the next look finds it
+				intelReplug(&h);
+				CHECK(I(&h)->d.on && h.ddi == 3);
+			}
+		} else unstarted++;
+		refuse = 0;
+		const bool past = asked < at;
+		intelStop(&h);
+		intelFree(&h);
+		CHECK(locks == before);
+		if (past) break;
+		places++;
+	}
+	surface->release();
+	CHECK(places > 10 && unstarted < places);
+	printf("no memory: %d places, %d starts refused\n", places, unstarted);
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -437,6 +488,7 @@ int main(int argc, char **argv)
 	if (!only || only == 8) testNoMonitor();
 	if (!only || only == 9) testSockets();
 	if (!only || only == 10) testFirmwareAlone();
+	if (!only || only == 11) testNoMemory();
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
