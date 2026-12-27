@@ -31,7 +31,7 @@ struct Air {
 		b->up = true;
 		b->transInit();                         /* the rings; there is no firmware to answer */
 	}
-	~Air() { kitOnSleep = nullptr; delete b; }
+	~Air() { kitOnSleep = nullptr; b->ctlRunning = false; delete b; }
 
 	/* a management frame from the access point's address, exactly as long as it is */
 	void mgmt(uint8_t sub, const uint8_t *body, uint32_t n)
@@ -101,7 +101,11 @@ static void joins(const FakeCard &c, bool forge)
 {
 	Air a(c);
 	a.forge = forge;
+	/* the link before this one had all but lost its packet numbers: that must not cost the new one anything */
+	memset(a.b->row.row, ANX_ROW, sizeof a.b->row.row);
+	a.b->row.seconds = ANX_ROW_SECONDS - 1;
 	int r = a.join();
+	T(!anx_replay_row_second(&a.b->row) && !a.b->row.seconds, "a new link starts with the refused frames of the old one");
 	if (r) printf("%s: doJoin %d, last line: %s", c.name, r, kitLastLog);
 	T(r == kWiFiOK && a.b->linkState == kLinkUp, forge ? "a join among forged answers" : "an ordinary join");
 	T(a.b->aid == 5, "the access point's association answer counts");

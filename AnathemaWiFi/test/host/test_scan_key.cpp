@@ -56,7 +56,7 @@ int main()
 				bad++; printf("FAIL %s, link %s: the scan ended after %llu ms (%d)\n", card.name, up ? "up" : "down", (unsigned long long)t, r);
 			}
 			if (!(b->events & EV_EAPOL)) { bad++; printf("FAIL %s: the key message is forgotten\n", card.name); }
-			delete b;
+			b->ctlRunning = false; delete b;
 		}
 	printf(bad ? "%d FAILED\n" : "test_scan_key: ok\n", bad);
 	return bad != 0;

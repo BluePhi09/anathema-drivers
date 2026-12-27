@@ -168,7 +168,8 @@ private:
 
 IwlGen1Backend::~IwlGen1Backend()
 {
-	powerOff();
+	ctlEnd();
+	stopCard();                             /* (powerOff() does nothing any more once the driver goes) */
 	for (unsigned i = 0; i < nPhyDb; i++)
 		IOFree(phyDb[i].data, phyDb[i].len);
 	nPhyDb = 0;
@@ -588,7 +589,7 @@ int IwlGen1Backend::sendCmd(uint16_t id, uint8_t, const void *data, uint32_t len
 	const uint32_t hdr = sizeof(iwl_cmd_header_wide);
 	if (hdr + len > kCmdBufSize)
 		return kWiFiErrInval;
-	if (fwDead)
+	if (fwDead || givesUp())
 		return kWiFiErrIO;
 	IOLockLock(cmdLock);
 	uint32_t idx = cmdWrite & (kQueueSize - 1);
@@ -614,9 +615,11 @@ int IwlGen1Backend::sendCmd(uint16_t id, uint8_t, const void *data, uint32_t len
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
-		LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
-		ret = fwDead ? kWiFiErrIO : kWiFiErrTimeout;
-		if (!fwDead)
+		bool cut = givesUp();
+		if (!cut)
+			LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
+		ret = fwDead || cut ? kWiFiErrIO : kWiFiErrTimeout;
+		if (!fwDead && !cut)
 			fwFailed("command timeout");
 	} else if (resp && respLen) {
 		uint32_t n = cmdRespLen < *respLen ? cmdRespLen : *respLen;

@@ -52,7 +52,7 @@ struct Sending {
 		b->transInit();
 		joined();
 	}
-	~Sending() { kitOnSleep = nullptr; delete b; }
+	~Sending() { kitOnSleep = nullptr; b->ctlRunning = false; delete b; }
 	bool gen1() const { return fc.device == 0x2526; }
 	void joined()
 	{
