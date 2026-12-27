@@ -9,12 +9,17 @@ for f in IOKit/IOLib.h IOKit/IOMemoryDescriptor.h IOKit/IOBufferMemoryDescriptor
 	mkdir -p "$T/kit/${f%/*}"; : > "$T/kit/$f"
 done
 for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
-	for t in "test.cpp" "svga_test.cpp" "vmrpc_test.cpp" "busymarks_test.cpp" "flip_test.cpp" "cached_map_test.cpp" "park_test.cpp" "awake_test.cpp" "sleep_order_test.cpp" "glue_test.cpp -pthread -I$T" "hw_test.cpp -I$T/kit" "guest_account_test.cpp" "user_copy_test.cpp" "v3d_checks_test.cpp" "idisp_test.cpp idisp.cpp idisp_edid.cpp"; do
+	for t in "test.cpp" "svga_test.cpp" "vmrpc_test.cpp" "busymarks_test.cpp" "flip_test.cpp" "cached_map_test.cpp" "park_test.cpp" "awake_test.cpp" "sleep_order_test.cpp" "colour_test.cpp" "card_read_test.cpp" "glue_test.cpp -pthread -I$T" "hw_test.cpp -I$T/kit" "guest_account_test.cpp" "user_copy_test.cpp" "v3d_checks_test.cpp" "idisp_test.cpp idisp.cpp idisp_edid.cpp"; do
 		echo "== ${CXX:-c++} $o ${t%% *}"
 		# shellcheck disable=SC2086
 		${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-multichar -mno-red-zone $o $t -o "$T/t"
 		"$T/t"
 	done
+	# the exchange of the memory behind macOS's mappings, with xnu's rules for it (hosttest/colour)
+	echo "== ${CXX:-c++} $o colour_screen_test.cpp"
+	# shellcheck disable=SC2086
+	${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-unused-parameter -Ihosttest/colour $o -fno-sanitize=vptr colour_screen_test.cpp -o "$T/t"
+	"$T/t"
 	# the virtio driver's own code against a device that is gone, silent or odd, and without memory (hosttest/ stands in for IOKit)
 	echo "== ${CXX:-c++} $o virtio_fault_test.cpp"
 	# shellcheck disable=SC2086
