@@ -1,5 +1,5 @@
 // The driver itself on a made-up IOKit: does the interrupt controller leave with the VMD, exactly once, on every way out of start() too,
-// and does nobody meet a freed one? Built and run by test_leave.py (AnathemaVMD.cpp without its bridge class is driver.inc).
+// and does nobody meet a freed one? And what IOPCIFamily keeps of the host bridge for ever, does that stay? Built and run by test_leave.py (AnathemaVMD.cpp is driver.inc).
 #define IOService Plain                                     /* the real ones need more than that file has: below */
 #define IOPCIDevice PlainDevice
 #include "../shared/test_iokit.h"
@@ -27,7 +27,7 @@ struct IOService : Plain {
 	virtual bool start(IOService *) { return true; } virtual void stop(IOService *) {} virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
 	bool terminate(IOOptionBits = 0) { terminated++; return true; }
 	virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
-	virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
+	virtual IOReturn callPlatformFunction(const OSSymbol *f, bool w, void *a, void *b, void *c, void *d) { return on ? on->callPlatformFunction(f, w, a, b, c, d) : kIOReturnUnsupported; }
 	virtual void joinPMtree(IOService *) {}
 	void setName(const char *) {} bool attachToParent(IOService *, const IORegistryPlane *) { return true; } void detachFromParent(IOService *, const IORegistryPlane *) {}
 	void changePowerStateToPriv(int) {} template <class T> void registerPowerDriver(T, IOPMPowerState *, unsigned) {}
@@ -46,6 +46,7 @@ struct IODeviceMemory : OSObject { size_t getLength() { return 32 << 20; } uint6
 struct IOPCIDevice : IOService {
 	IODeviceMemory windows; bool opened, dead, dies; struct { OSObject *t; IOInterruptAction f; } own[8];
 	const char *kind() const override { return "IOPCIDevice"; }
+	IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override { return kIOReturnSuccess; }       // the PC's own tables
 	bool open(IOService *) { return !refused() && (opened = true); } void close(IOService *) { ok(opened, "closed once"); opened = false; }
 	uint16_t configRead16(int r) { return dead ? 0xffff : r == kIOPCIConfigDeviceID ? 0x201d : r == 0x82 ? 3 : 0; } void configWrite16(int, uint16_t) {}
 	void setMemoryEnable(bool) {} void setBusLeadEnable(bool) {}
@@ -61,7 +62,26 @@ struct IOMapper : OSObject { static IOMapper *copyMapperForDevice(IOService *) {
 typedef int IOInterruptState; struct IOSimpleLock { std::mutex m; };
 static IOSimpleLock *IOSimpleLockAlloc() { return refused() ? nullptr : new IOSimpleLock; } static void IOSimpleLockFree(IOSimpleLock *l) { delete l; }
 static int IOSimpleLockLockDisableInterrupt(IOSimpleLock *l) { l->m.lock(); return 0; } static void IOSimpleLockUnlockEnableInterrupt(IOSimpleLock *l, int) { l->m.unlock(); }
-union IOPCIAddressSpace { uint32_t bits; struct { unsigned busNum, deviceNum, functionNum, registerNumExtended; } es; };
+union IOPCIAddressSpace { uint32_t bits; struct { uint32_t registerNum:8, functionNum:3, deviceNum:5, busNum:8, registerNumExtended:4, reserved:3, reloc:1; } es, s; };
+
+// ---- the family's host bridge: its configurator keeps a bare pointer to what each one sat on, for ever, and writes into all of them at every configuration
+static std::vector<IOService *> known; static int bridges, kept;        // kept: for a bridge that then didn't start
+static void configureAll() { for (auto *n : known) { ok(typeid(*n) == typeid(IOService), "what the family keeps is no class of ours"); n->setProperty("IOPCIConfigured", true); } }
+typedef int tIOPCILinkSpeed; enum { kIOPCIConfigInterruptLine = 0x3c };
+struct IOPCIHostBridge : IOService {
+	struct Meta { unsigned getClassSize() { return sizeof(IOPCIHostBridge); } }; static Meta gMetaClass;
+	bool probed; IOPCIHostBridge() { bridges++; } ~IOPCIHostBridge() { bridges--; }
+	virtual bool init(void *) { return true; }
+	virtual IOService *probe(IOService *, SInt32 *) { probed = true; return this; }
+	virtual bool configure(IOService *) { return !refused(); }
+	bool start(IOService *p) override { ok(probed, "probe() before start()"); if (!configure(p)) { kept++; return false; } known.push_back(p); configureAll(); return true; }
+	bool addBridgeMemoryRange(uint64_t, uint64_t, bool) { return true; }
+	virtual IODeviceMemory *ioDeviceMemory() = 0; virtual UInt8 firstBusNum() = 0; virtual UInt8 lastBusNum() = 0; virtual IOPCIAddressSpace getBridgeSpace() = 0;
+	virtual UInt32 configRead32(IOPCIAddressSpace, UInt8) = 0; virtual UInt16 configRead16(IOPCIAddressSpace, UInt8) = 0; virtual UInt8 configRead8(IOPCIAddressSpace, UInt8) = 0;
+	virtual void configWrite32(IOPCIAddressSpace, UInt8, UInt32) = 0; virtual void configWrite16(IOPCIAddressSpace, UInt8, UInt16) = 0; virtual void configWrite8(IOPCIAddressSpace, UInt8, UInt8) = 0;
+	virtual IOReturn setLinkSpeed(tIOPCILinkSpeed, bool) = 0; virtual IOReturn getLinkSpeed(tIOPCILinkSpeed *) = 0;
+};
+IOPCIHostBridge::Meta IOPCIHostBridge::gMetaClass;
 
 // ---- the family's controller: the behaviour ours builds on
 static std::function<void()> meanwhile;                  // another processor's turn, once, when an interrupt is switched off
@@ -92,7 +112,8 @@ static AnathemaVMD *begin() {
 	if (d->start(pci)) return d;
 	d->detach(pci); d->release(); return nullptr;
 }
-static void end(AnathemaVMD *d) { bool defer = false; d->didTerminate(pci, 0, &defer); d->terminate(); if (d->nub) d->nub->terminate(); pci->pump(); d->release(); platform()->pump(); }
+static void goes(IOService *s) { s->terminate(); for (auto *c : s->clients) goes(c); }
+static void end(AnathemaVMD *d) { bool defer = false; d->didTerminate(pci, 0, &defer); goes(d); pci->pump(); d->release(); platform()->pump(); }
 /* a device behind the VMD, with the bare pointer to the controller IOKit gives it */
 struct Behind { IOService *nub = new IOService; IOPCIMessagedInterruptController *c; Source s[1];
 	Behind(AnathemaVMD *d, int vector) : c(d->interrupts) { s[0].vectorData = OSData::withBytes(&vector, sizeof vector); nub->_interruptSources = s; IORangeScalar at; ((AnathemaVMDInterrupts *)c)->allocateInterruptVectors(nub, 1, &at); }
@@ -103,21 +124,25 @@ static void slow(void *, void *, IOService *, int) { in = true; usleep(100000); 
 
 int main() {
 	loud = getenv("LOUD"); pci = new IOPCIDevice; platform(); const int before = objects;
-	auto clean = [&](const char *what) { ok(!controllers && objects == before && platform()->named.empty() && platform()->clients.empty() && !platform()->busy && !pci->opened, what); };
-	int gaveUp = 0, made = 0;
+	auto clean = [&](const char *what) { configureAll(); ok(!controllers && !bridges && objects - before - (int)known.size() - kept == 0 && platform()->named.empty() && platform()->clients.empty() && !platform()->busy && !pci->opened, what); };
+	int gaveUp = 0, made = 0, alone = 0;
 	for (int n = 1;; n++) {                                         // whatever start() asks for is refused once
 		failAt = n; platform()->left = 0; AnathemaVMD *d = begin(); const bool all = asked < n; failAt = 0; platform()->pump();
+		if (d && !all && !bridges) { alone++; end(d); clean("a VMD whose host bridge didn't start goes too"); continue; }
 		if (d) { ok(all, "start() went on without something it had asked for"); end(d); clean("and stops"); break; }
 		gaveUp++; made += platform()->left; ok(platform()->left <= 1, "left once at most"); clean("start() that gives up leaves nothing behind");
 	}
 	ok(gaveUp >= 12 && made >= 6, "start() gave up at every place, also after the controller was made");
+	ok(known.size() == 1 && alone == 3, "the host bridge was started; its three ways not to start");
 	pci->dies = true; ok(!begin(), "the VMD stops answering during start()"); platform()->pump(); clean("nothing left behind then either"); pci->dies = pci->dead = false;
 
 	for (int i = 0; i < 3; i++) {                                   // the same PCI device again and again, the same name
 		platform()->left = 0; AnathemaVMD *d = begin(); ok(d && controllers == 1 && platform()->named.size() == 1, "starts");
+		auto asks = [&](const char *what) { auto *s = OSSymbol::withCString(what); int r = d->nub->callPlatformFunction(s, false, nullptr, nullptr, nullptr, nullptr); s->release(); return r; };
+		ok(asks("ResolvePCIInterrupt") == kIOReturnUnsupported && asks("SetDeviceInterrupts") == kIOReturnUnsupported && asks("else") == kIOReturnSuccess, "questions about line interrupts end at the VMD");
 		{ Behind b(d, 3); b.c->registerInterrupt(b.nub, 0, nullptr, nothingToDo, nullptr); b.c->enableInterrupt(b.nub, 0); b.c->disableInterrupt(b.nub, 0); b.c->unregisterInterrupt(b.nub, 0); b.c->deallocateInterrupt(3);
 		  bool defer; d->retain(); d->didTerminate(pci, 0, &defer); ok(platform()->named.size() == 1, "still known while the drives end their work"); d->stop(pci); ok(platform()->named.empty() && controllers == 1, "stop(): nobody finds it any more, but it lives as long as the driver");
-		  d->stop(pci); ok(platform()->left == 1, "left once, however often"); d->detach(pci); d->nub->terminate(); d->pump(); d->release(); d->release(); platform()->pump(); }
+		  d->stop(pci); ok(platform()->left == 1, "left once, however often"); d->detach(pci); goes(d->nub); d->pump(); d->release(); d->release(); platform()->pump(); }
 		clean("gone with the VMD");
 	}
 	{   // interrupts given back only after the VMD is gone
@@ -133,7 +158,7 @@ int main() {
 		AnathemaVMD *d = begin(); auto own = pci->own[0]; Behind b(d, 3);
 		b.c->registerInterrupt(b.nub, 0, nullptr, slow, nullptr); b.c->enableInterrupt(b.nub, 0);
 		std::thread t([&] { own.f(own.t, nullptr, pci, 0); }); while (!in) usleep(100);
-		d->retain(); d->stop(pci); ok(out, "stop() waits for a handler that is running"); t.join(); d->release(); d->terminate(); d->nub->terminate(); pci->pump();
+		d->retain(); d->stop(pci); ok(out, "stop() waits for a handler that is running"); t.join(); d->release(); goes(d); pci->pump();
 		b.c->unregisterInterrupt(b.nub, 0); d->release(); platform()->pump();
 	}
 	clean("nothing left after that");

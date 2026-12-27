@@ -177,21 +177,6 @@ void AnathemaVMDInterrupts::fired(unsigned own) {
 	inside.leave(own);
 }
 
-/* What the host bridge sits on; IOPCIFamily doesn't take one directly on a PCI device. */
-class AnathemaVMDNub : public IOService {
-	OSDeclareDefaultStructors(AnathemaVMDNub)
-public:
-	/* No line interrupts behind a VMD: don't let the question reach the PC's own tables. */
-	IOReturn callPlatformFunction(const OSSymbol *f, bool wait, void *a, void *b, void *c, void *d) override {
-		if (f->isEqualTo("ResolvePCIInterrupt") || f->isEqualTo("SetDeviceInterrupts")) return kIOReturnUnsupported;
-		return IOService::callPlatformFunction(f, wait, a, b, c, d);
-	}
-	using IOService::callPlatformFunction;
-	/* The bridge's power parent is the VMD: after sleep the chip comes back before anything behind it is asked. */
-	void joinPMtree(IOService *child) override { getProvider()->joinPMtree(child); }
-};
-OSDefineMetaClassAndStructors(AnathemaVMDNub, IOService)
-
 class AnathemaVMD : public IOService {
 	OSDeclareDefaultStructors(AnathemaVMD)
 public:
@@ -200,6 +185,12 @@ public:
 	void stop(IOService *) override;
 	void free(void) override;
 	IOReturn setPowerState(unsigned long, IOService *) override;
+	/* No line interrupts behind a VMD: don't let the question reach the PC's own tables. */
+	IOReturn callPlatformFunction(const OSSymbol *f, bool wait, void *a, void *b, void *c, void *d) override {
+		if (f->isEqualTo("ResolvePCIInterrupt") || f->isEqualTo("SetDeviceInterrupts")) return kIOReturnUnsupported;
+		return IOService::callPlatformFunction(f, wait, a, b, c, d);
+	}
+	using IOService::callPlatformFunction;
 	volatile uint8_t *at(IOPCIAddressSpace s, UInt8 reg) const {
 		uint64_t o = vmdConfigAt(first, last, s.es.busNum, s.es.deviceNum, s.es.functionNum, (s.es.registerNumExtended << 8) | reg);
 		return o < size ? config + o : nullptr;
@@ -212,12 +203,13 @@ private:
 	static void fired(OSObject *, void *, IOService *, int);
 	void undo();
 	bool wake();
+	bool startBridge();
 	int steady(UInt8 reg) { return vmdSteady([this, reg] { return pci->configRead16(reg); }); }
 	IOMemoryMap *map;
 	volatile uint8_t *config;
 	uint64_t size;
 	unsigned own; int firstSource;          /* our own vectors, and where they start among the interrupt sources */
-	AnathemaVMDNub *nub;
+	IOService *nub;                         /* what the host bridge sits on: startBridge() */
 	bool opened, managed, running;          /* running: it may write to memory and hands on interrupts */
 };
 OSDefineMetaClassAndStructors(AnathemaVMD, IOService)
@@ -282,13 +274,7 @@ bool AnathemaVMD::start(IOService *provider) {
 	};
 	PMinit(); pci->joinPMtree(this); registerPowerDriver(this, states, 3); changePowerStateToPriv(2); managed = true;
 
-	nub = OSTypeAlloc(AnathemaVMDNub);
-	if (!nub || !nub->init() || !nub->attach(this)) { undo(); return false; }
-	nub->setName("vmd");
-	/* IOPCIFamily hangs the devices behind under this one in the device tree too. Without a way up from here a drive there has no path,
-	   and diskarbitrationd drops it: not in Finder, not in Disk Utility, never mounted. */
-	if (!nub->attachToParent(pci, gIODTPlane)) LOG("no place in the device tree: macOS won't show the drives");
-	nub->registerService();
+	if (!startBridge()) { undo(); return false; }
 	registerService();
 	return true;
 }
@@ -389,3 +375,26 @@ private:
 	AnathemaVMD *vmd;
 };
 OSDefineMetaClassAndStructors(AnathemaVMDBridge, IOPCIHostBridge)
+
+/* IOPCIFamily doesn't take a host bridge directly on a PCI device, so there is a service between. It never forgets a host bridge: every later
+ * configuration of the PC's PCI buses (a second VMD start, something plugged in) writes properties into what the bridge sat on, through a pointer
+ * it holds no reference to. So that object has to outlive the VMD and this kext: a plain IOService, no class of ours, kept for good. Being no
+ * class of ours it can't be named in a personality: the bridge is started here. Its power parent is the VMD, the nearest one up that has power
+ * management: after sleep the chip comes back before anything behind it is asked. */
+bool AnathemaVMD::startBridge() {
+	nub = OSTypeAlloc(IOService);
+	if (!nub || !nub->init() || !nub->attach(this)) return false;
+	nub->setName("vmd");
+	/* IOPCIFamily hangs the devices behind under this one in the device tree too. Without a way up from here a drive there has no path,
+	   and diskarbitrationd drops it: not in Finder, not in Disk Utility, never mounted. */
+	if (!nub->attachToParent(pci, gIODTPlane)) LOG("no place in the device tree: macOS won't show the drives");
+	nub->registerService();
+	AnathemaVMDBridge *b = OSTypeAlloc(AnathemaVMDBridge);
+	SInt32 score = 0;
+	if (b && b->init(nullptr) && b->attach(nub)) {
+		nub->retain();                          /* for good, see above */
+		if (!b->probe(nub, &score) || !b->start(nub)) b->detach(nub);
+	}
+	OSSafeReleaseNULL(b);
+	return true;
+}

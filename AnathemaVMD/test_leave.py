@@ -8,7 +8,6 @@ LOW = ["nice", "-n", "39"] + (["chrt", "-b", "0"] if shutil.which("chrt") else [
 def run(driver, ring, work):
     for h in HEADERS: os.makedirs(os.path.dirname(f"{work}/IOKit/{h}"), exist_ok=True); open(f"{work}/IOKit/{h}.h", "w").close()
     driver = driver.replace('#include "pcifamily.h"\n', "").replace("../shared/anx_off.h", here + "/../shared/anx_off.h")
-    driver, n = re.subn(r"class AnathemaVMDBridge : .*\Z", "", driver, flags=re.S); assert n == 1
     open(work + "/driver.inc", "w").write("static bool anxOff(const char *) { return false; }\n" + driver); open(work + "/vmd_ring.h", "w").write(ring)
     shutil.copy(here + "/vmd_chip.h", work); shutil.copy(here + "/test_leave.cpp", work)
     text = open(work + "/test_leave.cpp").read().replace("../shared/test_iokit.h", here + "/../shared/test_iokit.h"); open(work + "/test_leave.cpp", "w").write(text)
@@ -29,6 +28,13 @@ MISTAKES = [        # "": in vmd_ring.h
     ("	if (held) release();", "	if (0) release();"),
     ("	if (held) release();", "	release();"),
     ("return was && was != nothing;", "return true;"),
+    ("	IOReturn setPowerState(unsigned long, IOService *) override;\n	/* No line interrupts behind a VMD: don't let the question reach the PC's own tables. */\n	IOReturn callPlatformFunction(const OSSymbol *f, bool wait, void *a, void *b, void *c, void *d) override {\n		if (",
+     "	IOReturn setPowerState(unsigned long, IOService *) override;\n	IOReturn callPlatformFunction(const OSSymbol *f, bool wait, void *a, void *b, void *c, void *d) override {\n		if (0 && "),
+    ("		nub->retain(); ", "		"),
+    ("	nub = OSTypeAlloc(IOService);", "	struct Ours : IOService {}; nub = OSTypeAlloc(Ours);"),
+    ("if (!b->probe(nub, &score) || !b->start(nub)) b->detach(nub);", "if (b->probe(nub, &score)) b->start(nub);"),
+    ("if (!b->probe(nub, &score) || !b->start(nub))", "if (!b->start(nub))"),
+    ("	OSSafeReleaseNULL(b);\n", ""),
     ("	if (opened && provider == pci) {", "	undo(); if (opened && provider == pci) {"),
 ]
 if __name__ == "__main__":

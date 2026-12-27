@@ -31,15 +31,6 @@
 			<key>IOPCIMatch</key>
 			<string>0x201d8086 0x28c08086 0x467f8086 0x4c3d8086 0x7d0b8086 0x9a0b8086 0xa77f8086 0xad0b8086</string>
 		</dict>
-		<key>AnathemaVMDBridge</key>
-		<dict>
-			<key>CFBundleIdentifier</key>
-			<string>net.summyt.anathema.vmd</string>
-			<key>IOClass</key>
-			<string>AnathemaVMDBridge</string>
-			<key>IOProviderClass</key>
-			<string>AnathemaVMDNub</string>
-		</dict>
 	</dict>
 	<key>OSBundleAllowUserTerminate</key>
 	<false/>
