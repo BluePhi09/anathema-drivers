@@ -53,6 +53,7 @@ static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt
 {
 	enum { kMsi = 0x50 };
 	memset(pci->cfg, 0, sizeof pci->cfg);
+	pci->configWrite16(kIOPCIConfigVendorID, 0x10ec);
 	pci->cfg[0x34] = 0x40; pci->cfg[0x40] = 1; pci->cfg[0x41] = kMsi; pci->cfg[kMsi] = 5;
 	pci->configWrite16(kMsi + 2, 0x80);
 	pci->configWrite16(kIOPCIConfigCommand, 2);
@@ -86,6 +87,40 @@ static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt
 	uint16_t c = pci->configRead16(kIOPCIConfigCommand);
 	if (deaf) return;                        /* (nothing can be done about its bus mastering) */
 	KIT_CHECK((c & 0x404) == 0x400, "%s: command %#x when the driver is gone: %s", name, c, c & 4 ? "transfers and messages" : "its wire");
+}
+#else
+/* The same for the other three. MAKE gives a driver whose card RUNS (it was told where our memory is) or never did */
+template <class M> static void goes(const char *maker, M make)
+{
+	static auto ones = [](int, UInt16) -> UInt16 { return 0xffff; };
+	static auto zero = [](int, UInt16) -> UInt16 { return 0; };
+	static auto odd = [](int, UInt16) -> UInt16 { static uint32_t x = 1; x = x * 1103515245 + 12345; return (UInt16)(x >> 16); };
+	/* (no wire: the bit that switches it off may stay 0) */
+	static auto wireless = [](int o, UInt16 v) -> UInt16 { return o == kIOPCIConfigCommand ? v & ~0x400 : v; };
+	struct { const char *name; UInt16 (*answers)(int, UInt16); bool deaf, off; } const cases[] = {
+		{ "a card that answers", nullptr, false, true }, { "a card without a wire", wireless, false, true },
+		{ "a card that is gone", ones, false, false }, { "a card that answers zeros", zero, false, false },
+		{ "a card that answers nonsense", odd, false, false }, { "a card that takes no orders", nullptr, true, false },
+	};
+	auto master = kitOnMaster;
+	for (auto &c : cases)
+		for (int runs = 0; runs < 2; runs++) {
+			long before = kitDmaLive;
+			auto *b = make(runs);
+			long has = kitDmaLive;
+			KIT_CHECK(!runs || has > 0, "%s: a card that ran without memory", maker);
+			pci->cfg[kIOPCIConfigCommand] |= 4;
+			/* (what macOS 27.3 leaves behind: messages off, the wire on) */
+			kitOnRemove = [](IOEventSource *) { pci->cfg[kIOPCIConfigCommand + 1] &= ~4; };
+			kitOnMaster = nullptr;
+			kitCfg = c.answers; kitCfgDeaf = c.deaf;
+			delete b;
+			kitCfg = nullptr; kitCfgDeaf = false; kitOnRemove = nullptr; kitOnMaster = master;
+			long want = runs && !c.off ? has : before;
+			KIT_CHECK(kitDmaLive == want, "%s, %s, %s: %ld pieces of memory left, not %ld", maker, c.name, runs ? "ran" : "never ran", kitDmaLive, want);
+			uint16_t v = pci->configRead16(kIOPCIConfigCommand);
+			KIT_CHECK(c.deaf || (v & 0x404) == 0x400, "%s, %s: command %#x when the driver is gone: %s", maker, c.name, v, v & 4 ? "transfers and messages" : "its wire");
+		}
 }
 #endif
 static int ons, offs, msis;
@@ -211,6 +246,19 @@ int MASTER_MAIN()
 		pci->cfg[kIOPCIConfigCommand] |= 4;
 		b->quitting = true; delete b;
 		OFF("when the driver goes");
+		goes(c.name, [&](bool runs) {
+			pci = fakePci(c);
+			stopped = false;
+			auto *n = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+			NEED(n, "%s: no backend", c.name);
+			if (runs) NEED(n->powerOn() != kWiFiOK && n->ran, "%s: it did not run", c.name);
+			if (c.device == 0x2526) {
+				auto &last = ((IwlGen1Backend *)n)->paging[NUM_OF_FW_PAGING_BLOCKS - 1];        /* (taken from the first answer of the firmware on) */
+				NEED(n->allocDma(last, 4096), "no memory");
+			}
+			n->quitting = true;
+			return n;
+		});
 	}
 #elif defined(MEDIATEK)
 	static uint8_t regs[0x200000] __attribute__((aligned(4096)));
@@ -249,6 +297,18 @@ int MASTER_MAIN()
 	pci->cfg[kIOPCIConfigCommand] |= 4;
 	b->ctlThread = nullptr; delete b;
 	OFF("when the driver goes");
+	kitOnMaster = nullptr;
+	goes("MediaTek", [&](bool runs) {
+		pci = new IOPCIDevice; pci->configWrite16(kIOPCIConfigVendorID, 0x14c3);
+		memset(regs, 0, sizeof regs);
+		b = new Mt76Backend((IOService *)pci, pci, cl, 0x7961);
+		b->regs = regs; b->remapLock = IOSimpleLockAlloc(); b->wr(MT_WFSYS_SW_RST_B, WFSYS_SW_RST_B | WFSYS_SW_INIT_DONE);
+		b->patchFile = b->ramFile = &img;
+		NEED(b->attach(), "no backend");
+		if (runs) NEED(b->powerOn() != kWiFiOK && b->ran, "it did not run");
+		b->ctlThread = nullptr;
+		return b;
+	});
 #elif defined(QUALCOMM)
 	static uint8_t regs[0x200000] __attribute__((aligned(4096)));
 	kitRegs = regs; kitRegsLen = sizeof regs;
@@ -287,6 +347,25 @@ int MASTER_MAIN()
 	pci->cfg[kIOPCIConfigCommand] |= 4;
 	b->ctlThread = nullptr; delete b;
 	OFF("when the driver goes");
+	kitOnMaster = nullptr;
+	while (DmaMem *d = takeKept(0, 0, true)) dropDma(d);
+	auto qualcomm = [&](bool runs) {
+		pci = new IOPCIDevice; pci->configWrite16(kIOPCIConfigVendorID, 0x17cb);
+		auto *n = new QwxBackend((IOService *)pci, pci, &cl);
+		card.b = n;
+		n->attach();
+		uint64_t pa; void *h = nullptr;
+		NEED(qwx_os_dma_alloc(8192, 4096, &pa, &h) && h, "no memory");
+		if (runs)
+			qwx_glue_bus_master(n);
+		qwx_os_dma_free(h);                     /* (qwx_card_detach() does it) */
+		n->ctlThread = nullptr;
+		return n;
+	};
+	goes("Qualcomm", qualcomm);
+	NEED(keptKB() == 8 && kitDmaLive == 1, "%u KB kept, not 8", keptKB());
+	delete qualcomm(false);                 /* the card answers again */
+	NEED(!keptKB(), "%u KB kept from a card that is off the bus", keptKB());
 #else
 	static uint8_t regs[0x20000] __attribute__((aligned(4096)));
 	kitRegs = regs; kitRegsLen = sizeof regs;
