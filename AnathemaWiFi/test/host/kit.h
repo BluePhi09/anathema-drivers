@@ -198,6 +198,7 @@ struct IOEventSource;
 inline void (*kitOnRemove)(IOEventSource *) = nullptr;      /* a source leaves its work loop */
 inline void (*kitOnConfig)(int o, uint16_t v) = nullptr;   /* a word is about to be written to the configuration space */
 inline UInt16 (*kitCfg)(int o, UInt16 holds) = nullptr;     /* a card that answers something else than its configuration space holds */
+inline bool kitCfgDeaf = false;                  /* ... and takes nothing written there */
 inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
@@ -205,7 +206,7 @@ struct IOPCIDevice : IOService {
 	bool setProperty(const char *, const char *) { return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
-	void configWrite16(int o, UInt16 v) { if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
+	void configWrite16(int o, UInt16 v) { if (kitCfgDeaf) return; if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
 	UInt32 extendedConfigRead8(int o) { return cfg[o & 255]; } UInt32 extendedConfigRead16(int o) { return configRead16(o & 254); } UInt32 extendedConfigRead32(int o) { return configRead32(o & 252); }
 	void extendedConfigWrite8(int o, UInt32 v) { cfg[o & 255] = (uint8_t)v; } void extendedConfigWrite16(int o, UInt32 v) { configWrite16(o & 254, (UInt16)v); } void extendedConfigWrite32(int o, UInt32 v) { configWrite32(o & 252, v); }
 	bool master() { return cfg[kIOPCIConfigCommand] & 4; }

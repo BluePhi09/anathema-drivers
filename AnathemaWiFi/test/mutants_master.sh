@@ -45,6 +45,9 @@ try REALTEK $R "$C" ''
 try REALTEK $R "$C" 'anaPCIQuiet(card.pci);'
 try REALTEK $R "$C" 'card.pci->configWrite16(kIOPCIConfigCommand, card.pci->configRead16(kIOPCIConfigCommand) | 0x400);'
 try REALTEK $R $'	if (card.polling)\n		card.poller->setTimeoutMS(storming' '		card.poller->setTimeoutMS(storming'
+try REALTEK $R '	if (card.loose) {' '	if (false) {'
+try REALTEK $R '!= 0x400 && card.ran' '!= 0x400'
+try REALTEK $R '(kIOPCIConfigCommand) != 0x400' '(kIOPCIConfigCommand) == 0xffff'
 # sleep, shutdown and restart while a start runs (start_gate.h)
 W=src/mlme/start_gate.h
 for m in INTEL MEDIATEK QUALCOMM; do

@@ -38,7 +38,7 @@ static void IOLogv(const char *, va_list) {}
 extern "C" {
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 int rtw_lnx_interrupt(int) { return 0; } void rtw_lnx_worker(int) {} void rtw_lnx_start(void) {} void rtw_lnx_stop(void) {}
-unsigned rtw_lnx_reserve(void) { return 0; } void rtw_skb_free_all(void) {} const struct rtw89_fw_image rtw89_fw_images[1] = {};
+unsigned rtw_lnx_reserve(void) { return 0; } extern "C" void rtw_os_dma_free(void *); static void *mem; void rtw_skb_free_all(void) { if (mem) rtw_os_dma_free(mem); mem = nullptr; } const struct rtw89_fw_image rtw89_fw_images[1] = {};
 }
 #endif
 
@@ -49,7 +49,7 @@ static IOPCIDevice *pci;
 #if defined(REALTEK)
 /* The driver goes while the card interrupts without end: afterwards the card can send nothing, by message or wire, whatever it
  * answers meanwhile; polling is over, also when the timer runs at that moment; and the next start has its interrupt */
-static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt16), bool fromStart = false)
+static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt16), bool fromStart = false, bool runs = true, bool deaf = false)
 {
 	enum { kMsi = 0x50 };
 	memset(pci->cfg, 0, sizeof pci->cfg);
@@ -64,7 +64,10 @@ static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt
 	KIT_CHECK(rtw_xnu_attach(pci, [](void *) {}, nullptr), "%s: no card", name);
 	kitOnMsi = was;
 	KIT_CHECK(pci->cfg[kMsi + 2] & 1, "%s: no messages while the driver runs", name);
-	rtw_xnu_run(true); rtw_os_bus_master(nullptr, true);
+	uint64_t bus; int live = kitDmaLive;
+	KIT_CHECK(rtw_os_dma_alloc(4096, &bus, &mem) && kitDmaLive == live + 1, "%s: no memory", name);
+	if (runs) rtw_xnu_run(true);
+	rtw_os_bus_master(nullptr, true);
 	if (storm) {
 		onIrq(nullptr, nullptr, 10000);
 		KIT_CHECK(card.storm.end && !(pci->cfg[kMsi + 2] & 1), "%s: the storm goes on", name);
@@ -73,9 +76,15 @@ static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt
 	rtw_xnu_run(false);
 	onTimer(nullptr, nullptr);              /* (it was past its look at POLLING when that came, and set itself once more) */
 	KIT_CHECK(!card.poller->due, "%s: polling goes on when the driver goes", name);
+	kitCfgDeaf = deaf;
 	card.threads = 0; rtw_xnu_detach();
+	kitCfgDeaf = false;
+	/* only a card that says it is off the bus gives its memory back: another one may still write to it */
+	bool keeps = answers && runs;
+	KIT_CHECK(kitDmaLive == live + keeps, "%s: its memory was %s", name, keeps ? "given away" : "lost");
 	kitCfg = nullptr; kitOnRemove = nullptr;
 	uint16_t c = pci->configRead16(kIOPCIConfigCommand);
+	if (deaf) return;                        /* (nothing can be done about its bus mastering) */
 	KIT_CHECK((c & 0x404) == 0x400, "%s: command %#x when the driver is gone: %s", name, c, c & 4 ? "transfers and messages" : "its wire");
 }
 #endif
@@ -308,6 +317,8 @@ int MASTER_MAIN()
 	}
 	quietAfter("nonsense from the start", false, odd, true);
 	quietAfter("gone from the start", false, ones, true);
+	quietAfter("gone and never started", false, ones, true, false);
+	quietAfter("a card that takes no orders", false, ones, false, true, true);
 #endif
 	printf("test_master: ok (%d times on, %d times off)\n", ons, offs);
 	return 0;
