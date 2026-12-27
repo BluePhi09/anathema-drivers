@@ -142,7 +142,7 @@ int main()
 		T(card_taken() == was, "%u frames taken again", card_taken() - was);
 		join(); card_hears(0, 1, 20);
 		T(card_taken() - was == 20, "%u of 20 frames on the new link", card_taken() - was);
-		b->setLink(kLinkDown, 0);
+		b->setLink(kLinkDown, 0); rtw_sta_leave(0);	/* (or the scans below are those of a joined card) */
 	}
 	/* a card that answers and hears nothing more, where there were networks: started anew, three times at most, with a pause */
 	{
@@ -170,11 +170,11 @@ int main()
 	/* the driver wants a new start, and wants it again as soon as the card runs: under the same limit */
 	{
 		b->deaf = {};
-		int was = cl.fatal, at[4] = {}, n = 0;
+		int was = cl.fatal, at[4] = {}, n = 0; uint64_t t0 = nowMs();
 		for (int i = 0; i < 400; i++) {
 			int f = cl.fatal;
 			rtw_want_start(); goesOn(1);
-			if (cl.fatal != f && n < 4) at[n++] = i;
+			if (cl.fatal != f && n < 4) at[n++] = (int)((nowMs() - t0) / 1000);
 		}
 		T(n == 3 && at[0] <= 2 && at[1] - at[0] >= 58 && at[2] - at[1] >= 116 && b->up && card_running(),
 		  "wanted all the time: %d restarts, after %d, %d, %d s, up %d", cl.fatal - was, at[0], at[1], at[2], b->up);
