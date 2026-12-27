@@ -107,6 +107,17 @@ static void allPch(const char *plistName)
 		pch.on = false; answers = 0; memset(bad_regs, 0xff, sizeof bad_regs); memset(badPCI->cfg, 0xff, 256); t = waited; dev->bringBack(1);
 		ok(waited - t < 2000000 && badPCI->configRead32(0x48) == 0xffffffff, "a lost one takes %d ms", int((waited - t) / 1000)); dev = nullptr;
 	}
+	// nonsense in the registers and from the codec, answers that stop: no hang, clock saving as it was, nothing runs on
+	who = "51ca, nonsense"; srand(5);
+	for (int i = 0; i < 600; i++) {
+		newPch(); pch.losesResets = i & 1; pch.lostTakesImmediate = i & 2; *(UInt32 *)(bad_regs + HDA_GCTL) = 1; pch.up = true;
+		for (int k = 0; k < 40; k++) bad_regs[0x40 + rand() % 0x440] = rand();
+		for (int k = 0; k < 20; k++) bad_regs[0x500 + rand() % 0x800] = rand();
+		bad_regs[HDA_CORBSIZE] = bad_regs[HDA_RIRBSIZE] = 0x42; *(UInt16 *)(bad_regs + HDA_CORBWP) = 0; if (i % 3 == 0) nonsense = 1 + i % 60; if (i % 4 == 0) answers = rand() % 300;
+		uint64_t t = waited; alarm(20); if (dev->initHardware(badPCI)) { dev->engines[kAnaHDAOutput] && dev->engines[kAnaHDAOutput]->performAudioEngineStart(); look(); nap(); wakeUp(); }
+		ok(waited - t < 9000000, "round %d takes %d ms", i, int((waited - t) / 1000)); ok(badPCI->configRead32(0x48) == kGating, "round %d: clock saving %08x", i, badPCI->configRead32(0x48));
+		dev->stop(badPCI); dev->release(); gone("nonsense"); nonsense = 0; answers = -1; alarm(0);
+	}
 	// any other controller: the same registers mean nothing there
 	who = "0403"; newPch(0xa1708086); pch.losesResets = pch.lostTakesImmediate = false; ppctl() = 0xffff;
 	ok(dev->initHardware(badPCI) && ppctl() == 0xffff && !pch.gatingWritten, "PPCTL %x, 48h written %d times", ppctl(), pch.gatingWritten); unload("0403");
