@@ -203,7 +203,7 @@ private:
 	bool looking = false, moving = false;
 	uint64_t lookingMs = 0, movingMs = 0;
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
-	bool joinSecured = false, sent211 = false, leaving = false;
+	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
 	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0;
 	AnxBeacon beacon{};                  /* the last one of the network we are in, for request 346 */
 	uint8_t curChannel = 0, lastChannel = 6;

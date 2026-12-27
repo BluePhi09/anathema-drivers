@@ -50,6 +50,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "iwl_devices.h"
 #include "bss_params.h"
 #include "rx_frame.h"
+#include "../wpa/pmf.h"
 #include "gen3/iwl_gen3.h"
 #include "gen3/iwl_mld.h"
 #include "amrr.h"
@@ -61,6 +62,8 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
+#include "../wpa/sae.h"
+#include "../wpa/sae_fails.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/replay_row.h"
 
@@ -130,6 +133,8 @@ enum : uint32_t {
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
 	EV_NUMBERS = 1u << 17,    /* the packet numbers are lost (replay_row.h) */
+	EV_SA_REPLY = 1u << 18,   /* the access point asks whether we are there, in a protected frame */
+	EV_SA_ASK = 1u << 19,     /* a deauthentication that anybody can have written: ask the access point */
 	EV_QUIT = 1u << 31,
 };
 
@@ -254,6 +259,8 @@ public:
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
+	/* the password or key of a join is taken over by the worker, or never needed: evLock held */
+	void dropSecret() { anxWipe(joinReq.passphrase, sizeof joinReq.passphrase); anxWipe(joinReq.pmk, sizeof joinReq.pmk); joinReq.hasPMK = 0; }
 	uint8_t joinIEs[256];               /* join()'s copy of extraIEs */
 	uint16_t discReason = 0;
 
@@ -357,6 +364,7 @@ public:
 	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
 	uint16_t lastSeq[ANX_RX_SEQ_COUNTS];
 	bool openNet = false;                 /* joined without encryption */
+	bool saeLink = false;                 /* ... or with WPA3 */
 	volatile bool eapolProtected = false; /* the last EAPOL frame came protected: the answer goes the same way */
 	/* the keys in the firmware: the same one again is not installed a second time (pairwise, then group 0-3) */
 	struct { uint8_t key[32]; bool valid; } keyIn[5] = {};
@@ -364,6 +372,34 @@ public:
 	volatile bool ctlBusy = false;        /* the control thread is running a request */
 	volatile bool tlcSet = false;         /* TLC_MNG_CONFIG accepted: data frames use the firmware's rates */
 	struct anx_wpa wpa;
+	/* protected management frames (802.11w, wpa/pmf.h). The RX path judges the frames, the control thread starts and
+	 * ends it and sends what it has to say: all of it under evLock. Boot argument anxwifi_pmf: 0 = none, and no WPA3
+	 * either; without it for WPA3 and for WPA2 networks that require them, so that every other WPA2 join is what it
+	 * always was; 1 = for WPA2 wherever the network offers them */
+	bool saeCan = false;        /* WPA3-Personal, not with anxwifi_sae=0 */
+	bool pmfWide = false;       /* anxwifi_pmf=1 */
+	/* a network with WPA2 beside WPA3 (SaeFails): what the running attempt has come to, and what macOS has not heard yet */
+	enum SaeStep { kSaeNone, kSaeTried, kSaeDone } saeStep = kSaeNone;
+	bool pskToo = false, saeHold = false, saeHeld = false, saeTold = false;
+	int saeReason = 0;
+	SaeFails saeFails;
+	bool authAnswered = false;  /* the last join got past the authentication */
+	int joinOnce(const WiFiJoinParams &p, bool psk);
+	struct anx_sae sae;         /* a join's, wiped when its authentication is over. Control thread */
+	struct { uint16_t len; uint8_t body[ANX_SAE_FRAME_MAX]; } saeIn[4];     /* the access point's: commit and confirm may come at once. evLock */
+	uint8_t saeGot = 0;
+	bool saeWanted = false;
+	bool pmfCan = false;
+	struct anx_pmf pmf = {};
+	uint8_t saReply[4] = {}, saAsk[4] = {};
+	bool saReplyDue = false, saAskDue = false;
+	uint64_t pmfLogAt = 0;                /* RX path: forged frames come without end */
+	void pmfStart(bool on);
+	bool pmfOn() const { return pmf.on && pmf.keyed; }      /* for the control thread, which alone changes them */
+	void pmfWork();
+	int sendAction(const uint8_t *body, uint32_t len);
+	void installIgtk();
+	virtual int installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6]);
 	uint8_t mgmtFrame[512];
 	uint32_t mgmtLen = 0;
 	uint8_t eapolFrame[512];
@@ -460,7 +496,8 @@ public:
 	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
-	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel);
+	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel, uint32_t status = 0);
+	bool mgmtBelieved(const uint8_t *&f, uint32_t &len, uint32_t status);
 	virtual void handleTxResp(const uint8_t *p, uint32_t len);
 	void interrupt(IOInterruptEventSource *, int);
 	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
@@ -540,6 +577,8 @@ public:
 	void askCountry();
 	virtual int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int sendAuth();
+	int saeAuth();
+	void protectAgain();
 	int sendAssoc(const WiFiJoinParams &p);
 	bool txDrained(uint32_t ms);
 	int sendNull();
@@ -615,6 +654,7 @@ IwlBackend::IwlBackend(IOService *o, IOPCIDevice *p, WiFiBackendClient *c, const
 	memset(&fw, 0, sizeof fw);
 	memset(bss, 0, sizeof bss);
 	memset(&wpa, 0, sizeof wpa);
+	memset(&sae, 0, sizeof sae);
 }
 
 bool IwlBackend::poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
@@ -937,6 +977,12 @@ bool IwlBackend::attach()
 	evLock = IOLockAlloc();
 	txLock = IOSimpleLockAlloc();
 	pnLock = IOSimpleLockAlloc();
+	uint32_t arg = 0;
+	bool said = PE_parse_boot_argn("anxwifi_pmf", &arg, sizeof arg);
+	pmfCan = !said || arg;
+	pmfWide = said && arg;
+	arg = 0;
+	saeCan = pmfCan && (!PE_parse_boot_argn("anxwifi_sae", &arg, sizeof arg) || arg);
 	if (!cmdLock || !evLock || !txLock || !pnLock)
 		return false;
 
@@ -1750,7 +1796,7 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 	}
 	switch (f[0] & 0x0c) {
 	case 0x00:
-		handleMgmt(f, mpduLen, rssi, chan);
+		handleMgmt(f, mpduLen, rssi, chan, status);
 		break;
 	case 0x08:
 		if (linkState != kLinkDown && !memcmp(f + 10, cur.r.bssid, 6)) {
@@ -1790,7 +1836,74 @@ static uint32_t parseSecurity(const uint8_t *ies, uint32_t n, uint16_t cap)
 	return sec;
 }
 
-void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel)
+/* a deauthentication, disassociation or action frame in our access point's name, to us or to everybody: may it be acted
+ * on? A protected one loses its CCMP header, a group addressed one the element with its MIC */
+bool IwlBackend::mgmtBelieved(const uint8_t *&f, uint32_t &len, uint32_t status)
+{
+	const bool group = f[4] & 1, sealed = f[1] & 0x40;
+	bool opened = false;
+	IOLockLock(evLock);
+	const bool on = pmf.on && pmf.keyed;
+	IOLockUnlock(evLock);
+	if (!on)                                        /* ... nor has anybody a key to protect it with */
+		return !group && !sealed;
+	if (sealed) {
+		/* a whole frame, under the pairwise key (number 0), that the card has decrypted and checked */
+		if (group || len < 24 + 8 || len > sizeof rxPad || (f[1] & 0x84) || (f[22] & 0x0f) || f[24 + 3] >> 6 ||
+		    !(status & IWL_RX_MPDU_STATUS_DECRYPTED) || !(status & IWL_RX_MPDU_STATUS_MIC_OK)) {
+			stats.rxErrors++;
+			return false;
+		}
+		IOSimpleLockLock(pnLock);
+		int fresh = anx_ccmp_replay_check(&rxPtk, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(f + 24));
+		IOSimpleLockUnlock(pnLock);
+		if (!fresh) {
+			stats.rxDropped++;
+			stats.dropReplayed++;
+			return false;
+		}
+		if (f != rxPad)
+			memcpy(rxPad, f, 24);
+		memmove(rxPad + 24, f + 32, len - 32);
+		f = rxPad;
+		len -= 8;
+		opened = true;
+	}
+	size_t n = len;
+	uint8_t out[4];
+	uint16_t trid;
+	read_random(&trid, sizeof trid);
+	const uint64_t now = nowMs();
+	IOLockLock(evLock);
+	enum anx_pmf_verdict v = anx_pmf_rx(&pmf, f, &n, opened, now, trid, out);
+	if (v == ANX_PMF_REPLY) {
+		memcpy(saReply, out, 4);
+		saReplyDue = true;
+		events |= EV_SA_REPLY;
+	} else if (v == ANX_PMF_ASK) {
+		memcpy(saAsk, out, 4);
+		saAskDue = true;
+		events |= EV_SA_ASK;
+	}
+	if (v == ANX_PMF_REPLY || v == ANX_PMF_ASK)
+		IOLockWakeup(evLock, &events, false);
+	const uint32_t clear = pmf.clear, forged = pmf.forged, replayed = pmf.replayed;
+	IOLockUnlock(evLock);
+	len = (uint32_t)n;
+	if (v == ANX_PMF_ASK) {
+		LOG("%s in clear in the access point's name: not believed, asking it", (f[0] & 0xf0) == 0xc0 ? "a deauthentication" : "a disassociation");
+	} else if (v == ANX_PMF_DROP && !opened) {
+		stats.rxDropped++;
+		if (!pmfLogAt || now - pmfLogAt >= 10000) {
+			pmfLogAt = now;
+			LOG("a management frame (0x%02x) that the access point did not protect: ignored (so far %u in clear, %u with a wrong check, %u old)",
+			    f[0], clear, forged, replayed);
+		}
+	}
+	return v == ANX_PMF_PASS;
+}
+
+void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel, uint32_t status)
 {
 	uint8_t sub = f[0] & 0xf0;
 	if (len < 24)
@@ -1858,10 +1971,26 @@ void IwlBackend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t
 		return;
 	}
 	/* frames from the AP we are joining */
-	if (memcmp(f + 4, mac, 6) || memcmp(f + 16, cur.r.bssid, 6))
+	if (memcmp(f + 16, cur.r.bssid, 6))
 		return;
+	if (sub == 0xc0 || sub == 0xa0 || sub == 0xd0) {
+		if (linkState == kLinkDown || (memcmp(f + 4, mac, 6) && !(f[4] & 1)) || !mgmtBelieved(f, len, status))
+			return;
+	} else if (memcmp(f + 4, mac, 6)) {
+		return;
+	}
 	if (sub == 0xb0 || sub == 0x10 || sub == 0x30) {   /* authentication, (re)association response */
 		IOLockLock(evLock);
+		if (saeWanted && sub == 0xb0) {         /* several frames, and which of them counts sae.c says */
+			if (saeGot < 4 && len > 24 && len - 24 <= sizeof saeIn[0].body) {
+				saeIn[saeGot].len = (uint16_t)(len - 24);
+				memcpy(saeIn[saeGot++].body, f + 24, len - 24);
+				events |= EV_AUTH;
+				IOLockWakeup(evLock, &events, false);
+			}
+			IOLockUnlock(evLock);
+			return;
+		}
 		if (answerWanted != (sub == 0x30 ? 0x10 : sub)) {
 			IOLockUnlock(evLock);
 			return;
@@ -2506,8 +2635,8 @@ void IwlBackend::getCapabilities(WiFiCapabilities *c) const
 	memcpy(c->mac, mac, 6);
 	c->bands = (!skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_2_4_ENABLED) ? 1 << kWiFiBand2GHz : 0) |
 	    (!skuFlags || (skuFlags & NVM_MAC_SKU_FLAGS_BAND_5_2_ENABLED) ? 1 << kWiFiBand5GHz : 0);
-	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
-	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
+	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK | (saeCan ? kWiFiSecWPA3SAE : 0);
+	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant | (pmfCan ? kCapProtectedMgmt : 0);
 	c->maxScanSSIDs = 1;
 	strlcpy(c->chip, chipName, sizeof c->chip);
 	snprintf(c->firmware, sizeof c->firmware, "%s", fw.name);
@@ -2619,15 +2748,17 @@ int IwlBackend::doScan(const WiFiScanRequest &q)
 uint32_t IwlBackend::waitScan(uint32_t mask, uint32_t ms)
 {
 	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
-	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
-	if (!(got & EV_EAPOL))
+	/* an access point waits 200 ms for a key message's answer, and a second for "still there", then it forgets us */
+	const uint32_t urgent = keys ? EV_EAPOL | EV_SA_REPLY : 0;
+	uint32_t got = waitEvents(mask | urgent, ms);
+	if (!(got & urgent))
 		return got;
 	if (!(got & mask)) {
-		LOG("a key message from the access point: the scan ends early");
+		LOG("%s from the access point: the scan ends early", got & EV_EAPOL ? "a key message" : "a question");
 		abortScan();
 		got |= waitEvents(mask, 1000);
 	}
-	post(EV_EAPOL);
+	post(got & urgent);
 	return got & mask;
 }
 
@@ -2952,7 +3083,7 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	k.action = FW_CTXT_ACTION_ADD;
 	k.u.add.sta_mask = 1u << kStaId;
 	k.u.add.key_id = idx;
-	k.u.add.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | (pairwise ? 0 : IWL_SEC_KEY_FLAG_MCAST_KEY);
+	k.u.add.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | (!pairwise ? IWL_SEC_KEY_FLAG_MCAST_KEY : pmf.on ? IWL_SEC_KEY_FLAG_MFP : 0);
 	memcpy(k.u.add.key, key, len > 32 ? 32 : len);
 	if (rsc)
 		memcpy(&k.u.add.rx_seq, rsc, 6);
@@ -2970,6 +3101,81 @@ int IwlBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint3
 	return r;
 }
 
+/* the key under which the access point signs group addressed management frames. The check that counts is ours
+ * (anx_pmf_rx): what the firmware does with such a frame differs between them */
+int IwlBackend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6])
+{
+	iwl_sec_key_cmd k;
+	bzero(&k, sizeof k);
+	k.action = FW_CTXT_ACTION_ADD;
+	k.u.add.sta_mask = 1u << kStaId;
+	k.u.add.key_id = idx;
+	k.u.add.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | IWL_SEC_KEY_FLAG_MCAST_KEY | IWL_SEC_KEY_FLAG_MFP;
+	memcpy(k.u.add.key, key, 16);
+	memcpy(&k.u.add.rx_seq, ipn, 6);
+	int r = sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
+	anxWipe(&k, sizeof k);
+	return r;
+}
+
+/* what the access point sent with its group key */
+void IwlBackend::installIgtk()
+{
+	IOLockLock(evLock);
+	int n = anx_pmf_set_igtk(&pmf, (unsigned)wpa.igtk_id, wpa.igtk_ipn, wpa.igtk, sizeof wpa.igtk);
+	IOLockUnlock(evLock);
+	if (n < 0)
+		return;
+	int r = n ? installMgmtKey((uint8_t)wpa.igtk_id, wpa.igtk, wpa.igtk_ipn) : 0;
+	LOG("key %d for the access point's management frames (%s)", wpa.igtk_id, !n ? "in use already" : r ? "checked here only, the firmware refused it" : "installed");
+}
+
+/* a new association begins, or the old one is over: nothing of it is left */
+void IwlBackend::pmfStart(bool on)
+{
+	IOLockLock(evLock);
+	anx_pmf_start(&pmf, mac, cur.r.bssid, on);
+	saReplyDue = saAskDue = false;
+	events &= ~(EV_SA_REPLY | EV_SA_ASK);
+	IOLockUnlock(evLock);
+}
+
+/* a protected action frame to the access point */
+int IwlBackend::sendAction(const uint8_t *body, uint32_t len)
+{
+	uint8_t hdr[24] = { 0xd0, 0x40 };
+	memcpy(hdr + 4, cur.r.bssid, 6);
+	memcpy(hdr + 10, mac, 6);
+	memcpy(hdr + 16, cur.r.bssid, 6);
+	return sendFrame(hdr, sizeof hdr, body, len, true, true);
+}
+
+/* what the RX path left to say, and the repeats of a question that has no answer yet */
+void IwlBackend::pmfWork()
+{
+	if (!pmfOn())
+		return;
+	uint8_t reply[4], ask[4];
+	IOLockLock(evLock);
+	const bool r = saReplyDue, a = saAskDue;
+	memcpy(reply, saReply, 4);
+	memcpy(ask, saAsk, 4);
+	saReplyDue = saAskDue = false;
+	const enum anx_pmf_tick t = a ? ANX_PMF_SEND : anx_pmf_poll(&pmf, nowMs(), ask);
+	IOLockUnlock(evLock);
+	if (r && sendAction(reply, 4) != kWiFiOK)
+		LOG("no room to tell the access point that we are here");      /* it asks again */
+	if (t == ANX_PMF_SEND && sendAction(ask, 4) != kWiFiOK) {
+		IOLockLock(evLock);
+		pmf.asked--;                            /* what was never sent has no answer */
+		IOLockUnlock(evLock);
+	}
+	if (t == ANX_PMF_LOST) {
+		LOG("the access point does not answer: it has forgotten us");
+		doDisconnect(2 /* the authentication is no longer valid */, true);
+	}
+}
+
 int IwlBackend::sendAuth()
 {
 	uint8_t hdr[24] = {}, body[6];
@@ -2982,6 +3188,108 @@ int IwlBackend::sendAuth()
 	wle16(body + 2, 1);                      /* transaction 1 */
 	wle16(body + 4, 0);
 	return sendFrame(hdr, 24, body, 6, false, true);
+}
+
+/* stay on the channel for longer: the time the firmware gave us may be over */
+void IwlBackend::protectAgain()
+{
+	unprotectSession();
+	IOLockLock(evLock);
+	events &= ~EV_SESSION_START;
+	IOLockUnlock(evLock);
+	sessionOn = true;
+	if (protectSession() || !(waitEvents(EV_SESSION_START, 1000) & EV_SESSION_START))
+		LOG("join: no session protection start, going on");
+	sessionSince = nowMs();
+}
+
+/*
+ * WPA3's authentication (802.11 12.4), the password element being ready in sae. Every wait has an end: a commit goes out
+ * three times at most (and once more for each token the access point asks back, two at most), a confirm three times, and
+ * all of it has five seconds. Frames that make no sense are passed over, not answered: anybody can write one.
+ * A refusal that has nothing to do with the password is returned as its 802.11 status (> 0): macOS asks for the password
+ * again after kWiFiErrAuth, and the right one would be typed in vain.
+ */
+int IwlBackend::saeAuth()
+{
+	uint8_t hdr[24] = {}, body[ANX_SAE_FRAME_MAX], in[ANX_SAE_FRAME_MAX], rnd[64];
+	const uint64_t deadline = nowMs() + 5000;
+	uint64_t protectedAt = nowMs();
+	int commits = 0, confirms = 0, r = -1;
+	bool wrong = false;
+
+	for (int i = 0; i < 8 && r; i++) {
+		read_random(rnd, sizeof rnd);
+		r = anx_sae_commit(&sae, rnd);
+	}
+	anxWipe(rnd, sizeof rnd);
+	if (r)
+		return kWiFiErrIO;
+	wle16(hdr, 0x00b0);
+	wle16(hdr + 2, 0);
+	memcpy(hdr + 4, cur.r.bssid, 6);
+	memcpy(hdr + 10, mac, 6);
+	memcpy(hdr + 16, cur.r.bssid, 6);
+	while (nowMs() < deadline && !joinCancelled()) {       /* also when powerOff() waits for us: seen after 0.7 s at most */
+		const bool first = sae.state == ANX_SAE_COMMITTED;
+		if (first ? commits >= 3 + (int)sae.tokens : confirms >= 3)
+			break;
+		if (nowMs() - protectedAt > 400) {
+			protectAgain();
+			protectedAt = nowMs();
+		}
+		(first ? commits : confirms)++;
+		const uint32_t n = (uint32_t)(first ? anx_sae_commit_body(&sae, body) : anx_sae_confirm_body(&sae, body));
+		if (!n || sendFrame(hdr, 24, body, n, false, true) != kWiFiOK)
+			LOG("no room for an authentication frame");    /* the next round sends it again */
+		const uint64_t until = nowMs() + (first ? 700 : 400);
+		for (bool send = false; !send && nowMs() < until;) {
+			const uint32_t got = waitEvents(EV_AUTH | EV_DEAUTH | EV_QUIT, (uint32_t)(until - nowMs()) + 1);
+			if (got & (EV_DEAUTH | EV_QUIT))
+				return got & EV_QUIT ? kWiFiErrNotUp : confirms ? kWiFiErrAuth : 16;
+			if (!(got & EV_AUTH))
+				break;
+			for (;;) {
+				uint32_t len = 0;
+				IOLockLock(evLock);
+				if (saeGot && send) {
+					events |= EV_AUTH;      /* its confirm came along: ours has to go out first */
+				} else if (saeGot) {
+					len = saeIn[0].len;
+					memcpy(in, saeIn[0].body, len);
+					memmove(&saeIn[0], &saeIn[1], --saeGot * sizeof saeIn[0]);
+				}
+				IOLockUnlock(evLock);
+				if (!len)
+					break;
+				switch (anx_sae_input(&sae, in, len)) {
+				case ANX_SAE_DONE:
+					memcpy(wpa.pmk, sae.pmk, sizeof wpa.pmk);
+					protectAgain();         /* for the association */
+					return kWiFiOK;
+				case ANX_SAE_REFUSED:
+					LOG("authentication refused (SAE, status %u%s)", sae.status, sae.status == 15 ? ": wrong password?" :
+					    sae.status == 76 ? ": it asks for a token again and again" :
+					    sae.status == 77 ? ": it does not take our group, 19" : "");
+					return sae.status == 15 || sae.status == 1 ? (int)kWiFiErrAuth : sae.status;
+				case ANX_SAE_SEND_COMMIT:
+				case ANX_SAE_SEND_CONFIRM:
+					send = true;
+					break;
+				case ANX_SAE_IGNORED:
+					wrong |= sae.state == ANX_SAE_CONFIRMED && len >= 40 && in[2] == 2;
+					break;
+				}
+			}
+		}
+	}
+	if (wrong) {
+		LOG("the access point's proof does not fit: wrong password?");
+		return kWiFiErrAuth;
+	}
+	LOG("authentication timed out (SAE, %d commits, %d confirms sent)", commits, confirms);
+	/* silence before the password played a part is only silence; after our confirm it may mean that it was wrong */
+	return confirms ? kWiFiErrTimeout : 16;
 }
 
 int IwlBackend::sendAssoc(const WiFiJoinParams &p)
@@ -3006,7 +3314,7 @@ int IwlBackend::sendAssoc(const WiFiJoinParams &p)
 		static const uint8_t rates[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
 		memcpy(body + o, rates, sizeof rates); o += sizeof rates;
 	}
-	if (p.security == kWiFiSecWPA2PSK && !(p.flags & kJoinExternalSupplicant)) {
+	if (p.security != kWiFiSecOpen && !(p.flags & kJoinExternalSupplicant)) {
 		memcpy(body + o, wpa.ie, wpa.ie_len); o += wpa.ie_len;
 	}
 	if (p.extraIEs && p.extraIEsLen && o + p.extraIEsLen <= sizeof body) {
@@ -3083,11 +3391,25 @@ void IwlBackend::setLink(uint32_t state, int reason)
 		LOG("so far %llu frames received, %llu not taken: %u sent twice, %u replayed, %u unencrypted, %u in pieces",
 		    stats.rxPackets, stats.rxDropped, stats.dropTwice, stats.dropReplayed, stats.dropClear, stats.dropPieces);
 	linkState = state;
+	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */
+	if (state == kLinkDown)
+		anxWipe(&sae, sizeof sae);
 	if (state == kLinkUp)
 		lastBeaconMs = nowMs();
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	txGateFor(state, openNet, keysSet);
+	if (state == kLinkDown && saeHold && saeStep != kSaeNone && !saeTold) { /* doJoin() may try again, and says it if that fails too */
+		if (!saeHeld)
+			saeReason = reason;
+		saeHeld = true;
+		return;
+	}
+	if (state == kLinkKeying || state == kLinkUp) {
+		saeTold = true;
+		saeHeld = false;
+	}
 	client->wifiLinkChanged(state, reason);
 }
 
@@ -3127,8 +3449,63 @@ bool IwlBackend::joinCancelled()
 	return r || !up;
 }
 
+/*
+ * A join. On a network that offers WPA2 beside WPA3 (same password) WPA3 is tried first, twice; when it fails for another
+ * reason than the password, or has done so lately (sae_fails.h), the join goes on with WPA2: a router whose WPA3 does not work
+ * with us must not cost the network. That is no less than such a network gave before we could do WPA3, but somebody who
+ * disturbs the exchange can bring it about. A network with WPA3 alone is never joined in another way.
+ */
 int IwlBackend::doJoin(const WiFiJoinParams &p)
 {
+	if (p.security != kWiFiSecWPA3SAE)
+		return joinOnce(p, false);
+	const uint64_t t0 = nowMs();
+	int r = 0, first = 0;
+	const SaeFails before = saeFails;
+	bool psk = saeFails.tired(p.ssid, p.ssidLen, t0);
+	saeHeld = saeTold = false;
+	for (int attempt = 0;; attempt++) {
+		saeHold = true;
+		if (!psk)
+			saeStep = kSaeNone;
+		pskToo = false;
+		r = joinOnce(p, psk);
+		saeHold = false;
+		if (!r) {
+			if (!psk && saeStep == kSaeDone)
+				saeFails.good();
+			return r;
+		}
+		if (!first || saeTold)
+			first = r;
+		if (psk && attempt && !authAnswered)
+			saeFails = before;              /* silent to WPA2 as well: it is gone or starting anew, not bad at WPA3 */
+		if (psk || saeStep == kSaeNone || r == kWiFiErrNotUp || joinCancelled() || fwDead)
+			break;                          /* WPA3 had no part in it */
+		const bool password = saeStep == kSaeTried && r == kWiFiErrAuth;
+		saeFails.failed(p.ssid, p.ssidLen, nowMs(), password ? 2 : saeStep == kSaeDone ? SaeFails::kEnough : 3);
+		const bool tired = saeFails.tired(p.ssid, p.ssidLen, nowMs());
+		/* macOS allows a join 15 s; what comes too late here is made good by the next request */
+		if ((password && !tired) || !pskToo || saeTold || nowMs() - t0 > kSaeLastMs)
+			break;
+		psk = tired || attempt || nowMs() - t0 > kSaeTwiceMs;
+		for (auto &s : bss)                     /* silence made it forgotten; its beacon was heard a moment ago: no new search */
+			if (s.r.ssidLen == p.ssidLen && !memcmp(s.r.bssid, cur.r.bssid, 6)) {
+				s.valid = true;
+				s.seenAt = nowMs();
+			}
+		LOG("WPA3 failed (%d) on a network that offers WPA2 as well: again with %s", r, psk ? "WPA2" : "WPA3");
+	}
+	if (saeHeld) {
+		saeHeld = false;
+		client->wifiLinkChanged(kLinkDown, saeReason);
+	}
+	return first;
+}
+
+int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
+{
+	authAnswered = false;
 	if (linkState != kLinkDown)
 		doDisconnect(3 /* leaving */, true);
 	const Bss *b = findBss(p);
@@ -3146,17 +3523,54 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		LOG("join: the network (a name of %u bytes) was not found", p.ssidLen);
 		return kWiFiErrNotFound;
 	}
-	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
+	bool wpa3 = p.security == kWiFiSecWPA3SAE;
+	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK && !(wpa3 && saeCan && !p.hasPMK && !(p.flags & kJoinExternalSupplicant)))
 		return kWiFiErrUnsupported;
+	int protect = 0, h2e = 0, must = 0;
+	if (p.security != kWiFiSecOpen) {
+		const uint8_t *rsn = nullptr;
+		uint32_t n = b->r.iesLen;
+		for (uint32_t i = 0; !rsn && i + 2 <= n && i + 2 + b->ies[i + 1] <= n; i += 2 + b->ies[i + 1])
+			if (b->ies[i] == 48)
+				rsn = b->ies + i;
+		const size_t rsnLen = rsn ? 2u + rsn[1] : 0;
+		if (wpa3) {
+			const size_t pw = strnlen(p.passphrase, sizeof p.passphrase);
+			pskToo = anx_sae_offered(rsn, rsnLen, &must) && anx_rsn_offers_psk(rsn, rsnLen) && pw >= 8 && pw <= 63;
+			/* WPA3 without protected management frames is none: such a router can only be joined with WPA2 */
+			if (pskToo && (psk || anx_pmf_negotiate(rsn, rsnLen, pmfCan, 1) < 0)) {
+				LOG("join: this network's WPA2 is taken, not its WPA3 (%s)", psk ? "that failed before" : "without protected management frames");
+				wpa3 = false;
+			}
+		}
+		/* the front end's own supplicant would have to know the management key */
+		protect = anx_pmf_negotiate(rsn, rsnLen, pmfCan && !(p.flags & kJoinExternalSupplicant), wpa3);
+		if (protect > 0 && !wpa3 && !pmfWide && !anx_pmf_required(rsn, rsnLen))
+			protect = 0;
+		if (protect < 0) {
+			LOG("join: the network requires protected management frames, which %s: refused", pmfCan ? "we cannot agree on" : "are switched off here");
+			return kWiFiErrUnsupported;
+		}
+		if (wpa3) {
+			if (!anx_sae_offered(rsn, rsnLen, &must)) {
+				LOG("join: the access point does not offer WPA3: refused");
+				return kWiFiErrUnsupported;
+			}
+			int only;
+			h2e = anx_sae_offers_h2e(b->ies, n, &only) || only;
+		}
+	}
 	cur = *b;
 	cur.r.ies = nullptr;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	openNet = p.security == kWiFiSecOpen;
+	saeLink = wpa3;
 	keysSet = false;
 	bzero(keyIn, sizeof keyIn);
 	eapolProtected = false;
 	for (auto &q : lastSeq)
 		q = 0xffff;
+	pmfStart(protect > 0);
 	anx_bss_params_parse(&bssTold, cur.ies, cur.r.iesLen, cur.r.capability, cur.r.channel);
 	IOLockLock(evLock);
 	bssNow = bssTold;
@@ -3170,20 +3584,31 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		anx_ccmp_replay_reset(&g, 0);
 	anx_replay_row_anew(&row);
 	IOSimpleLockUnlock(pnLock);
-	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
+	if (p.security != kWiFiSecOpen && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
-		if (p.hasPMK) {
+		if (wpa3) {
+			/* now, not when the access point waits: it takes a few milliseconds */
+			if (anx_sae_start(&sae, h2e, mac, cur.r.bssid, cur.r.ssid, cur.r.ssidLen, p.passphrase, strnlen(p.passphrase, sizeof p.passphrase))) {
+				LOG("join: no usable password");
+				return kWiFiErrInval;
+			}
+		} else if (p.hasPMK) {
 			memcpy(wpa.pmk, p.pmk, 32);
 		} else if (anx_wpa_pmk_from_passphrase(wpa.pmk, p.passphrase, p.ssid, p.ssidLen)) {
 			LOG("join: the passphrase must be 8 to 63 characters");
 			return kWiFiErrInval;
 		}
 		read_random(wpa.snonce, sizeof wpa.snonce);
-		anx_wpa_default_ie(&wpa);
+		if (wpa3)
+			anx_wpa_sae_ie(&wpa, must, h2e);
+		else if (protect > 0)
+			anx_wpa_pmf_ie(&wpa);
+		else
+			anx_wpa_default_ie(&wpa);
 		anx_wpa_reset(&wpa, cur.r.bssid, cur.ies, cur.r.iesLen);
 	}
 	LOG("joining a network (a name of %u bytes) on channel %u, %d dBm (%s)", cur.r.ssidLen, cur.r.channel, cur.r.rssi,
-	    p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	    p.security == kWiFiSecOpen ? "open" : wpa3 ? (h2e ? "WPA3, hash-to-element" : "WPA3, hunting and pecking") : protect > 0 ? "WPA2-PSK, protected management frames" : "WPA2-PSK");
 	setLink(kLinkAssociating, 0);
 
 	int r;
@@ -3196,7 +3621,9 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	IOLockLock(evLock);
 	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS);
 	assocDone = false;
-	answerWanted = 0xb0;
+	answerWanted = wpa3 ? 0 : 0xb0;
+	saeWanted = wpa3;
+	saeGot = 0;
 	earlyEapolLen = 0;
 	IOLockUnlock(evLock);
 	sessionOn = true;
@@ -3205,8 +3632,30 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		LOG("join: no session protection start (%d), going on", r);
 	sessionSince = nowMs();
 
-	/* authentication: open system */
 	bool ok = false;
+	if (wpa3) {
+		saeStep = kSaeTried;
+		r = saeAuth();
+		if (!r)
+			saeStep = kSaeDone;
+		IOLockLock(evLock);
+		saeWanted = false;
+		IOLockUnlock(evLock);
+		anxWipe(&sae, sizeof sae);
+		if (r && joinCancelled()) {
+			LOG("join: called off");
+			doDisconnect(1, false);
+			return up ? kWiFiErrTimeout : kWiFiErrNotUp;
+		}
+		if (r) {
+			if (r == kWiFiErrTimeout || r == 16)
+				forgetBss(cur.r.bssid);
+			doDisconnect(r > 0 ? (uint16_t)r : 1, false);   /* this one the front end hears, not what we return */
+			return r;
+		}
+		ok = true;
+	}
+	/* authentication: open system */
 	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		stayOnChannel();
 		sendAuth();
@@ -3237,10 +3686,12 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		return kWiFiErrTimeout;
 	}
 	LOG("authenticated");
+	authAnswered = true;
 	ok = false;
 	IOLockLock(evLock);
 	answerWanted = 0x10;
 	IOLockUnlock(evLock);
+	int comebacks = 0;
 	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		stayOnChannel();
 		sendAssoc(p);
@@ -3248,7 +3699,27 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 			IOLockLock(evLock);
 			uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0xffff;
 			aid = mgmtLen >= 30 ? (le16(mgmtFrame + 28) & 0x3fff) : 0;
+			uint32_t later = st == 30 && mgmtLen > 30 ? anx_pmf_comeback_ms(mgmtFrame + 30, mgmtLen - 30) : 0;
 			IOLockUnlock(evLock);
+			if (later && protect > 0 && comebacks < 2) {
+				/* it still has us from before (we slept, or went without a word) and asks that station first
+				 * whether it lives; when no answer comes it takes us */
+				if (later > 2000)
+					later = 2000;
+				LOG("the access point still holds our last association: again in %u ms", later);
+				comebacks++;
+				attempt = -1;
+				if ((waitEvents(EV_QUIT, later) & EV_QUIT) || !up) {
+					doDisconnect(3, false);
+					return kWiFiErrNotUp;
+				}
+				IOLockLock(evLock);
+				events &= ~EV_ASSOC;
+				answerWanted = 0x10;
+				IOLockUnlock(evLock);
+				protectAgain();
+				continue;
+			}
 			if (st != 0) {
 				LOG("association refused (status %u)", st);
 				doDisconnect(1, false);
@@ -3314,6 +3785,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	uint64_t deadline = nowMs() + 5000;
 	while (nowMs() < deadline && !wpa.done) {
 		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_QUIT, 500);
+		if (!up) {                              /* powerOff() waits, and not for ever */
+			doDisconnect(3 /* leaving */, true);
+			return kWiFiErrNotUp;
+		}
 		if (got & (EV_DEAUTH | EV_QUIT)) {
 			doDisconnect(deauthReason, false);
 			return kWiFiErrAuth;
@@ -3343,7 +3818,12 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {
 			IOSleep(5);   /* let message 4 leave unencrypted before the key is in place */
 			installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
+			IOLockLock(evLock);
+			anx_pmf_keyed(&pmf);
+			IOLockUnlock(evLock);
 		}
+		if (ev & ANX_WPA_EV_INSTALL_IGTK)
+			installIgtk();
 		if (ev & ANX_WPA_EV_INSTALL_GTK)
 			installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
 	}
@@ -3354,7 +3834,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	keysSet = true;
 	setLink(kLinkUp, 0);
-	LOG("link up (WPA2-PSK, CCMP keys in the firmware)");
+	LOG("link up (%s, CCMP keys in the firmware%s)", wpa3 ? "WPA3" : "WPA2-PSK", pmfOn() ? ", protected management frames" : "");
 	return kWiFiOK;
 }
 
@@ -3387,15 +3867,21 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 	answerWanted = 0;
 	IOLockUnlock(evLock);
 	if (sendDeauth && dataQueue >= 0 && linkState != kLinkDown) {
+		const bool sealed = pmfOn();            /* in clear the access point would not believe it either */
 		uint8_t hdr[24] = {}, body[2];
-		wle16(hdr, 0x00c0);
+		wle16(hdr, sealed ? 0x40c0 : 0x00c0);
 		wle16(hdr + 2, 0);
 		memcpy(hdr + 4, cur.r.bssid, 6);
 		memcpy(hdr + 10, mac, 6);
 		memcpy(hdr + 16, cur.r.bssid, 6);
 		wle16(body, reason);
-		sendFrame(hdr, 24, body, 2, false, true);
-		IOSleep(10);
+		if (sealed)
+			closeTx(true);                  /* it goes behind what waits, and it needs the key that goes next */
+		sendFrame(hdr, 24, body, 2, sealed, true);
+		if (sealed)
+			txDrained(200);
+		else
+			IOSleep(10);
 	}
 	LOG("leaving: %u interrupts so far (%u receive passes only the poll found)", irqCount, pollFound);
 	IOLockLock(evLock);
@@ -3414,6 +3900,7 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 		macContext(FW_CTXT_ACTION_MODIFY, false);       /* iwx_run_stop: the firmware stops following the AP */
 	unprotectSession();
 	removeContexts();
+	pmfStart(false);
 	keysSet = false;
 	tlcSet = false;
 	setLink(kLinkDown, reason);
@@ -3527,7 +4014,7 @@ void IwlBackend::removePairwiseKey()
 	k.action = FW_CTXT_ACTION_REMOVE;
 	k.u.remove.sta_mask = 1u << kStaId;
 	k.u.remove.key_id = 0;
-	k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP;
+	k.u.remove.key_flags = IWL_SEC_KEY_FLAG_CIPHER_CCMP | (pmf.on ? IWL_SEC_KEY_FLAG_MFP : 0);
 	sendCmd(WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD), 1, &k, sizeof k);
 }
 
@@ -3631,6 +4118,8 @@ void IwlBackend::groupRekey()
 		int r = installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk, (uint32_t)wpa.gtk_len, wpa.gtk_rsc);
 		LOG("group key %d from the AP (%s)", wpa.gtk_idx, r ? "not installed" : "installed");
 	}
+	if (ev & ANX_WPA_EV_INSTALL_IGTK)
+		installIgtk();
 }
 
 /* the firmware's own account of an assert, before the device is reset (fw/dump.c iwl_fwrt_dump_lmac_error_log
@@ -3680,13 +4169,17 @@ void IwlBackend::periodic()
 
 void IwlBackend::ctlLoop()
 {
+	uint64_t heard = 0, still = 0;  /* the last beacon seen here, and how long the machine has stood still since */
 	while (!quitting) {
 		uint32_t wait = tickMs;
 		uint64_t sw = csaAt, now = nowMs();
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
+		if (pmf.query && wait > 50)
+			wait = 50;
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
-		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
+		    EV_CT_KILL | EV_COUNTRY | EV_WOKE | EV_SA_REPLY | EV_SA_ASK, wait);
+		const uint64_t took = nowMs() - now;
 		if (quitting || (got & EV_QUIT))
 			break;
 		if (got & EV_WOKE) {
@@ -3749,6 +4242,7 @@ void IwlBackend::ctlLoop()
 		}
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			groupRekey();
+		pmfWork();
 		if (got & EV_BSS_CHANGED)
 			followBeacon();
 		if (csaAt && nowMs() >= csaAt)
@@ -3773,8 +4267,17 @@ void IwlBackend::ctlLoop()
 		}
 		/* no beacon from our AP for a while (the AP is gone or out of range): drop the link so the front end
 		 * rejoins (or the IO80211 side roams) instead of sending into the void */
-		if (linkState == kLinkUp && lastBeaconMs && nowMs() - lastBeaconMs > kBeaconLossMs) {
-			LOG("no beacon from the access point for %llu ms: link lost", nowMs() - lastBeaconMs);
+		if (heard != lastBeaconMs) {
+			heard = lastBeaconMs;
+			still = 0;
+		}
+		/* a wait that took much longer than asked for: the whole machine stood still (a paused VM, a firmware that kept the
+		 * processors). Beacons of that time may still lie in the ring, so it is not the access point's silence */
+		if (took > wait + 500)
+			still += took - wait;
+		const uint64_t silent = nowMs() - heard;        /* (read after heard: a beacon may come at any time) */
+		if (linkState == kLinkUp && heard && silent > kBeaconLossMs + still) {
+			LOG("no beacon from the access point for %llu ms: link lost", silent);
 			doDisconnect(4 /* inactivity */, false);
 		}
 		if (!(got & EV_REQUEST)) {
@@ -3786,6 +4289,7 @@ void IwlBackend::ctlLoop()
 		req = REQ_NONE;
 		WiFiScanRequest sq = scanReq;
 		WiFiJoinParams jp = joinReq;
+		dropSecret();
 		uint8_t jpIEs[sizeof joinIEs];
 		if (jp.extraIEs) {
 			memcpy(jpIEs, joinIEs, jp.extraIEsLen);
@@ -3803,6 +4307,8 @@ void IwlBackend::ctlLoop()
 				setLink(kLinkDown, e);
 			else if (e)
 				client->wifiLinkChanged(kLinkDown, e);
+			if (e)
+				anxWipe(&wpa, sizeof wpa);
 			break;
 		}
 		case REQ_DISCONNECT:
@@ -3811,6 +4317,7 @@ void IwlBackend::ctlLoop()
 		default:
 			break;
 		}
+		anxWipe(&jp, sizeof jp);
 		ctlBusy = false;
 	}
 }
@@ -3824,11 +4331,13 @@ void IwlBackend::dropDevice(int reason)
 	if (linkState != kLinkDown)
 		setLink(kLinkDown, reason);
 	transStop();
+	pmfStart(false);
 	staAdded = macAdded = phyAdded = bound = keysSet = macAssoc = sessionOn = false;
 	tlcSet = false;
 	scanning = false;
 	IOLockLock(evLock);
 	req = REQ_NONE;                         /* a request nobody took would keep the next ones out (Busy) */
+	dropSecret();
 	IOLockUnlock(evLock);
 }
 
@@ -3957,6 +4466,7 @@ void IwlBackend::getLinkInfo(WiFiLinkInfo *i) const
 	i->band = cur.r.band;
 	i->rssi = cur.r.rssi;
 	i->aid = aid;
+	i->security = openNet ? kWiFiSecOpen : saeLink ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK;
 	i->txRateKbps = i->rxRateKbps = cur.r.channel <= 14 ? 1000 : 6000;
 }
 

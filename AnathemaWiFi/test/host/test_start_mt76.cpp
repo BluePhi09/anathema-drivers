@@ -150,6 +150,10 @@ int main()
 		if (!b || start(b, 0, false, 0) != kWiFiOK) { bad++; printf("FAIL: no card after request %ld was refused\n", i); }
 		if (b) { b->powerOff(); end(b); }
 	}
+	{       /* no WPA3 and no protected management frames in this driver: macOS must not be told so, and a join that asks for it is refused */
+		WiFiCapabilities c{}; WiFiJoinParams p{}; p.security = kWiFiSecWPA3SAE; auto *x = make(); x->linkState = kLinkDown; x->getCapabilities(&c);
+		if ((c.securities & kWiFiSecWPA3SAE) || (c.flags & kCapProtectedMgmt) || x->doJoin(p) != kWiFiErrUnsupported) { bad++; printf("FAIL: WPA3 offered or taken\n"); }
+	}
 	if (bad) { printf("test_start_mt76: %u FAILED\n", bad); return 1; }
 	printf("test_start_mt76: ok (%u commands, the firmware fails at each; %ld requests, each refused once, %u of them not needed)\n", all, calls, without);
 	return 0;

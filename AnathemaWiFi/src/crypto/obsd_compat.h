@@ -30,6 +30,8 @@ static inline int timingsafe_bcmp_anx(const void *a, const void *b, size_t n)
 { const unsigned char *p = (const unsigned char *)a, *q = (const unsigned char *)b; int d = 0; while (n--) d |= *p++ ^ *q++; return d; }
 #define timingsafe_bcmp timingsafe_bcmp_anx
 
+#define swap32(x) __builtin_bswap32(x)
+#define swap64(x) __builtin_bswap64(x)
 #define SHA1Init anx_SHA1Init
 #define SHA1Transform anx_SHA1Transform
 #define SHA1Update anx_SHA1Update
@@ -37,6 +39,13 @@ static inline int timingsafe_bcmp_anx(const void *a, const void *b, size_t n)
 #define HMAC_SHA1_Init anx_HMAC_SHA1_Init
 #define HMAC_SHA1_Update anx_HMAC_SHA1_Update
 #define HMAC_SHA1_Final anx_HMAC_SHA1_Final
+#define SHA256Init anx_SHA256Init
+#define SHA256Transform anx_SHA256Transform
+#define SHA256Update anx_SHA256Update
+#define SHA256Final anx_SHA256Final
+#define HMAC_SHA256_Init anx_HMAC_SHA256_Init
+#define HMAC_SHA256_Update anx_HMAC_SHA256_Update
+#define HMAC_SHA256_Final anx_HMAC_SHA256_Final
 #define AES_Setkey anx_AES_Setkey
 #define AES_Encrypt anx_AES_Encrypt
 #define AES_Decrypt anx_AES_Decrypt
@@ -49,4 +58,8 @@ static inline int timingsafe_bcmp_anx(const void *a, const void *b, size_t n)
 #define aes_key_wrap anx_aes_key_wrap
 #define aes_key_unwrap anx_aes_key_unwrap
 #define pkcs5_pbkdf2 anx_pkcs5_pbkdf2
+#define AES_CMAC_Init anx_AES_CMAC_Init
+#define AES_CMAC_SetKey anx_AES_CMAC_SetKey
+#define AES_CMAC_Update anx_AES_CMAC_Update
+#define AES_CMAC_Final anx_AES_CMAC_Final
 #endif

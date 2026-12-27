@@ -38,6 +38,7 @@ struct AnxBackToStrong {
 
 	/* the link */
 	bool linked = false, open = false;
+	bool wpa3 = false;                      /* the link is one: only that counts as the same network. Set after joined() */
 	uint8_t name[32] = {}, nameLen = 0, own[6] = {};
 	int avg = 0;                    /* our signal, dBm times 16; 0: not measured yet */
 	int last = 0;                   /* the last reading alone */
@@ -175,7 +176,7 @@ struct AnxBackToStrong {
 			ownHeard = r.rssi;
 			return;
 		}
-		if (open ? r.security != anxwifi::kWiFiSecOpen : !(r.security & anxwifi::kWiFiSecWPA2PSK))
+		if (open ? r.security != anxwifi::kWiFiSecOpen : !(r.security & (wpa3 ? anxwifi::kWiFiSecWPA3SAE : anxwifi::kWiFiSecWPA2PSK)))
 			return;
 		if ((best && r.rssi <= best) || leftAlone(r.bssid, now))
 			return;

@@ -45,6 +45,13 @@ enum : int {
 /* (1.6) wifiRadioBlocked(): why the radio may not be used */
 enum : int { kRadioFree = 0, kRadioSwitchedOff = 1, kRadioTooHot = 2 };
 
+/* a password or key is done with: volatile, so that the compiler can't leave it out because nobody reads the memory again */
+static inline void anxWipe(void *p, size_t n)
+{
+	for (volatile uint8_t *q = (volatile uint8_t *)p; n--; )
+		*q++ = 0;
+}
+
 enum { kWiFiMaxSSID = 32, kWiFiMaxPassphrase = 63, kWiFiPMKLen = 32, kWiFiMaxScanChannels = 64 };
 
 /* security of a network (bit mask in scan results, one value in JoinParams) */
@@ -54,7 +61,7 @@ enum WiFiSecurity : uint32_t {
 	kWiFiSecWPAPSK = 1u << 1,     /* reported in scans only (WPA1/TKIP) */
 	kWiFiSecWPA2PSK = 1u << 2,    /* RSN, AKM PSK, CCMP */
 	kWiFiSecWPA2Enterprise = 1u << 3, /* RSN, AKM 802.1X: needs kJoinExternalSupplicant */
-	kWiFiSecWPA3SAE = 1u << 4,    /* reported in scans only for now */
+	kWiFiSecWPA3SAE = 1u << 4,    /* reported in scans; joins only by a driver that lists it in its securities, with passphrase */
 };
 
 enum WiFiBand : uint8_t { kWiFiBand2GHz = 0, kWiFiBand5GHz = 1, kWiFiBand6GHz = 2 };
@@ -74,6 +81,7 @@ enum : uint32_t {
 	kCapHardwareCrypto = 1u << 0,   /* CCMP runs in the device */
 	kCapInternalSupplicant = 1u << 1, /* the backend can do WPA2-PSK itself */
 	kCapExternalSupplicant = 1u << 2, /* EAPOL can be passed to the front end */
+	kCapProtectedMgmt = 1u << 3,    /* 802.11w: protected management frames, with its own supplicant */
 };
 
 struct WiFiScanRequest {

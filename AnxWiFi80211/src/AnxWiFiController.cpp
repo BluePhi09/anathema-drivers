@@ -14,6 +14,7 @@
 #include "anx_sleep_open.h"
 #include "anx_offer_again.h"
 #include "AnxStaInterface.h"
+#include "join_key.h"
 #include "../../shared/fw_file.h"
 #include "../../shared/start_again.h"
 #include "../../shared/anx_off.h"
@@ -934,10 +935,15 @@ void AnxWiFiController::onLink(uint32_t state, int reason)
 		iface->post(kEvConnectComplete, &c, sizeof c);
 		phase = kConnected;
 		joinTimer->cancelTimeout();
-		ALOG("joined (%s)", joinSecured ? "WPA2-PSK" : "open");
+		WiFiLinkInfo link;
+		bzero(&link, sizeof link);
+		be->getLinkInfo(&link);                 /* a driver may take WPA2 where macOS asked for WPA3 */
+		const bool wpa3 = joinSecured && joinSAE && link.security != kWiFiSecWPA2PSK;
+		ALOG("joined (%s)", !joinSecured ? "open" : wpa3 ? "WPA3" : "WPA2-PSK");
 		lqmStart();
 		moving = false;
 		back.joined(joinName, testJoined ? 0 : joinNameLen, !joinSecured, joinBssid, uptimeMs());
+		back.wpa3 = wpa3;
 		if (testJoined) {
 			/* the base 454 handler sends synchronously, which panics on the work loop thread (IO80211Glue, like
 			 * 49 in run clean-m5); run it in the gate from a thread call instead (run clean-t3) */
@@ -1091,12 +1097,13 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 	int r = be->join(p);
 	ALOG("test hook: join \"%.*s\" (%s) -> %d", (int)sl, testJoinArg, colon ? "WPA2-PSK" : "open", r);
 	/* the backend has its own copy: drop the passphrase from the boot-arg buffer and this frame */
-	bzero(testJoinArg, sizeof testJoinArg);
-	bzero(p.passphrase, sizeof p.passphrase);
+	anxWipe(testJoinArg, sizeof testJoinArg);
+	anxWipe(p.passphrase, sizeof p.passphrase);
 	if (r)
 		return;
 	bzero(joinBssid, 6);
 	joinSecured = p.security != kWiFiSecOpen;
+	joinSAE = p.security == kWiFiSecWPA3SAE;
 	sent211 = false;
 	leaving = false;
 	testJoined = true;
@@ -1195,6 +1202,12 @@ IOReturn AnxWiFiController::getCARD_CAPABILITIES(IO80211SkywalkInterface *, appl
 		d->caps[b / 8] |= (uint8_t)(1 << (b % 8));
 	if (caps.bands & (1 << kWiFiBand5GHz))
 		d->caps[29 / 8] |= 1 << (29 % 8);
+	/* protected management frames (802.11w). Never announced for a card whose driver does not check them */
+	if (caps.flags & kCapProtectedMgmt)
+		d->caps[52 / 8] |= 1 << (52 % 8);
+	/* WPA3-Personal: only a driver that does the authentication itself, so far Intel's (off with anxwifi_sae=0) */
+	if ((caps.securities & kWiFiSecWPA3SAE) && (caps.flags & kCapProtectedMgmt))
+		d->caps[75 / 8] |= 1 << (75 % 8);
 	return kIOReturnSuccess;
 }
 
@@ -1474,13 +1487,18 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	if (authUpper == kAuthUpperNone) {
 		p.security = kWiFiSecOpen;
 	} else if (authUpper == kAuthUpperWPA2PSK || authUpper == kAuthUpperWPAPSK) {
-		if (key->cipher != 6 || key->key_len != 32) {
-			ALOG("WCL_ASSOCIATE: PSK join without a 32-byte PMK (cipher %u len %u)", key->cipher, key->key_len);
+		/* 63 characters end before the RSN element (kAC_RSNIELen) */
+		if (!anxJoinKeyPSK(p, key->cipher, key->key_len, key->key, *(const uint32_t *)(d + kAC_PMKLen), d + kAC_PMK)) {
+			ALOG("WCL_ASSOCIATE: no usable key for a WPA2 network (cipher %u len %u)", key->cipher, key->key_len);
 			return kAnxBadArgument;
 		}
 		p.security = kWiFiSecWPA2PSK;
-		memcpy(p.pmk, key->key, 32);
-		p.hasPMK = 1;
+	} else if (authUpper == kAuthUpperWPA3SAE && (caps.securities & kWiFiSecWPA3SAE)) {
+		if (!anxJoinPasswordSAE(p, key->cipher, key->key_len, key->key)) {
+			ALOG("WCL_ASSOCIATE: no usable password for a WPA3 network (cipher %u len %u)", key->cipher, key->key_len);
+			return kAnxBadArgument;
+		}
+		p.security = kWiFiSecWPA3SAE;
 	} else {
 		ALOG("WCL_ASSOCIATE: auth_upper 0x%x not supported", authUpper);
 		return kAnxUnsupported;
@@ -1497,6 +1515,8 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 		IOSleep(5);
 		r = be->join(p);
 	}
+	anxWipe(p.passphrase, sizeof p.passphrase);     /* the backend has its own copy */
+	anxWipe(p.pmk, sizeof p.pmk);
 	if (r) {
 		ALOG("backend join refused (%d)", r);
 		return r == kWiFiErrBusy ? kAnxBusy : kAnxError;
@@ -1505,6 +1525,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	memcpy(joinName, p.ssid, sizeof joinName);
 	joinNameLen = p.ssidLen;
 	joinSecured = p.security != kWiFiSecOpen;
+	joinSAE = p.security == kWiFiSecWPA3SAE;
 	sent211 = false;
 	phase = kJoining;
 	joinTimer->setTimeoutMS(15000);   /* WCL gives us 17 s (03 §3.10) */

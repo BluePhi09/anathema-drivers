@@ -117,10 +117,11 @@ enum : uint32_t {
 /* 02 §4.5 */
 enum : uint32_t {
 	kAC_AuthLower = 0x10, kAC_AuthUpper = 0x14, kAC_AuthUpperExt = 0x18, kAC_SSIDLen = 0x1c, kAC_SSID = 0x20,
-	kAC_Key = 0x40, kAC_RSNIELen = 0xd4, kAC_RSNIE = 0xd6, kAC_Flags = 0x1e4, kAC_CandCount = 0x214,
+	kAC_Key = 0x40, kAC_RSNIELen = 0xd4, kAC_RSNIE = 0xd6, kAC_Flags = 0x1e4, kAC_PMKLen = 0x1f0, kAC_PMK = 0x1f4 /* with cipher 10 */, kAC_CandCount = 0x214,
 	kAC_Cands = 0x218, kAC_Size = 0x6fc,
 };
-enum : uint32_t { kAuthUpperNone = 0, kAuthUpperWPAPSK = 0x2, kAuthUpperWPA2_8021X = 0x4, kAuthUpperWPA2PSK = 0x8 };
+enum : uint32_t { kAuthUpperNone = 0, kAuthUpperWPAPSK = 0x2, kAuthUpperWPA2_8021X = 0x4, kAuthUpperWPA2PSK = 0x8,
+    kAuthUpperWPA3SAE = 0x1000 };
 
 /* 02 §4.6 */
 enum : uint32_t { kLN_IEEEReason = 0x0a };
