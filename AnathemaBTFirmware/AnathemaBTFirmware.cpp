@@ -11,6 +11,7 @@
  * Who closes: the thread that loads, or didTerminate() when the device goes away. Closing makes every transfer return, so
  * nobody waits for anybody; the thread keeps this object, the device and the pipes alive until it has ended. */
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOService.h>
@@ -23,10 +24,12 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/usb/IOUSBHostPipe.h>
 #include <kern/clock.h>
 #include <kern/thread.h>
+#include <libkern/OSKextLib.h>
 #include "../shared/anx_off.h"
 #include "../shared/fw_file.h"
 #include "btfw.h"
 #include "btid.h"
+#include "btname.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaBTFirmware: " fmt "\n", ##__VA_ARGS__)
 
@@ -122,6 +125,7 @@ private:
 	bool endLoad();
 	void giveBack();
 	void showAs();
+	void nameAs();
 	void quiet();
 	bool haveFiles();
 	void work();
@@ -424,6 +428,108 @@ void AnathemaBTFirmware::showAs()
 	LOG("%04x:%04x is shown to macOS as %04x:%04x", ids >> 16, ids & 0xffff, to >> 16, to & 0xffff);
 }
 
+/* ---- the name, on test machines (btname.h) ---- */
+
+static const char *const kNames[2] = { "USB Product Name", "kUSBProductString" }, *const kOwn[2] = { "AnathemaBTOwnName", "AnathemaBTOwnName2" };
+static IOUSBHostDevice *gNamed;         /* under gPastLock: one adapter at a time, the service takes one */
+
+static bool inVM()
+{
+	uint32_t a = 1, b, c = 0, d;
+	__asm__ volatile("cpuid" : "+a"(a), "=b"(b), "+c"(c), "=d"(d));
+	return c >> 31;                 /* no real processor sets it */
+}
+
+static bool stored(unsigned i)          /* only whether it is there; nothing here writes one */
+{
+	IORegistryEntry *o = IORegistryEntry::fromPath("/options", gIODTPlane);
+	OSObject *v = o ? o->copyProperty(btname_values[i]) : nullptr;
+	bool is = v != nullptr;
+	OSSafeReleaseNULL(v);
+	OSSafeReleaseNULL(o);
+	return is;
+}
+
+static void namesBack(IOUSBHostDevice *d)
+{
+	OSObject *own[2] = { d->copyProperty(kOwn[0]), d->copyProperty(kOwn[1]) };      /* they stay readable there */
+	for (unsigned i = 0; i < 2; i++)
+		if (own[i])
+			d->setProperty(kNames[i], own[i]);
+	OSIterator *it = d->getChildIterator(gIOServicePlane);
+	/* interfaces made meanwhile took the name over from the device. After the device: one made just now has the right one */
+	while (OSObject *o = it ? it->getNextObject() : nullptr) {
+		auto *n = OSDynamicCast(IOUSBHostInterface, o);
+		for (unsigned i = 0; n && i < 2; i++) {
+			OSObject *is = n->copyProperty(kNames[i]);
+			OSString *t = OSDynamicCast(OSString, is);
+			if (own[i] && t && t->isEqualTo(BTNAME_SHOWN))
+				n->setProperty(kNames[i], own[i]);
+			OSSafeReleaseNULL(is);
+		}
+	}
+	OSSafeReleaseNULL(it);
+	OSSafeReleaseNULL(own[0]);
+	OSSafeReleaseNULL(own[1]);
+}
+
+static void nameWatch(void *p, wait_result_t)
+{
+	auto *d = (IOUSBHostDevice *)p;
+	uint64_t t = nowMs(), ms = 0;
+	enum btname_next n;
+	while ((n = btname_next(d->isInactive(), stored(0), stored(1), ms = nowMs() - t)) == BTNAME_WAIT)
+		IOSleep(500);
+	if (n != BTNAME_LEFT)
+		namesBack(d);
+	LOG("%s after %llu ms", n == BTNAME_BACK_WRITTEN ? "own name again, the service has written its values" :
+	    n == BTNAME_BACK_LATE ? "own name again, the service has written nothing" : "adapter gone under its other name", ms);
+	IOLockLock(gPastLock);
+	if (gNamed == d)
+		gNamed = nullptr;
+	IOLockUnlock(gPastLock);
+	d->release();
+	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
+	addWorker(-1);                  /* btfwStop() waits for this one too */
+}
+
+/* beside showAs(), before the service may look */
+void AnathemaBTFirmware::nameAs()
+{
+	if (!btname_wanted(inVM(), anxOff("btname"), stored(0), stored(1)))
+		return;
+	IOLockLock(gPastLock);
+	bool mine = !gNamed || gNamed->isInactive();
+	if (mine)
+		gNamed = dev;
+	IOLockUnlock(gPastLock);
+	if (!mine)
+		return;
+	/* the kext stays until the names are back: without an object of ours macOS would unload it after a minute */
+	OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
+	addWorker(1);
+	dev->retain();
+	for (unsigned i = 0; i < 2; i++)
+		if (OSObject *own = dev->copyProperty(kNames[i])) {
+			dev->setProperty(kOwn[i], own);
+			dev->setProperty(kNames[i], BTNAME_SHOWN);
+			own->release();
+		}
+	LOG("test machine without the service's stored values: named \"%s\" until it has written them", BTNAME_SHOWN);
+	thread_t t;
+	if (kernel_thread_start(nameWatch, dev, &t) == KERN_SUCCESS) {
+		thread_deallocate(t);
+		return;
+	}
+	namesBack(dev);
+	IOLockLock(gPastLock);
+	gNamed = nullptr;
+	IOLockUnlock(gPastLock);
+	dev->release();
+	addWorker(-1);
+	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
+}
+
 /* nobody writes into our memory any more, and no completion comes */
 void AnathemaBTFirmware::quiet()
 {
@@ -500,6 +606,7 @@ bool AnathemaBTFirmware::start(IOService *provider)
 		if (st != BTFW_FAILED) {
 			remember({ location, ids, 0, 0, 0 });
 			showAs();
+			nameAs();
 		}
 		giveBack();
 		super::stop(provider);
@@ -611,6 +718,7 @@ void AnathemaBTFirmware::work()
 		remember({ location, ids, 0, 0, 0 });
 		dev->setProperty(kReady, kOSBooleanTrue);
 		showAs();
+		nameAs();
 		giveBack();
 		if (!endLoad() && terminate(kIOServiceSynchronous))
 			dev->registerService();
