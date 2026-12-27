@@ -21,4 +21,10 @@ for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=
 	${CXX:-c++} -std=gnu++17 -Wall -Werror -Wno-multichar -Wno-address-of-packed-member -Ihosttest $o virtio_fault_test.cpp edid.cpp -o "$T/t"
 	"$T/t"
 done
+for o in -O2 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
+	echo "== ${CC:-cc} $o edid_modes_test.c"
+	# shellcheck disable=SC2086
+	${CC:-cc} -std=c11 -Wall -Wextra -Werror $o ../shared/tests/edid_modes_test.c -o "$T/t"
+	"$T/t"
+done
 echo "all ok"

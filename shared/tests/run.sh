@@ -5,6 +5,7 @@ cd "$(dirname "$0")"
 t=$(mktemp -d); trap 'rm -r "$t"' EXIT
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Istub pci_back_test.cpp -o "$t/back"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined rx_watch_test.cpp -o "$t/rx" && "$t/rx"
+${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined mirror_end_test.cpp -o "$t/me" && "$t/me"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined tx_watch_test.cpp -o "$t/tx" && "$t/tx"
 ${CXX:-c++} -std=c++17 -Wall -Wextra -Werror -fsanitize=address,undefined -Istub net_card_test.cpp -o "$t/card" && "$t/card"
 "$t/back"

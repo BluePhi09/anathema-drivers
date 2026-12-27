@@ -37,6 +37,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 #include "../shared/screen_rights.h"
 #include "../shared/intel_desk.h"
+#include "../shared/mirror_end.h"
 #include <sys/proc.h>
 
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
@@ -89,6 +90,7 @@ class AnathemaFB : public IOFramebuffer {
 	FBRefreshPace pace;
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
+	void virtioPlugged();
 	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
 	uint32_t *cursorPlane;         // 64x64 the plane gets, Intel's too (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
@@ -104,6 +106,10 @@ class AnathemaFB : public IOFramebuffer {
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
+	AnathemaFB *first;             // output 0, for the others (it outlives them); there null
+	MirrorEnd mirrorEnd;           // output 0's, for all
+	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
+	static uint64_t nowNS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 	uint32_t headCount;
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
 	// plug (after half a second of quiet)
@@ -282,6 +288,7 @@ bool AnathemaFB::initHead(AnathemaFB *primary, uint32_t index)
 {
 	bzero(&hw, sizeof(hw));
 	headCount = 0;
+	first = primary;
 	return virtioAttachHead(&hw, &primary->hw, index);
 }
 
@@ -319,6 +326,14 @@ bool AnathemaFB::start(IOService *provider)
 		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
 		setProperty("IOFBDependentIndex", hw.head, 32);
+		// WindowServer takes a display's unit number (CGDisplayUnitNumber) from this one. Without it every monitor is unit 0, and WindowServer finds no saved
+		// arrangement for them: the second monitor went back to the right of the first at each plug and each restart.
+		setProperty("IOAccelIndex", hw.head, 32);
+		// and a place of its own in the registry (AnathemaFB@0, AnathemaFB@1): macOS writes this path into its saved arrangement
+		// (IODisplayLocation), where both monitors had the same one.
+		char place[12];
+		snprintf(place, sizeof place, "%x", (unsigned)hw.head);
+		setLocation(place);
 	}
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
@@ -381,6 +396,13 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	else {
 		virtioRefresh(&fb->hw, &sent);
 		virtioCollect(&fb->hw);
+		if (virtioPlugLook(&fb->hw)) fb->virtioPlugged();
+		if (!fb->poweredOff && fb->mirror().due(fb->hw.head, nowNS())) {
+			FB_LOG("output %u: mirroring has ended, macOS is asked to draw this display in full", fb->hw.head);
+			fb->irqClient[1].call();
+		}
+		const uint32_t m = fb->hw.curMode;
+		if (m < FB_MAX_MODES) fb->pace.rate(fb->hw.modes[m].refreshMilliHz());
 	}
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -389,6 +411,25 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	nanoseconds_to_absolutetime(us * 1000ull, &in);
 	fb->lookAt = mach_absolute_time() + in;
 	t->wakeAtTime(fb->lookAt);
+}
+
+// virtio: the host says that its displays changed; this output looks what that means for it
+void AnathemaFB::virtioPlugged()
+{
+	int r = kVPlugLater;
+	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
+		*(int *)res = virtioReplug(&((AnathemaFB *)o)->hw);
+		return kIOReturnSuccess;
+	};
+	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time. No work loop: nobody has it open yet
+	if (IOWorkLoop *wl = getWorkLoop()) wl->runAction(look, this, &r);
+	else look(this, &r, nullptr, nullptr, nullptr);
+	if (r == kVPlugLater || r == kVPlugSame) return;
+	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	setProperty("AnathemaFBMonitor", r == kVPlugIn);
+	FB_LOG("virtio: output %u: %s, %u modes, %ux%u first", hw.head, r == kVPlugIn ? "a monitor" : "the monitor is gone", hw.modeCount,
+	       hw.modes[0].srcW, hw.modes[0].srcH);
+	irqClient[1].call();
 }
 
 void AnathemaFB::stop(IOService *provider)
@@ -530,6 +571,7 @@ uint32_t AnathemaFB::swapLeft()
 // what macOS is told
 bool AnathemaFB::noMonitor()
 {
+	if (hw.kind == kFBVirtio) return virtioNoMonitor(&hw);
 	return swapAt || (hw.intel && intelNoMonitor(&hw) && !pullLeft());
 }
 
@@ -653,7 +695,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	const bool have = i == 1 ? hw.kind == kFBSvga || (plugTimer && intelSetsModes(&hw)) : irqSource != nullptr;
+	const bool have = i == 1 ? hw.kind == kFBSvga || hw.kind == kFBVirtio || (plugTimer && intelSetsModes(&hw)) : irqSource != nullptr;
 	if (i < 0 || !have) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
@@ -937,9 +979,10 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (idx == hw.curMode) return kIOReturnSuccess;
 	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx) : hw.kind == kFBSvga ? svgaSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
-	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
+	FB_LOG("output %u: mode %u (%ux%u) %s", hw.head, (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
+	if (ok) mirror().newMode(hw.head, nowNS());
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
 
@@ -1071,6 +1114,7 @@ IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOU
 
 IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
+	if (attribute == kIOMirrorAttribute && value) mirror().inMirror(hw.head);      // and on to the family, as before
 	if (attribute == kIOWindowServerActiveAttribute) {
 		// WindowServer says whether it draws this display with the CPU (unaccelerated) or the GPU (accelerated, frames
 		// flipped in by the accelerator's display pipe), and when it moves between the two. IOFramebuffer keeps the
@@ -1195,9 +1239,11 @@ IOReturn AnathemaFB::setAttributeForConnection(IOIndex index, IOSelect attribute
 IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
 	// block numbers start at 1
-	if (!data || !length || block < 1 || block > hw.edidLen / 128) return kIOReturnBadArgument;
+	if (!data || !length || block < 1) return kIOReturnBadArgument;
+	const uint8_t *b = block <= hw.edidLen / 128 ? hw.edid + (block - 1) * 128 : hw.kind == kFBVirtio ? virtioEdidBlock(&hw, block - 1) : nullptr;
+	if (!b) return kIOReturnBadArgument;
 	IOByteCount n = *length < 128 ? *length : 128;
-	memcpy(data, hw.edid + (block - 1) * 128, n);
+	memcpy(data, b, n);
 	*length = n;
 	return kIOReturnSuccess;
 }

@@ -40,6 +40,12 @@ int main(int c, char **v)
 	take(&e, "1080p 60"); first(1920, 1080, 60000);
 	CHECK(find(1280, 720, 60000)); CHECK(find(1680, 1050, 59954)); CHECK(find(800, 600, 60317)); CHECK(find(640, 480, 59940)); CHECK(find(1024, 768, 60004)); CHECK(n == 6);
 
+	// all of bytes 35 to 37: every established timing but the interlaced one and 1152x870
+	ebBase(&e, 1); ebBaseDtd(&e, P1080, 0x1e); e.b[35] = 0xff; e.b[36] = 0xff; e.b[37] = 0x80; ebDone(&e);
+	take(&e, "established"); first(1920, 1080, 60000);
+	CHECK(find(640, 480, 66667)); CHECK(find(720, 400, 87849)); CHECK(find(720, 400, 70082)); CHECK(find(832, 624, 74551));
+	CHECK(find(1280, 1024, 75025)); CHECK(find(800, 600, 56250)); CHECK(n == 16);
+
 	{ // 144 Hz in the base block's second timing, 119.88 and 120 by a code
 	static const uint8_t cta[] = {0x42, 16, 63};
 	ebBase(&e, 2); ebBaseDtd(&e, P1080, 0x1e); ebBaseDtd(&e, 325670, 1920, 48, 32, 160, 1080, 3, 5, 53, 0x1a); ebCta(&e, cta, 3); ebDone(&e);
