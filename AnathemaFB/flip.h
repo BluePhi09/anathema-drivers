@@ -20,13 +20,14 @@ struct Flip {
 	int front;                  // which of ours was asked for last, -1: home
 	uint64_t seq, askedNS;      // the last frame's number, and when it was asked for
 	uint64_t told;              // the last frame that was said to be shown
+	bool homing;                // asked to go home, and not yet seen there
 	uint64_t late;              // frames the plane had not taken when they were given up, or when the next one came
 };
 
 // A plane that doesn't take a new address (pipe off, clock gone) must not hold the display pipe for ever
 static const uint64_t kFlipGiveUpNS = 50000000;
 
-static inline void flipInit(Flip *f, int n, uint32_t a, uint32_t room) { *f = Flip{{a, a + room, a + 2 * room}, n, 0, -1, 0, 0, 0, 0}; }
+static inline void flipInit(Flip *f, int n, uint32_t a, uint32_t room) { *f = Flip{{a, a + room, a + 2 * room}, n, 0, -1, 0, 0, 0, false, 0}; }
 // the screen for the next frame. p NULL: the plane doesn't run, and its registers must not be read
 static inline int flipBack(const Flip *f, const FlipPlane *p)
 {
@@ -60,9 +61,22 @@ static inline bool flipDone(Flip *f, const FlipPlane *p, uint64_t seq, uint64_t 
 // the software drawing's screen again. program false: the caller sets the plane itself (a mode set, power)
 static inline void flipHome(Flip *f, const FlipPlane *p, bool program)
 {
+	if (!program) f->homing = false;
 	if (!f->n || f->front < 0) return;                   // no screens of ours yet, or not on one
 	f->front = -1;
+	f->homing = program;
 	if (program) p->set(p->ctx, f->home);
+}
+
+// Once a second: a write can be lost (a chip that does not answer for a while), and the way home is asked for only once. Without
+// this the last frame stayed on the screen for good while WindowServer drew in software, unseen. true: asked again
+static inline bool flipAgain(Flip *f, const FlipPlane *p)
+{
+	if (!f->n || (f->front < 0 && !f->homing)) return false;
+	const uint32_t want = f->front < 0 ? f->home : f->addr[f->front];
+	if ((p->live(p->ctx) & ~0xfffu) != (want & ~0xfffu)) { p->set(p->ctx, want); return true; }
+	if (f->front < 0) f->homing = false;
+	return false;
 }
 
 // 1: 8 bits a channel as they are, 2: 10 bits a channel ('l10r', 'w30r'), 0: not for a 32-bit screen
