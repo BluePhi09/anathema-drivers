@@ -203,6 +203,13 @@ int main()
 		memcpy(pci.screens->b.data(), &w, sizeof w);
 		CHECK(amdProbe(&h) && amdStart(&h)); f = frame(1); CHECK(amdFlipShow(&h, &f) == kIOReturnUnsupported && !amdFlipMemory(&h) && R(0x60a) == HOME); down();
 	}
+	// the laptop's own panel as its firmware leaves it (raw registers, 2026-12-27): 1920x1200 at 120 Hz
+	up(true); R(0x5f3) = 0x000f0002; R(0x5e7) = 0x80; R(0x5ea) = 0x04b00780; R(0x607) = 0x780; R(0x61b) = 0x04100000; R(0x1b41) = 0x80011301; R(0x1b2a) = 0x81f; R(0x1b2b) = 0x007007f0;
+	R(0x1b2c) = 0x00200000; R(0x1b2f) = 0x4f6; R(0x1b36) = 0x004404f4; R(0x1b37) = 0x00060000;
+	for (int i = 1; i < 4; i++) { R(0x5f3 + 0xdc * i) = 0x000f000b | i << 4; R(0x1b41 + 0x80 * i) = 0x80000300; }
+	{ RadeonScreens w = {OFF, 0x8d0000, 3, kRadeonScreensVersion}; memcpy(pci.screens->b.data(), &w, sizeof w); }
+	CHECK(amdProbe(&h) && amdStart(&h) && amdFlipMemory(&h) && h.stride == 7680 && h.native.srcW == 1920 && h.native.srcH == 1200 && h.native.hActive == 1920 && h.native.vActive == 1200 && !h.native.scaled &&
+	      h.native.hBlank == 160 && h.native.vBlank == 71 && h.native.hSyncOff == 48 && h.native.vSyncOff == 3 && h.native.hSyncW == 32 && h.native.vSyncW == 6); down();
 	up(true); R(0x493) = 0xf401; CHECK(!amdProbe(&h) && R(0x60a) == HOME); down();          // the picture is not in the card's memory
 	up(true); R(0x60b) = R(0x626) = 0xf3; CHECK(!amdProbe(&h)); down();
 	up(true); R(0x60b) = R(0x626) = 0xf5; CHECK(!amdProbe(&h)); down();
