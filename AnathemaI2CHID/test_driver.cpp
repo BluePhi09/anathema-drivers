@@ -233,6 +233,48 @@ static void finger(bool tip, int x, unsigned scan) {
 static void mouse(bool button) { static uint8_t x; pad.waiting.push_back({2, (uint8_t)button, ++x, 0}); }
 
 // ---------------------------------------------------------------- the scenes
+/* A touch screen, two fingers a report: id, then for each tip, contact, x and y, then how many. And macOS behind it: it moves
+ * the pointer when the place of a finger is another than the last one it heard, whatever a mouse did since (seen in macOS
+ * 27.3 with the QEMU panel; the click itself goes to the finger either way) */
+enum { kPanelX = 4095, kPanelY = 2559 };
+static const std::vector<uint8_t> kPanel = {0x05,0x0d,0x09,0x04,0xa1,1,0x85,1,
+    0x05,0x0d,0x09,0x22,0xa1,2,0x15,0,0x25,1,0x75,1,0x95,1,0x09,0x42,0x81,2,0x95,7,0x81,3,0x75,8,0x95,1,0x25,127,0x09,0x51,0x81,2,
+    0x05,1,0x75,16,0x26,0xff,0x0f,0x09,0x30,0x81,2,0x26,0xff,0x09,0x09,0x31,0x81,2,0xc0,
+    0x05,0x0d,0x09,0x22,0xa1,2,0x15,0,0x25,1,0x75,1,0x95,1,0x09,0x42,0x81,2,0x95,7,0x81,3,0x75,8,0x95,1,0x25,127,0x09,0x51,0x81,2,
+    0x05,1,0x75,16,0x26,0xff,0x0f,0x09,0x30,0x81,2,0x26,0xff,0x09,0x09,0x31,0x81,2,0xc0,
+    0x05,0x0d,0x09,0x54,0x25,2,0x75,8,0x95,1,0x81,2,0x09,0x55,0xb1,2,0xc0};
+struct Desk {
+    AnathemaI2CHID *d; size_t read = 0;
+    int px = 0, py = 0; bool down = false;          // the pointer
+    int lx[2] = {}, ly[2] = {}; bool lt[2] = {};    // what it heard last of each finger
+    int presses = 0, cx = 0, cy = 0;                // where the pointer was at the last press
+    bool outside = false; unsigned changed = 0;     // reports that are not what the panel said
+    std::vector<uint8_t> said;
+    void mouse(int x, int y) { px = x; py = y; }
+    void touch(int which, bool tip, int x, int y, bool blank = false) {
+        said.assign(14, 0); said[0] = 1;
+        if (!blank) { uint8_t *p = &said[1 + which * 6]; p[0] = tip; p[1] = (uint8_t)(which + 1); p[2] = (uint8_t)x; p[3] = (uint8_t)(x >> 8); p[4] = (uint8_t)y; p[5] = (uint8_t)(y >> 8); said[13] = 1; }
+        pad.waiting.push_back(said);
+        AnathemaI2CHID::raised(d, d->devices[0]->interrupt, 1);
+        auto &h = d->devices[0]->heard;
+        for (; read < h.size(); read++) {
+            changed += h[read] != said;
+            for (int f = 0; f < 2; f++) {
+                const uint8_t *p = &h[read][1 + f * 6]; const int nx = p[2] | p[3] << 8, ny = p[4] | p[5] << 8; const bool t = p[0] & 1;
+                outside |= nx > kPanelX || ny > kPanelY;
+                if (nx != lx[f] || ny != ly[f]) { px = nx; py = ny; }
+                if (t && !lt[f]) { presses++; cx = px; cy = py; }
+                down = t; lx[f] = nx; ly[f] = ny; lt[f] = t;
+                if (t) break;
+            }
+        }
+        clockNs += 8000000;
+    }
+    void tap(int x, int y, int which = 0) { for (int i = 0; i < 5; i++) touch(which, true, x, y); touch(which, false, x, y); }
+    bool at(int x, int y) const { return abs(px - x) <= 1 && abs(py - y) <= 1; }
+    bool pointed(int x, int y) const { return abs(cx - x) <= 1 && abs(cy - y) <= 1; }
+};
+
 static int failed;
 static void check(bool ok, const char *what) { printf("  %s: %s\n", ok ? "ok" : "FAILED", what); failed += !ok; }
 
@@ -240,7 +282,7 @@ struct Machine {
     IOACPIPlatformDevice *bus = new IOACPIPlatformDevice, *node = new IOACPIPlatformDevice;
     AnathemaI2CHID *d; bool up = true;
     int before = objects, locked = locks;
-    Machine() {
+    Machine(const std::vector<uint8_t> *panel = nullptr) {
         clockNs = 1000000000;
         const uint8_t memory[] = {0x86, 9, 0, 1, 0, 0, 0, 0xfe, 0, 0x10, 0, 0, 0x79, 0};
         const uint8_t serial[] = {0x8e, 19, 0, 1, 0, 1, 2, 0, 0, 1, 6, 0, 0x80, 0x1a, 6, 0, 0x2c, 0, 'A', 'B', 'C', 0, 0x79, 0};
@@ -256,12 +298,13 @@ struct Machine {
             0x05,0x0d,0x09,0x0e,0xa1,1,0x85,4,0x09,0x52,0x75,8,0x95,1,0xb1,2,0xc0,
             0x05,1,0x09,2,0xa1,1,0x85,2,0x09,1,0xa1,0,0x05,9,0x19,1,0x29,3,0x15,0,0x25,1,0x75,1,0x95,3,0x81,2,0x75,5,0x95,1,0x81,3,
             0x05,1,0x09,0x30,0x09,0x31,0x15,0x81,0x25,0x7f,0x75,8,0x95,2,0x81,6,0xc0,0xc0};
+        if (panel) pad.descriptor = *panel;
         before = objects;
         registers[DW_COMP_TYPE / 4] = DW_MAGIC;
         d = new AnathemaI2CHID;
         d->attach(bus);
         if (refuseAt) { starting = true; up = d->start(bus); starting = false; return; }
-        if (!d->start(bus) || d->count != 1 || !d->devices[0]->trackpad) { printf("the driver did not start: %s\n", d->stage); exit(2); }
+        if (!d->start(bus) || d->count != 1 || !d->devices[0]->trackpad != !!panel) { printf("the driver did not start: %s\n", d->stage); exit(2); }
     }
     AnathemaI2CDevice *dev() { return d->devices[0]; }
     AnathemaTrackpad *track() { return dev()->trackpad; }
@@ -608,6 +651,59 @@ int main(int argc, char **) {
         check(!left, "nothing is left over, however far it came");
         check(!silent, "what started gives reports once there is memory again");
     }
+    puts("a touch screen, touched where it was touched last, with the mouse moved in between");
+    {
+        Machine m(&kPanel); m.wire();
+        Desk k{m.d};
+        k.tap(1000, 700); check(k.pointed(1000, 700) && !k.changed, "the first tap, passed on as the panel said it");
+        int right = 0;
+        for (int i = 0; i < 3; i++) { k.mouse(3000, 2000); k.tap(1000, 700); right += k.pointed(1000, 700); }
+        printf("    %d of 3 taps with the pointer at the finger\n", right);
+        check(right == 3 && k.presses == 4, "three more there take the pointer there");
+        right = 0;
+        for (int c = 0; c < 4; c++) {
+            const int x = c & 1 ? kPanelX : 0, y = c & 2 ? kPanelY : 0;
+            for (int i = 0; i < 3; i++) { k.mouse(3000, 2000); k.tap(x, y); right += k.pointed(x, y); }
+        }
+        check(right == 12 && !k.outside, "in the four corners too, and never outside the glass");
+        k.tap(500, 500, 1); k.mouse(3000, 2000); k.tap(500, 500, 1); check(k.pointed(500, 500), "as the panel's second finger");
+        k.tap(1000, 700); k.mouse(3000, 2000);
+        for (int i = 0; i <= 100; i++) k.touch(0, true, 1000 + i * 5, 700 + i * 3);
+        check(k.pointed(1000, 700) && k.at(1500, 1000) && k.down, "a drag that starts there has the pointer from the start");
+        k.touch(0, false, 1500, 1000); check(!k.down && k.at(1500, 1000), "and ends at the finger");
+        k.mouse(3000, 2000); bool still = true;
+        for (int i = 0; i < 150; i++) { k.touch(0, true, 1500, 1000); still &= k.at(1500, 1000) && k.down; }
+        k.touch(0, false, 1500, 1000); check(still && k.pointed(1500, 1000) && !k.down, "a long press there stays there");
+        k.tap(800, 900); m.d->setPowerState(0, nullptr); m.d->setPowerState(1, nullptr); m.tick();
+        k.mouse(3000, 2000); k.tap(800, 900); check(k.pointed(800, 900), "after sleep too");
+        k.changed = 0; right = 0; const int had = k.presses;
+        for (int i = 0; i < 5; i++) { k.mouse(3000, 2000); k.tap(1000 + i, 700); }
+        for (int i = 0; i < 3; i++) { k.touch(0, false, 0, 0, true); k.mouse(3000, 2000); k.tap(1000, 700); right += k.pointed(1000, 700); }
+        check(!k.changed && right == 3 && k.presses == had + 8, "a touch elsewhere, or after an empty report, is passed on as it is");
+    }
+#ifdef TOUCH_AGAIN
+    puts("report descriptors cut off or damaged, and reports of any length");
+    {
+        unsigned used = 0, nudged = 0; srand(1);
+        for (int i = 0; i < 60000; i++) {
+            std::vector<uint8_t> d = kPanel;
+            if (i % 3) d.resize(1 + rand() % d.size());
+            for (int k = rand() % 4; k > 0; k--) d[rand() % d.size()] = (uint8_t)rand();
+            if (i % 5 == 1) d.push_back(0xc0);
+            touch_panel::TouchAgain a = {};
+            uint8_t *own = new uint8_t[d.size()]; memcpy(own, d.data(), d.size());      // a buffer of its own: ASan sees one byte too far
+            touch_panel::touch_again_learn(&a, own, d.size()); delete[] own;
+            used += a.panel.places != 0;
+            for (size_t n = 1; n <= 16; n += 1 + rand() % 5) for (int tip = 1; tip >= 0; tip--) for (int twice = 0; twice < 2; twice++) {
+                uint8_t *r = new uint8_t[n], was[16]; memset(r, 0, n); r[0] = a.panel.report; if (n > 1) r[1] = (uint8_t)tip;
+                memcpy(was, r, n); touch_panel::touch_again(&a, r, n); nudged += memcmp(was, r, n) != 0; delete[] r;
+            }
+        }
+        { Machine m; check(!m.dev()->again.panel.places, "a touchpad is none of its business"); }
+        printf("    %u of 60000 descriptors with fingers, %u reports changed\n", used, nudged);
+        check(used > 1000 && nudged > 1000, "nothing is read or written outside them");
+    }
+#endif
     puts(failed ? "driver: FAILED" : "driver: ok");
     fflush(stdout);
     _exit(failed != 0);

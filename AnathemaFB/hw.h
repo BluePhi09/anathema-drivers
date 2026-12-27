@@ -153,6 +153,9 @@ uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
 int intelReplug(FBHW *h);
+bool intelNoMonitor(FBHW *h);           // started without one: what macOS draws goes nowhere yet
+uint32_t intelLookAgain(FBHW *h);       // ms until the next look at the sockets, 0: the interrupt says when
+bool intelSocketsChanged(FBHW *h);
 // the display pipe's frames, copied into a screen that is not shown and flipped to at the vertical blank (flip.h)
 struct AnaScanoutFrame;
 IOMemoryDescriptor *intelFlipMemory(FBHW *h);                      // not retained; null: no pipe here
@@ -164,6 +167,8 @@ bool intelMark(FBHW *h, uint32_t sid, uint64_t seq, bool start);    // the 3D si
 bool intelSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
 void intelMarksReset(FBHW *h);                                     // another WindowServer
 void intelFlipHome(FBHW *h, bool program);                         // software's screen again
+bool intelIrqCheck(FBHW *h);
+void intelFlipCheck(FBHW *h);                                      // once a second: the plane shows what was asked for
 
 // shared helpers (AnathemaFB.cpp)
 bool fbMapBar(FBHW *h, uint32_t barReg, IOMemoryMap **map, volatile uint8_t **va, IOPhysicalAddress *pa, uint64_t *len);

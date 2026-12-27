@@ -30,6 +30,7 @@
 #include "i2chid.h"
 #include "apple_trackpad.h"
 #include "touch_track.h"
+#include "touch_again.h"
 #include "../shared/input_watch.h"
 
 enum { kMaxDevices = 4, kMaxInput = 1024, kOthers = 8 };
@@ -204,6 +205,7 @@ public:
     mutable unsigned miceCount;
     uint16_t held[4];               // the size of the last report of each, if anything was set in it
     uint64_t answered;              // when it last did
+    mutable touch_panel::TouchAgain again;       // a touch screen's fingers, as macOS heard them last
 
     void free() override { if (mode) IOLockFree(mode); IOHIDDevice::free(); }
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -217,6 +219,10 @@ public:
         size_t n = hid_mouse_only((uint8_t *)d->getBytesNoCopy(), hid.report_desc_length);
         if (n != hid.report_desc_length) d->setLength(n);
         miceCount = hid_mice((const uint8_t *)d->getBytesNoCopy(), n, mice, 4);
+        if (IOBufferMemoryDescriptor *copy = IOBufferMemoryDescriptor::withBytes(d->getBytesNoCopy(), n, kIODirectionOut)) {
+            touch_panel::touch_again_learn(&again, (uint8_t *)copy->getBytesNoCopy(), n);
+            copy->release();
+        }
         *descriptor = d;
         return kIOReturnSuccess;
     }
@@ -357,7 +363,10 @@ public:
                 others = 0;
                 askAt = kOthers;
                 trackpad->feed(buffer + 2, (size_t)n);
-            } else hear(buffer + 2, (size_t)n);
+            } else {
+                touch_panel::touch_again(&again, buffer + 2, (size_t)n);
+                hear(buffer + 2, (size_t)n);
+            }
             if (!touch && trackpad && trackpad->on) mouseAgain(n);
         } else if (trackpad && n > 0) {
             if (buffer[2] == trackpad->mt.pad.report) trackpad->nothing(true, false);

@@ -731,18 +731,46 @@ bool idColdStart(IDisp *d)
 	d->fw = d->cur = IDState{};
 	rmw(d, SHOTPLUG, 0, 0x101010);                // the live state follows the detection
 	usleep_(d, 100000);
+	d->ddi = 1;
+	d->link = kIDDVI;
+	d->sink = IDSink{};
+	if (!idFindMonitor(d, idPlugged(d))) LOG(d, "no monitor yet");
+	return true;
+}
+
+bool idFindMonitor(IDisp *d, uint32_t sockets)
+{
+	const int ddi = d->ddi, link = d->link;
+	const uint32_t keep = d->lanesKeep;
+	const IDSink sink = d->sink;
 	for (int port = 1; port <= 3; port++) {
+		if (!(sockets & 1u << port)) continue;
 		d->ddi = port;
-		if (!idConnected(d)) continue;
-		d->lanesKeep = rd(d, BUF_CTL + D(d)) & BUF_BOARD;
-		for (int i = 0; i < 20; i++) d->fw.trans[i] = rd(d, BUF_TRANS + 0x60 * port + 4 * i);
 		static const int links[2] = {kIDDP, kIDDVI};
-		for (int link : links) {
-			d->link = link;
-			if (idReadSink(d) && !d->sink.otherPin) { LOG(d, "monitor on port %c, %s", 'A' + port, link == kIDDP ? "DisplayPort" : "HDMI or DVI"); return true; }
+		for (int l : links) {
+			d->link = l;
+			if (!idReadSink(d) || d->sink.otherPin) continue;
+			d->lanesKeep = rd(d, BUF_CTL + D(d)) & BUF_BOARD;
+			for (int i = 0; i < 20; i++) d->fw.trans[i] = rd(d, BUF_TRANS + 0x60 * port + 4 * i);
+			LOG(d, "monitor on port %c, %s", 'A' + port, l == kIDDP ? "DisplayPort" : "HDMI or DVI");
+			return true;
 		}
 	}
+	d->ddi = ddi;
+	d->link = link;
+	d->lanesKeep = keep;
+	d->sink = sink;
 	return false;
+}
+
+void idTake(IDisp *d, const IDisp *found)
+{
+	d->ddi = found->ddi;
+	d->link = found->link;
+	d->lanesKeep = found->lanesKeep;
+	d->sink = found->sink;
+	for (int i = 0; i < 20; i++) d->fw.trans[i] = found->fw.trans[i];
+	d->cold = true;
 }
 
 bool idProbe(IDisp *d)
@@ -973,32 +1001,68 @@ bool idSetPower(IDisp *d, bool on)
 }
 
 // ---- interrupts and hot plug
-bool idConnected(IDisp *d)
+static uint32_t hswLive(IDisp *d)
 {
-	if (d->gen != kIDHaswell || d->ddi < 1 || d->ddi > 3) return true;
 #ifdef IDISP_TEST_EDID
-	return d->ddi == 1;
+#ifdef IDISP_TEST_LATE                             // plugged in after so many looks
+	static uint32_t looks;
+	if (++looks <= IDISP_TEST_LATE) return 0;
 #endif
-	return rd(d, SDEISR) & (1u << (20 + d->ddi));
+	(void)d;
+	return 1u << 1;
+#endif
+	const uint32_t s = rd(d, SDEISR);
+	return s == ~0u ? 0 : s >> 20 & kIDSockets;    // all ones: no chip answers
 }
+
+static void hswWatch(IDisp *d, uint32_t on)
+{
+	wr(d, SDEIER, 0);
+	wr(d, SDEIMR, ~(on << 20));
+	wr(d, SDEIIR, rd(d, SDEIIR));
+	uint32_t bits = 0;
+	for (int p = 1; p <= 3; p++) if (on & 1u << p) bits |= 0x13u << (8 * (p - 1));
+	if (bits) wr(d, SHOTPLUG, rd(d, SHOTPLUG) | bits);       // detection on, old events cleared
+	if (on) wr(d, SDEIER, on << 20);
+}
+
+static uint32_t hswEvent(IDisp *d)
+{
+	const uint32_t s = rd(d, SDEIIR), at = s >> 20 & d->irqHpd;
+	if (s == ~0u) return 0;
+	if (at) wr(d, SHOTPLUG, rd(d, SHOTPLUG));      // its status bits clear by writing them back
+	wr(d, SDEIIR, s);
+	return at;
+}
+
+const IDPlug *idPlug(const IDisp *d)
+{
+	static const IDPlug hsw = {hswLive, hswWatch, hswEvent};
+	return d->gen == kIDHaswell ? &hsw : nullptr;
+}
+
+uint32_t idPlugged(IDisp *d)
+{
+	const IDPlug *p = idPlug(d);
+	return p ? p->live(d) & kIDSockets : d->ddi >= 0 ? 1u << d->ddi : 0;
+}
+
+bool idConnected(IDisp *d) { return !idPlug(d) || d->ddi < 1 || d->ddi > 3 || idPlugged(d) & 1u << d->ddi; }
 
 static uint32_t gtMaster(const IDisp *d) { return d->gt ? DE_MASTER : 0; }
 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 {
 	if (d->gen != kIDHaswell || d->pipe < 0 || d->irqOff) return;
-	hotplug = hotplug && d->ddi >= 1 && d->ddi <= 3;
-	uint32_t de = (vblank ? 1u << (5 * d->pipe) : 0) | (hotplug ? DE_PCH : 0), sde = hotplug ? 1u << (20 + d->ddi) : 0;
+	hotplug = hotplug && d->ddi >= 1 && d->ddi <= 3;         // every socket: the cable may come back in another one
+	const uint32_t de = (vblank ? 1u << (5 * d->pipe) : 0) | (hotplug ? DE_PCH : 0);
 	wr(d, DEIER, 0);
 	post(d, DEIER);
 	wr(d, DEIMR, ~de);
-	wr(d, SDEIMR, ~sde);
 	wr(d, DEIIR, rd(d, DEIIR));
-	wr(d, SDEIIR, rd(d, SDEIIR));
-	if (hotplug) wr(d, SHOTPLUG, rd(d, SHOTPLUG) | 0x13u << (8 * (d->ddi - 1)));   // detection on, old events cleared
-	wr(d, SDEIER, sde);
+	d->irqHpd = hotplug ? kIDSockets : 0;
+	idPlug(d)->watch(d, d->irqHpd);
 	d->irqBits = de ? de | DE_MASTER : 0;
-	d->irqHpd = sde;
 	wr(d, DEIER, d->irqBits | gtMaster(d));
 	post(d, DEIER);
 }
@@ -1008,9 +1072,8 @@ void idIrqDisable(IDisp *d)
 	if (d->gen != kIDHaswell) return;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
-	wr(d, SDEIER, 0);
+	idPlug(d)->watch(d, 0);
 	wr(d, DEIMR, ~0u);
-	wr(d, SDEIMR, ~0u);
 	d->irqBits = d->irqHpd = 0;
 	wr(d, DEIER, gtMaster(d));                     // the 3D driver's interrupts go on
 }
@@ -1033,6 +1096,33 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 	post(d, DEIER);
 }
 
+// idIrq turns the master bit off and on: lose the second write once, or the message itself, and no interrupt comes again
+bool idIrqCheck(IDisp *d)
+{
+	const uint32_t want = d->irqBits | gtMaster(d), de = d->irqBits & ~DE_MASTER;
+	if (d->gen != kIDHaswell || !want) return false;
+	const uint32_t ier = rd(d, DEIER);
+	if (ier == ~0u) return false;                  // no chip answers: next time
+	bool bad = ier != want || (rd(d, DEIIR) & want & ~DE_MASTER);
+	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || rd(d, SDEIMR) != ~(d->irqHpd << 20) || rd(d, SDEIER) != d->irqHpd << 20;
+	if (d->gt) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
+	if (!bad) return false;
+	wr(d, DEIER, 0);
+	post(d, DEIER);
+	if (d->irqBits) {
+		wr(d, DEIMR, ~de);
+		wr(d, SDEIMR, ~(d->irqHpd << 20));
+		wr(d, SDEIER, d->irqHpd << 20);
+	}
+	if (d->gt) {                                   // whole words, nothing made from what was read
+		wr(d, GTIMR, ~GT_RENDER_USER);
+		wr(d, GTIER, GT_RENDER_USER);
+	}
+	wr(d, DEIER, want);                            // off and on: what stands there makes a new message
+	post(d, DEIER);
+	return true;
+}
+
 uint32_t idIrq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
@@ -1045,12 +1135,9 @@ uint32_t idIrq(IDisp *d, uint64_t ms)
 	const bool gone = raw == ~0u;                  // no chip answers: these are no events
 	if (iir && !gone) {
 		if (iir & DE_PCH) {
-			uint32_t s = rd(d, SDEIIR);
-			if (s & d->irqHpd) {
-				wr(d, SHOTPLUG, rd(d, SHOTPLUG));      // its status bits clear by writing them back
-				ev |= kIDEvHotplug;
-			}
-			wr(d, SDEIIR, s);
+			const uint32_t at = idPlug(d)->event(d);
+			d->plugSeen |= at;
+			if (at) ev |= kIDEvHotplug;
 		}
 		wr(d, DEIIR, iir);
 		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
@@ -1064,6 +1151,6 @@ uint32_t idIrq(IDisp *d, uint64_t ms)
 	}
 	wr(d, DEIER, ier);
 	post(d, DEIER);
-	if (d->irqHpd) wr(d, SDEIER, d->irqHpd);
+	if (d->irqHpd) wr(d, SDEIER, d->irqHpd << 20);
 	return ev;
 }

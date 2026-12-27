@@ -64,6 +64,7 @@ static const uint32_t kPll[][2] = {
 
 // ---- a Haswell output with DDI B: registers, a clock, and frames that only count while the whole chain is right
 struct Sim {
+	uint32_t live = 1u << 21;            // SDEISR: port B has a monitor
 	std::map<uint32_t, uint32_t> r;
 	double us = 0, frames = 0;
 	uint32_t deadPll = 0;                  // a PLL setting that never locks
@@ -115,7 +116,7 @@ struct Sim {
 		case 0x64144: return (get(0x64140) & 0x700) == 0x200 ? 1u << 25 : 0;
 		case 0x70040: return (uint32_t)frames;
 		case 0x70048: return (uint32_t)(us - (frames - (uint32_t)frames) * 1e6 / (hz() > 0 ? hz() : 60));
-		case 0xC4000: return 1u << 21;
+		case 0xC4000: return live;
 		case 0xC5108: return get(0xC5100) && (get(0xC5100) == edidPin || get(0xC5100) == otherPin) && ((get(0xC5104) >> 1) & 0x7f) == 0x50 ? 1u << 11 : 1u << 10;
 		case 0xC510C: { uint32_t v; memcpy(&v, (get(0xC5100) == otherPin ? other : kEdid) + edidAt % 128, 4); edidAt += 4; return v; }
 		}
@@ -426,7 +427,7 @@ static void testCold(const FBMode *m, uint32_t n)
 	s.r[0x70008] = s.r[0x60400] = s.r[0x70180] = s.r[0x64100] = 0;
 	const uint8_t caps[3] = {0x12, 0x0a, 0x84};
 	memcpy(s.dpcd, caps, 3);
-	CHECK(!idProbe(&d) && !idColdStart(&d) && d.ddi == 3 && d.cdclkKHz == 540000 && d.memLat[4] == 800, "no EDID, no output");
+	CHECK(!idProbe(&d) && idColdStart(&d) && !d.sink.edidLen && d.cdclkKHz == 540000 && d.memLat[4] == 800, "no EDID: no monitor yet, and the output can still be started");
 	d.ddi = 1;
 	d.link = kIDDVI;
 	d.sink.maxTMDSkHz = 165000;
@@ -434,6 +435,28 @@ static void testCold(const FBMode *m, uint32_t n)
 	CHECK(idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st) && s.runs(), "%s", s.log.c_str());
 	s.deadPll = st.pll;
 	CHECK(!idSetMode(&d, &st) && !(s.get(0x64100) >> 31) && !(s.get(0x70008) >> 31), "a dead mode is left on");
+}
+
+// which socket: the monitor is found where it is, also when the output ran in another one; a search that finds none changes nothing
+static void testFind()
+{
+	Sim s;
+	IDisp d;
+	setup(&d, &s, false);
+	const IDSink was = d.sink;
+	const int link = d.link;
+	s.edidPin = 4;                                 // port C's
+	s.live = 1u << 22;
+	s.r[0x64200] = 1u << 16;                       // the board's lane reversal there
+	CHECK(idPlugged(&d) == 4 && !idConnected(&d), "%x", idPlugged(&d));
+	CHECK(!idFindMonitor(&d, 1u << 3) && d.ddi == 1 && d.link == link && !memcmp(&d.sink, &was, sizeof was), "port %d", d.ddi);
+	IDisp f = d;
+	CHECK(idFindMonitor(&f, idPlugged(&d)) && f.ddi == 2 && f.link == kIDDVI && f.sink.edidLen >= 128 && f.lanesKeep & 1u << 16, "port %d", f.ddi);
+	CHECK(idSetPower(&d, false), "off");
+	idTake(&d, &f);
+	CHECK(d.ddi == 2 && d.cold && idConnected(&d) && idCanSetModes(&d) && !idRestoreFirmware(&d), "the old monitor's mode comes back");
+	s.gone = true;
+	CHECK(!idPlugged(&d), "sockets of a chip that is gone");
 }
 
 // a driver died in the middle of a mode set: the pipe runs, its plane doesn't. Nothing of that may be left on when the
@@ -486,13 +509,15 @@ static void testIrq()
 	setup(&d, &s, false);
 	CHECK(idConnected(&d), "port B has a monitor");
 	idIrqEnable(&d, true, true);
-	CHECK(s.r[0x4400C] == 0x90000001 && s.r[0x44004] == ~0x10000001u && s.r[0xC4004] == ~0x200000u && s.r[0xC4030] == 0x10,
+	CHECK(s.r[0x4400C] == 0x90000001 && s.r[0x44004] == ~0x10000001u && s.r[0xC4004] == ~0xE00000u && (s.r[0xC4030] & 0x101010) == 0x101010,
 	      "%08x %08x", s.r[0x4400C], s.r[0xC4030]);
 	CHECK(idIrq(&d) == 0, "nothing pending");
 	s.r[0x44008] = 1;
 	CHECK(idIrq(&d) == kIDEvVblank && s.r[0x44008] == 0 && s.r[0x4400C] >> 31, "vblank");
-	s.r[0x44008] = 1u << 28; s.r[0xC4008] = 1u << 21; s.r[0xC4030] = 0x12;
-	CHECK(idIrq(&d) == kIDEvHotplug && !s.r[0xC4008] && s.r[0xC4030] == 0x10 && s.r[0xC400C] == 1u << 21, "hot plug");
+	s.r[0x44008] = 1u << 28; s.r[0xC4008] = 1u << 21; s.r[0xC4030] = 0x101012;
+	CHECK(idIrq(&d) == kIDEvHotplug && !s.r[0xC4008] && s.r[0xC4030] == 0x101010 && s.r[0xC400C] == 0xE00000 && d.plugSeen == 2, "hot plug");
+	s.r[0x44008] = 1u << 28; s.r[0xC4008] = 1u << 23; s.r[0xC4030] = 0x121010;
+	CHECK(idIrq(&d) == kIDEvHotplug && d.plugSeen == 10 && !s.r[0xC4008], "hot plug in another socket");
 	// the 3D driver's part: called with the master bit off, also when only it wants interrupts
 	static uint32_t inGT, masterThen;
 	static Sim *sim;
@@ -500,6 +525,20 @@ static void testIrq()
 	s.r[0x44014] = ~0u;
 	idIrqGT(&d, [](void *) { inGT++; masterThen = sim->r[0x4400C] >> 31; }, nullptr);
 	CHECK(s.r[0x44014] == ~1u && s.r[0x4401C] == 1 && s.r[0x4400C] == 0x90000001, "%08x", s.r[0x4400C]);
+	// any of its registers lost, or an event whose message got lost: seen and put right, and silent when all is well
+	CHECK(!idIrqCheck(&d), "nothing wrong");
+	const std::pair<uint32_t, uint32_t> lost[] = {{0x4400C, 0x10000001}, {0x4400C, 0}, {0x44004, ~0u}, {0xC4004, ~0u}, {0xC400C, 0}, {0x44014, ~0u}, {0x4401C, 0}};
+	for (auto &l : lost) {
+		const uint32_t good = s.r[l.first];
+		s.r[l.first] = l.second;
+		CHECK(idIrqCheck(&d) && s.r[l.first] == good && s.r[0x4400C] == 0x90000001 && !idIrqCheck(&d), "%05x: %08x", l.first, s.r[l.first]);
+	}
+	s.r[0x44008] = 1;
+	CHECK(idIrqCheck(&d) && idIrq(&d) == kIDEvVblank && !idIrqCheck(&d), "a lost message");
+	inGT = 0;
+	s.gone = true;
+	CHECK(!idIrqCheck(&d), "a chip that is gone");
+	s.gone = false;
 	// a chip that is gone reads as ones (the line may be another device's): no vblank, no hot plug, no 3D event
 	const uint32_t was = inGT;
 	s.gone = true;
@@ -591,6 +630,7 @@ int main()
 	testLateDisplayPll(m, n);
 	testDP(m, n);
 	testCold(m, n);
+	testFind();
 	testHalfDead(m, n);
 	testKeepFirmware();
 	testIrq();

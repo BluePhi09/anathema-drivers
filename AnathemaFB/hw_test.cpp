@@ -110,30 +110,55 @@ void fbClearSurface(FBHW *h, uint64_t bytes) { CHECK(bytes <= h->surfMax); }
 bool edidValid(const uint8_t *) { return false; }
 uint32_t edidModes(const uint8_t *, uint32_t, FBMode *, uint32_t, FBMode *) { return 0; }
 void addStdModes(FBHW *, const FBMode &, bool, uint32_t, uint32_t, uint64_t) {}
-bool idProbe(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; d->on = true; return true; }
+// the sockets: what is in each, which of them say what it is, and what the driver did to the output
+static bool pipeAtStart = true;
+static uint32_t plugged = 2;
+static uint8_t monitorIn[4] = {0, 1, 0, 0};      // the EDID's first byte, 0: says nothing
+static int sets, setsFail;
+static bool lightsUp(IDisp *d) { sets++; return d->on = !(setsFail && setsFail--); }
+bool idProbe(IDisp *d)
+{
+	if (!pipeAtStart) return false;
+	d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; return d->on = true;
+}
 bool idCanSetModes(const IDisp *) { return true; }
-bool idColdStart(IDisp *) { return false; }
-bool idReadSink(IDisp *d) { d->sink.edidLen = 128; d->sink.edid[0]++; return true; }
-bool idConnected(IDisp *) { return true; }
-uint32_t idEdidModes(const uint8_t *, uint32_t, FBMode *m, uint32_t) { memcpy((void *)m, offered, sizeof offered); return offeredN; }
+bool idColdStart(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
+uint32_t idPlugged(IDisp *) { return plugged; }
+bool idFindMonitor(IDisp *d, uint32_t at)
+{
+	for (int p = 1; p <= 3; p++)
+		if (at & 1u << p && monitorIn[p]) { d->ddi = p; d->link = kIDDP; d->sink = IDSink{}; d->sink.edidLen = 128; d->sink.edid[0] = monitorIn[p]; return true; }
+	return false;
+}
+void idTake(IDisp *d, const IDisp *f) { CHECK(!d->on); d->ddi = f->ddi; d->link = f->link; d->sink = f->sink; d->cold = true; }
+bool idReadSink(IDisp *d)
+{
+	if (!monitorIn[d->ddi]) return false;
+	d->sink.edidLen = 128;
+	d->sink.edid[0] = monitorIn[d->ddi];
+	return true;
+}
+uint32_t idEdidModes(const uint8_t *, uint32_t len, FBMode *m, uint32_t) { memcpy((void *)m, offered, sizeof offered); return len ? offeredN : 0; }
+static void sockets(uint32_t p, uint8_t b, uint8_t c, uint8_t dd) { plugged = p; monitorIn[1] = b; monitorIn[2] = c; monitorIn[3] = dd; }
 bool idModeOK(const IDisp *, const FBMode &) { return true; }
 bool idCompute(const IDisp *, const FBMode &, const IDSurface &, IDState *) { return true; }
-bool idSetMode(IDisp *, IDState *) { return true; }
 static int armed, powers;
 static bool powerFails;
 bool idSetPower(IDisp *d, bool on)
 {
 	powers++;
-	if (!d->g9.armed || d->on == on) return true;
-	if (powerFails) return false;
-	d->on = on;
-	return true;
+	if (on == d->on || (d->gen == kIDGen9 && !d->g9.armed)) return true;
+	if (d->g9.armed) return !powerFails && ((d->on = on), true);
+	if (!on) { d->on = false; return true; }
+	return lightsUp(d);
 }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
+bool idSetMode(IDisp *d, IDState *) { return lightsUp(d); }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
 void idIrqEnable(IDisp *, bool, bool) {}
 void idIrqDisable(IDisp *) {}
+bool idIrqCheck(IDisp *) { return false; }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
 
@@ -166,6 +191,9 @@ static void firmware(FBHW *h, uint32_t w, uint32_t hh, uint32_t stride)
 }
 static void up(FBHW *h)
 {
+	sockets(2, 1, 0, 0);
+	pipeAtStart = true;
+	setsFail = 0;
 	firmware(h, 1024, 768, 4096);
 	offered[0] = mode(1920, 1080);
 	offeredN = 1;
@@ -193,12 +221,46 @@ static void testStop()
 	surface->release();
 }
 
+// WindowServer leaves the display pipe while the chip doesn't answer: its clock can't be told, and what is written is lost
+static void testSilentHome(bool clockSeen)
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+	surface->b.resize(1920 * 1080 * 4);
+	AnaScanoutFrame f = {};
+	f.md = surface;
+	f.w = 1920;
+	f.h = 1080;
+	f.stride = 1920 * 4;
+	const uint32_t home = (uint32_t)h.surfOffset;
+	CHECK(intelFlipShow(&h, &f) == kIOReturnSuccess && reg(PLANE_SURF) != home);
+	reg(PLANE_SURFLIVE) = reg(PLANE_SURF);
+	const std::vector<uint32_t> before = regs;
+	if (!clockSeen) reg(CLOCK) = 0;
+	intelFlipHome(&h, true);
+	intelFlipCheck(&h);
+	regs = before;                                          // all of it was lost
+	intelFlipCheck(&h);
+	CHECK(reg(PLANE_SURF) == home);
+	reg(PLANE_SURFLIVE) = home;
+	intelFlipCheck(&h);
+	reg(PLANE_SURF) = reg(PLANE_SURFLIVE) = 0x123000;       // there once: a later mode set's plane is its own business
+	intelFlipCheck(&h);
+	CHECK(reg(PLANE_SURF) == 0x123000);
+	intelStop(&h);
+	intelFree(&h);
+	surface->release();
+}
+
 static void testBiggerMonitor()
 {
 	FBHW h;
 	up(&h);
 	CHECK(intelSetMode(&h, 0));
-	offered[0] = mode(2560, 1600);                          // needs more than the screen memory made for the first one
+	sockets(2, 7, 0, 0);
+	offered[0] = mode(3840, 2160);                          // needs more than the screen memory made for the first one
 	offered[1] = mode(1280, 720);
 	offeredN = 2;
 	CHECK(intelReplug(&h) == 3);
@@ -208,7 +270,91 @@ static void testBiggerMonitor()
 		CHECK((uint64_t)strideFor(h.modes[i]) * h.modes[i].srcH <= room);
 		small = small || h.modes[i].srcW == 1280;
 	}
-	CHECK(small && h.modes[h.curMode].srcW == 1920);        // what runs is still said to run
+	const FBMode &now = h.modes[h.curMode];                 // the size macOS draws in goes on, on the new monitor's own timing
+	CHECK(small && now.srcW == 1920 && now.srcH == 1080 && now.hActive == 3840 && I(&h)->d.on);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// switched on with the monitor off: macOS gets a screen it can open, the output stays off, and the first monitor in any
+// socket is lit without anybody asking for a mode
+static void testNoMonitor()
+{
+	FBHW h;
+	firmware(&h, 1024, 768, 4096);
+	pipeAtStart = false;
+	setsFail = 0;
+	sockets(0, 0, 0, 0);
+	offered[0] = mode(2560, 1440);
+	offered[1] = mode(1920, 1080);
+	offeredN = 2;
+	sets = 0;
+	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && intelNoMonitor(&h) && !h.edidLen && h.modeCount == 1);
+	CHECK(intelSetMode(&h, 0) && h.modes[0].srcW == 1920 && intelPower(&h, false) && intelPower(&h, true) && !sets);
+	CHECK(h.surfMax >= 2560 * 1440 * 4);                    // room for a larger one
+	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4 && intelLookAgain(&h) == 2000 && intelNoMonitor(&h));
+	plugged = 8;                                            // something is there and says nothing yet
+	for (int i = 0; i < 40; i++) CHECK(intelReplug(&h) == 4);
+	CHECK(intelLookAgain(&h) == 30000 && !sets);
+	monitorIn[3] = 5;
+	CHECK(intelReplug(&h) == 3 && !intelNoMonitor(&h) && sets == 1 && I(&h)->d.on && h.ddi == 3 && h.edidLen == 128);
+	CHECK(h.modes[h.curMode].srcW == 2560);                 // its own size: nothing was on screen before
+	intelStop(&h);
+	intelFree(&h);
+}
+
+static void testSockets()
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	Intel *in = I(&h);
+	sets = 0;
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 1 && !sets && in->d.on);
+	sockets(4, 0, 1, 0);                                    // the same monitor, one socket further
+	const uint32_t size = h.modes[h.curMode].srcW;
+	CHECK(intelReplug(&h) >= 2 && sets == 1 && in->d.on && in->d.ddi == 2 && h.ddi == 2 && h.modes[h.curMode].srcW == size);
+	sets = 0;                                               // a second one next to it is none of our business, nor is its event
+	sockets(12, 0, 1, 9);
+	in->d.plugSeen = 8;
+	CHECK(intelReplug(&h) == 2 && !sets && in->d.ddi == 2);
+	in->d.plugSeen = 4;                                     // its own cable: DisplayPort has to be trained again
+	CHECK(intelReplug(&h) == 2 && sets == 1);
+	// the screen goes off, the monitor is pulled, the screen comes on and fails, the monitor comes back
+	CHECK(intelPower(&h, false) && !in->d.on);
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 1);
+	setsFail = 1;
+	CHECK(!intelPower(&h, true) && !in->d.on);
+	sockets(4, 0, 1, 0);
+	CHECK(intelReplug(&h) == 2 && in->d.on);
+	// another monitor while the screen is off: it stays off until macOS turns it on
+	CHECK(intelPower(&h, false));
+	sockets(2, 6, 0, 0);
+	CHECK(intelReplug(&h) == 3 && !in->d.on && in->d.ddi == 1);
+	CHECK(intelPower(&h, true) && in->d.on);
+	intelStop(&h);
+	intelFree(&h);
+}
+
+// the firmware's picture runs, but no socket has a monitor: that picture is left alone until one comes
+static void testFirmwareAlone()
+{
+	FBHW h;
+	firmware(&h, 1024, 768, 4096);
+	pipeAtStart = true;
+	setsFail = sets = 0;
+	sockets(0, 0, 0, 0);
+	offered[0] = mode(1920, 1080);
+	offeredN = 0;
+	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && !intelNoMonitor(&h) && h.modeCount == 1 && !sets && I(&h)->d.on);
+	CHECK(intelReplug(&h) == 1 && !sets);
+	plugged = 2;
+	CHECK(intelReplug(&h) == 4 && !sets && I(&h)->d.on);
+	monitorIn[1] = 3;
+	offeredN = 1;
+	CHECK(intelReplug(&h) == 3 && sets == 1 && I(&h)->d.on && h.modes[h.curMode].srcW == 1024);      // scaled up until macOS asks
 	intelStop(&h);
 	intelFree(&h);
 }
@@ -337,9 +483,13 @@ int main(int argc, char **argv)
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();
+	if (!only || only == 8) testNoMonitor();
+	if (!only || only == 9) testSockets();
+	if (!only || only == 10) testFirmwareAlone();
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
 	if (!only || only == 7) testGen9Off();
+	if (!only || only == 11) { testSilentHome(true); testSilentHome(false); }
 	printf("hw: ok\n");
 }
