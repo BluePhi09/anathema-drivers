@@ -33,10 +33,10 @@ struct Sim {
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
 	// reads of the ring's registers that say something else than the register does: one in wildIn, until wildUntil; the chip itself is well
 	uint32_t wildIn = 0, wildKind = 0; uint64_t wildUntil = ~0ull, wilds = 0, wildSeed = 1;       // kind 0: any number, 1: 0, 2: all ones, 3: the answer before
-	uint32_t wildLast = 0;
+	uint32_t wildLast = 0; bool wildAll = false, duped = false;             // wildAll: every register, not only the ring's, and what is written is lost. duped: it may believe the engine awake until it wakes it itself
 	uint32_t wild(uint32_t r, uint32_t v)
 	{
-		if (!wildIn || r < 0x2000 || r > 0x2fff || t > wildUntil) return v;
+		if (!wildIn || (!wildAll && (r < 0x2000 || r > 0x2fff)) || t > wildUntil) return v;
 		wildSeed = wildSeed * 6364136223846793005ull + 1442695040888963407ull;
 		const uint32_t before = wildLast; wildLast = v;
 		if ((wildSeed >> 33) % wildIn) return v;
@@ -196,7 +196,7 @@ struct Sim {
 	uint32_t rd(uint32_t r)
 	{
 		if (r >= GSM) return gtt[(r - GSM) / 4];
-		if (r < GT_DOMAIN_END && r != GDRST && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine read");
+		if (!duped && r < GT_DOMAIN_END && r != GDRST && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine read");
 		step();
 		if (r == RING_MI_MODE) return (reg[r] & 0xffff & ~MODE_IDLE) | (idle() || (reg[r] & STOP_RING && !dead) ? MODE_IDLE : 0);
 		if (r == RING_INSTDONE) return ~1u & ~(spawner ? (uint32_t)INSTDONE_SPAWNER : 0);
@@ -205,10 +205,10 @@ struct Sim {
 	}
 	void wr(uint32_t r, uint32_t v)
 	{
-		if (r >= GSM) { if ((r - GSM) / 4 < BORDER + HGT_GUARD) bad("wrote a GGTT entry of the display"); else gtt[(r - GSM) / 4] = v; return; }
+		if (r >= GSM) { if ((r - GSM) / 4 < BORDER + HGT_GUARD) bad("wrote a GGTT entry of the display"); else if (!v && reg[RING_CTL] & 1 && (r - GSM) / 4 == reg[RING_START] >> 12) bad("the addresses of a running engine taken away"); else gtt[(r - GSM) / 4] = v; return; }
 		if (r == FORCEWAKE_MT && !wakes) return;
-		if (r != FORCEWAKE_MT && r < GT_DOMAIN_END && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine written");
-		if (r == FORCEWAKE_MT) { reg[FORCEWAKE_ACK] = (reg[FORCEWAKE_ACK] & ~(v >> 16)) | (v & v >> 16); return; }
+		if (!duped && r != FORCEWAKE_MT && r < GT_DOMAIN_END && (!(reg[FORCEWAKE_ACK] & 1) || resetting)) bad("register of a sleeping engine written");
+		if (r == FORCEWAKE_MT) { duped = false; reg[FORCEWAKE_ACK] = (reg[FORCEWAKE_ACK] & ~(v >> 16)) | (v & v >> 16); return; }
 		if (r >= 0x40000 && r < 0x80000 && (r < 0x44010 || r > 0x4401c)) bad("wrote a display register");
 		if (r == GDRST) {
 			if (v & ~GRDOM_RENDER) bad("reset of more than the render engine");
@@ -228,8 +228,8 @@ struct Sim {
 	{
 		HgtOps o;
 		o.ctx = this;
-		o.rd = [](void *c, uint32_t r) { Sim *s = (Sim *)c; return s->wild(r, s->rd(r)); };
-		o.wr = [](void *c, uint32_t r, uint32_t v) { ((Sim *)c)->wr(r, v); };
+		o.rd = [](void *c, uint32_t r) { Sim *s = (Sim *)c; const bool deaf = s->wildIn && s->wildAll && s->t <= s->wildUntil; s->duped |= deaf; return s->wild(r, deaf ? 0 : s->rd(r)); };
+		o.wr = [](void *c, uint32_t r, uint32_t v) { Sim *s = (Sim *)c; if (!s->wildIn || !s->wildAll || s->t > s->wildUntil) s->wr(r, v); };
 		o.now = [](void *c) { Sim *s = (Sim *)c; s->step(); return s->t += 200; };     // the chip works on, looked at or not
 		o.delay = [](void *c, uint32_t us) { Sim *s = (Sim *)c; s->t += us * 1000ull; for (int i = 0; i < 32; i++) s->step(); };
 		o.alloc = [](void *c, uint32_t n, HgtMem *m) {

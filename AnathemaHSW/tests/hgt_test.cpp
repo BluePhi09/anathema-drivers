@@ -140,14 +140,14 @@ int main(int argc, char **)
 			CHECK(!r.h->lost && !dead && !wrong && r.s.wilds > 100 && !r.s.violations);
 		}
 	}
-	for (uint32_t kind : {1u, 2u}) {                                // every read is wrong for a second: the one who had the engine may be out, the others' work comes afterwards
+	for (uint32_t kind : {1u, 2u}) for (bool all : {false, true}) { // every read (of the ring, or of the whole chip, which then hears nothing either) is wrong for a second: the one who had the engine may be out, the others' work comes afterwards
 		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
 		{
 			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
 			ca.store(0x10800, 1); ca.go(&q); r.run();
-			r.s.wildKind = kind; r.s.wildIn = 1; r.s.wildUntil = r.s.t + 1000000000;
+			r.s.wildKind = kind; r.s.wildAll = all; r.s.wildIn = 1; r.s.wildUntil = r.s.t + 1000000000;
 			cb.store(0x10800, 2); CHECK(!cb.go(&q)); r.run();
-			if (v || r.h->lost) printf("  every read odd for 1 s, kind %u: resets %llu, lost %d\n", kind, (unsigned long long)r.h->st.resets, r.h->lost);
+			if (v || r.h->lost) printf("  every read odd for 1 s, kind %u%s: resets %llu, lost %d, dead %d, says %u\n", kind, all ? ", the whole chip" : "", (unsigned long long)r.h->st.resets, r.h->lost, b->dead, cb.p()[512]);
 			CHECK(!r.h->lost && !b->dead && cb.p()[512] == 2 && r.s.t > r.s.wildUntil && !r.s.violations);
 		}
 		// and for good: given up within 8 s, not tried for ever
@@ -155,7 +155,14 @@ int main(int argc, char **)
 			HgtSpace *c = open(r); Buf cc(r, c, 0x10000, 1); r.s.wildUntil = ~0ull; const uint64_t t0 = r.s.t;
 			cc.store(0x10800, 3); if (!cc.go(&q)) r.run();
 			CHECK(r.h->lost && c->dead && r.s.t - t0 < 8000000000ull && !r.s.violations);
+			if (v) printf("  given up, kind %u%s: ring on %u, memory kept %d\n", kind, all ? ", the whole chip" : "", r.s.reg[RING_CTL] & 1, r.h->stuck);
 		}
+		// the driver goes. The engine answers again: stopped, and only then its addresses and memory are taken. Or it never does: it keeps both
+		if (all || kind == 1) r.s.wildIn = 0;
+		const bool on = r.s.reg[RING_CTL] & 1;
+		hgtStop(r.h.get());
+		if (v || r.s.violations) printf("  then stopped, kind %u%s: ring %d -> %u, buffers left %d\n", kind, all ? ", the whole chip" : "", on, r.s.reg[RING_CTL] & 1, (int)r.s.allocs);
+		CHECK(!r.s.violations && (r.s.wildIn || (!(r.s.reg[RING_CTL] & 1) && !r.h->stuck)));
 	}
 	{   // a chip whose engine doesn't wake up, whose main clock is off, or that isn't there: given up without touching the engine
 		for (int k = 0; k < 4; k++) {
@@ -168,13 +175,15 @@ int main(int argc, char **)
 			CHECK(!s.allocs && !s.violations && !h->up);
 		}
 	}
-	{   // asleep between two jobs (nobody should, but another driver can release forcewake): refused, not read
+	{   // asleep between two jobs (nobody should, but another driver can release forcewake): not read, woken again
 		Rig r(v);
 		r.h->awake = false; r.s.reg[FORCEWAKE_ACK] = 0;
 		int e; HgtSpace *a = hgtOpen(r.h.get(), &e); uint64_t q; HgtBatch b{0x10000, 8};
 		CHECK(a && !hgtSubmit(r.h.get(), a, &b, 1, &q));
 		r.run();
-		CHECK(r.h->lost && r.h->st.asleep && !r.s.violations);
+		if (v || r.h->lost) printf("  put to sleep by somebody else: lost %d, resets %llu, dead %d\n", r.h->lost, (unsigned long long)r.h->st.resets, a->dead);
+		CHECK(!r.h->lost && r.h->st.asleep && !r.s.violations);
+		Buf c(r, a, 0x20000, 1); if (!a->dead) { c.store(0x20800, 9); CHECK(!c.go(&q)); r.run(); CHECK(c.p()[512] == 9 && !r.s.violations); }
 		hgtStop(r.h.get());
 	}
 	{   // a client's jobs run in a row while others wait, but not for ever, and nobody's overtake each other

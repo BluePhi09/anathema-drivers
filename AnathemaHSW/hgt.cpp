@@ -92,6 +92,9 @@ bool forcewake(Hgt *h, bool on)
 	return h->awake;
 }
 
+// A reset still runs, or nobody answers: only GDRST may be asked until it is over
+bool resetting(Hgt *h) { return (h->ops.rd(h->ops.ctx, GDRST) | h->ops.rd(h->ops.ctx, GDRST)) & GRDOM_RENDER; }
+
 // Resets the render engine. Until forcewake is acknowledged again only GDRST is read. False: it doesn't answer
 bool resetEngine(Hgt *h)
 {
@@ -295,10 +298,11 @@ bool bringUp(Hgt *h)
 }
 
 // Gives the engine up. One more reset, so that it no longer reaches any memory
-bool lose(Hgt *h)
+bool lose(Hgt *h, bool down = false)                    // down: it has been reset and not started since
 {
 	h->lost = true;
-	if (h->awake) { stopEngine(h); if (!resetEngine(h)) h->stuck = true; }     // asleep: it has been reset and not started
+	if (h->awake) { stopEngine(h); down = resetEngine(h); }
+	if (!down) h->stuck = true;                             // it may still run: it keeps its memory and its addresses, see hgtStop
 	h->cur = nullptr;
 	return false;
 }
@@ -311,23 +315,27 @@ bool reset(Hgt *h, bool rested = false)
 	static const uint32_t pauseMs[] = {1, 5, 20, 100, 400, 900, 1000, 1200, 1400};
 	const uint32_t most = sizeof pauseMs / sizeof *pauseMs;
 	for (uint32_t i = 0;; i++) {
-		if (!i || h->awake || forcewake(h, true)) {
+		bool answers = !i || !resetting(h), down = false;
+		if (i) h->awake = false;                        // that it's awake may have been one of the odd answers
+		if (!i || (answers && forcewake(h, true))) {
 			h->st.resets++;
 			h->resetNs = h->ops.now(h->ops.ctx);
 			stopEngine(h);
-			if (!resetEngine(h)) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
-			((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
-			if (forcewake(h, true) && bringUp(h) && (!rested || leave(h))) {
+			answers = down = resetEngine(h);
+			if (answers) ((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
+			if (answers && forcewake(h, true) && !(down = false) && bringUp(h) && (!rested || leave(h))) {
 				if (i) LOG(h, "reset: the engine is back at try %u", i + 1);
 				if (rested) h->cur = nullptr;
 				return true;
 			}
 		}
-		if (i == most) break;
+		if (i == most) {
+			if (!answers) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
+			LOG(h, "reset: the engine doesn't come back");
+			return lose(h, down);
+		}
 		h->ops.delay(h->ops.ctx, pauseMs[i] * 1000);
 	}
-	LOG(h, "reset: the engine doesn't come back");
-	return lose(h);
 }
 
 HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
@@ -892,12 +900,15 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 void hgtStop(Hgt *h)
 {
 	if (h->up) {
+		if (h->stuck && !resetting(h) && forcewake(h, true)) h->stuck = false;   // given up without an answer, it may still run: asked once more, off() says what came of it
 		if (h->awake) off(h);
 		if (h->stuck) LOG(h, "the engine doesn't answer: its memory stays taken");
 		if (h->swizzled) rmw(h, TILECTL, 0, TILECTL_SWZCTL);
 		h->swizzled = false;
-		for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
-		ggttFlush(h);
+		if (!h->stuck) {                                        // an engine that still runs writes through an empty entry into the firmware's memory (seen on the chip)
+			for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, 0);
+			ggttFlush(h);
+		}
 		forcewake(h, false);
 	}
 	for (HgtSpace &s : h->space) dropSpace(h, &s);
