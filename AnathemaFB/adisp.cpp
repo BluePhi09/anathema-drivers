@@ -1,0 +1,190 @@
+// SPDX-License-Identifier: MIT
+// See adisp.h. The order of a flip is that of hubp21/hubp2_program_surface_flip_and_addr in AMD's display code (MIT,
+// Copyright 2012-2018 Advanced Micro Devices, Inc.): the high half first, the low half makes the pair count.
+#include "adisp.h"
+
+enum {
+	kHubpStep = 0xdc, kOtgStep = 0x80,
+	kSurfConfig = 0x5e5, kTiling = 0x5e7, kVpStart = 0x5e9, kVpSize = 0x5ea, kHubpCntl = 0x5f3,
+	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kInUse = 0x621, kInUseHigh = 0x622,
+	kHTotal = 0x1b2a, kHBlank = 0x1b2b, kHSync = 0x1b2c, kVTotal = 0x1b2f, kVBlank = 0x1b36, kVSync = 0x1b37,
+	kOtgCntl = 0x1b41, kFrame = 0x1b4c, kCrcCntl = 0x1b68, kCrcRG = 0x1b6e, kCrcB = 0x1b6f,
+};
+enum : uint32_t {
+	kHubpBlank = 1, kUnderflow = 0x70000000, kUnderflowClear = 0x80000000,
+	kFlipLock = 1, kFlipImmediate = 2, kFlipPending = 0x100, kCrcEn = 1, kCrcCont = 0x10, kGone = 0xffffffff,
+};
+
+static uint32_t hr(ADisp *d, uint32_t r) { return d->io.rd(d->io.ctx, d->base + r + (uint32_t)d->pipe * (r < 0x1000 ? kHubpStep : kOtgStep)); }
+static void hw(ADisp *d, uint32_t r, uint32_t v) { d->io.wr(d->io.ctx, d->base + r + (uint32_t)d->pipe * (r < 0x1000 ? kHubpStep : kOtgStep), v); }
+
+// the frame counter has 24 bits: all ones can only be a chip that is off the bus
+static bool gone(ADisp *d)
+{
+	if (hr(d, kFrame) == kGone) d->dead = true;
+	return d->dead;
+}
+
+ADResult adTakeOver(ADisp *d)
+{
+	d->taken = d->dead = false;
+	int live = -1, lit = 0, planes = 0;
+	for (int i = 0; i < 4; i++) {
+		d->pipe = i;
+		if (gone(d)) return kADGone;
+		const bool on = hr(d, kOtgCntl) & 1, plane = !(hr(d, kHubpCntl) & kHubpBlank);
+		lit += on;
+		planes += plane;
+		if (on && plane) live = i;
+	}
+	// a plane may feed another output than its own number, or two may share one: then it isn't known which is the picture
+	if (live < 0) return kADNoPicture;
+	d->pipe = live;
+	if (lit != 1 || planes != 1) return kADNotPlain;
+
+	const uint32_t cfg = hr(d, kSurfConfig), vp = hr(d, kVpSize), ht = hr(d, kHTotal), hb = hr(d, kHBlank), hs = hr(d, kHSync);
+	const uint32_t vt = hr(d, kVTotal), vb = hr(d, kVBlank), vs = hr(d, kVSync), pitch = hr(d, kPitch);
+	// 32 bits a pixel (format 8), upright, linear, no compression, not encrypted, from the picture's corner
+	if ((cfg & 0x77f) != 8 || (hr(d, kTiling) & 0x1f) || (hr(d, kSurfCntl) & 3) || hr(d, kVpStart)) return kADNotPlain;
+	FBMode m = {};
+	const uint32_t hTotal = (ht & 0x7fff) + 1, vTotal = (vt & 0x7fff) + 1;
+	const uint32_t hbs = hb & 0x7fff, hbe = hb >> 16 & 0x7fff, vbs = vb & 0x7fff, vbe = vb >> 16 & 0x7fff;
+	const uint32_t hsw = (hs >> 16 & 0x7fff) - (hs & 0x7fff), vsw = (vs >> 16 & 0x7fff) - (vs & 0x7fff);
+	if (hbs <= hbe || hbs > hTotal || vbs <= vbe || vbs > vTotal || hsw > hTotal || vsw > vTotal) return kADNotPlain;
+	m.srcW = vp & 0x3fff;
+	m.srcH = vp >> 16 & 0x3fff;
+	m.hActive = (uint16_t)(hbs - hbe);
+	m.vActive = (uint16_t)(vbs - vbe);
+	m.hBlank = (uint16_t)(hTotal - m.hActive);
+	m.vBlank = (uint16_t)(vTotal - m.vActive);
+	m.hSyncOff = (uint16_t)(hTotal - hbs);
+	m.vSyncOff = (uint16_t)(vTotal - vbs);
+	m.hSyncW = (uint16_t)hsw;
+	m.vSyncW = (uint16_t)vsw;
+	m.scaled = m.srcW != m.hActive || m.srcH != m.vActive;
+	m.preferred = 1;
+	d->strideBytes = ((pitch & 0x3fff) + 1) * 4;
+	d->fwAddr = (uint64_t)(hr(d, kAddrHigh) & 0xffff) << 32 | hr(d, kAddr);
+	d->fwFlip = hr(d, kFlipCntl);
+	if (gone(d)) return kADGone;
+	if (m.srcW < 640 || m.srcH < 400 || m.hActive < 640 || m.vActive < 400 || d->strideBytes < m.srcW * 4 || !d->fwAddr || (d->fwAddr & 0xff))
+		return kADNotPlain;
+	d->mode = m;
+	d->shown = d->fwAddr;
+	d->taken = true;
+	return kADOk;
+}
+
+ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
+{
+	if (!d->taken) return kADNoPicture;
+	uint32_t f = hr(d, kFrame), first = 0;
+	uint64_t t0 = 0;
+	// from one change of the counter to the tenth after it; every frame gets 100 ms
+	for (int n = 0; n <= 10; n++) {
+		uint32_t g = f;
+		for (int i = 0; g == f && i < 2000; i++) {
+			d->io.delay(d->io.ctx, 50);
+			g = hr(d, kFrame);
+			if (g == kGone) { d->dead = true; return kADGone; }
+		}
+		if (g == f) return kADStuck;
+		f = g;
+		if (!n) { t0 = nowUs(d->io.ctx); first = f; }
+	}
+	const uint64_t us = nowUs(d->io.ctx) - t0, px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank);
+	const uint32_t frames = (f - first) & 0xffffff;
+	if (!us || frames > 1000) return kADStuck;
+	const uint64_t kHz = px * frames * 1000 / us;
+	if (kHz < 10000 || kHz > 2000000) return kADStuck;
+	d->mode.pclkKHz = (uint32_t)kHz;
+	return kADOk;
+}
+
+static void point(ADisp *d, uint64_t addr)
+{
+	hw(d, kFlipCntl, d->fwFlip & ~(kFlipLock | kFlipImmediate | kFlipPending));
+	hw(d, kAddrHigh, (uint32_t)(addr >> 32));
+	hw(d, kAddr, (uint32_t)addr);
+	d->shown = addr;
+}
+
+ADResult adFlip(ADisp *d, uint64_t addr)
+{
+	if (!d->taken) return kADNoPicture;
+	if (!addr || (addr & 0xfff) || addr >> 48) return kADBadArg;
+	if (gone(d)) return kADGone;
+	if (hr(d, kFlipCntl) & kFlipPending) return kADBusy;
+	point(d, addr);
+	return kADOk;
+}
+
+static uint64_t inUse(ADisp *d) { return (uint64_t)(hr(d, kInUseHigh) & 0xffff) << 32 | hr(d, kInUse); }
+
+bool adFlipDone(ADisp *d)
+{
+	if (!d->taken || gone(d)) return false;
+	return !(hr(d, kFlipCntl) & kFlipPending) && inUse(d) == d->shown;
+}
+
+ADResult adFlipWait(ADisp *d, uint32_t us)
+{
+	if (!d->taken) return kADNoPicture;
+	for (uint32_t t = 0; ; t += 100) {
+		if (adFlipDone(d)) return kADOk;
+		if (d->dead) return kADGone;
+		if (t >= us) break;
+		d->io.delay(d->io.ctx, 100);
+	}
+	adHome(d);
+	d->dead = true;
+	return kADStuck;
+}
+
+void adHome(ADisp *d)
+{
+	if (d->taken && !gone(d)) point(d, d->fwAddr);
+}
+
+ADResult adState(ADisp *d, ADState *s)
+{
+	if (!d->taken) return kADNoPicture;
+	const uint32_t c = hr(d, kHubpCntl), otg = hr(d, kOtgCntl);
+	s->inUse = inUse(d);
+	s->frame = hr(d, kFrame);
+	if (s->frame == kGone) { d->dead = true; return kADGone; }
+	s->blank = c & kHubpBlank;
+	s->running = otg & 1;
+	s->underflow = c & kUnderflow;
+	return kADOk;
+}
+
+void adUnderflowClear(ADisp *d)
+{
+	if (!d->taken || gone(d)) return;
+	const uint32_t c = hr(d, kHubpCntl);
+	if (c == kGone) return;
+	hw(d, kHubpCntl, c | kUnderflowClear);
+	hw(d, kHubpCntl, c & ~kUnderflowClear);
+}
+
+ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b)
+{
+	if (!d->taken) return kADNoPicture;
+	if (gone(d)) return kADGone;
+	const uint32_t was = hr(d, kCrcCntl);
+	hw(d, kCrcCntl, was | kCrcEn | kCrcCont);
+	ADResult r = kADOk;
+	uint32_t f = hr(d, kFrame);
+	for (int n = 0; n < 3 && r == kADOk; n++) {           // the first frame may be half a one
+		uint32_t g = f;
+		for (int i = 0; g == f && i < 1000; i++) { d->io.delay(d->io.ctx, 100); g = hr(d, kFrame); }
+		if (g == kGone) { d->dead = true; return kADGone; }
+		if (g == f) r = kADStuck;
+		f = g;
+	}
+	*rg = hr(d, kCrcRG);
+	*b = hr(d, kCrcB);
+	hw(d, kCrcCntl, was);
+	return r;
+}

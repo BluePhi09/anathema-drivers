@@ -1,0 +1,116 @@
+// Host test of adisp.cpp on a made-up DCN 2.1: the numbers are spelled out here, so a wrong constant can't agree with itself.
+#include "adisp.h"
+#include <stdio.h>
+#include <string.h>
+
+static int bad;
+#define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s\n", __LINE__, #x); bad++; } } while (0)
+
+struct Chip {
+	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; int pipe; uint64_t next; bool armed;
+	uint32_t &hubp(uint32_t o) { return r[0x34c0 + o + 0xdc * pipe]; }
+	uint32_t &otg(uint32_t o) { return r[0x34c0 + o + 0x80 * pipe]; }
+};
+static void frame(Chip *c)
+{
+	c->otg(0x1b4c) = (c->otg(0x1b4c) + 1) & 0xffffff;
+	if (c->armed && !c->deaf) { c->hubp(0x621) = (uint32_t)c->next; c->hubp(0x622) = (uint32_t)(c->next >> 32); c->hubp(0x61b) &= ~0x100u; c->armed = false; }
+	if (c->otg(0x1b68) & 1) { c->otg(0x1b6e) = c->hubp(0x621) * 3; c->otg(0x1b6f) = 7; }
+}
+static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; return c->gone || o >= 0x6000 ? 0xffffffff : c->r[o]; }
+static void wr(void *x, uint32_t o, uint32_t v)
+{
+	Chip *c = (Chip *)x;
+	c->writes++;
+	if (c->gone) return;
+	if (o >= 0x6000) { bad++; return; }
+	c->r[o] = v;
+	if (o == 0x34c0 + 0x60au + 0xdc * c->pipe) {          // the low half counts, with the high half as it is then
+		c->next = (uint64_t)c->hubp(0x60b) << 32 | v;
+		c->armed = true;
+		c->hubp(0x61b) |= 0x100;
+	}
+}
+static void dly(void *x, uint32_t us)
+{
+	Chip *c = (Chip *)x;
+	for (c->us += us; !c->frozen && c->us - c->frameAt >= 16667; c->frameAt += 16667) frame(c);
+}
+static uint64_t now(void *x) { return ((Chip *)x)->us; }
+
+static Chip c;
+static ADisp d;
+static void lit(int pipe)          // 1920x1080, 2200x1125, as a firmware leaves it
+{
+	memset(&c, 0, sizeof c);
+	for (int i = 0; i < 4; i++) { c.pipe = i; c.hubp(0x5f3) = 1; }
+	c.pipe = pipe;
+	c.hubp(0x5f3) = 0; c.hubp(0x5e5) = 8; c.hubp(0x5ea) = 1080 << 16 | 1920; c.hubp(0x607) = 1919;
+	c.hubp(0x60a) = c.hubp(0x621) = 0x00100000; c.hubp(0x60b) = c.hubp(0x622) = 0xf4;
+	c.otg(0x1b41) = 1; c.otg(0x1b2a) = 2199; c.otg(0x1b2f) = 1124;
+	c.otg(0x1b2b) = 192 << 16 | 2112; c.otg(0x1b36) = 41 << 16 | 1121; c.otg(0x1b2c) = 44 << 16; c.otg(0x1b37) = 5 << 16;
+	memset(&d, 0, sizeof d);
+	d.io = { &c, rd, wr, dly };
+	d.base = 0x34c0;
+}
+
+int main()
+{
+	ADState s;
+	uint32_t rg, b, rg2;
+	for (int p = 0; p < 4; p++) {
+		lit(p);
+		CHECK(adTakeOver(&d) == kADOk && d.pipe == p && c.writes == 0);
+		CHECK(d.mode.srcW == 1920 && d.mode.srcH == 1080 && d.mode.hActive == 1920 && d.mode.vActive == 1080 && !d.mode.scaled);
+		CHECK(d.mode.hBlank == 280 && d.mode.vBlank == 45 && d.mode.hSyncOff == 88 && d.mode.hSyncW == 44 && d.mode.vSyncOff == 4 && d.mode.vSyncW == 5);
+		CHECK(d.strideBytes == 7680 && d.fwAddr == 0xf400100000ULL);
+		CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 147000 && d.mode.pclkKHz < 150000 && c.writes == 0);
+		CHECK(adCrc(&d, &rg, &b) == kADOk && c.otg(0x1b68) == 0);
+		CHECK(adFlip(&d, 0xf512345000ULL) == kADOk && !adFlipDone(&d));
+		CHECK(adFlip(&d, 0xf412346000ULL) == kADBusy);
+		CHECK(adFlipWait(&d, 50000) == kADOk && adState(&d, &s) == kADOk && s.inUse == 0xf512345000ULL && s.running && !s.blank && !s.underflow);
+		CHECK(adCrc(&d, &rg2, &b) == kADOk && rg2 != rg);
+		c.hubp(0x5f3) |= 0x20000000;
+		CHECK(adState(&d, &s) == kADOk && s.underflow);
+		adHome(&d);
+		CHECK(adFlipWait(&d, 50000) == kADOk && adState(&d, &s) == kADOk && s.inUse == 0xf400100000ULL);
+	}
+	// a flip that never comes through: back to the firmware's address, then hands off
+	lit(1); adTakeOver(&d); c.deaf = true;
+	CHECK(adFlip(&d, 0xf412345000ULL) == kADOk && adFlipWait(&d, 100000) == kADStuck && c.hubp(0x60a) == 0x00100000 && c.hubp(0x60b) == 0xf4);
+	int w = c.writes;
+	CHECK(adFlip(&d, 0xf412345000ULL) == kADGone && c.writes == w);
+	// "pending" went away but another picture is on the screen: not done
+	lit(0); adTakeOver(&d); c.deaf = true; adFlip(&d, 0xf412345000ULL); c.hubp(0x61b) &= ~0x100u;
+	CHECK(!adFlipDone(&d));
+	// no frames, chip gone at each moment, addresses that can't be
+	lit(0); adTakeOver(&d); c.frozen = true;
+	CHECK(adMeasure(&d, now) == kADStuck && adCrc(&d, &rg, &b) == kADStuck && c.otg(0x1b68) == 0);
+	lit(0); c.gone = true; CHECK(adTakeOver(&d) == kADGone && c.writes == 0);
+	lit(0); adTakeOver(&d); c.gone = true;
+	CHECK(adFlip(&d, 0xf412345000ULL) == kADGone && adState(&d, &s) == kADGone && !adFlipDone(&d) && c.writes == 0);
+	adHome(&d); adUnderflowClear(&d); CHECK(c.writes == 0);
+	lit(0); adTakeOver(&d);
+	CHECK(adFlip(&d, 0) == kADBadArg && adFlip(&d, 0xf412345100ULL) == kADBadArg && adFlip(&d, 1ULL << 48) == kADBadArg && c.writes == 0);
+	// what isn't a plain picture is left alone
+	lit(0); c.otg(0x1b41) = 0; CHECK(adTakeOver(&d) == kADNoPicture && adFlip(&d, 0x1000) == kADNoPicture);
+	lit(0); c.r[0x34c0 + 0x1b41 + 0x80] = 1; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.r[0x34c0 + 0x5f3 + 0xdc] = 0; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.hubp(0x5e5) = 10; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.hubp(0x5e7) = 9; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.hubp(0x5e9) = 64; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.hubp(0x61a) = 2; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.otg(0x1b2b) = 2112 << 16 | 192; CHECK(adTakeOver(&d) == kADNotPlain);
+	lit(0); c.hubp(0x607) = 100; CHECK(adTakeOver(&d) == kADNotPlain);
+	CHECK(c.writes == 0);
+	// random registers: it ends, and a refused output is never written
+	uint32_t x = 12345; int ok = 0;
+	for (int n = 0; n < 20000; n++) {
+		lit(n & 3);
+		for (int k = 0; k < 3; k++) { x = x * 1664525 + 1013904223; uint32_t o = x >> 8; uint32_t &v = (o & 1) ? c.hubp(0x5e5 + (o >> 1) % 0x40) : c.otg(0x1b2a + (o >> 1) % 0x30); x = x * 1664525 + 1013904223; v = (o & 0x10000) ? 0xffffffff : x; }
+		if (adTakeOver(&d) == kADOk) { ok++; CHECK(d.strideBytes >= d.mode.srcW * 4 && d.mode.hActive >= 640); }
+		CHECK(c.writes == 0);
+	}
+	printf("adisp: %s, %d of 20000 random ones taken\n", bad ? "FAILED" : "ok", ok);
+	return bad != 0;
+}
