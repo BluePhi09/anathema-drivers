@@ -83,6 +83,7 @@ private:
     volatile UInt32 inflight;       /* a bulk-out transfer is outstanding; cleared by its completion */
     volatile IOReturn txStatus;
     volatile UInt32 txBytes;
+    uint32_t txLen;                 /* what the outstanding transfer was to send */
     volatile bool running;
     bool pending;                   /* a submitted transfer's result is still to be looked at */
 
@@ -186,7 +187,7 @@ bool AnathemaUSBConsole::start(IOService *provider) {
     }
     active = true;
     intf->retain();
-    if (!super::start(provider)) goto fail;
+    if (!super::start(provider)) { LOG("the start was refused"); goto fail; }
     if (!intf->open(this)) { LOG("cannot open the USB interface"); goto fail; }
     intfOpen = true;
 
@@ -211,7 +212,7 @@ bool AnathemaUSBConsole::start(IOService *provider) {
     }
 
     txMd = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionOut, kTxMax, 64);
-    if (!txMd) goto fail;
+    if (!txMd) { LOG("no memory for the transfers"); goto fail; }
     txVa = (char *)txMd->getBytesNoCopy();
     txDone.owner = this;
     txDone.action = txComplete;
@@ -222,7 +223,7 @@ bool AnathemaUSBConsole::start(IOService *provider) {
         uint64_t cap = (uint64_t)mb->msg_size * 2 + 64 * 1024;
         cap = cap < kRingMin ? kRingMin : cap > kRingMax ? kRingMax : cap;
         ring.buf = (char *)IOMallocData((vm_size_t)cap);
-        if (!ring.buf) goto fail;
+        if (!ring.buf) { LOG("no memory for the text"); goto fail; }
         ring.cap = (uint32_t)cap;
     }
 
@@ -239,7 +240,7 @@ bool AnathemaUSBConsole::start(IOService *provider) {
         LOG("test panic %u s after the replay (anusbcon_testpanic)", testPanicS);
 
     workLoop = IOWorkLoop::workLoop();
-    if (!workLoop) goto fail;
+    if (!workLoop) { LOG("no memory for the work loop"); goto fail; }
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaUSBConsole::tick));
     if (!timer || workLoop->addEventSource(timer) != kIOReturnSuccess) { LOG("cannot create the timer"); goto fail; }
@@ -275,6 +276,8 @@ void AnathemaUSBConsole::handleCompletion() {
     }
     if (txStatus == kIOReturnAborted && !running) return;
     errors++;
+    /* what did not go out is gone: into the marker line's count with it */
+    if (txBytes < txLen) { ring.dropped += txLen - txBytes; ring.droppedTotal += txLen - txBytes; }
     /* our own log lines come back to us through the message buffer: keep them few */
     if (errorsLogged < 5 || (errors & (errors - 1)) == 0) {
         errorsLogged++;
@@ -299,6 +302,7 @@ void AnathemaUSBConsole::tick(IOTimerEventSource *src) {
     }
     if (!inflight && ring.len && now >= backoffUntil) {
         uint32_t n = logring_take(&ring, txVa, kTxMax);
+        txLen = n;
         pending = true;
         inflight = 1;
         IOReturn r = pipeOut->io(txMd, n, &txDone, txTimeoutMs);
