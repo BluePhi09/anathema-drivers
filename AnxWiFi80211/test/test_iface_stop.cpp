@@ -1,11 +1,12 @@
 /* host test, built by test_iface_stop.sh, which takes the two functions under test out of the driver's sources. AnathemaWiFi's
  * test_sleep_start.cpp takes this file in with FRONT_BACKEND set, to have the same front end over the real Realtek backend.
  * SPDX-License-Identifier: BSD-3-Clause */
+#include <stdint.h>
 #include <stdio.h>
 #include <type_traits>
 #include "../../AnathemaWiFi/include/anx_restart.h"
 
-static int bad, baseStops, detached, letGo;
+static int bad, baseStops, detached, letGo, posted;
 #define CHECK(c) do { if (!(c)) { printf("interface stop: line %d: %s\n", __LINE__, #c); bad++; } } while (0)
 #define ALOG(...) ((void)0)
 #undef OSSafeReleaseNULL
@@ -23,6 +24,7 @@ struct IOWorkLoop { int queues = 0; void removeEventSource(void *) { queues--; }
 #define OSMemberFunctionCast(type, me, f) f
 #define kIOReturnSuccess 0
 typedef int IOReturn;
+typedef __SIZE_TYPE__ size_t;
 
 /* the glue, the pipes and the agent have a test of their own: test_unload.cpp */
 struct AnxWiFiController; struct AnxStaInterface;
@@ -39,6 +41,7 @@ static void terminatePipes(void *) {}
 struct Family : IOService {
 	bool on = true;
 	void stop(IOService *) { CHECK(on); on = false; baseStops++; }   /* macOS: a page fault the second time */
+	void postMessage(uint32_t, void *, size_t, bool) { CHECK(on); posted++; }
 };
 struct AnxStaInterface : Family {
 	typedef Family super;
@@ -48,6 +51,8 @@ struct AnxStaInterface : Family {
 	bool queuesOnLoop = true, baseStarted = BASE_STARTED;            /* as start() leaves it */
 	void stop(IOService *provider);
 	void detach(IOService *) { detached++; }
+	unsigned char seenEv[64] = {};
+	void postNow(uint32_t code, void *data, size_t len);
 };
 #ifndef FRONT_BACKEND
 struct Backend { bool *quiet; Timer *t; void disconnect(int) { CHECK(*quiet && !t->on && !gateShut); } void powerOff() {} };
@@ -94,6 +99,12 @@ int main()
 		AnxWiFiController c; AnxStaInterface i; IOService pci;
 		c.iface = &i; i.ctl = &c; c.ifaceStarted = c.ifaceInFamily = false; baseStops = letGo = detached = 0;
 		c.teardown(&pci); CHECK(baseStops == 0); CHECK(detached == 1); CHECK(letGo == 0);
+	}
+	{	/* the card reports the lost link before, between and after the two stops */
+		AnxWiFiController c; AnxStaInterface i; char ev[16] = {};
+		c.iface = &i; i.ctl = &c; posted = 0;
+		i.postNow(4, ev, sizeof ev); CHECK(posted == 1);
+		i.stop(&c); i.postNow(4, ev, sizeof ev); CHECK(posted == 1);
 	}
 	{	/* a restart of the card may be waiting: it must not run while the interface and the backend go */
 		AnxWiFiController c; AnxStaInterface i; IOService pci; Timer t;
