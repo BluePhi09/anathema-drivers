@@ -141,10 +141,14 @@ static void odd_starts(void)
 	printf("  found %u of 60 times, started %u times; deaf afterwards %u times\n", found, up, deaf);
 }
 
-/* RTL8822C, 2.4 GHz: which antenna and width the receiver uses is read back and picks a place in a table (the address sanitizer looks) */
+/* a wrong answer while it was found says there are two radios: a chip with one has no table for the second.
+ * RTL8822C, 2.4 GHz: which antenna and width the receiver uses is read back and picks a place in a table (the address sanitizer looks) */
 static void odd_paths(void)
 {
 	static const u32 at[] = { 0x9b0, 0x1a2c };
+	on_again(); rtw_sta_remove(); gone(__LINE__); begin("paths"); two_radios = true;
+	OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
+	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = false; OK(probe() == 0); OK(rtw_sta_start(NULL) == 0);
 	if (C->id != 0xc822) return;
 	for (int k = 0; k < 2; k++) {
 		on_again(); rtw_sta_remove(); gone(__LINE__); OK(probe() == 0); OK(rtw_sta_start(NULL) == 0);

@@ -116,13 +116,15 @@ int wifiErr(int e)
 
 /* A card whose registers were damaged can go on answering, its firmware too, and hear nothing more: no error ever says so. So when
  * scans of channels where there were networks find none, kScans in a row and for kMs, it gets its reset. That can as well be
- * a PC that was carried away, so kRestarts times only, with a pause that doubles; hearing networks for kGoodMs forgives them. */
+ * a PC that was carried away, so kRestarts times only, with a pause that doubles; hearing networks for kGoodMs forgives them.
+ * A card whose own driver measured wrong answers, and then right ones, is no guess: its reset waits less and is not counted among
+ * those, but its pause doubles too, up to kGoodMs, so a card that goes wrong again and again is never reset in a tight loop. */
 struct DeafCard {
 	enum { kScans = 4, kRestarts = 3 };
-	static constexpr uint64_t kMs = 10000, kPauseMs = 60000, kGoodMs = 600000;
+	static constexpr uint64_t kMs = 10000, kPauseMs = 60000, kGoodMs = 600000, kRightMs = 20000;
 	uint64_t at[4] = {};                                    /* by channel: networks were heard there */
-	uint64_t since = 0, restartAt = 0;
-	unsigned scans = 0, restarts = 0;
+	uint64_t since = 0, restartAt = 0, rightAt = 0;
+	unsigned scans = 0, restarts = 0, rights = 0;
 
 	void heard(unsigned channel, uint64_t now)
 	{
@@ -151,6 +153,20 @@ struct DeafCard {
 		scans = 0;
 		restarts++;
 		restartAt = now;
+		return true;
+	}
+	/* the card answered wrongly and is right again. True: go ahead */
+	bool restartRight(uint64_t now)
+	{
+		uint64_t pause = rights ? kRightMs << (rights - 1) : 0;
+		if (rights && now - rightAt < (pause < kGoodMs ? pause : kGoodMs))
+			return false;
+		if (now - rightAt >= 2 * kGoodMs)
+			rights = 0;
+		if (rights < 6)
+			rights++;
+		scans = 0;
+		rightAt = now;
 		return true;
 	}
 };
@@ -247,6 +263,7 @@ private:
 
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
 	uint32_t waitScan(uint32_t mask, uint32_t ms);
+	bool rightAgain();
 	void clearEvents(uint32_t mask) { IOLockLock(evLock); events &= ~mask; IOLockUnlock(evLock); }
 	void handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint8_t channel);
 	void handleData(const uint8_t *eth, uint32_t len);
@@ -828,12 +845,27 @@ int Rtw89Backend::restartIfNeeded()
 	return wifiErr(r);
 }
 
+/* the driver measured wrong answers of the card, and right ones since: is it time for its new start? */
+bool Rtw89Backend::rightAgain()
+{
+	if (!rtw_sta_start_anew() || !deaf.restartRight(nowMs()))
+		return false;
+	LOG("the card answered wrongly for a time and is right again: it starts anew (%u)", deaf.rights);
+	return true;
+}
+
 /* The end of a scan. The access point's key messages are answered by this thread, and it gives up after some three seconds, sooner than
  * a scan of all channels ends: so a key message ends the scan (what was found counts), and the control loop answers it */
 uint32_t Rtw89Backend::waitScan(uint32_t mask, uint32_t ms)
 {
 	bool keys = linkState == kLinkUp && keysSet && !externalSupplicant;
-	uint32_t got = waitEvents(mask | (keys ? EV_EAPOL : 0), ms);
+	uint32_t got = 0;
+	/* (a deaf card's scans take all of kScanMs, one after the other for a join: its new start does not wait for them) */
+	for (uint64_t end = nowMs() + ms; !got && nowMs() < end; ) {
+		got = waitEvents(mask | (keys ? EV_EAPOL : 0), 1000);
+		if (!got && rightAgain())
+			got = mask & EV_FW_ERROR;
+	}
 	if (!(got & EV_EAPOL))
 		return got;
 	if (!(got & mask)) {
@@ -1446,10 +1478,8 @@ void Rtw89Backend::ctlLoop()
 				LOG("every frame from the access point counts as sent before: the link is made anew");
 				doDisconnect(1 /* unspecified */, true);
 			}
-			if (rtw_sta_start_anew() && !(got & EV_FW_ERROR) && deaf.restart(nowMs())) {
-				LOG("the card answered wrongly for a time and is right again: it starts anew (%u)", deaf.restarts);
+			if (!(got & EV_FW_ERROR) && rightAgain())
 				got |= EV_FW_ERROR;
-			}
 		}
 		if (got & EV_FW_ERROR) {
 			fatal();

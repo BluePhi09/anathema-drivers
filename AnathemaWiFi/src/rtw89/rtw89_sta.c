@@ -26,7 +26,7 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
-void rtw_want_start(void); void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
+void rtw_want_start(bool want); void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
 #ifndef rtw_given_up			/* the other drivers have their own */
 void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the same */
@@ -2259,8 +2259,8 @@ void rtw_sta_poll(void)
 }
 
 /* true, once: every frame from the access point is refused as sent before. The link has to be made anew */
-/* a driver's own word that its card has to be started anew (rtw88: rtw_check_answers) */
-void rtw_want_start(void) { S.want_start = true; }
+/* a driver's own word that its card has to be started anew, or no longer (rtw88: rtw_check_answers) */
+void rtw_want_start(bool want) { S.want_start = want; }
 int rtw_sta_start_anew(void)
 {
 	bool want;
