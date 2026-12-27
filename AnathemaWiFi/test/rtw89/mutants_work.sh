@@ -1,5 +1,5 @@
 #!/bin/bash
-# mutants_work.sh: each rule that keeps a work from outliving the driver's memory taken out once; test_pci must notice every time.
+# mutants_work.sh: each rule that keeps a work from outliving the driver's memory taken out once, and the one that keeps the card from going deaf; test_pci must notice every time.
 # Called by run.sh: O and OBJ, its objects, CARD, RTW89_FW
 cd "$(dirname "$0")/../.." || exit 1
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; d=$r/AnathemaWiFi; bad=0; n=0
@@ -31,6 +31,7 @@ try $C 'the driver goes with its works queued' 'rtw_works_forget(rtwdev, sizeof(
 try $S 'the interface goes with its works queued' 'rtw_works_forget(S.vif, sizeof *S.vif + (size_t)S.hw->vif_data_size);' ''
 try $S 'our own works are wiped while queued' 'rtw_works_forget(&S, sizeof S);' ''
 try $S 'a card that dies during the goodbye keeps the station' 'if (S.dead && !given)' 'if (false)'
+try src/rtw89/linux/pci.c 'a look at the card fetches frames only if the card says there are any' 'if (likely(rtwpci->running)) {' 'if (likely(rtwpci->running) && (isrs.isrs[0] & 5)) {'
 try $L 'only one of the two lists' 'for (int i = 0; i < 2; i++) {
 		struct workq *q = &wq[i];
 		list_for' 'for (int i = 0; i < 1; i++) {
