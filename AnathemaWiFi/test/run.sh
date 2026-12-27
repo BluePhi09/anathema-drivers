@@ -42,6 +42,7 @@ bash ../AnxWiFi80211/test/test_unload.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
 MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_offer_again.sh "$t"
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
 # (ath9k and rtw88 are Rtw89Backend.cpp under another name)

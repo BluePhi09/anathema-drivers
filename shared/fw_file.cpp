@@ -210,6 +210,7 @@ struct Wait {
 	IOService *nub;
 	Pins pins;
 	uint32_t ms;            // 0: wait for the files `pins`. Otherwise a pause before the card is matched again
+	void (*first)(void);    // called before that, or null
 };
 
 // gLock is held in both
@@ -258,8 +259,11 @@ static void waiter(void *arg, wait_result_t)
 	IOFree(arg, sizeof w);
 	if (w.ms) {
 		nap(w.nub, w.ms);
-		if (!w.nub->isInactive() && !stopped())
+		if (!w.nub->isInactive() && !stopped()) {
+			if (w.first)
+				w.first();
 			w.nub->registerService();
+		}
 	}
 	for (uint32_t t = 0; !w.ms && !w.nub->isInactive() && !stopped();) {
 		// before the root volume is there a path lookup in the kernel has nothing to start from
@@ -308,6 +312,23 @@ void anxFwGone(IOService *nub)
 	IOLockUnlock(gLock);
 }
 
+bool anxFwIdle(uint32_t ms)
+{
+	if (!gLock)
+		return true;
+	AbsoluteTime until;
+	clock_interval_to_deadline(ms, kMillisecondScale, reinterpret_cast<uint64_t *>(&until));
+	IOLockLock(gLock);
+	gStop = true;
+	IOLockWakeup(gLock, &gStop, false);
+	while (gWaiters && IOLockSleepDeadline(gLock, &gWaiters, until, THREAD_UNINT) != THREAD_TIMED_OUT)
+		;
+	bool idle = !gWaiters;
+	gStop = false;
+	IOLockUnlock(gLock);
+	return idle;
+}
+
 void anxFwStop()
 {
 	if (gLock) {
@@ -330,7 +351,7 @@ void anxFwStop()
 }
 
 // a thread that holds `nub` until it is done, or until anxFwGone() or anxFwStop()
-static bool hire(IOService *nub, const Pins &pins, uint32_t ms)
+static bool hire(IOService *nub, const Pins &pins, uint32_t ms, void (*first)(void))
 {
 	if (!gLock) {           // two cards may be first at the same time
 		IOLock *l = IOLockAlloc();
@@ -345,6 +366,7 @@ static bool hire(IOService *nub, const Pins &pins, uint32_t ms)
 	w->nub = nub;
 	w->pins = pins;
 	w->ms = ms;
+	w->first = first;
 	nub->retain();
 	if (!pins.none())
 		publish(nub, pins);
@@ -378,7 +400,7 @@ bool anxFwAwait(IOService *nub, const char *driver)
 		before->release();
 		return true;
 	}
-	return hire(nub, pins, 0);
+	return hire(nub, pins, 0, nullptr);
 }
 
-bool anxFwLater(IOService *nub, uint32_t ms) { return hire(nub, Pins(), ms ? ms : 1); }
+bool anxFwLater(IOService *nub, uint32_t ms, void (*first)(void)) { return hire(nub, Pins(), ms ? ms : 1, first); }
