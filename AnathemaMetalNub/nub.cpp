@@ -20,13 +20,17 @@ static bool namesPlugin(IOService *s)
 
 class AnathemaMetalNub : public IOAccelerator {
 	OSDeclareDefaultStructors(AnathemaMetalNub)
-	IONotifier *notifier = nullptr;
+	// An AnathemaGA that is already there is told of before addMatchingNotification returns, and stop() can run on another
+	// thread before start() has kept the notifier: whoever comes second removes it, else it calls into freed memory later.
+	static IONotifier *const kStopped;
+	IONotifier *volatile notifier = nullptr;
 	static bool gaPublished(void *target, void *, IOService *ga, IONotifier *);
 public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
 };
 OSDefineMetaClassAndStructors(AnathemaMetalNub, IOAccelerator)
+IONotifier *const AnathemaMetalNub::kStopped = (IONotifier *)1;
 
 bool AnathemaMetalNub::start(IOService *provider)
 {
@@ -53,13 +57,15 @@ bool AnathemaMetalNub::start(IOService *provider)
 	setProperty("MetalPluginClassName", "AnathemaMetalDevice");
 	IOLog("anathema-mnub: Metal plugin AnathemaMetal named, no display, registry id 0x%llx\n", getRegistryEntryID());
 	registerService();
-	notifier = addMatchingNotification(gIOPublishNotification, serviceMatching("AnathemaGA"), gaPublished, this, nullptr, 0);
+	IONotifier *n = addMatchingNotification(gIOPublishNotification, serviceMatching("AnathemaGA"), gaPublished, this, nullptr, 0);
+	if (n && !__sync_bool_compare_and_swap(&notifier, nullptr, n)) n->remove();
 	return true;
 }
 
 void AnathemaMetalNub::stop(IOService *provider)
 {
-	if (notifier) { notifier->remove(); notifier = nullptr; }
+	IONotifier *n = __sync_lock_test_and_set(&notifier, kStopped);
+	if (n && n != kStopped) n->remove();
 	IOAccelerator::stop(provider);
 }
 

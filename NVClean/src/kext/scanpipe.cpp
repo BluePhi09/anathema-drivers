@@ -176,12 +176,15 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f, uint64_t to)
 static void say(ScanPipe *p, uint64_t now)              // under the lock
 {
     if (!p->copied || now - p->saidAt < kSayNs) return;
-    mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
+    // only when asked for: the copy thread waits while a line goes out, on a serial port 87 us a character
+    static int log = -1;
+    if (log < 0) log = mk_boot_arg("nvc_pipelog", 0) != 0;
+    if (log) mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
            "%llu not waited for any longer, %llu replaced by a newer one; mapping %llu us of the copy, %llu us from a shown "
            "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
            p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard, p->byTwin);
-    if (p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed, %llu asked for again",
+    if (log && p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed, %llu asked for again",
                          p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed, p->askedAgain);
     p->flips = p->blankNs = p->blankMaxNs = 0;
     p->mapNs = p->restNs = p->rests = p->byCard = p->byTwin = 0;

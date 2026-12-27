@@ -81,10 +81,11 @@ template <class Io> struct SvgaCore {
 
 	void off() { if (up) drain(); up = false; io.wr(kSvgaRegConfigDone, 0); io.wr(kSvgaRegEnable, 0); }
 
-	bool drain()
+	// Waits with the caller's lock held, so not long: a card that is busy for ever gets a new ring instead (10 us each, 0.25 s)
+	bool drain(uint32_t looks = 25000)
 	{
 		io.wr(kSvgaRegSync, 1);
-		for (int i = 0; i < 100000; i++) {
+		for (uint32_t i = 0; i < looks; i++) {
 			const uint32_t busy = io.rd(kSvgaRegBusy);
 			if (!busy) return true;
 			if (busy == ~0u) return false;                    // nobody answers
@@ -106,7 +107,7 @@ template <class Io> struct SvgaCore {
 			if (stop < min || stop >= max) return false;
 			const uint32_t used = next >= stop ? next - stop : max - min - (stop - next);
 			if (max - min - used > bytes) break;
-			if (tries || !drain()) return false;
+			if (tries || !drain(1000)) return false;           // 10 ms: this runs at every look at the picture
 		}
 		for (uint32_t i = 0; i < nh + nb; i++) {
 			io.fifo[next / 4] = i < nh ? head[i] : body[i - nh];

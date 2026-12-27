@@ -15,7 +15,7 @@ static int streamAt(int nid, int depth = 0)	// the stream that is heard at a pin
 static void go(int ms = 10000)	// the timers, for that long
 {
 	for (uint64_t end = waited + ms * 1000; dev->jackDelay->armed;) {
-		if (waited + dev->jackDelay->ms * 1000 > end) { dev->jackDelay->ms -= (end - waited) / 1000; waited = end; return; }
+		if (waited + dev->jackDelay->ms * 1000 > end) { if (waited < end) { dev->jackDelay->ms -= (end - waited) / 1000; waited = end; } return; }
 		waited += dev->jackDelay->ms * 1000; dev->jackDelay->armed = false; AnathemaHDADevice::jackTimer(dev, nullptr);
 	}
 	waited += 1000;

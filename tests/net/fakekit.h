@@ -155,9 +155,12 @@ struct OSDictionary : OSObject { static OSDictionary *withCapacity(unsigned) { i
 
 struct IOWorkLoop;
 struct IOService : OSObject {
+	bool inactive = false; bool isInactive() const { return inactive; }
 	virtual IOService *probe(IOService *, SInt32 *) { return this; }
 	virtual bool start(IOService *) { return true; }
 	virtual void stop(IOService *) {}
+	virtual bool attach(IOService *) { return true; } virtual void detach(IOService *) {}
+	IOService *getProvider() { return NULL; } void *getChildEntry(const void *) { return NULL; } UInt32 getPowerState() { return 0; } IOReturn getResources() { return 0; }   // shared/pci_again.h: its driver never is inactive here
 	virtual bool didTerminate(IOService *, IOOptionBits, bool *) { return true; }
 	virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
 	virtual void close(IOService *) {} virtual bool isOpen(IOService * = NULL) { return false; }
@@ -204,6 +207,7 @@ struct IODMACommand : OSObject {
 struct IOMemoryMap : OSObject { uint64_t va, len; uint64_t getVirtualAddress() { return va; } uint64_t getAddress() { return va; } uint64_t getLength() { return len; } };
 struct IODeviceMemory : IOMemoryDescriptor {};
 
+enum { kIOPCIDeviceOnState = 2 }; static const void *const gIOServicePlane = NULL;
 struct IOPCIDevice : IOService {
 	uint32_t cfg(unsigned off, int size); void cfgw(unsigned off, uint32_t v, int size);
 	UInt32 configRead32(int o) { return cfg(o, 4); } UInt16 configRead16(int o) { return cfg(o, 2); } UInt8 configRead8(int o) { return cfg(o, 1); }

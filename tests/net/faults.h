@@ -31,7 +31,8 @@ static void nonsense() {              // in the memory the card writes to; the f
 static bool storm;                    // the stuck line fires 20 times a millisecond
 static void use(unsigned ms, bool odd = false) {
 	for (unsigned i = 0; i < ms; i += 10) { if (i % 200 == 0 && waiting.size() < 600) timed("outputPacket", [] { queueFrame(serial++); });
-		if (odd) nonsense(); alarm(20); clockStep(10000000); pump(); for (int k = 0; storm && k < 199; k++) sources(true, false); sources(true, true); if (serviceAsked) drain(); }
+		if (odd) nonsense(); alarm(240);   // the PC's time, for a call without any end: on a busy PC one read of the settings memory took over 20 s; kMaxHeld checks the driver's time
+		 clockStep(10000000); pump(); for (int k = 0; storm && k < 199; k++) sources(true, false); sources(true, true); if (serviceAsked) drain(); }
 }
 static void fresh() { alarm(120); if (live.empty()) heap = heapBase; }
 static void stopIt(const char *what, bool gone = false) {

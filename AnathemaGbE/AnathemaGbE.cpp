@@ -134,6 +134,7 @@ private:
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
     bool linkUp;
     AnaTxWatch txWatch;
+    AnaHole hole;
     uint32_t linkSpeed;
     bool linkFull;
 
@@ -175,6 +176,7 @@ private:
     void reclaimTx();
     uint32_t txFree() const { return (txHead + kNumTx - txTail - 1) % kNumTx; }
     void receive();
+    bool passedBy();
     bool interruptFilter(IOFilterInterruptEventSource *src);
     void interrupt(IOInterruptEventSource *src, int count);
     void tick(IOTimerEventSource *src);
@@ -540,6 +542,14 @@ void AnathemaGbE::receive() {
     if (queued) netif->flushInputQueue();
 }
 
+/* the card has filled buffers behind the one we wait at, or has none left (its head at its tail) */
+bool AnathemaGbE::passedBy() {
+    bool ahead = rr(R_RDH) == rr(R_RDT);
+    for (uint32_t i = 0; i < kNumRx && !ahead; i++) ahead = (rx[i].status & RXS_DD) != 0;
+    __sync_synchronize();
+    return ahead && !(rx[rxNext].status & RXS_DD);
+}
+
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
     if (inD3()) return false;   /* a neighbour on the same line, or a late message */
     uint32_t icr = hw.claimInterrupt(msi);
@@ -588,6 +598,12 @@ void AnathemaGbE::tick(IOTimerEventSource *src) {
     checkLink();
     receive();
     reclaimTx();
+    if (anaHole(&hole, rxNext, passedBy())) {
+        LOG("receive reports got lost at buffer %u: chip reset", rxNext);
+        if (stats) stats->inputErrors++;
+        stopHardware();
+        bringUp();
+    }
     /* a transmitter that pause frames hold back is no reason for a reset */
     if (txWatch.stalled(txHead != txTail, txHead, !linkUp || (rr(R_STATUS) & STATUS_TXOFF))) {
         LOG("watchdog: nothing sent for %d s, head %u tail %u TDH %u TDT %u: chip reset", ANA_TX_TIMEOUT, txTail, txHead,

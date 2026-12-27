@@ -77,6 +77,7 @@ static uint32_t virtioScanouts(FBHW *) { return 1; }
 static void virtioCursorHide(FBHW *) {}
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
+static void bochsStop(FBHW *) {}
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
 static bool changed;

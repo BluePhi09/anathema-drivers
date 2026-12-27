@@ -17,6 +17,7 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/rx_watch.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -49,6 +50,10 @@ public:
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
         if (provider == pci && provider->isOpen(this)) provider->close(this);
         return IOEthernetController::didTerminate(provider, options, defer);
+    }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
     }
     void free() override;
 
@@ -330,7 +335,10 @@ void AnathemaMSK::second() {
     interrupt(NULL, 0);   /* anything a lost interrupt left behind, before the watchdog judges the ring */
     if (!running()) return;
     /* in place of OpenBSD's if_timer */
-    if (txWatch.stalled(sc_if.sk_cdata.sk_tx_prod != sc_if.sk_cdata.sk_tx_cons, sc_if.sk_cdata.sk_tx_cons, !linkUp)) {
+    /* a new ring begins with a descriptor that goes out together with the first frame: alone it is nothing to send */
+    const struct msk_chain_data &c = sc_if.sk_cdata;
+    bool none = c.sk_tx_prod == c.sk_tx_cons || (c.sk_tx_prod == 1 && c.sk_tx_cons == 0 && !c.sk_tx_busy[0]);
+    if (txWatch.stalled(!none, c.sk_tx_cons, !linkUp)) {
         if (stats) stats->outputErrors++;
         fault("sending stands still");
         return;

@@ -158,6 +158,10 @@ public:
 	void free() override;
 
 	IOReturn enableController() override;
+	// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the
+	// function belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
+	IOReturn setPowerState(unsigned long state, IOService *who) override { return IOFramebuffer::setPowerState(state, who); }
+	bool cardAnswers() { return hw.kind == kFBBochs ? bochsAnswers(&hw) : hw.kind == kFBSvga ? svgaAnswers(&hw) : true; }
 	IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
 	IODeviceMemory *getVRAMRange() override;
 	const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
@@ -307,9 +311,10 @@ bool AnathemaFB::start(IOService *provider)
 		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
 		if (hw.intel) intelStop(&hw);
 		if (hw.kind == kFBSvga) svgaStop(&hw);
+		if (hw.kind == kFBBochs) bochsStop(&hw);
 		return false;
 	}
-	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {
+	if (hw.kind == kFBVirtio || hw.kind == kFBSvga || hw.kind == kFBBochs) {
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
@@ -347,6 +352,11 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		FB_LOG("virtio: output %u: cursor image %u: %ux%u, hot spot %u,%u: %s", fb->hw.head, l.frame, l.w, l.h, l.hx,
 		       l.hy, l.ok ? "cursor plane" : "refused (plane hidden)");
 		fb->curLogDone++;
+	}
+	if (fb->hw.kind == kFBBochs) {
+		bochsLook(&fb->hw);
+		t->setTimeoutMS(kBochsLookMs);
+		return;
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
 	bool sent = false;
@@ -398,7 +408,8 @@ void AnathemaFB::stop(IOService *provider)
 	}
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
 	else if (hw.kind == kFBSvga) svgaStop(&hw);
-	else if (hw.kind != kFBBochs) intelStop(&hw);
+	else if (hw.kind == kFBBochs) bochsStop(&hw);
+	else intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
 
@@ -862,6 +873,7 @@ void AnathemaFB::hardwareSleep()
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
+	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	if (hw.intel && intelSetsModes(&hw)) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
 	FB_LOG("sleep: output %u off", hw.head);
@@ -974,7 +986,14 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 	}
 	handleEvent(kIOFBNotifyWillWake);
 	hardwareWake();
+	// The family now writes the whole picture into the card's memory. With no card at that address every write of a VM ends in
+	// the host: 40 s with the controller's gate held, and past 45 s a panic. Without the pointer it leaves the picture out
+	// (restoreFramebuffer). Everybody else asks for null first, and waits for the gate this thread holds.
+	volatile unsigned char *const picture = fFrameBuffer;
+	const bool there = cardAnswers();
+	if (!there) { FB_LOG("wake: output %u: no card, no picture written", hw.head); fFrameBuffer = nullptr; }
 	handleEvent(kIOFBNotifyDidWake, (void *)true);
+	if (!there && !fFrameBuffer) fFrameBuffer = picture;
 	return kIOReturnSuccess;
 }
 

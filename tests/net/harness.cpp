@@ -386,7 +386,7 @@ static void down(bool goneAway = false) { if (goneAway) { bool defer = false; dr
 
 int main(int argc, char **argv) {
 	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
-	setvbuf(stdout, NULL, _IOLBF, 0); verbose = getenv("V") != NULL; netDir = argv[4];
+	setvbuf(stdout, NULL, _IOLBF, 0); signal(SIGALRM, noEnd); verbose = getenv("V") != NULL; netDir = argv[4];
 	auto conn = [](const char *p) { sockaddr_un a{}; a.sun_family = AF_UNIX; strlcpy(a.sun_path, p, sizeof(a.sun_path)); int s = socket(AF_UNIX, SOCK_STREAM, 0); for (int i = 0; i < 200; i++) { if (!connect(s, (sockaddr *)&a, sizeof(a))) return s; usleep(50000); } _exit(3); };
 	qs = conn(argv[2]); qmp = conn(argv[3]); line(qmp); qmpDo("\"qmp_capabilities\"");
 	tap = getenv("TAP") != NULL;
@@ -408,7 +408,7 @@ int main(int argc, char **argv) {
 	T("enable"); enable(); T("run"); traffic("first traffic");
 	if (trace && want.empty()) { T("disable"); drv->disable(nif); T("stop"); drv->stop(nub); fclose(trace); trace = NULL; printf("trace done, %d failed\n", bad); return 0; }
 	if (on("down-up")) { drv->disable(nif); quiet("after disable()"); drv->disable(nif); quiet("after a second disable()"); enable(); traffic("after down, down, up"); }
-	if (on("idle")) { unsigned r = resets; for (unsigned n : {1, 7, 33, 45, 90}) { traffic("a few frames", n); go(8000); } check(resets == r, "a quiet link is no fault (%u resets)", resets - r); }
+	if (on("idle")) { drv->disable(nif); enable(); linkWait(12000); unsigned r = resets; go(70000); check(resets == r, "a minute after enable() without a frame to send is no fault (%u resets)", resets - r); r = resets; for (unsigned n : {1, 7, 33, 45, 90}) { traffic("a few frames", n); go(8000); } check(resets == r, "a quiet link is no fault (%u resets)", resets - r); }
 	if (on("sleep")) { bool pm = drv->registerWithPolicyMaker(drv) == kIOReturnSuccess; check(pm, "the driver takes part in sleep");
 		if (pm) { drv->disable(nif); drv->setPowerState(0, drv); } quiet("asleep"); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c);
 		if (pm) { drv->setPowerState(1, drv); enable(); } traffic("after waking"); }
@@ -428,7 +428,7 @@ int main(int argc, char **argv) {
 		go(62000);   // a calm minute: the card's own pause (net_card.h) is as short again as after its first fault
 		bellStuck = true; untilReset(); linkWait(12000); wire.clear(); uint64_t h = now; while (now - h < 5000000000ull && wire.empty()) keepQueueing(100);   // until the first frame leaves: this one helped
 		check(!wire.empty(), "frames leave after the reset"); printf("note  helped after %.1f s, %zu frames\n", (now - h) / 1e9, wire.size()); drv->fq->flush();
-		bellStuck = true; double again = untilReset(); check(again <= 8, "after a reset that helped the next one comes after %.1f s, not later", again);
+		bellStuck = true; double again = untilReset(); check(again <= 9, "after a reset that helped the next one comes after %.1f s, not later", again);   // 5 s and the link, up to 3 s and more (MSK 8.0x); a wait that has grown is 10 s and the link
 		linkWait(12000); go(2000); drv->fq->flush(); traffic("after the second reset");
 		stuckForGood = bellStuck = true; untilReset(); double second = untilReset(); linkWait(12000);
 		for (int i = 0; i < 6000 && waiting.size() < 600; i++) queueFrame(serial++);   // the ring is full, new frames wait in the queue and ring no bell: only the watchdog can help
