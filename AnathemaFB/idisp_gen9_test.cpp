@@ -98,7 +98,8 @@ struct Chip {
 	uint32_t behind = 0, messages = 0;
 	bool told = false;
 	uint32_t pi(uint32_t reg) const { return 0x44400 + 0x10 * (uint32_t)p + reg; }
-	uint32_t waits() { return (at(pi(8)) & at(pi(12)) ? 1u << (16 + p) : 0) | (hi[0xC4008] & hi[0xC400C] ? 1u << 23 : 0); }
+	uint32_t waits() { return (at(pi(8)) & at(pi(12)) ? 1u << (16 + p) : 0) | (hi[0xC4008] & hi[0xC400C] ? 1u << 23 : 0) | (at(0x44308) & at(0x4430C) ? 1 : 0); }
+	void job() { at(0x44308) |= 1; line(); }                          // the render engine has finished one
 	void line() { const bool now = at(0x44200) & kOn && waits(); if (now && !told) messages++; told = now; }
 	void vblank()
 	{
@@ -1208,8 +1209,90 @@ static void interrupts()
 	}
 }
 
+// the 3D driver's share of the one interrupt
+static Chip *gtChip;
+static uint32_t gtCalls;
+static bool gtServes, gtMasterOn;
+static void gtDone(void *) { gtCalls++; gtMasterOn |= gtChip->at(0x44200) >> 31; if (gtServes) gtChip->at(0x44308) = 0; }
+static void engineShare()
+{
+	Chip c = nothing(kReset, 2, false);
+	IDisp d = driver(c);
+	FBMode list[16];
+	CHECK(idEdidModes(kEdid, 128, list, 16) > 3 && idColdStart(&d) && mode(&d, list[0]), "start");
+	gtChip = &c; gtCalls = 0; gtServes = true; gtMasterOn = false;
+	idIrqEnable(&d, true, true);
+	c.at(0x4430C) = 1;
+	idIrqGT(&d, gtDone, nullptr);
+	c.messages = 0;
+	c.job();
+	CHECK(c.messages == 1 && idIrq(&d, 1) == 0 && gtCalls == 1 && !gtMasterOn && c.at(0x44200) == kOn, "a job: %u messages, %u calls", c.messages, gtCalls);
+	c.vblank();
+	CHECK(idIrq(&d, 1) == kIDEvVblank && gtCalls == 1, "a frame is none of the engine's");
+	c.job(); c.vblank();
+	CHECK(idIrq(&d, 1) == kIDEvVblank && gtCalls == 2 && !idIrqCheck(&d), "both at once");
+	// the display's part off (a mode set, the screen or the PC asleep): jobs are told on, and the pipe's registers left alone
+	for (int i = 0; i < 2; i++) {
+		if (i) CHECK(idSetPower(&d, false), "screen off");
+		else idIrqDisable(&d);
+		gtCalls = 0; c.messages = 0;
+		c.job();
+		CHECK(c.messages == 1 && idIrq(&d, 1) == 0 && gtCalls == 1, "%d: %u messages, %u calls", i, c.messages, gtCalls);
+		if (!i) { CHECK(!idIrqCheck(&d) && !idIrqCheck(&d), "nothing wrong with the display's part off"); idIrqEnable(&d, true, true); }
+	}
+	CHECK(idSetPower(&d, true) && mode(&d, list[1]), "on again");
+	// the master bit lost, and a job's message lost
+	c.at(0x44200) = 0;
+	CHECK(idIrqCheck(&d) && c.at(0x44200) == kOn && !idIrqCheck(&d), "the master bit");
+	c.at(0x44308) = 1; c.told = true;
+	idIrqCheck(&d);
+	c.messages = 0;
+	CHECK(idIrqCheck(&d) && c.told && c.messages, "a job nobody was told of");
+	idIrq(&d, 1);
+	c.told = false;
+	// many honest ones are no storm and never cost the display its frames
+	for (uint32_t i = 0; i < 100000; i++) { c.job(); CHECK(idIrq(&d, 5000) == 0 && !d.irqOff, "job %u", i); }
+	c.vblank();
+	CHECK(idIrq(&d, 5000) == kIDEvVblank, "the frame after them");
+	// one that doesn't clear: off, later on again, each time later; also if an engine reset switches it on in the pause
+	gtServes = false;
+	c.at(0x4430C) = 0x101;
+	for (uint32_t t = 1, ms = 10000; t <= 128; t *= 2) {
+		uint32_t n = 0;
+		ms += 1000;
+		c.job();
+		while (n < 50000 && !(idIrq(&d, ms) & kIDEvGTStorm)) n++;
+		CHECK(n == 20000 && !c.at(0x4430C) && c.at(0x44200) == kOn && !d.irqOff, "%u interrupts", n);
+		c.vblank();
+		CHECK(idIrq(&d, ms) == kIDEvVblank, "frames in the pause");
+		uint32_t secs = 1;
+		for (; secs < 100 && (idIrqCheck(&d), !c.at(0x4430C)); secs++) {}
+		CHECK(secs == (t < 64 ? t : 64) && c.at(0x4430C) == 0x101, "%u s, not %u: %08x", secs, t, c.at(0x4430C));
+	}
+	uint32_t n = 0;
+	while (n < 50000 && !(idIrq(&d, 900000) & kIDEvGTStorm)) n++;
+	c.at(0x4430C) = 1;
+	for (n = 0; n < 50000 && !(idIrq(&d, 901000) & kIDEvGTStorm); n++) {}
+	CHECK(n == 20000 && !c.at(0x4430C), "switched on in the pause: %u", n);
+	// the display's own storm leaves the engine its interrupts
+	gtServes = true; c.at(0x44308) = 0; c.at(0x4430C) = 1;
+	uint32_t ev = 0;
+	for (n = 0; n < 20000 && !(ev & kIDEvStorm); n++) { c.vblank(); ev = idIrq(&d, 950000); }
+	gtCalls = 0; c.messages = 0; c.told = false;
+	c.job();
+	CHECK(d.irqOff && c.messages == 1 && idIrq(&d, 960000) == 0 && gtCalls == 1, "after the display's storm: %u calls", gtCalls);
+	c.goneAt = c.reads + c.writes + 1;
+	CHECK(idIrq(&d, 960000) == 0 && gtCalls == 1 && !idIrqCheck(&d), "a chip that is gone has no jobs");
+	c.goneAt = 0;
+	idIrqGT(&d, nullptr, nullptr);
+	c.told = false; c.messages = 0;
+	c.job();
+	CHECK(!c.messages && idIrq(&d, 960000) == 0 && gtCalls == 1 && !(c.at(0x44200) & kOn), "given back");
+}
+
 int main()
 {
+	engineShare();
 	good();
 	real();
 	cold();

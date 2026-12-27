@@ -745,7 +745,10 @@ void intelIrqEnable(FBHW *h, bool on)
 	if (!intelInterrupts(h)) return;
 	RegLock l(h);                                  // intelIrqCheck looks at the same registers
 	if (on) idIrqEnable(&I(h)->d, true, true);
-	else idIrqDisable(&I(h)->d);
+	else {
+		idIrqDisable(&I(h)->d);
+		I(h)->d.gtOff = 0;                         // a sleep: the 3D driver sets its own up again, nothing is put back into it
+	}
 }
 
 uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context

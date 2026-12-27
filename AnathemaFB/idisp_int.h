@@ -41,8 +41,9 @@ const uint32_t SDEISR = 0xC4000, SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0x
 
 // idisp_gen9.cpp
 bool gen9ClockOn(const IDisp *d);
-void gen9IrqOn(IDisp *d, bool vblank, bool hotplug);       // these four: idIrqEnable, idIrqDisable, idIrqCheck, idIrq
+void gen9IrqOn(IDisp *d, bool vblank, bool hotplug);       // these five: idIrqEnable, idIrqDisable, idIrqGT, idIrqCheck, idIrq
 void gen9IrqOff(IDisp *d);
+void gen9IrqGT(IDisp *d, void (*fn)(void *), void *ctx);
 bool gen9IrqCheck(IDisp *d);
 uint32_t gen9Irq(IDisp *d, uint64_t ms);
 bool gen9Back(IDisp *d);

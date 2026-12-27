@@ -102,6 +102,7 @@ struct IDisp {
 	uint8_t gtOff, gtPause;        // the 3D part is off after a storm: seconds until it gets another try, and how long the last pause was
 	void (*gt)(void *ctx);            // the 3D driver's part of the interrupt: idIrq() calls it with the master bit off
 	void *gtCtx;
+	uint32_t gtIer;                // Gen9: the 3D driver's own enable word, kept while its part is off
 };
 
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8, kIDEvGTStorm = 16 };
@@ -165,6 +166,7 @@ bool idClockOn(IDisp *d);                  // the running output's clock is on. 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug);
 void idIrqDisable(IDisp *d);
 bool idIrqCheck(IDisp *d);                              // once a second: true if interrupts were lost for good and are on again
-void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off
+void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off.
+	                                                      // Gen9: fn switches its engine's causes itself, only the master bit is ours
 uint32_t idIrq(IDisp *d, uint64_t ms = 0);  // ms: the time now.
                                                            // acknowledges, returns kIDEv*; 0: not ours

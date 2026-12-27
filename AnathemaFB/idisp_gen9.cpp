@@ -668,6 +668,9 @@ const uint32_t UNDERRUN = 1u << 31;        // only a pulse: IIR keeps it if IMR 
 inline uint32_t masterPipe(const IDisp *d) { return 1u << (16 + d->pipe); }
 inline uint32_t pipeIrq(const IDisp *d, uint32_t reg) { return 0x44400 + 0x10 * (uint32_t)d->pipe + reg; }
 enum { IMR = 4, IIR = 8, IER = 12 };
+// the render and the copy engine: they wait in the same word, and their driver clears and switches them itself
+const uint32_t MASTER_GT = 3, GT_IER = 0x4430C;
+inline uint32_t masterOn(const IDisp *d) { return d->irqBits || d->gt ? DE_MASTER : 0; }
 
 void sources(IDisp *d)
 {
@@ -687,7 +690,7 @@ void idi::gen9IrqOn(IDisp *d, bool vblank, bool hotplug)
 	d->irqHpd = hotplug ? kIDSockets : 0;
 	sources(d);
 	if (const IDPlug *p = idPlug(d)) p->watch(d, d->irqHpd);
-	wr(d, MASTER, d->irqBits & DE_MASTER);
+	wr(d, MASTER, masterOn(d));                        // the 3D driver's interrupts go on
 	(void)rd(d, MASTER);
 }
 
@@ -696,23 +699,37 @@ void idi::gen9IrqOff(IDisp *d)
 	if (d->irqBits) gen9IrqOn(d, false, false);        // never on: the firmware's stay as they are
 }
 
+void idi::gen9IrqGT(IDisp *d, void (*fn)(void *), void *ctx)
+{
+	wr(d, MASTER, 0);
+	(void)rd(d, MASTER);
+	d->gt = fn;
+	d->gtCtx = ctx;
+	d->gtOff = d->gtPause = 0;
+	wr(d, MASTER, masterOn(d));
+	(void)rd(d, MASTER);
+}
+
 bool idi::gen9IrqCheck(IDisp *d)
 {
 	const uint32_t m = rd(d, MASTER), want = d->irqBits & VBLANK_EV, hpd = d->irqHpd << 20;
-	const bool sockets = idPlug(d) != nullptr;         // else those registers are the firmware's
+	const bool ours = d->irqBits != 0;                 // else only the 3D driver's: the pipe's registers may have no power
+	const bool sockets = ours && idPlug(d);            // else those registers are the firmware's
 	// SDEIMR keeps only the bits the chip has (HD 530: 03020000 after ff1fffff): ours alone count, SDEIER stops the others
 	if (m == ~0u) return false;                        // no chip answers: next time
-	const uint32_t saw[6] = {m, rd(d, pipeIrq(d, IMR)), rd(d, pipeIrq(d, IER)), rd(d, pipeIrq(d, IIR)), sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd};
+	if (d->gt && d->gtOff && !--d->gtOff) wr(d, GT_IER, d->gtIer);
+	const uint32_t imr = ~(want ? want | UNDERRUN : 0);
+	const uint32_t saw[6] = {m, ours ? rd(d, pipeIrq(d, IMR)) : imr, ours ? rd(d, pipeIrq(d, IER)) : 0, ours ? rd(d, pipeIrq(d, IIR)) : 0, sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd};
 	// an event that waits is a lost message only if none came since the last look; else it may just be on its way, and
 	// setting up again would swallow it
-	const bool waits = m & (masterPipe(d) | MASTER_PCH), came = d->irqs != d->irqsLooked;
+	const bool waits = m & ((ours ? masterPipe(d) | MASTER_PCH : 0) | (d->gt ? MASTER_GT : 0)), came = d->irqs != d->irqsLooked;
 	d->irqsLooked = d->irqs;
-	const bool good = m >> 31 && saw[1] == ~(want ? want | UNDERRUN : 0) && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd;
+	const bool good = m >> 31 && saw[1] == imr && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd;
 	if (good && (!waits || came)) return false;
 	for (int i = 0; i < 6; i++) d->irqSaw[i] = saw[i];
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
-	sources(d);
+	if (ours) sources(d);
 	if (sockets) {                                     // not watch(): an event that waits there is still to come
 		wr(d, SDEIMR, ~hpd);
 		wr(d, SDEIER, hpd);
@@ -737,13 +754,25 @@ uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 		if (is != ~0u && is & d->irqBits & VBLANK_EV) ev |= kIDEvVblank;
 		if (is != ~0u && is & UNDERRUN) d->dry++;
 	}
-	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = 0; }
+	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = d->irqAll = 0; }
+	if (d->gt && !gone && m & MASTER_GT) {
+		d->gt(d->gtCtx);
+		// As in idIrq(): off, and another try after 1 s, then 2, 4 up to 64. Only what still waits after its handler counts, since
+		// many short jobs make 25000 honest ones a second. Also in a pause: an engine reset switches its causes on again
+		if (rd(d, MASTER) & MASTER_GT && ++d->irqAll > 20000) {
+			d->gtIer = rd(d, GT_IER);
+			wr(d, GT_IER, 0);
+			d->gtOff = d->gtPause = d->gtPause ? d->gtPause < 64 ? d->gtPause * 2 : 64 : 1;
+			d->irqAll = 0;
+			ev |= kIDEvGTStorm;
+		}
+	}
 	if (!gone && m & (masterPipe(d) | MASTER_PCH) && ++d->irqCount > 5000) {
 		gen9IrqOn(d, false, false);
 		d->irqOff = true;
-		return kIDEvStorm;
+		return ev | kIDEvStorm;
 	}
-	wr(d, MASTER, DE_MASTER);
+	wr(d, MASTER, masterOn(d));
 	(void)rd(d, MASTER);
 	if (d->irqHpd) wr(d, SDEIER, d->irqHpd << 20);
 	return ev;

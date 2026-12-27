@@ -1151,6 +1151,7 @@ void idIrqDisable(IDisp *d)
 
 void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 {
+	if (d->gen == kIDGen9) { gen9IrqGT(d, fn, ctx); return; }
 	if (d->gen != kIDHaswell) return;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
@@ -1171,7 +1172,7 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 // idIrq turns the master bit off and on: lose the second write once, or the message itself, and no interrupt comes again
 bool idIrqCheck(IDisp *d)
 {
-	if (d->gen == kIDGen9) return d->irqBits && gen9IrqCheck(d);
+	if (d->gen == kIDGen9) return (d->irqBits || d->gt) && gen9IrqCheck(d);
 	const uint32_t want = d->irqBits | gtMaster(d), de = d->irqBits & ~DE_MASTER;
 	if (d->gen != kIDHaswell || !want) return false;
 	if (d->gt && d->gtOff && !--d->gtOff) {        // whole words, as below
