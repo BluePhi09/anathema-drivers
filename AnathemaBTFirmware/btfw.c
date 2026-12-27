@@ -39,9 +39,35 @@ enum btfw_state btfw_identify(struct btfw *b)
 		    b->maker == BTFW_MEDIATEK ? btfw_mtk_identify(b) : btfw_qca_identify(b);
 		if (st != BTFW_FAILED || i == 2)
 			return st;
-		while ((b->maker == BTFW_INTEL || b->maker == BTFW_REALTEK) && btfw_event(b, 1000) > 0)
-			;               /* a late answer is not the next command's */
+		/* a late answer is not the next command's. A chip that was left searching never falls silent */
+		uint64_t end = b->ops->now_ms(b->ctx) + 2 * BTFW_CMD_MS;
+		while ((b->maker == BTFW_INTEL || b->maker == BTFW_REALTEK) && b->ops->now_ms(b->ctx) < end && btfw_event(b, 1000) > 0)
+			;
 	}
+}
+
+int btfw_settle(struct btfw *b)
+{
+	static const uint8_t cmd[3] = { 0x03, 0x0c, 0 };
+	int n = -1;
+	for (int i = 0; i < 2; i++) {
+		if (b->ops->control(b->ctx, cmd, sizeof cmd, BTFW_CMD_MS) < 0)
+			return -1;
+		uint64_t now, end = b->ops->now_ms(b->ctx) + BTFW_CMD_MS;
+		/* not btfw_event(): what comes first may be the rest of an event whose beginning somebody else has read */
+		while ((now = b->ops->now_ms(b->ctx)) < end) {
+			n = b->ops->event(b->ctx, b->evt, sizeof b->evt, (uint32_t)(end - now));
+			if (n < 0)
+				break;
+			if (n == 6 && b->evt[0] == 0x0e && b->evt[1] == 4 && b->evt[3] == cmd[0] && b->evt[4] == cmd[1]) {
+				b->evt_len = 0;
+				return b->evt[5] ? -1 : 0;
+			}
+		}
+		if (n < 0 && n != BTFW_TIMEOUT)
+			return n;
+	}
+	return BTFW_TIMEOUT;
 }
 
 int btfw_load(struct btfw *b)

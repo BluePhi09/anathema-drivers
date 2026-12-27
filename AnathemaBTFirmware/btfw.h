@@ -67,6 +67,10 @@ struct btfw {
 void btfw_init(struct btfw *b, const struct btfw_ops *ops, void *ctx, enum btfw_maker maker, uint16_t product);
 /* asks the chip what it is; changes nothing in it */
 enum btfw_state btfw_identify(struct btfw *b);
+/* before a running chip is handed over: resets its radio side (the firmware stays) and reads away what it still had to say.
+ * It may come from a PC that was reset, or a connection that was cut, in the middle of a search: Apple's service would begin
+ * reading inside one of the old results, never get into step, and give the adapter up for good. < 0: no answer */
+int btfw_settle(struct btfw *b);
 /* after BTFW_NEEDS, with all files there. 0: loaded; the device wants a USB reset now, MediaTek's must not get one,
  * and Qualcomm's starts anew by itself. BTFW_NOT_NEEDED: nothing sent, what the chip has is as new */
 #define BTFW_NOT_NEEDED 1

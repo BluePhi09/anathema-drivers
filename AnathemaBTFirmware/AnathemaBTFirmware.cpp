@@ -612,6 +612,8 @@ bool AnathemaBTFirmware::start(IOService *provider)
 		    getProperty("AnathemaMediaTek") || vendor == kVendorMediaTek ? BTFW_MEDIATEK : BTFW_REALTEK, product);
 		core.release = OSSwapLittleToHostInt16(dd->bcdDevice);
 		st = btfw_identify(&core);
+		if (st == BTFW_RUNNING && !anxOff("btsettle") && btfw_settle(&core))
+			LOG("no answer to a reset, handed over as it is");
 		quiet();
 	}
 	Past p = past(location, ids);
