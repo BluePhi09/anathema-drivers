@@ -885,20 +885,20 @@ out_unlock:
 	return 0;
 }
 
-/* Anathema: asks 32 times for the receive ring's address, which we wrote. How
+/* Anathema: asks READS times for the receive ring's address, which we wrote. How
  * many answers were wrong; -1 if none was right (the card is gone, or never
  * tells this)
  */
-static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev)
+static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev, int reads)
 {
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	u32 dma = rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r.dma;
 	int i, wrong = 0;
 
-	for (i = 0; i < 32; i++)
+	for (i = 0; i < reads; i++)
 		wrong += rtw_read32(rtwdev, RTK_PCI_RXBD_DESA_MPDUQ) != dma;
 
-	return wrong == 32 ? -1 : wrong;
+	return wrong == reads ? -1 : wrong;
 }
 
 static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,

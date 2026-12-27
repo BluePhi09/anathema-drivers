@@ -332,7 +332,7 @@ static void *slow_air(void *x)
 	return x;
 }
 
-static u32 polled_at, polls, lies, lie; static bool deaf_reg, two_radios;
+static u32 polled_at, polls, lies, lie, ring_lies; static bool deaf_reg, two_radios;
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -346,6 +346,8 @@ u32 host_mmio_read(const volatile void *p, int size)
 		return ~0u >> (32 - 8 * size);
 	if (lies && (!(++lie % lies) || a == 0x383))		/* one answer in LIES is wrong, and always the one about the ring's length */
 		return (lie * 2654435761u ^ 0x5bd1e995u) >> (32 - 8 * size);
+	if (ring_lies && a == RXBASE && !(++lie % ring_lies))	/* one answer in RING_LIES about the ring's place is wrong, all others are right */
+		return 0x5bd1e995;
 	if (deaf_reg && a == RXBASE)
 		return 0;
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
@@ -699,11 +701,12 @@ static void test_scan(bool joined)
 static void a_second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
 /* Some answers of the card are wrong for 30 s, while it scans and pages are written into it: the ring keeps its length, and
  * once the answers are right again the driver wants a new start. Not before that, not for one wrong answer, and not for a
- * register that never tells what was written */
+ * register that never tells what was written. Rare wrong answers leave many a look right by chance: that is not right again */
+static u32 until_wanted(void) { u32 s = 0; for (; s < 60 && !rtw_sta_start_anew(); s++) a_second(); return s; }
 static void test_wrong_answers(void)
 {
 	struct rtw_sta_scan all = { 0 };
-	u32 seconds = 0, len = R16(RXNUM) & 0xfff, longer = 0;
+	u32 seconds, len = R16(RXNUM) & 0xfff, longer = 0;
 	for (int i = 0; i < 20; i++) a_second();
 	OK(!rtw_sta_start_anew());
 	deaf_reg = true; for (int i = 0; i < 20; i++) a_second();
@@ -715,10 +718,13 @@ static void test_wrong_answers(void)
 		a_second(); longer += (R16(RXNUM) & 0xfff) != len;
 	}
 	OK(!rtw_sta_start_anew());
-	lies = 0;
-	for (; seconds < 60 && !rtw_sta_start_anew(); seconds++) a_second();
+	lies = 0; ring_lies = 200; { u32 early = 0; for (int i = 0; i < 200; i++) { a_second(); early += rtw_sta_start_anew(); } OK(!early); }
+	ring_lies = 0; seconds = until_wanted();
+	lies = 23; for (int i = 0; i < 4; i++) a_second();
+	OK(!rtw_sta_start_anew());				/* wrong again before anybody did it: not now */
+	lies = 0; { u32 again = until_wanted(); OK(again >= 6 && again <= 14); }
 	host_quiet = 0;
-	OK(seconds >= 6 && seconds <= 14); OK(!longer);
+	OK(seconds >= 1 && seconds <= 14); OK(!longer);	/* (the last of the short looks may have been right by chance) */
 	printf("  wrong answers for 30 s: a new start wanted %u s after them; the ring's length was wrong %u times\n", seconds, longer);
 	rtw_sta_scan_abort(); usleep(20000);
 }
@@ -864,13 +870,18 @@ int main(void)
 			OK(rtw_sta_start(NULL) < 0); OK(!host_master);
 			fw_fault = 0; host_quiet = 0;
 		}
+		if (round == 1) { lie = 0; ring_lies = 200; }
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
 		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
 		if (round == 0) { test_scan(false); test_wrong_answers(); }
-		if (round == 1) OK(!rtw_sta_start_anew());	/* the new start has settled it */
+		if (round == 1 || round == 2) OK(!rtw_sta_start_anew());	/* the new start has settled it */
+		if (round == 1) {				/* but this one was made while answers were wrong: another one, once they are right */
+			ring_lies = 0; r = until_wanted(); OK(r >= 6 && r <= 14);
+			printf("  started under wrong answers: a new start wanted %d s after them\n", r); r = 0;
+		}
 		if (round >= 2) {
 			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
 			memcpy(ht, beacon + 36, 36); ht[66] = (u8)b.channel;
