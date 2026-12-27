@@ -32,8 +32,8 @@ struct AnxWiFiController {
 	Iface it, *iface = &it;
 	IOTimerEventSource rt, *restartTimer = &rt, pt, *repostTimer = &pt;
 	int restartFails = 0; AnxShortRuns shortRuns;
-	bool going = false, radioOn = false, scanActive = false, leaving = false, told = false;
-	int phase = kIdle, ups = 0;
+	bool going = false, radioOn = false, scanActive = false, looking = false, leaving = false, told = false;
+	int phase = kIdle, ups = 0; struct { void left() {} } back;
 	uint8_t joinBssid[6] = {};
 	void waitForInterfaceName(IOTimerEventSource *) {}
 	void postDriverAvailable(bool on) { told = on; }

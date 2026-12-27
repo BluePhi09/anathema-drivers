@@ -82,6 +82,11 @@ exits at start and airportd hangs waiting for it).
 Boot-args: `anx80211_backend=mock` runs the native front end on a fake chip (no card needed); `anxwifi_mac=random`
 gives AnathemaWiFi a random station address.
 
+One network with several access points: macOS picks the strongest when it joins and leaves moving on to the driver. When
+our own signal is -75 dBm or less and another access point of the same network is at least 12 dB stronger in two scans
+running, the driver gives the link up and macOS joins the stronger one by itself (`include/anx_back_to_strong.h`; tested
+by `test/test_back.sh`). After a move it stays for a minute, then for two, up to ten. `anroam=0` switches this off.
+
 ### Boot-args that carry risk (both opt-in)
 
 Nothing below happens unless you set the boot-arg yourself; the driver logs one warning line at boot when either
