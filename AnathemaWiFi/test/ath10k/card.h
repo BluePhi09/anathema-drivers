@@ -22,7 +22,7 @@ void card_counts_sendings(void *ar);				/* the firmware says it can report stati
 uint32_t card_odd(const void *ar), card_waiting(const void *ar);	/* what the driver AR has counted, and frames it believes to be there */
 int card_receive(const struct card_rx *r, int parts);	/* 0: gone in; -1: no room */
 struct card_switches {
-	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word, no_bmi, long_reset;
+	bool hung, stuck, lose_reports, crash_loop, no_ready, slow, no_scan_end, mute, no_key_word, no_bmi, long_reset, lag;
 	struct { u32 says, units, size; } wants;	/* the firmware wants memory: how many requests it says there are, and the one it names */
 	uint32_t dies_at, nread;		/* DIES_AT: from this read on it answers nothing but ones, and does nothing any more */
 	uint32_t ahead;				/* AHEAD: the engines say they have sent that many more than they were given */

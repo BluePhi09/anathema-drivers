@@ -397,7 +397,7 @@ void card_step(void)
 {
 	if (card_sw.gone) return;
 	if (!up) return;
-	for (int n = 0; n < 5; n++) if (R(CE(n) + SRN)) engine(n);
+	for (int n = 0; n < 5; n++) if (R(CE(n) + SRN) && !(n == 4 && card_sw.lag)) engine(n);
 	if (scan.on && !scan.wait--) {
 		scan.wait = 3;
 		if (scan.at == scan.n) { if (!card_sw.no_scan_end) { scan_says(WMI_SCAN_EVENT_COMPLETED, WMI_SCAN_REASON_COMPLETED, 0); scan.on = false; } else scan.wait = 1000; }
@@ -482,7 +482,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	switch (a) {
 	case FW_IND: if (init_reads && !--init_reads) R(FW_IND) |= 2; break;
 	case CE_SUM: return summary();
-	case CE(0) + SRRI: case CE(3) + SRRI: case CE(4) + SRRI: return R(a) + card_sw.ahead;
+	case CE(0) + SRRI: case CE(3) + SRRI: case CE(4) + SRRI: return card_sw.ahead ? R(a - SRRI + SW) + card_sw.ahead : R(a);
 	case IRQ_CAUSE: return R(IRQ_CAUSE) | summary() << 3;
 	case CHIP_ID: return card_type->chip_id;
 	}
