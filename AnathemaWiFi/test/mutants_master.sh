@@ -31,7 +31,7 @@ try INTEL $I $'	irqSwitch(true);\n	poller' $'	anaPCIMaster(pci, true);\n	irqSwit
 try INTEL src/iwl/gen1/IwlGen1.inc "$G" ';'
 try MEDIATEK $M $'		wfsysReset();\n		wr(MT' '		wr(MT'
 for k in 2 3 4 5; do try MEDIATEK $M "$G" ';' $k; done
-try MEDIATEK $M $'	resetRings();\n	anaPCIMaster(pci, !gate.late());' $'	anaPCIMaster(pci, true);\n	resetRings();'
+try MEDIATEK $M $'	resetRings();\n	IOLockLock(evLock);\n	fwDied = false;\n	IOLockUnlock(evLock);\n	anaPCIMaster(pci, !gate.late());' $'	anaPCIMaster(pci, true);\n	resetRings();\n	IOLockLock(evLock);\n	fwDied = false;\n	IOLockUnlock(evLock);'
 try MEDIATEK $M 'case kIOMessageSystemWillRestart:' ''
 try QUALCOMM $Q '*reset = was | 1;' ''
 try QUALCOMM $Q $'*reset = was & ~1u;' ''
