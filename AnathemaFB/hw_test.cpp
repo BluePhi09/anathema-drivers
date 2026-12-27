@@ -124,6 +124,7 @@ bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
 void idIrqEnable(IDisp *, bool, bool) {}
 void idIrqDisable(IDisp *) {}
+bool idIrqCheck(IDisp *) { return false; }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
 

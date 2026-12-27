@@ -110,6 +110,7 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
 	static void flipTick(OSObject *owner, IOTimerEventSource *t);
+	uint32_t irqBack;
 	uint64_t vblanks, vblankAt;    // counted in the interrupt
 	bool displayOn;                // the power state has been 2 (on) once: state 1 before that is the start, not sleep
 	void startInterrupts();
@@ -386,7 +387,10 @@ void AnathemaFB::stop(IOService *provider)
 void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
-	if (!fb->poweredOff) intelFlipCheck(&fb->hw);
+	if (!fb->poweredOff) {
+		intelFlipCheck(&fb->hw);
+		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) FB_LOG("intel: interrupts had stopped: on again");
+	}
 	t->setTimeoutMS(1000);
 }
 

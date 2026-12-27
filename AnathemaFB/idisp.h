@@ -121,6 +121,7 @@ bool idClockOn(IDisp *d);                  // the running output's clock is on. 
                                            // return: ask before touching one
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug);
 void idIrqDisable(IDisp *d);
+bool idIrqCheck(IDisp *d);                              // once a second: true if interrupts were lost for good and are on again
 void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off
 uint32_t idIrq(IDisp *d, uint64_t ms = 0);  // ms: the time now.
                                                            // acknowledges, returns kIDEv*; 0: not ours

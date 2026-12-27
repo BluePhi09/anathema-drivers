@@ -639,11 +639,14 @@ bool intelPower(FBHW *h, bool on)
 void intelIrqEnable(FBHW *h, bool on)
 {
 	if (!intelSetsModes(h)) return;
+	RegLock l(h);                                  // intelIrqCheck looks at the same registers
 	if (on) idIrqEnable(&I(h)->d, true, true);
 	else idIrqDisable(&I(h)->d);
 }
 
 uint32_t intelIrq(FBHW *h) { RegLock l(h); return idIrq(&I(h)->d, nowNS() / 1000000); }     // interrupt context
+
+bool intelIrqCheck(FBHW *h) { RegLock l(h); return I(h) && idIrqCheck(&I(h)->d); }
 
 // the 3D driver's share of the device's one interrupt (callPlatformFunction "AnathemaIntelGTInterrupt")
 bool intelIrqOff(FBHW *h) { return I(h) && I(h)->d.irqOff; }

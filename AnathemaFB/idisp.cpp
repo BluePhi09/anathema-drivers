@@ -1052,6 +1052,33 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 	post(d, DEIER);
 }
 
+// idIrq turns the master bit off and on: lose the second write once, or the message itself, and no interrupt comes again
+bool idIrqCheck(IDisp *d)
+{
+	const uint32_t want = d->irqBits | gtMaster(d), de = d->irqBits & ~DE_MASTER;
+	if (d->gen != kIDHaswell || !want) return false;
+	const uint32_t ier = rd(d, DEIER);
+	if (ier == ~0u) return false;                  // no chip answers: next time
+	bool bad = ier != want || (rd(d, DEIIR) & want & ~DE_MASTER);
+	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || rd(d, SDEIMR) != ~d->irqHpd || rd(d, SDEIER) != d->irqHpd;
+	if (d->gt) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
+	if (!bad) return false;
+	wr(d, DEIER, 0);
+	post(d, DEIER);
+	if (d->irqBits) {
+		wr(d, DEIMR, ~de);
+		wr(d, SDEIMR, ~d->irqHpd);
+		wr(d, SDEIER, d->irqHpd);
+	}
+	if (d->gt) {                                   // whole words, nothing made from what was read
+		wr(d, GTIMR, ~GT_RENDER_USER);
+		wr(d, GTIER, GT_RENDER_USER);
+	}
+	wr(d, DEIER, want);                            // off and on: what stands there makes a new message
+	post(d, DEIER);
+	return true;
+}
+
 uint32_t idIrq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);

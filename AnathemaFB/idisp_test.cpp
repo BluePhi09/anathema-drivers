@@ -500,6 +500,20 @@ static void testIrq()
 	s.r[0x44014] = ~0u;
 	idIrqGT(&d, [](void *) { inGT++; masterThen = sim->r[0x4400C] >> 31; }, nullptr);
 	CHECK(s.r[0x44014] == ~1u && s.r[0x4401C] == 1 && s.r[0x4400C] == 0x90000001, "%08x", s.r[0x4400C]);
+	// any of its registers lost, or an event whose message got lost: seen and put right, and silent when all is well
+	CHECK(!idIrqCheck(&d), "nothing wrong");
+	const std::pair<uint32_t, uint32_t> lost[] = {{0x4400C, 0x10000001}, {0x4400C, 0}, {0x44004, ~0u}, {0xC4004, ~0u}, {0xC400C, 0}, {0x44014, ~0u}, {0x4401C, 0}};
+	for (auto &l : lost) {
+		const uint32_t good = s.r[l.first];
+		s.r[l.first] = l.second;
+		CHECK(idIrqCheck(&d) && s.r[l.first] == good && s.r[0x4400C] == 0x90000001 && !idIrqCheck(&d), "%05x: %08x", l.first, s.r[l.first]);
+	}
+	s.r[0x44008] = 1;
+	CHECK(idIrqCheck(&d) && idIrq(&d) == kIDEvVblank && !idIrqCheck(&d), "a lost message");
+	inGT = 0;
+	s.gone = true;
+	CHECK(!idIrqCheck(&d), "a chip that is gone");
+	s.gone = false;
 	// a chip that is gone reads as ones (the line may be another device's): no vblank, no hot plug, no 3D event
 	const uint32_t was = inGT;
 	s.gone = true;
