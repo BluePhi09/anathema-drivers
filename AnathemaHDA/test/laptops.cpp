@@ -175,6 +175,7 @@ static void machine(uint32_t sub)
 	*(UInt16 *)(regs + HDA_GCAP) = 0x4401; *(UInt16 *)(regs + HDA_STATESTS) = 1; regs[HDA_CORBSIZE] = regs[HDA_RIRBSIZE] = 0x42;
 	dev = new AnathemaHDADevice;
 	if (!ok(dev->initHardware(pci), "the driver does not start")) { if (quiet) fputs(said.c_str(), stdout); return; }
+
 	ok(pci->cfg[0x42] == 0x52 && !(pci->cfg[0x44] & 7), "the AMD controller does not snoop");
 	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
 	ok(out->performAudioEngineStart() == 0, "the output does not start");

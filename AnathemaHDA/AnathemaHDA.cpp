@@ -1291,6 +1291,9 @@ bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
 	return true;
 }
 
+// on the controller, left by a driver that was unloaded for the next one
+static const char kWasHere[] = "AnathemaHDA was here";
+
 // the mainboard's sound of AMD's SB600 to SB950 (boards for AMD FX), 1002:4383: ATI's vendor number, but no graphics card
 static const UInt32 kSBx00 = 0x43831002;
 
@@ -1387,14 +1390,21 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		setDeviceModelName(codec.name);
 	setDeviceTransportType(analog ? kIOAudioDeviceTransportTypeBuiltIn : kIOAudioDeviceTransportTypeHdmi);
 
-	if (!setUpInterrupt() || (analog && !publish(kAnaHDAOutput, 0))) {
+	// With no choice of the user's, macOS plays through the first output it finds when it starts, but through the one that
+	// came last when they come while it runs. So after an unload the built-in output comes behind S/PDIF, or S/PDIF would
+	// have the sound and the line out be silent
+	bool irqs = setUpInterrupt(), again = pci->getProperty(kWasHere), digital = analog && codec.dacs.ngroups > 1;
+	if (irqs && digital && again)
+		publish(kAnaHDADigital, 0);
+	if (!irqs || (analog && !publish(kAnaHDAOutput, 0))) {
 		LOG("no interrupt or no output engine");
+		deactivateAllAudioEngines();
 		tearDownInterrupt();
 		return false;
 	}
 	for (int i = 0; i < nInputs; i++)
 		publish(kAnaHDAInput, i);
-	if (analog && codec.dacs.ngroups > 1)
+	if (digital && !again)
 		publish(kAnaHDADigital, 0);
 	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nOut[kAnaHDASpeakers] + nOut[kAnaHDALineOut], nOut[kAnaHDAHeadphones], nInputs,
 	    engines[kAnaHDADigital] ? ", S/PDIF" : "");
@@ -1511,6 +1521,7 @@ void AnathemaHDADevice::stop(IOService *provider)
 	IOAudioDevice::stop(provider);
 	tearDownInterrupt();
 	quiet();
+	provider->setProperty(kWasHere, true);
 }
 
 void AnathemaHDADevice::detach(IOService *provider)
@@ -1565,11 +1576,12 @@ bool AnathemaHDAEngine::initWithDevice(AnathemaHDADevice *dev, AnaHDAKind k, int
 	return true;
 }
 
-// macOS remembers a device by this number: a screen keeps its pin's, however many came and went before it, and so does
-// the line out
+// macOS remembers a device by this number: a screen keeps its pin's, however many came and went before it, and so do
+// the others, in whatever order they come
 void AnathemaHDAEngine::setIndex(UInt32 i)
 {
-	IOAudioEngine::setIndex(kind == kAnaHDAScreen ? 16 + (UInt32)hda->screens[jack].pin : kind == kAnaHDALine ? 15 : i);
+	IOAudioEngine::setIndex(kind == kAnaHDAScreen ? 16 + (UInt32)hda->screens[jack].pin : kind == kAnaHDALine ? 15 : kind == kAnaHDAOutput ? 0 :
+				 input() ? 1 + (UInt32)jack : 1 + (UInt32)hda->nInputs);
 }
 
 const char *AnathemaHDAEngine::name() const
