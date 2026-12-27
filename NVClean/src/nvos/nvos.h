@@ -65,6 +65,14 @@ int nvc_mock_display_start(nvc_display *out);       /* kms.c */
 
 /* gpu.c: the start's time limit, and the way back to the boot screen */
 int nvc_card_gone(const nvc_gpu_desc *desc);       /* PMC_BOOT_0 reads all-ones: recorded once */
+/* card.c: a register read that gets no answer, and whether the card is still there */
+void nvc_card_watch_begin(const nvc_gpu_desc *desc);
+int nvc_card_here(void);                            /* before an access; waits while the card is in doubt; 0: it is gone */
+NvU32 nvc_card_read(volatile void *p, int bytes, NvU32 reg);
+NvU32 nvc_card_ask(void);                           /* PMC_BOOT_0 now; all ones only when the card is gone */
+NvU32 nvc_card_id(void);                            /* PMC_BOOT_0 at the start; 0: not known */
+void nvc_card_figures(int at_once);
+NvU32 nvc_gsp_answers(void);                        /* perf.c: 0, or RM's word for "no answer" */
 int nvc_sync_lines(void);                           /* MK_SYNC_*: which trace lines the start waits for */
 int nvc_start_late(void);                           /* 1: the limit passed; drawing was released without us */
 /* perf.c: 1 on mains power, 0 on battery; notes that RM wants to know, so that nvc_power_watch follows it */

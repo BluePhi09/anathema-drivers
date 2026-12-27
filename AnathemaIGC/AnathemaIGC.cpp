@@ -52,6 +52,7 @@
 #include "../shared/irq_storm.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -179,6 +180,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     bool setupInterrupt(IOService *provider);
 
     void reset();
@@ -231,6 +233,7 @@ bool AnathemaIGC::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaIGC::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -851,6 +854,7 @@ bool AnathemaIGC::start(IOService *provider) {
 
     sleepsD3 = anaPCISleepD3(pci);
     anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    anaKeepBack(pci);
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -968,6 +972,7 @@ void AnathemaIGC::stop(IOService *provider) {
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaIGC");
     if (pci) pci->close(this);
     hw.hw_addr = NULL;
     super::stop(provider);

@@ -35,11 +35,28 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(addprefix -I$(SRC)
   -O2 -g0 -ffile-prefix-map=$(NV)=nv -emit-llvm
 SPDM := $(addprefix -I$(SRC)/,$(LIBSPDM_INCLUDES)) $(addprefix -D,$(LIBSPDM_DEFINES))
 
-BCS := $(patsubst %,$(OUT)/bc/%.bc,$(SRCS) $(SRCS_CXX)) $(OUT)/bc/nvclean/accel_rm.c.bc
+# NVIDIA's files stay as they are. Its register access and its "GPU lost" are compiled under other names: regs_rm.c has functions with the old ones, which call these.
+# Two more get a header in front. All four have a folder of their own, so that an older build's objects in OUT are never taken for them.
+UNIXSRC := arch/nvalloc/unix/src
+CHANNELS := src/kernel/gpu/mem_mgr/channel_utils
+COPIES := src/kernel/gpu/mem_mgr/mem_utils
+OTHERS := $(UNIXSRC)/os.c $(UNIXSRC)/osinit.c $(CHANNELS).c $(COPIES).c
+$(if $(filter-out $(SRCS),$(OTHERS)),$(error not in NVIDIA's list of sources: $(filter-out $(SRCS),$(OTHERS))))
+FRONT_$(UNIXSRC)/os := $(foreach f,osDevReadReg008 osDevReadReg016 osDevReadReg032 osDevWriteReg008 osDevWriteReg016 osDevWriteReg032,-D$(f)=nvc_rm_$(f))
+FRONT_$(UNIXSRC)/osinit := -DosHandleGpuLost=nvc_rm_osHandleGpuLost
+FRONT_$(CHANNELS) := -include $(HERE)/../src/rm/sema_rm.h
+FRONT_$(COPIES) := -include $(HERE)/../src/rm/vidcopy_rm.h
+
+BCS := $(patsubst %,$(OUT)/bc/%.bc,$(filter-out $(OTHERS),$(SRCS)) $(SRCS_CXX)) $(patsubst %,$(OUT)/front/%.bc,$(OTHERS)) \
+  $(OUT)/bc/nvclean/accel_rm.c.bc $(OUT)/bc/nvclean/regs_rm.c.bc
 all: $(OUT)/nv-kernel.o
+$(OUT)/bc/nvclean/regs_rm.c.bc: $(HERE)/../src/rm/card_rm.h
 $(OUT)/bc/%.c.bc: $(SRC)/%.c
 	@mkdir -p $(dir $@)
 	@cd $(SRC) && $(CLANG) $(CFLAGS) -std=gnu11 $(if $(filter $*.c,$(LIBSPDM_SOURCES)),$(SPDM)) -c $< -o $@ 2>$@.err || { cat $@.err; false; }
+$(OUT)/front/%.c.bc: $(SRC)/%.c $(HERE)/nvrm.mk $(HERE)/../src/rm/card_rm.h $(HERE)/../src/rm/sema_rm.h $(HERE)/../src/rm/vidcopy_rm.h
+	@mkdir -p $(dir $@)
+	@cd $(SRC) && $(CLANG) $(CFLAGS) $(FRONT_$*) -std=gnu11 -c $< -o $@ 2>$@.err || { cat $@.err; false; }
 $(OUT)/bc/%.cpp.bc: $(SRC)/%.cpp
 	@mkdir -p $(dir $@)
 	@cd $(SRC) && $(CLANG)++ $(CFLAGS) -std=gnu++11 -fno-rtti -fno-exceptions -c $< -o $@ 2>$@.err || { cat $@.err; false; }

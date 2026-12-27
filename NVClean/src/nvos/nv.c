@@ -302,6 +302,7 @@ static void rc_fire(void *arg)
     nvc_dev *d = arg;
     if (!d->rc_running) return;
     rm_run_rc_callback(NULL, &d->nv);
+    nvc_card_figures(0);
     if (d->rc_running) mk_timer_arm(d->rc_timer, 1000000);
 }
 NvS32 NV_API_CALL nv_start_rc_timer(nv_state_t *nv)

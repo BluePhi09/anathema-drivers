@@ -18,11 +18,32 @@
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/pci/IOPCIDevice.h>
 
+// A card that is taken out of its slot in order: macOS ends its device first, and only when the driver has left, seconds later,
+// does the slot lose power. Until then the card is there and may write to memory, but IOPCIDevice no longer lets its driver
+// at the configuration space: reads give ones, writes are dropped (IOPCIFamily, configAccess()). Bus mastering stayed on while
+// the driver freed its rings, and no card ever confirmed that it was off. The form with an address asks the bridge, which
+// still reaches the card; one that is really gone or hung answers ones there too.
+static inline uint16_t anaPCIRead16(IOPCIDevice *pci, uint8_t reg)
+{
+	return pci->isInactive() ? pci->configRead16(pci->space, reg) : pci->configRead16(reg);
+}
+
+static inline void anaPCICommand(IOPCIDevice *pci, uint16_t command)
+{
+	if (pci->isInactive()) pci->configWrite16(pci->space, kIOPCIConfigCommand, command);
+	else pci->configWrite16(kIOPCIConfigCommand, command);
+}
+
 static inline void anaPCIMaster(IOPCIDevice *pci, bool on)
 {
 	if (!pci) return;
-	pci->setBusMasterEnable(on);
-	(void)pci->configRead16(kIOPCIConfigCommand);      // the write has reached the card once this is answered
+	if (!pci->isInactive()) {
+		pci->setBusMasterEnable(on);
+	} else if (!on) {                                  // (never on again: nobody would switch it off)
+		const uint16_t is = anaPCIRead16(pci, kIOPCIConfigCommand);
+		anaPCICommand(pci, is == 0xffff ? 2 : is & ~4);  // registers stay: the driver still stops the chip with them
+	}
+	(void)anaPCIRead16(pci, kIOPCIConfigCommand);      // the write has reached the card once this is answered
 }
 
 // "Stop" on the chip is a request, and a start() that failed half way never made it; a card that goes on writing writes
@@ -37,8 +58,8 @@ static inline void anaPCIQuiet(IOPCIDevice *pci) { anaPCIMaster(pci, false); }
 // not be given back then: received frames ended up in page tables. (A card without a wire may leave bit 10 at 0.)
 static inline bool anaPCIOff(IOPCIDevice *pci)
 {
-	pci->configWrite16(kIOPCIConfigCommand, 0x400);
-	const uint16_t is = pci->configRead16(kIOPCIConfigCommand), id = pci->configRead16(kIOPCIConfigVendorID);
+	anaPCICommand(pci, 0x400);
+	const uint16_t is = anaPCIRead16(pci, kIOPCIConfigCommand), id = anaPCIRead16(pci, kIOPCIConfigVendorID);
 	return !(is & ~0x400) && id && id != 0xffff;
 }
 

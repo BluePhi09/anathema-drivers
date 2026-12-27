@@ -48,6 +48,10 @@ static void completion(nvc_accel_chan *ch)
     int i;
     doorbell = mmap(NULL, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     CHECK(doorbell != MAP_FAILED && !ch->seq && !nvc_accel_chan_completed(ch));
+    /* given up (card.c): the job is refused, nothing is written and no doorbell rings */
+    { NvU64 was = ch->seq; NvU32 put = ch->put, pro = ch->prologueDone; model_card_gone = 1; doorbellReg = 0x5a5a5a5a;
+      CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_ENODEV && ch->seq == was && ch->put == put && ch->prologueDone == (int)pro && doorbellReg == 0x5a5a5a5a);
+      model_card_gone = 0; }
     CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_OK && s == 1);
     *sem = 1;
     CHECK(nvc_accel_chan_completed(ch) == 1);

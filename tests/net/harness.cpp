@@ -61,6 +61,8 @@ static FILE *trace; static std::string netDir;
 static uint8_t *bar[6]; static uint64_t barLen[6]; static uint32_t barAt[6]; static unsigned regs = 9;   // regs: the window with the registers
 static unsigned resets, bells, busOn, isrs, woken; static bool bellStuck, stuckForGood, pausedNow, verbose, irqMsi;
 static std::map<uint64_t, uint64_t> live;     // our drivers' memory: address, length
+static std::map<uint64_t, uint64_t> left;     // of it: kept by a driver that has left, its card didn't confirm its end (shared/pci_keep.h)
+static bool mute;                            // the bridge no longer reaches the card's configuration space; the card itself goes on
 static std::string phase = "start";
 
 static void check(bool ok, const char *fmt, ...) {
@@ -222,16 +224,16 @@ IOBufferMemoryDescriptor *IOBufferMemoryDescriptor::make(uint64_t n, uint64_t al
 	memset(m->va, 0, n); live[m->pa] = n; return m;
 }
 void IOBufferMemoryDescriptor::free() {
-	check(!master(), "memory at %#llx given back while the chip may still transfer", (unsigned long long)pa);
-	live.erase(pa); memset(va, POISON, len); if (guards) mprotect(va, (len + 4095) & ~4095ull, PROT_NONE); delete this;
+	check(!master() || left.count(pa), "memory at %#llx given back while the chip may still transfer", (unsigned long long)pa);
+	live.erase(pa); left.erase(pa); memset(va, POISON, len); if (guards) mprotect(va, (len + 4095) & ~4095ull, PROT_NONE); delete this;
 }
-uint32_t IOPCIDevice::cfg(unsigned o, int s) { access(); uint32_t v = ccfg(o, s); return fault == kOnes || fault == kRandom ? mangle(0xff000000u | o, v, s) : v; }
-void IOPCIDevice::cfgw(unsigned o, uint32_t v, int s) { access(); if (fault == kOnes || fault == kRandom) return; noteCfg(o, v, s); ccfgw(o, v, s); }
-bool IOPCIDevice::setBusMasterEnable(bool on) { uint32_t c = ccfg(4, 2); cfgw(4, on ? c | 4 : c & ~4u, 2); return c & 4; }
-bool IOPCIDevice::setMemoryEnable(bool on) { uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
-UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
+uint32_t IOPCIDevice::cfg(unsigned o, int s) { access(); if (mute) return ~0u; uint32_t v = ccfg(o, s); return fault == kOnes || fault == kRandom ? mangle(0xff000000u | o, v, s) : v; }
+void IOPCIDevice::cfgw(unsigned o, uint32_t v, int s) { access(); if (mute || fault == kOnes || fault == kRandom) return; noteCfg(o, v, s); ccfgw(o, v, s); }
+bool IOPCIDevice::setBusMasterEnable(bool on) { if (inactive) return false; uint32_t c = ccfg(4, 2); cfgw(4, on ? c | 4 : c & ~4u, 2); return c & 4; }
+bool IOPCIDevice::setMemoryEnable(bool on) { if (inactive) return false; uint32_t c = ccfg(4, 2); if (((c >> 1) & 1) != on) cfgw(4, on ? c | 2 : c & ~2u, 2); return c & 2; }
+UInt32 IOPCIDevice::findPCICapability(UInt8 id, UInt8 *off) { if (inactive) return 0; for (uint8_t p = ccfg(0x34, 1); p; p = ccfg(p + 1, 1)) if (ccfg(p, 1) == id) { if (off) *off = p; return ccfg(p, 4); } if (off) *off = 0; return 0; }
 IOMemoryMap *IOPCIDevice::mapDeviceMemoryWithRegister(int reg, IOOptionBits) { if (fakeFail()) return NULL; int b = (reg - 0x10) / 4; if (!bar[b]) return NULL; auto *m = new IOMemoryMap; m->va = (uint64_t)bar[b]; m->len = barLen[b]; return m; }
-bool IOPCIDevice::setIOEnable(bool on, bool) { uint32_t c = ccfg(4, 2); if ((c & 1) != on) cfgw(4, on ? c | 1 : c & ~1u, 2); return c & 1; }
+bool IOPCIDevice::setIOEnable(bool on, bool) { if (inactive) return false; uint32_t c = ccfg(4, 2); if ((c & 1) != on) cfgw(4, on ? c | 1 : c & ~1u, 2); return c & 1; }
 IODeviceMemory *IOPCIDevice::getDeviceMemoryWithRegister(int reg) { int b = (reg - 0x10) / 4; uint32_t v = ccfg(reg, 4); if (v & 1) { auto *m = new IODeviceMemory; m->pa = v & ~3u; m->len = 64; return m; }
 	if (!bar[b]) return NULL; auto *m = new IODeviceMemory; m->len = barLen[b]; return m; }
 IOReturn IOTimerEventSource::setTimeoutMS(UInt32 ms) { due = now + ms * 1000000ull + 1; return 0; }
@@ -241,7 +243,7 @@ void IOFilterInterruptEventSource::enable() { enabled = true; }
 // Seen in macOS 27.3 with AnathemaEM and AnathemaRE (command 0x2 before filterInterruptEventSource(), 0x406 after it): the system
 // itself switches bus mastering on for a message interrupt, whatever the driver had set. The driver can only see to it that
 // the chip was reset by then, and switch it off again.
-void macosRegistersInterrupt(IOService *p) { if (!p || !irqMsi) return; uint32_t c = ccfg(4, 2); if (trace) fprintf(trace, "== macOS registers the interrupt\n"); if (!(c & 4)) rule("by macOS, for the interrupt", true); ccfgw(4, c | 0x404, 2); busOn = true; }
+void macosRegistersInterrupt(IOService *p) { if (!p || !irqMsi || fault == kOnes || fault == kRandom) return; /* a card that is gone hears nothing of it, as in cfgw() */ uint32_t c = ccfg(4, 2); if (trace) fprintf(trace, "== macOS registers the interrupt\n"); if (!(c & 4)) rule("by macOS, for the interrupt", true); ccfgw(4, c | 0x404, 2); busOn = true; }
 
 static IOPCIDevice *nub; static IOEthernetController *drv; static IONetworkInterface *nif;
 static std::deque<mbuf_t> waiting; static bool serviceAsked; static std::vector<std::vector<uint8_t>> wire, up; static std::vector<uint32_t> upGood;
@@ -504,6 +506,7 @@ int main(int argc, char **argv) {
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
 	if (!trace && !want.empty()) for (auto &f : faults) if (on(f.name)) f.run();   // by name only: each may end the program
 	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(true); }
+	if (want.empty()) { phase = "taken-out"; takenOut(); phase = "unconfirmed"; unconfirmed(); }
 	if (chip->vendor == 0x8086) printf("note  settings memory: %u reads, %u write or erase commands\n", nvmReads, nvmWrites);
 	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
 }

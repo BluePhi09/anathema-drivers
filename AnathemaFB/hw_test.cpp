@@ -64,7 +64,12 @@ static uint32_t cfg[64];                   // the card's config space, and wheth
 static bool cfgGone;
 static int cfgUsed;
 struct IODeviceMemory : OSObject { uint64_t pa = 0xd0000000, len = 256u << 20; uint64_t getPhysicalAddress() { return pa; } uint64_t getLength() { return len; } };
-struct IOPCIDevice { IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } 
+struct IOPCIAddressSpace { uint32_t bits; };
+struct IOPCIDevice {
+	IOPCIAddressSpace space = {}; bool isInactive() { return false; }       // (shared/pci_quiet.h: a card taken out in order)
+	uint16_t configRead16(IOPCIAddressSpace, uint8_t at) { return configRead16(at); }
+	void configWrite16(IOPCIAddressSpace, uint8_t at, uint16_t v) { configWrite16(at, v); }
+	IODeviceMemory mem; IODeviceMemory *getDeviceMemoryWithRegister(int) { return &mem; } 
 	void bit(uint32_t b, bool on) { if (!cfgGone) cfg[1] = on ? cfg[1] | b : cfg[1] & ~b; }
 	void setMemoryEnable(bool on) { bit(2, on); }
 	void setIOEnable(bool on) { bit(1, on); }
@@ -765,6 +770,53 @@ static void testSvgaBusy()
 	}
 }
 
+// no memory: each request refused once, alone and with all later ones. The driver may do without its part, the picture must not go
+static void testNoMemory()
+{
+	IOMemoryDescriptor *surface = new IOMemoryDescriptor;
+	surface->b.resize(1920 * 1080 * 4);
+	int places = 0, unstarted = 0;
+	for (int all = 0; all < 2; all++) for (int at = 1;; at++) {
+		FBHW h;
+		firmware(&h, 1920, 1080, 7680);
+		pipeAtStart = true;
+		setsFail = 0;
+		sockets(2, 7, 0, 0);
+		offered[0] = mode(1920, 1080);
+		offered[1] = mode(1280, 720);
+		offeredN = 2;
+		const int before = locks;
+		asked = 0;
+		refuse = all ? -at : at;
+		if (intelProbe(&h) && intelStart(&h)) {
+			CHECK(h.modeCount && h.curMode < h.modeCount);
+			const bool lit = intelSetMode(&h, h.curMode);
+			CHECK(lit || !intelSetsModes(&h));
+			AnaScanoutFrame f = {};
+			f.md = surface; f.w = 1920; f.h = 1080; f.stride = 7680;
+			const bool shown = intelFlipShow(&h, &f) == kIOReturnSuccess;
+			CHECK(!shown || f.seq == intelFlipFrames(&h));
+			if (intelSetsModes(&h)) {
+				sockets(8, 0, 0, 5);                    // the monitor goes into another socket
+				intelReplug(&h);
+				refuse = 0;                             // there is memory again: the next look finds it
+				intelReplug(&h);
+				CHECK(I(&h)->d.on && h.ddi == 3);
+			}
+		} else unstarted++;
+		refuse = 0;
+		const bool past = asked < at;
+		intelStop(&h);
+		intelFree(&h);
+		CHECK(locks == before);
+		if (past) break;
+		places++;
+	}
+	surface->release();
+	CHECK(places > 10 && unstarted < places);
+	printf("no memory: %d places, %d starts refused\n", places, unstarted);
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -778,11 +830,11 @@ int main(int argc, char **argv)
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
-	if (!only || only == 13) testGen9Off();
-	if (!only || only == 12) testGen9Cold();
-	if (!only || only == 11) { testSilentHome(true); testSilentHome(false); }
-	if (!only || only == 7) testSvgaBusy();
-	if (!only || only == 8) testBochsAddresses();
-	if (!only || only == 9) testSvgaAddresses();
+	if (!only || only == 12) testSvgaBusy();
+	if (!only || only == 13) testBochsAddresses();
+	if (!only || only == 14) testSvgaAddresses();
+	if (!only || only == 7) { testSilentHome(true); testSilentHome(false); }
+	if (!only || only == 15) testGen9Off();
+	if (!only || only == 16) testGen9Cold();
 	printf("hw: ok\n");
 }

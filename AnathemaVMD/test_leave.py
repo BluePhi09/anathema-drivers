@@ -7,7 +7,7 @@ LOW = ["nice", "-n", "39"] + (["chrt", "-b", "0"] if shutil.which("chrt") else [
 
 def run(driver, ring, work):
     for h in HEADERS: os.makedirs(os.path.dirname(f"{work}/IOKit/{h}"), exist_ok=True); open(f"{work}/IOKit/{h}.h", "w").close()
-    driver = driver.replace('#include "pcifamily.h"\n', "").replace("../shared/anx_off.h", here + "/../shared/anx_off.h")
+    driver = driver.replace('#include "pcifamily.h"\n', "").replace("../shared/anx_off.h", here + "/../shared/anx_off.h").replace("../shared/pci_d3.h", here + "/../shared/pci_d3.h")
     open(work + "/driver.inc", "w").write("static bool anxOff(const char *) { return false; }\n" + driver); open(work + "/vmd_ring.h", "w").write(ring)
     shutil.copy(here + "/vmd_chip.h", work); shutil.copy(here + "/test_leave.cpp", work)
     text = open(work + "/test_leave.cpp").read().replace("../shared/test_iokit.h", here + "/../shared/test_iokit.h"); open(work + "/test_leave.cpp", "w").write(text)
@@ -36,6 +36,17 @@ MISTAKES = [        # "": in vmd_ring.h
     ("if (!b->probe(nub, &score) || !b->start(nub))", "if (!b->start(nub))"),
     ("	OSSafeReleaseNULL(b);\n", ""),
     ("	if (opened && provider == pci) {", "	undo(); if (opened && provider == pci) {"),
+    ("		if (asleep) return nullptr; ", "		"),
+    ("{ if (!returned()) return kIOPMAckImplied; asleep = false; }", "asleep = false;"),
+    ("if (!returned()) return kIOPMAckImplied;", "returned();"),
+    ("			pci->restoreDeviceState();\n		} else if", "		} else if"),
+    ("i < 250;", "i < 10;"),
+    ("		if (state >= 0 && !(state & kPCIPMCSPowerStateMask)) {\n", "		if (pm) pci->configWrite16(pm + 4, kPCIPMCSPowerStateD0);\n		if (true) {\n"),
+    (" && !gone)", ")"),
+    ("		if (placed()) asleep = true;\n		else {", "		asleep = true; if (0) {"),
+    ("d3 = false; pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);", "d3 = false;"),
+    ("running && keep &&", "running && d3 &&"),
+    ("if (!--tries) return false;", "return false;"),
 ]
 if __name__ == "__main__":
     good = {f: open(f"{here}/{f}").read() for f in ("AnathemaVMD.cpp", "vmd_ring.h")}; missed = 0
