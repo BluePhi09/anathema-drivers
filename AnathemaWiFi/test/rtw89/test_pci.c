@@ -453,6 +453,34 @@ static bool card_time(u64 us)						/* until so much of it is over; not for the c
 /* the interrupt thread, as in rtw89_xnu.cpp */
 static volatile bool irqs_on = true;
 static volatile bool slow, jam;		/* frames go out some time after they were handed over; the air is taken, nothing gets out */
+/* the air fills the receive ring during a start, before the driver fetches frames, and macOS's look every 100 ms falls into it */
+static bool early; static u32 early_frames;
+static bool ring_full(void)
+{
+	static const u8 f[40] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
+	while (card_rx(0, 0, 4u << 16, 1u | 1u << 2, f, sizeof f)) early_frames++;
+	return (rxhw[0] + 1) % num(rxr[0].num) == (R(rxr[0].idx) & 0xfff);
+}
+static void frames_early(void)
+{
+	if (!early || !host_master || !(R(0x1000) & RX_ON) || stopped() || ((struct rtw89_pci *)dev->priv)->running)
+		return;
+	if (ring_full() && early_frames) { early = false; rtw_lnx_interrupt(1); }
+}
+/* as that look does it: how many frames still wait in the ring */
+static u32 frames_wait(void)
+{
+	u32 left = 0;
+	for (int i = 0; i < 20; i++) {
+		rtw_os_lock();
+		for (int r = rtw_lnx_interrupt(1); r & RTW_LNX_MORE;) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
+		left = (rxhw[0] + num(rxr[0].num) - (R(rxr[0].idx) & 0xfff)) % num(rxr[0].num);
+		rtw_os_unlock();
+		if (!left) break;
+		card_time(1000);
+	}
+	return left;
+}
 static void *irq_thread_main(void *x)
 {
 	is_card = true;
@@ -461,6 +489,7 @@ static void *irq_thread_main(void *x)
 		u64 turn = __atomic_add_fetch(&turns, 1, __ATOMIC_RELEASE);
 		if (slow && !jam && turn % (1500 / TURN_US) == 0) { hold = false; card_release(); hold = true; }	/* as in life */
 		rekey_later(false);
+		frames_early();
 		bool line = irqs_on && (vanished ? last_irqs > 0 && last_irqs-- : irq_line());
 		if (line || host_kicked) {
 			int r;
@@ -1269,11 +1298,23 @@ int main(void)
 		exit(bad || faults);
 	}
 	for (int round = 0; round < 3; round++) {
+		early = round == 1; early_frames = 0;
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);
 		OK(r == 0);
 		if (r) break;
-		if (round == 1) { test_commands(); }
+		if (round == 1) {
+			u32 left = frames_wait(), came = early_frames;
+			OK(!early && came > 100); OK(left == 0);
+			/* and the news of a frame gets lost, whatever the way, with the ring full: none is ever reported again */
+			irqs_on = false;
+			rtw_os_lock(); bool full = ring_full(); R(0x10b4) = 0; rtw_os_unlock();
+			u32 lost_news = frames_wait();
+			irqs_on = true;
+			OK(full); OK(lost_news == 0);
+			printf("  %u frames came during the start, %u of them wait for ever; the ring full without a word: %u\n", came, left, lost_news);
+			test_commands();
+		}
 		if (round == 2) {
 			memcpy(b.bssid, ap, 6);
 			a_beacon();

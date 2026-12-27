@@ -299,6 +299,12 @@ IOReturn AnxStaInterface::post(uint32_t code, void *data, size_t len)
 
 void AnxStaInterface::postNow(uint32_t code, void *data, size_t len)
 {
+	/* IOKit stops the interface before the controller. What the card still reports in between (the lost link) must not reach the
+	 * base class: stop() has emptied its glue, and postMessage() goes through it (page fault in IO80211Glue::routeEventToWcl) */
+	if (!baseStarted) {
+		ALOG("iface: event %u after the stop, dropped", code);
+		return;
+	}
 	if (code < sizeof seenEv * 8 && !(seenEv[code / 8] & (1 << (code % 8)))) {
 		seenEv[code / 8] |= (uint8_t)(1 << (code % 8));
 		ALOG("event %u len %lu (first)", code, (unsigned long)len);

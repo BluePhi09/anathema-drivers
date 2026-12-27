@@ -34,8 +34,14 @@ public:
 	void stop(IOService *provider) override;
 	void free() override;
 	IOWorkLoop *getWorkLoop() const override { return (IOWorkLoop *)wq; }
+	/* The controller's CoreCapture pipes keep us open for as long as it needs them: see createCoreCapture() */
+	bool handleOpen(IOService *forClient, IOOptionBits options, void *arg) override;
+	void handleClose(IOService *forClient, IOOptionBits options) override;
+	bool handleIsOpen(const IOService *forClient) const override;
 	IOPCIDevice *pci = nullptr;
 	IO80211WorkQueue *wq = nullptr;
+private:
+	IOService *user[2] = {};
 };
 
 #define ALOG(fmt, ...) IOLog("AnxWiFi80211: " fmt "\n", ##__VA_ARGS__)
