@@ -188,6 +188,11 @@ static inline int anSum(const uint8_t *b) {
 // The modes of a monitor whose EDID has `len` bytes at `e`; at most `max` into `out`. Returns how many. `in` is always filled.
 static inline int anEdidModes(const uint8_t *e, size_t len, struct AnMode *out, int max, struct AnEdidInfo *in) {
 	static const uint8_t head[8] = {0, 255, 255, 255, 255, 255, 255, 0};
+	// Established timings older than VESA's DMT (640x480 at 67, 720x400 at 88 and 70, 832x624 at 75), numbers as in edid_timings.h's source, with
+	// their bit in bytes 35 and 36. Not offered: 1024x768 at 87 (interlaced) and byte 37's 1152x870 (the source has no numbers for it).
+	static const struct { uint8_t bit; struct AnTiming t; } old[4] = {{4, {30240, 640, 704, 768, 864, 480, 483, 486, 525, 0}},
+		{6, {35500, 720, 738, 846, 900, 400, 421, 423, 449, 0}}, {7, {28320, 720, 738, 846, 900, 400, 412, 414, 449, 2}},
+		{13, {57284, 832, 864, 928, 1152, 624, 625, 628, 667, 0}}};
 	static const uint16_t est[17][4] = {{800, 600, 60, 0}, {800, 600, 56, 0}, {640, 480, 75, 0}, {640, 480, 73, 0}, {0, 0, 0, 0}, {640, 480, 60, 0},
 		{0, 0, 0, 0}, {0, 0, 0, 0}, {1280, 1024, 75, 0}, {1024, 768, 75, 0}, {1024, 768, 70, 0}, {1024, 768, 60, 0}, {0, 0, 0, 0}, {0, 0, 0, 0},
 		{800, 600, 75, 0}, {800, 600, 72, 0}, {0, 0, 0, 0}};
@@ -230,6 +235,7 @@ static inline int anEdidModes(const uint8_t *e, size_t len, struct AnMode *out, 
 	}
 	uint32_t bits = (uint32_t)e[35] | (uint32_t)e[36] << 8;
 	for (int i = 0; i < 16; i++) if ((bits >> i & 1) && est[i][0]) anDmt(&l, est[i][0], est[i][1], est[i][2], est[i][3]);
+	for (int i = 0; i < 4; i++) if (bits >> old[i].bit & 1) anAdd(&l, old[i].t, 0, 0);
 
 	// one first choice, in front: the base block's first timing, else DisplayID's, else the largest
 	int best = -1;
