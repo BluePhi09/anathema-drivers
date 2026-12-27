@@ -832,6 +832,8 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		if (!got) {
 			LOG("the scan did not end");
 			waitEvents(EV_SCAN_DONE, 1000);
+			if (linkState == kLinkUp)
+				post(EV_BEACON_MISS);   /* is the card back on our channel? checkAp() asks the AP */
 		}
 	}
 	scanning = false;
