@@ -302,8 +302,11 @@ bool AnathemaFB::start(IOService *provider)
 		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
 		setProperty("IOFBDependentIndex", hw.head, 32);
+		// WindowServer takes a display's unit number (CGDisplayUnitNumber) from this one. Without it every monitor is unit 0, and WindowServer finds no saved
+		// arrangement for them: the second monitor went back to the right of the first at each plug and each restart.
+		setProperty("IOAccelIndex", hw.head, 32);
 		// and a place of its own in the registry (AnathemaFB@0, AnathemaFB@1): macOS writes this path into its saved arrangement
-		// (IODisplayLocation), where both monitors had the same one. This alone doesn't bring an arrangement back after a restart.
+		// (IODisplayLocation), where both monitors had the same one.
 		char place[12];
 		snprintf(place, sizeof place, "%x", (unsigned)hw.head);
 		setLocation(place);
