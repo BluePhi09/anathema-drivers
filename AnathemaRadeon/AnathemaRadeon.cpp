@@ -7,6 +7,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/radeon_desk.h"
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOLocks.h>
@@ -18,6 +19,7 @@
 
 extern "C" {
 void xb_xnu_init(void);
+int xkpi_desk_state(uint64_t *off, uint64_t *room);	// xkpi_amdgpu.c
 int xkpi_main(void *dev, const char *mode);	// xkpi_amdgpu.c, on the FreeBSD side
 int xb_guarded_call(int (*fn)(void *), void *arg, int *aborted);
 int xb_copyin(const void *uaddr, void *kaddr, size_t len);
@@ -140,6 +142,7 @@ public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	void offerDesk();
 	static void run(void *self, wait_result_t);
 	static int main_trampoline(void *self);
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
@@ -163,6 +166,7 @@ bool
 AnathemaRadeon::start(IOService *provider)
 {
 	thread_t t;
+	uint32_t apps = 0;
 
 	if (!IOService::start(provider))
 		return false;
@@ -178,15 +182,43 @@ AnathemaRadeon::start(IOService *provider)
 	xb_xnu_init();
 	IOLog("AnathemaRadeon: radeon=%s, %02x:%02x.%x\n", mode, device.pci->getBusNumber(),
 	    device.pci->getDeviceNumber(), device.pci->getFunctionNumber());
+	// WindowServer's open waits from here on, or it would find the desktop's screen before the GPU
+	if (PE_parse_boot_argn("radeonapps", &apps, sizeof(apps)) && (apps == 1 || apps == 2) && radeonPanelChip(device.pci->configRead16(kIOPCIConfigVendorID), device.pci->configRead16(kIOPCIConfigDeviceID)))
+		device.pci->setProperty(kRadeonDeskWait, true);
 	// amdgpu's init takes seconds and may wait on the GPU: not on IOKit's matching thread
 	retain();
 	if (kernel_thread_start(run, this, &t) != KERN_SUCCESS) {
+		device.pci->setProperty(kRadeonDeskWait, false);
 		release();
 		return false;
 	}
 	thread_deallocate(t);
 	registerService();
 	return true;
+}
+
+// AnathemaFB and AnathemaGA learn what there is (shared/radeon_desk.h)
+void
+AnathemaRadeon::offerDesk()
+{
+	IOPCIDevice *pci = device.pci;
+	RadeonScreens s = { 0, 0, 3, kRadeonScreensVersion };
+	const int have = xkpi_desk_state(&s.off, &s.room);
+	if (!radeonPanelChip(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID)))
+		return;
+	OSData *d = have & 1 ? OSData::withBytes(&s, sizeof(s)) : NULL;
+	if (d != NULL)
+		pci->setProperty(kRadeonScreensKey, d);
+	OSSafeReleaseNULL(d);
+	IOLog("AnathemaRadeon: desk: screens %s, programs %s\n", have & 1 ? "there" : "none", have & 2 ? "may" : "may not");
+	if ((have & 3) != 3)
+		return;
+	setProperty("AnathemaGPU3D", true);
+	pci->setProperty(kRadeonGPUKey, true);
+	pci->registerService();		// AnathemaAccel's Radeon personalities want the key
+	for (int ms = 0; pci->getProperty("AnathemaMetal") == NULL && ms < 15000; ms += 50)
+		IOSleep(50);
+	IOLog("AnathemaRadeon: desk: accelerator %s\n", pci->getProperty("AnathemaMetal") == kOSBooleanTrue ? "there" : "NOT there");
 }
 
 int
@@ -210,6 +242,9 @@ AnathemaRadeon::run(void *self, wait_result_t)
 		    "using the GPU\n", me->mode);
 	IOLog("AnathemaRadeon: radeon=%s finished: %d\n", me->mode, r);
 	me->setProperty("Result", (unsigned long long)(long long)r, 32);
+	if (r == 0 && !aborted)
+		me->offerDesk();
+	me->device.pci->setProperty(kRadeonDeskWait, false);
 	if (!aborted)
 		backlight(me->device.pci);	// radeonbl=follow stays here
 	me->release();

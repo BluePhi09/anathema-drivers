@@ -80,6 +80,17 @@ extern int (*xkpi_testenv_hook)(const char *name);
 int xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev);
 int xkpi_guard_check(const char *when);
 int xkpi_guard_verify(struct amdgpu_device *adev);
+int xkpi_guard_screens(uint64_t *off, uint64_t *room);
+
+/* For the desktop, once the stage is over (AnathemaRadeon.cpp): bit 0, the panel's hidden screens are set aside and the
+ * picture came through the stage unharmed; bit 1, programs may use the GPU. */
+static int screens_kept, picture_whole, gate_open;
+int xkpi_desk_state(uint64_t *off, uint64_t *room);
+int
+xkpi_desk_state(uint64_t *off, uint64_t *room)
+{
+	return ((screens_kept && picture_whole && xkpi_guard_screens(off, room) == 3 ? 1 : 0) | (gate_open ? 2 : 0));
+}
 int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
 void xkpi_trace_end(void);
 int xkpi_gate_enable(struct amdgpu_device *adev);
@@ -195,7 +206,7 @@ summary(void)
 		return;
 	}
 	adev = drm_to_adev(ddev);
-	xkpi_guard_verify(adev);
+	screens_kept = xkpi_guard_verify(adev);
 	printf("AnathemaRadeon: asic %s, family %u, rev %#x, apu %d, vram %llu MiB, gtt %llu MiB\n",
 	    amdgpu_asic_name[adev->asic_type], adev->family, adev->rev_id, (adev->flags & AMD_IS_APU) != 0,
 	    (unsigned long long)(adev->gmc.real_vram_size >> 20), (unsigned long long)(adev->gmc.gart_size >> 20));
@@ -324,7 +335,9 @@ xkpi_main(void *dev, const char *mode)
 	pause("radeon", 3 * hz);	/* amdgpu's delayed init work runs the IB tests after 2 s */
 	xkpi_trace_end();
 	summary();
-	xkpi_guard_check("after the stage");
+	picture_whole = !unload && xkpi_guard_check("after the stage");
+	if (unload)
+		xkpi_guard_check("after the stage");
 	if (unload) {
 		xkpi_pci_detach();
 		printf("AnathemaRadeon: stage %s: amdgpu removed\n", s->name);
@@ -333,7 +346,7 @@ xkpi_main(void *dev, const char *mode)
 	/* radeonapps=1 (or 2, no check of who asks): programs may use the GPU from here on (AnathemaRadeon.cpp's user client, xkpi_gate.c) */
 	if (!unload && xb_boot_arg("radeonapps", any, sizeof(any)) > 0 && (any[0] == '1' || any[0] == '2')) {
 		xkpi_step("apps");
-		r = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
+		r = gate_open = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
 		/* radeonpresent=1: the copy engine also takes the desktop's frames to the panel (xkpi_present.c) */
 		if (r && xb_boot_arg("radeonpresent", any, sizeof(any)) > 0 && any[0] == '1')
 			xkpi_present_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
