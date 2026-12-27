@@ -34,6 +34,7 @@
 #include "gpulimit.h"
 #include "surffence.h"
 #include "scantwin.h"
+#include "accelstate.h"
 #include "../accel.h"
 #ifndef AGPU_THIS_DRIVER            // AnathemaHSW builds this file too
 #define AGPU_THIS_DRIVER AGPU_DRIVER_NVCLEAN
@@ -135,6 +136,8 @@ static IOLock *pollLock;
 static Chan *liveChans;
 static volatile int serverLostPid;
 int nvc_server_lost(void) { return serverLostPid; }
+static uint64_t serverJobs;     // accelJobsPack; written by the poller alone, read without the lock
+uint64_t nvc_server_jobs(void) { return __atomic_load_n(&serverJobs, __ATOMIC_RELAXED); }
 static uint64_t cardAt;         // pollLock: when the card last finished a job of anyone
 void yieldThread(void *);
 static IOLock *leftLock;
@@ -252,6 +255,7 @@ static void pollThread(void *)
         int ends = 0;
         const uint64_t now = mk_now_ns();
         uint64_t wsFrom = 0;            // WindowServer's oldest job is out since then
+        uint64_t wsSubmitted = 0, wsDone = 0;
         for (Chan *c = liveChans; c; c = c->nextLive) {
             uint64_t done = nvc_accel_chan_completed(c->nv);
             if (gsync_fence_complete(c->fence, done)) more = true;
@@ -267,6 +271,7 @@ static void pollThread(void *)
                 c->jobDone = done; c->jobSince = cardAt = now;
                 if (c->uid != kWindowServer) { ended = c; ends++; }
             }
+            if (c->uid == kWindowServer) { wsSubmitted += c->submitted; wsDone += done; }
             if (c->uid == kWindowServer && workOut(c)) {
                 const uint64_t since = c->jobSince > c->busyFrom ? c->jobSince : c->busyFrom;
                 if (!wsFrom || since < wsFrom) wsFrom = since;
@@ -284,6 +289,9 @@ static void pollThread(void *)
             if (tell) { chanTell(c, done, ""); c->told = done; }
             else untold = true;
         }
+        // for so long the card has finished nothing: behind other programs' jobs every one of WindowServer's is out for long
+        const uint64_t still = wsFrom > cardAt ? wsFrom : cardAt;
+        __atomic_store_n(&serverJobs, accelJobsPack(wsFrom != 0, now > still ? now - still : 0, wsSubmitted, wsDone), __ATOMIC_RELAXED);
         if (tell) clock_interval_to_deadline(workLog(), kSecondScale, &nextTell);
         if (holdFrom && (cardAt > holdFrom || !wsFrom)) holdOver(cardAt > holdFrom ? cardAt : now, ends == 1 ? ended : nullptr);
         if (shareRunning && wsFrom && !holdFrom) {

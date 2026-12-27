@@ -24,7 +24,7 @@ typedef uint64_t IOByteCount;
 enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIOReturnBadArgument = 3, kIOReturnNoMemory = 4 };
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
-enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kANFBNoCursor = 4 };
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
 enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
 #define FB_LOG(...) do { char b[256]; snprintf(b, sizeof b, __VA_ARGS__); } while (0)
 
@@ -79,6 +79,10 @@ static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
+static bool changed;
+static uint32_t lookIn;
+static bool intelSocketsChanged(FBHW *) { return changed; }
+static uint32_t intelLookAgain(FBHW *) { return lookIn; }
 static bool intelCursorImage(FBHW *, const uint32_t *p) { memcpy(plane, p, sizeof plane); shown++; return true; }
 
 struct IOFramebuffer : IOService {
@@ -101,6 +105,8 @@ struct AnathemaFB : IOFramebuffer {
 #include "fb_client.inc"
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	IOTimerEventSource *plugTimer = nullptr;
+	bool plugAsked = true;
+	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
 	bool poweredOff = false;
@@ -205,6 +211,15 @@ static void testPlugAsleep()
 	t.ms = 0;
 	AnathemaFB::plugSettled(&fb, &t);
 	CHECK(replugs == 1 && !t.ms);
+	// no interrupt: a look of our own every now and then, and work only when a socket has changed
+	lookIn = 2000;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(replugs == 1 && t.ms == 2000);
+	changed = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(replugs == 2 && t.ms == 2000);
+	changed = false;
+	lookIn = 0;
 }
 
 static void testEdidBlock()

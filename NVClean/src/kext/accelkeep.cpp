@@ -13,6 +13,7 @@
 #include <sys/fcntl.h>
 #include <sys/uio.h>
 #include <sys/errno.h>
+#include <sys/sysctl.h>
 #include <kern/clock.h>
 #include "../mk.h"
 #include "accelkeep.h"
@@ -157,6 +158,39 @@ void persist_accel_result(bool good, const char *why)
     if (!accelLock) return;
     IOLockLock(accelLock);
     if (good) accelGood(accel); else accelFailed(accel);
+    accelKeep(why);
+    IOLockUnlock(accelLock);
+}
+
+// The processes that ran or wanted to in the last minute, on average: a slow PC shows there. (WindowServer's own processor time would say more,
+// but no interface for kexts has it.)
+struct LoadText { char text[16]; };
+static LoadText loadNow()
+{
+    LoadText t = { "unknown" };
+    struct { uint32_t ldavg[3]; long fscale; } l = {};      // struct loadavg, which not every SDK shows to kexts
+    size_t size = sizeof(l);
+    if (!sysctlbyname("vm.loadavg", &l, &size, nullptr, 0) && l.fscale > 0)
+        snprintf(t.text, sizeof(t.text), "%u.%02u", (unsigned)(l.ldavg[0] / l.fscale), (unsigned)(l.ldavg[0] % l.fscale * 100 / l.fscale));
+    return t;
+}
+
+// What there is to see when acceleration is switched off because no picture came.
+void accel_no_picture_log(AccelWait verdict, uint64_t waited, uint64_t limit, uint64_t firstOpen, const AccelJobs &jobs)
+{
+    char age[64];
+    if (jobs.out) snprintf(age, sizeof(age), "one is out, the card finished nothing for %u ms", jobs.ageMs);
+    else strlcpy(age, jobs.known ? "none is out" : "nobody has looked at them yet", sizeof(age));
+    mk_log("desktop: no picture in %llu ms (limit %llu ms, WindowServer's first open %llu ms after the start): %s", waited / 1000000,
+           limit / 1000000, firstOpen / 1000000, verdict == kAccelStuck ? "the card is stuck" : "the PC is slow, nothing against the card");
+    mk_log("desktop: WindowServer's jobs on the card: %u submitted, %u finished, %s; load %s", jobs.submitted, jobs.finished, age, loadNow().text);
+}
+
+void persist_accel_slow(const char *why)
+{
+    if (!accelLock) return;
+    IOLockLock(accelLock);
+    accelSlow(accel);
     accelKeep(why);
     IOLockUnlock(accelLock);
 }

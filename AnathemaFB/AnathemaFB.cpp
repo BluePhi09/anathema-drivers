@@ -109,6 +109,9 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
+	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
+	uint32_t gtStormsSaid;
+	volatile bool plugAsked;       // by the interrupt; else a look of our own
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
 	static void flipTick(OSObject *owner, IOTimerEventSource *t);
@@ -391,6 +394,10 @@ void AnathemaFB::stop(IOService *provider)
 void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (fb->gtStorms != fb->gtStormsSaid) {
+		fb->gtStormsSaid = fb->gtStorms;
+		if (fb->gtStormsSaid <= 8) FB_LOG("intel: the 3D interrupt didn't stop: off for a while (%u)", fb->gtStormsSaid);
+	}
 	if (!fb->poweredOff) {
 		intelFlipCheck(&fb->hw);
 		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) FB_LOG("intel: interrupts had stopped: on again");
@@ -407,31 +414,37 @@ void AnathemaFB::startInterrupts()
 	irqLoop = IOWorkLoop::workLoop();
 	irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, hw.pci, index);
 	plugTimer = IOTimerEventSource::timerEventSource(this, plugSettled);
-	IOReturn rc = kIOReturnNoMemory;
-	if (!irqLoop || !irqSource || !plugTimer || (rc = irqLoop->addEventSource(irqSource)) != kIOReturnSuccess) {
-		FB_LOG("intel: no interrupt (index %d, type %d, loop %d, source %d, 0x%x): no vblank or hot plug events", index, type,
-		       irqLoop != nullptr, irqSource != nullptr, rc);
+	if (!irqLoop || !plugTimer || irqLoop->addEventSource(plugTimer) != kIOReturnSuccess) {
+		FB_LOG("intel: no work loop: no vblank or hot plug events");
 		OSSafeReleaseNULL(irqSource);
 		OSSafeReleaseNULL(plugTimer);
 		OSSafeReleaseNULL(irqLoop);
 		return;
 	}
-	irqLoop->addEventSource(plugTimer);
-	irqSource->enable();
-	intelIrqEnable(&hw, true);
-	// two frames, to say in the log whether they arrive
-	IOSleep(100);
-	FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
-	setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
+	const IOReturn rc = irqSource ? irqLoop->addEventSource(irqSource) : kIOReturnNoMemory;
+	if (rc != kIOReturnSuccess) {
+		FB_LOG("intel: no interrupt (index %d, type %d, 0x%x): no vblank, a look at the sockets now and then", index, type, rc);
+		OSSafeReleaseNULL(irqSource);
+	} else {
+		irqSource->enable();
+		intelIrqEnable(&hw, true);
+		// two frames, to say in the log whether they arrive
+		IOSleep(100);
+		FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
+		setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
+	}
+	if (uint32_t ms = intelLookAgain(&hw)) plugTimer->setTimeoutMS(ms);
 }
 
 void AnathemaFB::stopInterrupts()
 {
-	if (!irqSource) return;
-	intelIrqEnable(&hw, false);
-	irqSource->disable();
+	if (!plugTimer) return;
+	if (irqSource) {
+		intelIrqEnable(&hw, false);
+		irqSource->disable();
+	}
 	plugTimer->cancelTimeout();
-	irqLoop->removeEventSource(irqSource);
+	if (irqSource) irqLoop->removeEventSource(irqSource);
 	irqLoop->removeEventSource(plugTimer);
 	OSSafeReleaseNULL(irqSource);
 	OSSafeReleaseNULL(plugTimer);
@@ -447,6 +460,7 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 		fb->vblankAt = mach_absolute_time();
 		fb->irqClient[0].call();
 	}
+	if (ev & kIDEvGTStorm) fb->gtStorms++;
 	return ev & (kIDEvHotplug | kIDEvStorm);
 }
 
@@ -454,6 +468,7 @@ void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
 	if (intelIrqOff(&fb->hw)) FB_LOG("intel: the display interrupt doesn't stop: off, no vblank or hot plug events any more");
+	fb->plugAsked = true;
 	fb->plugTimer->setTimeoutMS(500);
 }
 
@@ -464,12 +479,16 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	int r = 0;
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
 		AnathemaFB *fb = (AnathemaFB *)o;
-		if (!fb->poweredOff) *(int *)res = intelReplug(&fb->hw);
+		if (fb->poweredOff) return kIOReturnSuccess;
+		*(int *)res = fb->plugAsked || intelSocketsChanged(&fb->hw) ? intelReplug(&fb->hw) : 5;
 		return kIOReturnSuccess;
 	};
 	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
 	else look(fb, &r, nullptr, nullptr, nullptr);
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
+	fb->plugAsked = false;
+	if (uint32_t ms = intelLookAgain(&fb->hw)) fb->plugTimer->setTimeoutMS(ms);
+	if (r > 3) return;                                         // still no monitor, or nothing has changed
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "another monitor");
 	if (r == 3) {
 		fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
@@ -481,7 +500,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	if (i < 0 || !(irqSource || (i == 1 && hw.kind == kFBSvga))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	if (i < 0 || !(irqSource || (i == 1 && (hw.kind == kFBSvga || plugTimer)))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
 	return kIOReturnSuccess;
@@ -968,7 +987,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 	switch (attribute) {
 	case kConnectionEnable:
 	case kConnectionCheckEnable:
-		if (value) *value = 1;
+		if (value) *value = !(hw.intel && intelNoMonitor(&hw));
 		return kIOReturnSuccess;
 	case kConnectionFlags:
 		if (value) *value = builtIn() ? kIOConnectionBuiltIn : 0;
@@ -1215,6 +1234,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		d->pid = deskPid;
 		d->frames = intelFlipFrames(&hw);
 		d->pipe = intelFlipAsked(&hw, false);
+		d->dark = intelNoMonitor(&hw);
 		return kIOReturnSuccess;
 	}
 	if (name->isEqualTo(kIntelDeskMark)) {

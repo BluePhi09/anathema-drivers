@@ -109,7 +109,7 @@ class NVCleanFB : public IOFramebuffer {
     void offerCard(const char *when);
     void nameAccelerator();
     static bool recordRead(void *ctx, bool mayStart);
-    void accelOff(const char *why, bool failed);
+    void accelOff(const char *why, bool failed, bool slow = false);
     void cardLost(const char *why);
     uint32_t pipeOpens();
     void serverOpens();
@@ -481,8 +481,9 @@ IOReturn nvc_metal_off(bool noAnswer, bool *did)
     return kIOReturnSuccess;
 }
 
-// failed: it was tried and did not work, which counts against the next start; else it was not tried.
-void NVCleanFB::accelOff(const char *why, bool failed)
+// failed: it was tried and did not work, which counts against the next start; slow: tried, and the PC did not get to a picture in time, which
+// doesn't; else it was not tried.
+void NVCleanFB::accelOff(const char *why, bool failed, bool slow)
 {
     if (!s->offerPipe || !OSCompareAndSwap(0, 1, &s->accelIsOff)) return;
     desktopOffered = false;
@@ -492,8 +493,10 @@ void NVCleanFB::accelOff(const char *why, bool failed)
     mk_trace_pin("acceleration off: %s", why);
     if (failed) picture_line(s->shortLives >= kAccelShortLives ? "The graphics card stopped working. Continuing without it."
                                                                : "The graphics card didn't start. Continuing without it.", true);
+    else if (slow) picture_line("The desktop took too long to start. Continuing without the graphics card.", true);
     if (!s->forced) {
         if (failed) persist_accel_result(false, why);
+        else if (slow) persist_accel_slow(why);
         else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
     }
     // a plain desktop is drawn into the first surface: it has to be the one that is shown
@@ -695,9 +698,14 @@ void NVCleanFB::accelWatch(void *ctx)
                        "com.apple.CoreDisplay.plist decide that)");
                 continue;
             }
-            if (now - waits < accelPictureLimitNs(firstOpen)) continue;
+            const AccelJobs jobs = accelJobsUnpack(nvc_server_jobs());
+            const uint64_t limit = accelPictureLimitNs(firstOpen);
+            const AccelWait verdict = accelNoPicture(now - waits, kAccelFirstPictureNs, limit, jobs, nvc_accel_limit_ms());
+            if (verdict == kAccelWaits) continue;
             const int pid = s->serverPid;
-            fb->accelOff("no picture came from the card", true);
+            accel_no_picture_log(verdict, now - waits, limit, firstOpen, jobs);
+            if (verdict == kAccelStuck) fb->accelOff("no picture came from the card", true);
+            else fb->accelOff("no picture came in time, the PC is slow", false, true);
             endServer(pid);                             // macOS starts another, which finds a plain display
         } else if (!unused && !s->drawnPlain && !s->accelGood && now - at >= kAccelNoPipeNs) {
             unused = true;                              // an older shared cache, or useIOP=false: nothing to say about the card
