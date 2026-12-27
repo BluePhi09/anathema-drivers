@@ -724,6 +724,16 @@ static uintptr_t ga_populateAccelConfig(void *self, uintptr_t config, uintptr_t,
 	c[0x45] = 0;
 	c[0x47] = pipesOffered((AnathemaGA *)self) ? 1 : 0;      // display-pipe user clients (type 4) only where there are pipes
 	*(uint64_t *)(c + 0x48) = 0xf;
+	// How many framebuffers may have a display pipe; the family's own value is 1, and found_framebuffer then refuses the second
+	// output: its monitor stays black as soon as Metal is on. (Found by trying: 1 -> 2 at 0x28 gives the second one its pipe.)
+	uint32_t outputs = 0;
+	if (OSIterator *it = ((AnathemaGA *)self)->st.pci ? ((AnathemaGA *)self)->st.pci->getChildIterator(gIOServicePlane) : nullptr) {
+		while (OSObject *o = it->getNextObject()) outputs += OSDynamicCast(IOFramebuffer, o) != nullptr;
+		it->release();
+	}
+	uint32_t *pipes = (uint32_t *)(c + 0x28);
+	if (pipesOffered((AnathemaGA *)self) && outputs > 1 && *pipes == 1) *pipes = outputs;
+	IOLog("anathema-ga: %u outputs, display pipes for up to %u\n", outputs, *pipes);
 	return 0;
 }
 ANA_STUB(ga_configureDevice, "configureDevice", 1)
