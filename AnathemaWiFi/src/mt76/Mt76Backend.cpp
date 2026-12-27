@@ -974,12 +974,13 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		pollOnly = 0;
 	} else if (found) {
 		pollFound++;
-		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
+		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 200 in a row do: a second,
+		 * for 0.1 s without one was seen in a busy VM though the interrupt worked */
 		pollOnly = irqCount == irqSeen ? pollOnly + 1 : 0;
 		/* one lost seldom comes alone, and each costs the time to the next look: come back soon for a second */
 		if (pollOnly)
 			pollSoon = 200;
-		if (irq && !irqDead && pollOnly >= 20) {
+		if (irq && !irqDead && pollOnly >= 200) {
 			irqDead = true;
 			LOG("the card's interrupt does not arrive (%u so far): polling every 5 ms", irqCount);
 		}

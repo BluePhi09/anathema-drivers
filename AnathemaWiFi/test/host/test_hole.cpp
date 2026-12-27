@@ -180,6 +180,12 @@ int main()
 				run(2);
 			}
 			T(waited < 1000, "300 frames, 100 interrupts lost: %u ms of waiting", waited);
+			for (int i = 0; i < 25; i++) { c.put(q, ok); cause(bits[q], true); run(5); }
+			T(!c.b->irqDead, "given up after 0.1 s of late interrupts");
+			for (int i = 0; i < 300; i++) { c.put(q, ok); cause(bits[q], true); run(5); }
+			T(c.b->irqDead, "a dead interrupt went unnoticed");
+			cause(bits[q], false); run(5);
+			T(!c.b->irqDead, "an interrupt came and was not noticed");
 			run(3000);
 			T(c.t.due - kitNs > 5000000ull, "still looking every 5 ms 3 s later");
 		}

@@ -24,5 +24,6 @@ try 'a lost interrupt: the rings are read, the cause stays' '	uint32_t found = l
 try 'the cause is cleared, the enable not written again' '		wr(MT_WFDMA0_HOST_INT_ENA, irqMask);' '		;'
 try 'after a lost interrupt the next look is far away' '			pollSoon = 200;' '			;'
 try 'the quick looks never end' '		pollSoon--;' '		;'
+try 'given up for dead after 0.1 s' 'pollOnly >= 200)' 'pollOnly >= 20)'
 [ $bad = 0 ] && echo "mutants_hole: $n of $n caught"
 exit $bad
