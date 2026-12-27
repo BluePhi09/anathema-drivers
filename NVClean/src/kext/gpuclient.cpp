@@ -5,7 +5,9 @@
 // owns the sync objects (gpusync.cpp) and the CPU mappings; the RM work is behind accel.h.
 //
 // Locks: one per connection (tables), none device-wide on the submit path. Waits never hold a connection's lock.
-// Order: a channel's lock, the connection's, pollLock, then gpusync.cpp's and gpulimit.cpp's.
+// Order: a channel's lock, the connection's, scanpipe.cpp's pipeLock, the card copy's (cardcopy.cpp), pollLock, then gpusync.cpp's and
+// gpulimit.cpp's. The card copy asks who is on the card with its own lock held (nvc_card_busy): so nothing under pollLock may call
+// into scanpipe.cpp or cardcopy.cpp.
 // A connection's lock may be held for as long as its program's work runs (VM_BIND waits for it). So nobody waits for one while
 // holding a lock that other programs need, and clientsLock, which every open and close takes, is never held while taking another.
 //
