@@ -2255,7 +2255,7 @@ int IwlBackend::tx(const void *frame, size_t len)
 		txFull = true;
 		return kWiFiErrBusy;
 	}
-	uint8_t hdr[24];
+	uint8_t hdr[24] = {};
 	uint8_t body[2400];
 	if (len - 14 + 8 > sizeof body)
 		return kWiFiErrInval;
@@ -2301,7 +2301,7 @@ int IwlBackend::sendEapol(const uint8_t *eapol, size_t len, bool protect)
 	memcpy(eth + 6, mac, 6);
 	eth[12] = 0x88; eth[13] = 0x8e;
 	memcpy(eth + 14, eapol, len);
-	uint8_t hdr[24], body[8 + 512];
+	uint8_t hdr[24] = {}, body[8 + 512];
 	wle16(hdr, 0x0108);
 	wle16(hdr + 2, 0);
 	memcpy(hdr + 4, cur.r.bssid, 6);
@@ -3164,7 +3164,7 @@ void IwlBackend::pmfWork()
 
 int IwlBackend::sendAuth()
 {
-	uint8_t hdr[24], body[6];
+	uint8_t hdr[24] = {}, body[6];
 	wle16(hdr, 0x00b0);
 	wle16(hdr + 2, 0);
 	memcpy(hdr + 4, cur.r.bssid, 6);
@@ -3198,7 +3198,7 @@ void IwlBackend::protectAgain()
  */
 int IwlBackend::saeAuth()
 {
-	uint8_t hdr[24], body[ANX_SAE_FRAME_MAX], in[ANX_SAE_FRAME_MAX], rnd[64];
+	uint8_t hdr[24] = {}, body[ANX_SAE_FRAME_MAX], in[ANX_SAE_FRAME_MAX], rnd[64];
 	const uint64_t deadline = nowMs() + 5000;
 	uint64_t protectedAt = nowMs();
 	int commits = 0, confirms = 0, r = -1;
@@ -3282,7 +3282,7 @@ int IwlBackend::saeAuth()
 
 int IwlBackend::sendAssoc(const WiFiJoinParams &p)
 {
-	uint8_t hdr[24], body[256];
+	uint8_t hdr[24] = {}, body[256];
 	uint32_t o = 0;
 	wle16(hdr, 0x0000);                      /* association request */
 	wle16(hdr + 2, 0);
@@ -3774,7 +3774,7 @@ void IwlBackend::doDisconnect(uint16_t reason, bool sendDeauth)
 	IOLockUnlock(evLock);
 	if (sendDeauth && dataQueue >= 0 && linkState != kLinkDown) {
 		const bool sealed = pmfOn();            /* in clear the access point would not believe it either */
-		uint8_t hdr[24], body[2];
+		uint8_t hdr[24] = {}, body[2];
 		wle16(hdr, sealed ? 0x40c0 : 0x00c0);
 		wle16(hdr + 2, 0);
 		memcpy(hdr + 4, cur.r.bssid, 6);

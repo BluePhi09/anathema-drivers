@@ -77,6 +77,9 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_scan_key.cpp $O -o "$t/test_scan_key"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_scan_key"
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_header.cpp $O -o "$t/test_header"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_header"
 # and numbers out of range from a card, or one that is gone
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_bounds.cpp $O -o "$t/test_bounds"

@@ -786,6 +786,9 @@ int IwlGen1Backend::sendFrame(const uint8_t *hdr, uint32_t hdrLen, const uint8_t
 	tc->dram_msb_ptr = (uint8_t)(scratch >> 32);
 	uint8_t *mh = b + 4 + sizeof *tc;
 	memcpy(mh, hdr, hdrLen);
+	/* TX_CMD_FLG_SEQ_CTL has the firmware number the frame, but the field's low four bits are the fragment number: with
+	 * anything but 0 there the access point acknowledges the frame and waits for the other pieces for ever */
+	wle16(mh + 22, 0);
 	uint8_t *f = mh + hdrLen;
 	if (pad) { f[0] = 0; f[1] = 0; f += pad; }
 	if (encrypt) {
