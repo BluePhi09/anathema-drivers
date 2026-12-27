@@ -18,12 +18,20 @@ static const EndpointDescriptor *getNextEndpointDescriptor(const ConfigurationDe
 }
 struct IOUSBHostCompletion { void *owner, *parameter; void (*action)(void *, void *, IOReturn, uint32_t); };
 static int opened, requests; static std::string heard;
-struct IOUSBHostPipe : OSObject { int io(IOMemoryDescriptor *m, uint32_t n, IOUSBHostCompletion *c, uint32_t) { if (!opened) abort(); if (refused()) return kIOReturnNoMemory; heard.append((char *)m->b.data(), n); c->action(c->owner, c->parameter, 0, n); return 0; } void clearStall(bool) {} };
+struct IOUSBHostPipe : OSObject { int io(IOMemoryDescriptor *m, uint32_t n, IOUSBHostCompletion *c, uint32_t) { if (!opened) abort(); if (refused()) return kIOReturnNoMemory; if (held) abort();    /* two transfers at a time */
+        if (mode == 1) { c->action(c->owner, c->parameter, kIOReturnNotResponding, 0); return 0; }      /* silent: its time ran out */
+        if (mode == 2) { held = c; return 0; }                                                          /* no end at all */
+        heard.append((char *)m->b.data(), n);
+        if (mode == 3) { c->action(c->owner, c->parameter, 0, odd); return 0; }                         /* an odd count */
+        c->action(c->owner, c->parameter, 0, n); if (mode == 4) c->action(c->owner, c->parameter, 0, n);        /* its end twice */
+        return 0; } void clearStall(bool) { stalls++; }
+    static inline IOUSBHostCompletion *held; static inline int mode, stalls; static inline uint32_t odd;
+    static void aborted() { if (auto *c = held) { held = nullptr; c->action(c->owner, c->parameter, kIOReturnAborted, 0); } } };
 struct IOUSBHostDevice; static int offered;
 struct IOUSBHostInterface : IOService {
     StandardUSB::InterfaceDescriptor i{}; StandardUSB::ConfigurationDescriptor c;
     const StandardUSB::InterfaceDescriptor *getInterfaceDescriptor() { return &i; } const StandardUSB::ConfigurationDescriptor *getConfigurationDescriptor() { return &c; }
-    bool open(IOService *) { if (refused()) return false; opened++; return true; } void close(IOService *) { opened--; }
+    bool open(IOService *) { if (refused()) return false; opened++; return true; } void close(IOService *) { IOUSBHostPipe::aborted(); opened--; }
     int deviceRequest(StandardUSB::DeviceRequest &, void *, uint32_t &, int) { requests++; return refused() ? kIOReturnNoMemory : 0; }
     IOUSBHostPipe *copyPipe(uint8_t) { return refused() ? nullptr : new IOUSBHostPipe; }
 };
@@ -64,5 +72,18 @@ int main() {
         CHECK(in->refs == 1 && dev->refs == 1, "%d holders of the interface, %d of the adapter", (int)in->refs, (int)dev->refs);
         in->release(); dev->release();
     });
+    /* 4, 5, 6, 7: the adapter goes silent, answers oddly, ends a transfer twice or never; then it is well again, or pulled */
+    failAt = 0; typedef IOUSBHostPipe P;
+    for (int mode = 1; mode <= 4; mode++) for (uint32_t odd : {0u, 1u, 100000u, ~0u}) for (int pull = 0; pull < 2; pull++) {
+        auto *dev = new IOUSBHostDevice; auto *in = new IOUSBHostInterface; dev->in = in; auto *d = new AnathemaUSBConsole; opened = 0; heard.clear(); P::mode = P::stalls = 0; P::odd = odd;
+        auto ticks = [&](int n) { while (n--) { clockNs += 100000000ull; msgbufp->msg_bufx = (msgbufp->msg_bufx + 7) % msgbufp->msg_size; d->tick(d->timer); } };
+        CHECK(d->start(dev), "no start"); ticks(50); P::mode = mode; const int lines = logLines; ticks(6000);        /* ten minutes */
+        CHECK(logLines - lines < 40, "mode %d: %d lines in ten minutes", mode, (int)(logLines - lines));
+        if (mode == 1) CHECK(P::stalls > 5 && P::stalls < 1500, "asked %d times in ten minutes", P::stalls);
+        if (pull) { d->willTerminate(dev, 0); CHECK(!opened && !dev->devOpened, "pulled: still open"); d->tick(d->timer); }
+        else { P::mode = 0; P::aborted(); heard.clear(); ticks(1200); CHECK(heard.size() > 1000, "mode %d: well again, %zu bytes", mode, heard.size()); }
+        d->stop(dev); CHECK(!opened && !dev->devOpened && !gActive, "mode %d: something stays open", mode);
+        d->release(); CHECK(in->refs == 1 && dev->refs == 1, "mode %d: holders left", mode); in->release(); dev->release();
+    }
     return bad != 0;
 }
