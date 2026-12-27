@@ -56,7 +56,7 @@ try $B 'as long as it says' '				if (later > 2000)
 					later = 2000;' ''
 try $B 'never again' 'comebacks < 2' 'false'
 try $B 'again without protection as well' 'later && protect > 0 && comebacks' 'later && comebacks'
-try $B 'switched off while it waits' 'if (waitEvents(EV_QUIT, later) & EV_QUIT) {' 'if (IOSleep(later), false) {'
+try $B 'switched off while it waits' 'if ((waitEvents(EV_QUIT, later) & EV_QUIT) || !up) {' 'if (IOSleep(later), false) {'
 try $B 'the pairwise key without the mark' 'pmf.on ? IWL_SEC_KEY_FLAG_MFP : 0);' '0);'
 try $B 'the wrong key flags' 'IWL_SEC_KEY_FLAG_MCAST_KEY | IWL_SEC_KEY_FLAG_MFP;' 'IWL_SEC_KEY_FLAG_MFP;'
 try $B 'the key without its number' '	memcpy(&k.u.add.rx_seq, ipn, 6);
