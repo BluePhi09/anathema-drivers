@@ -65,6 +65,7 @@
 #include "../shared/irq_storm.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
@@ -272,6 +273,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     void chooseInterrupt();
     bool registerInterrupt(IOService *provider);
 
@@ -379,6 +381,7 @@ bool AnathemaEM::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaEM::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -1375,7 +1378,10 @@ bool AnathemaEM::start(IOService *provider) {
     hw->subsystem_id = pci->configRead16(kIOPCIConfigSubSystemID);
     if (em_set_mac_type(hw)) { LOG("unknown MAC type"); goto fail; }
     if (keepsMaster()) pci->setBusMasterEnable(true);
-    else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    else {
+        anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+        anaKeepBack(pci);
+    }
     if (hw->mac_type == em_pchlan) hw->revision_id = dev & 0x0f;
     switch (hw->mac_type) {
     case em_82540: case em_82545: case em_82574: case em_82576: case em_i350: case em_i210:
@@ -1554,6 +1560,7 @@ void AnathemaEM::stop(IOService *provider) {
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaEM");
     if (pci) pci->close(this);
     osdep.mem_bus_space_handle = 0;
     super::stop(provider);

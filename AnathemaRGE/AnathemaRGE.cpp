@@ -21,6 +21,7 @@
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include "../shared/pci_d3.h"
 #include "../shared/rx_watch.h"
 #include <IOKit/network/IOEthernetController.h>
@@ -135,6 +136,7 @@ private:
     bool allocDma(DmaBlock &b, size_t bytes);
     bool allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     void serve();
     void restart(const char *why);
     void quiesce();
@@ -253,6 +255,7 @@ bool AnathemaRGE::allocPages(DmaBlock &b, uint64_t *pa, uint32_t pages) {
 }
 
 void AnathemaRGE::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -473,6 +476,7 @@ bool AnathemaRGE::start(IOService *provider) {
     /* bus mastering stays off until rge_attach has reset the chip: firmware or Windows may have left its receiver on
      * with ring addresses that now belong to somebody else */
     pci->setBusMasterEnable(false);
+    anaKeepBack(pci);
 
     sc.sc_dev.dv_xname = "AnathemaRGE";
     sc.sc_ctx = this;
@@ -581,7 +585,7 @@ fail:
  * finished (Transactions Pending in the PCI Express device status). The rings and buffers may go only after it. */
 void AnathemaRGE::quiesce() {
     if (sc.rge_regs && touched && !asleep) rge_stop(&sc);
-    pci->setBusMasterEnable(false);
+    anaPCIQuiet(pci);
     uint16_t cmd = pci->configRead16(kIOPCIConfigCommand), st = 0;
     if (sc.sc_pcie_off)
         for (int i = 0; i < 100 && cmd != 0xffff && ((st = pci->configRead16(sc.sc_pcie_off + 0x0a)) & 0x20); i++) IOSleep(1);
@@ -602,6 +606,7 @@ void AnathemaRGE::stop(IOService *provider) {
     if (timer) { workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
     if (kick) { workLoop->removeEventSource(kick); kick->release(); kick = NULL; }
     if (irq) { workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaRGE");
     if (pci) pci->close(this);
     super::stop(provider);
 }

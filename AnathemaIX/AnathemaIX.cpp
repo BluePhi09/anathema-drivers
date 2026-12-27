@@ -59,6 +59,7 @@
 #include "../shared/net_card.h"
 #include "../shared/irq_storm.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_keep.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -193,6 +194,7 @@ private:
 
     bool allocDma(DmaBlock &b, size_t bytes);
     void freeDma(DmaBlock &b);
+    AnaKeep keep;                 /* the card didn't confirm its end: rings and buffers stay */
     bool setupInterrupts(IOService *provider);
     void addMedia();
     void addMedium(IOMediumType type, ixgbe_link_speed speed, ixgbe_link_speed advertise);
@@ -272,6 +274,7 @@ bool AnathemaIX::allocDma(DmaBlock &b, size_t bytes) {
 }
 
 void AnathemaIX::freeDma(DmaBlock &b) {
+    if (anaKept(&keep, b.cmd, b.md)) { b.cmd = NULL; b.md = NULL; }
     if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = NULL; }
     if (b.md) { b.md->complete(); b.md->release(); b.md = NULL; }
     b.va = NULL;
@@ -1144,6 +1147,7 @@ bool AnathemaIX::start(IOService *provider) {
 
     if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
     anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
+    anaKeepBack(pci);
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1261,6 +1265,7 @@ void AnathemaIX::stop(IOService *provider) {
     if (linkIrq) { linkIrq->disable(); workLoop->removeEventSource(linkIrq); linkIrq->release(); linkIrq = NULL; }
     if (irq) { irq->disable(); workLoop->removeEventSource(irq); irq->release(); irq = NULL; }
     anaPCIQuiet(pci);
+    anaKeepAsk(&keep, pci, txRing.md != NULL, "AnathemaIX");
     if (pci) pci->close(this);
     hw.hw_addr = NULL;
     super::stop(provider);
