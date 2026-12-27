@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 #include "colour_screen.h"
 #include "svga_core.h"
+#include "card_read.h"
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/OSAtomic.h>
 
@@ -197,7 +198,7 @@ bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 		const uint8_t *from = (const uint8_t *)screen->getVirtualAddress();
 		uint8_t *to = (uint8_t *)ram->getBytesNoCopy();      // the RAM until the exchange, the card's memory after it
 		for (uint32_t y = 0; y < h; y++) {
-			memcpy(sent + (size_t)y * w, from + (size_t)y * stride, (size_t)w * 4);
+			cardRead(sent + (size_t)y * w, from + (size_t)y * stride, (size_t)w * 4);
 			memcpy(to + (size_t)y * stride, sent + (size_t)y * w, (size_t)w * 4);
 		}
 	}
