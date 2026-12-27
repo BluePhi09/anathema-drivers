@@ -425,30 +425,48 @@ bool clockMail(IDisp *d, uint32_t value, uint32_t wanted)
 	return false;
 }
 
-// The display clock. One that runs stays as it is: what the firmware chose fits this chip
+// The display clock's rates, by the fuse that limits them (i915_reg.h SKL_DFSM_CDCLK_LIMIT), their select field (CDCLK_CTL) and the
+// voltage step the power controller has to hear (intel_cdclk.c skl_calc_voltage_level); all MIT
+const uint32_t LIMIT_FUSE = 0x51000, CD_OVERRIDE = 1u << 19;
+const struct { uint32_t kHz, select, letter; } kClock[4] = {{675000, 3, 3}, {540000, 1, 2}, {450000, 0, 1}, {337500, 2, 0}};
+
+// The display clock. One that runs stays as it is: what the firmware chose fits this chip. One that is off starts in the order of
+// i915's skl_set_cdclk() (MIT) with its workaround 1183 (the override bit)
 bool displayClock(IDisp *d)
 {
-	uint32_t lc;
+	uint32_t lc, letter;
 	if (!steady(d, at(d, LCPLL1), &lc)) return false;
 	if ((lc & LOCKED) != LOCKED) {
 		uint32_t c1;
 		if (lc & ON) { LOG(d, "gen9: the display clock's PLL has no lock (%08x)", lc); return false; }
 		if (!steady(d, at(d, CTRL1), &c1) || !clockMail(d, 3, 1)) { LOG(d, "gen9: the display clock may not be started"); return false; }
-		put(d, CDCLK, 2u << 26 | 0x2A1);                          // 337.5 MHz, the lowest
+		// the rate it ran at before the sleep, else the highest this chip's fuse allows: the modes on offer need it
+		uint32_t fuse;
+		if (!steady(d, LIMIT_FUSE, &fuse)) return false;
+		uint32_t pick = fuse >> 23 & 3;
+		for (uint32_t i = pick; i < 4; i++) if (kClock[i].kHz == d->cdclkSeen) pick = i;
+		const uint32_t rate = kClock[pick].select << 26 | (kClock[pick].kHz / 500 - 2);
+		letter = kClock[pick].letter;
+		put(d, CDCLK, rate);
+		put(d, CDCLK, rate | CD_OVERRIDE);
 		put(d, CTRL1, (c1 & ~0x3fu) | 2u << 1 | 1);               // DPLL0 at 810 MHz
-		if ((get(d, CDCLK) & 0xc0007ff) != (2u << 26 | 0x2A1) || (get(d, CTRL1) & 0x3f) != (2u << 1 | 1)) {     // else it runs at nobody knows what
+		if ((get(d, CDCLK) & 0xc0007ff) != rate || (get(d, CTRL1) & 0x3f) != (2u << 1 | 1)) {     // else it runs at nobody knows what
 			LOG(d, "gen9: the display clock doesn't take its rate (%08x)", get(d, CDCLK));
 			return false;
 		}
 		put(d, LCPLL1, ON);
 		if (!wait(d, at(d, LCPLL1), LOCKED, LOCKED, 5000)) { LOG(d, "gen9: the display clock's PLL doesn't lock"); return false; }
-		if (!clockMail(d, 0, 0)) LOG(d, "gen9: the power controller doesn't take the display clock");
+		put(d, CDCLK, CD_OVERRIDE);
+		put(d, CDCLK, rate | CD_OVERRIDE);
+		put(d, CDCLK, rate);
+		flush(d, CDCLK);
+		if (!clockMail(d, letter, 0)) LOG(d, "gen9: the power controller doesn't take the display clock");
 	}
 	uint32_t cd;
 	if (!steady(d, at(d, CDCLK), &cd)) return false;
 	uint32_t kHz = ((cd & 0x7ff) + 2) * 500;
 	if (kHz < 300000 || kHz > 675000) { LOG(d, "gen9: display clock %08x?", cd); return false; }
-	d->cdclkKHz = kHz;
+	d->cdclkKHz = d->cdclkSeen = kHz;
 	return true;
 }
 
@@ -602,7 +620,7 @@ bool idi::gen9Mode(IDisp *d, const IDState *s)
 	v[SCALER1 + kScCtl] = s->pfCtl;
 	v[SCALER1 + kScSize] = s->pfSize;
 	// One plane, so nearly the whole data buffer (896 blocks) is its own, less the cursor's. It asks for more at 160 blocks: that is
-	// 82 KB, 69 us of the fastest mode, longer than any wait for memory. No deeper levels, so memory never goes to rest for it
+	// 82 KB, 38 us of the fastest mode (4K60), longer than any wait for memory. No deeper levels, so memory never goes to rest for it
 	v[PLANE + 0] = s->planeStride;
 	v[PLANE + 2] = (s->pipesrc & 0x1fff) << 16 | s->pipesrc >> 16;
 	v[PLANE + 8] = ON | 2u << 14 | 160;

@@ -46,8 +46,8 @@ struct FBHW {
 	int ddiMode;                   // Intel: TRANS_DDI_FUNC_CTL mode field (0 HDMI, 1 DVI, 2 DP SST, 3 DP MST, 4 FDI)
 	FBMode native;                 // the timing the firmware left running (Intel) / the boot mode
 
-	// EDID (up to 2 blocks)
-	uint8_t edid[256];
+	// EDID (Intel: up to 4 blocks, the others 2)
+	uint8_t edid[512];
 	uint32_t edidLen;
 
 	// modes offered, index + 1 = IODisplayModeID

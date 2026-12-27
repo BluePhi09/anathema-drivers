@@ -231,14 +231,15 @@ static void testPll()
 
 static void testEdid(FBMode *m, uint32_t *n)
 {
-	// the list i915 offers for this monitor
+	// the list i915 offers for this monitor, but for 832x624, 640x480 at 67 and 720x400, which shared/edid_modes.h leaves out;
+	// and 1280x1024, which it squeezes into its 1440x900
 	static const uint16_t want[][3] = {
-		{1440, 900, 60}, {1440, 900, 75}, {1152, 864, 75}, {1024, 768, 75}, {1024, 768, 70}, {1024, 768, 60}, {832, 624, 75},
-		{800, 600, 75}, {800, 600, 72}, {800, 600, 60}, {800, 600, 56}, {640, 480, 75}, {640, 480, 73}, {640, 480, 67},
-		{640, 480, 60}, {720, 400, 70},
+		{1440, 900, 60}, {1440, 900, 75}, {1152, 864, 75}, {1024, 768, 75}, {1024, 768, 70}, {1024, 768, 60}, {1280, 1024, 60}, {1280, 1024, 75},
+		{800, 600, 75}, {800, 600, 72}, {800, 600, 60}, {800, 600, 56}, {640, 480, 75}, {640, 480, 73},
+		{640, 480, 60},
 	};
 	*n = idEdidModes(kEdid, 128, m, FB_MAX_MODES);
-	CHECK(*n == 16, "%u modes", *n);
+	CHECK(*n == 15, "%u modes", *n);
 	CHECK(m[0].hActive == 1440 && m[0].preferred && m[0].pclkKHz == 106500 && m[0].vSyncPos && !m[0].hSyncPos, "preferred");
 	for (auto &w : want) {
 		bool found = false;
@@ -246,7 +247,7 @@ static void testEdid(FBMode *m, uint32_t *n)
 			found = found || (m[i].hActive == w[0] && m[i].vActive == w[1] && (m[i].refreshMilliHz() + 500) / 1000 == w[2]);
 		CHECK(found, "%ux%u@%u is missing", w[0], w[1], w[2]);
 	}
-	// an HDMI television: 1080p by code (native flag set), 720p, 4K30; a 1920x1200 mode over its panel is dropped
+	// an HDMI television: 1080p by code (native flag set), 720p, 4K30 over its panel
 	uint8_t tv[256];
 	memcpy(tv, kEdid, 128);
 	const uint8_t dtd[18] = {0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0, 0, 0, 0, 0, 0, 0x1e};
@@ -254,11 +255,13 @@ static void testEdid(FBMode *m, uint32_t *n)
 	memset(tv + 128, 0, 128);
 	const uint8_t cta[] = {2, 3, 19, 0, 0x43, 0x90, 4, 95, 0x67, 3, 12, 0, 0x10, 0, 0x80, 45, 0xE2, 0, 0x40};
 	memcpy(tv + 128, cta, sizeof cta);
+	tv[126] = 1;
+	for (int b = 0; b < 2; b++) { uint8_t sum = 0; for (int i = 0; i < 127; i++) sum = (uint8_t)(sum + tv[128 * b + i]); tv[128 * b + 127] = (uint8_t)-sum; }
 	FBMode t[FB_MAX_MODES];
 	uint32_t c = idEdidModes(tv, 256, t, FB_MAX_MODES);
-	bool hd = false;
-	for (uint32_t i = 0; i < c; i++) { hd = hd || t[i].vActive == 720; CHECK(t[i].hActive <= 1920, "bigger than the panel"); }
-	CHECK(t[0].vActive == 1080 && hd && idVic(t[0]) == 16, "vic %u", idVic(t[0]));
+	bool hd = false, uhd = false;
+	for (uint32_t i = 0; i < c; i++) { hd = hd || t[i].vActive == 720; uhd = uhd || t[i].vActive == 2160; }
+	CHECK(t[0].vActive == 1080 && hd && uhd && idVic(t[0]) == 16, "vic %u", idVic(t[0]));
 	IDSink s = {};
 	memcpy(s.edid, tv, 256);
 	s.edidLen = 256;
@@ -289,6 +292,10 @@ static void testModes(const FBMode *m, uint32_t n)
 	for (int i = 0; i < 3; i++) {
 		IDState st;
 		CHECK(idCompute(&d, *w[i], IDSurface{0x8000000, w[i]->srcW * 4}, &st), "mode %d refused", i);
+		IDPll i915;                        // it is content with 106.578 MHz for 106.5; idCompute wants the rate itself
+		CHECK(idHswWrpll(w[i]->pclkKHz * 1000, &i915) && (i || st.pclkKHz == 106500), "%u kHz", st.pclkKHz);
+		st.pll = i915.ctl;
+		st.linetime = ((w[i]->hActive + w[i]->hBlank) * 8000u + i915.kHz / 2) / i915.kHz;
 		CHECK(st.bufCtl == 0x10000, "the board's lane reversal is lost");
 		st.bufCtl = 0;                     // the Dell has none
 		CHECK(idSetMode(&d, &st), "mode %d: %s", i, s.log.c_str());
@@ -327,7 +334,7 @@ static void testWatchdog(const FBMode *m, uint32_t n)
 	IDState st;
 	CHECK(idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st), "refused");
 	CHECK(st.clkSel == 0xA0000000, "the port's own PLL");
-	s.deadPll = 0xb01e0813;                // this mode's PLL never locks: no vblank
+	s.deadPll = st.pll;               // this mode's PLL never locks: no vblank
 	idIrqEnable(&d, true, true);
 	CHECK(!idSetMode(&d, &st), "a dead mode was reported as set");
 	CHECK(s.runs() && d.on, "the firmware's mode isn't back: %s", s.log.c_str());

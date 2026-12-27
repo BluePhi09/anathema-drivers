@@ -56,7 +56,8 @@ struct Chip {
 	double planeOffAt = 0, bufOnAt = 0, bufOffAt = -1;
 	uint32_t surfLive = 0;
 	// started from nothing: every register written is looked at, and clocks, wells and monitor answer by themselves
-	bool cold = false, mailTold = false;
+	bool cold = false, mailTold = false, cdDirty = false;
+	uint32_t letter = 99, cdSteps = 0;
 	std::map<uint32_t, uint32_t> hi;       // beyond the register file: mailbox, hot plug, DDC
 	uint32_t others = 0;                   // power wells somebody else asks for
 	uint32_t plugged = 0, ddc = 0, edidAt = 0;                 // sockets with a monitor, its DDC pins
@@ -143,6 +144,7 @@ struct Chip {
 				if (v != 0x80000007 || hi[0x13812C]) say("mailbox: %08x", v);
 				mailAt = us;
 				mailTold = hi[0x138128] == 3;
+				if (cdDirty) letter = hi[0x138128], cdDirty = false;      // the first letter behind the new rate names its voltage
 				mails++;
 				hi[0x138128] = stuck != kMailNo && mailLater-- <= 0;
 			} else if (a == 0xC5104) edidAt = 0;
@@ -165,12 +167,21 @@ struct Chip {
 			return true;
 		}
 		case 0x46000:
-			if (lc & kOn || !mailTold) say("display clock changed while it runs, or untold");
-			if (v != (2u << 26 | 0x2A1)) say("display clock %08x", v);
+		{	// rate, rate with the override bit, the PLL, the bit alone, rate with it, rate (i915's skl_set_cdclk)
+			static const uint32_t rates[4] = {3u << 26 | 0x544, 1u << 26 | 0x436, 0x382, 2u << 26 | 0x2A1};
+			const uint32_t bare = v & ~(1u << 19);
+			bool known = !bare && cdSteps == 2;
+			for (uint32_t i = at(0x51000) >> 23 & 3; i < 4; i++) known = known || bare == rates[i];
+			if (!known) say("display clock %08x", v);
+			static const bool bit[5] = {false, true, true, true, false};
+			if (!mailTold || cdSteps > 4 || bit[cdSteps] != (v >> 19 & 1) || !(lc & kOn) != (cdSteps < 2)) say("display clock out of order, step %u", cdSteps);
+			cdSteps++;
+			cdDirty = cdSteps == 5;
 			return true;
+		}
 		case 0x46010:
 			if (!(v & kOn)) say("the display clock turned off");
-			if (!one || !(at(0x6C058) & 1) || (at(0x46000) & 0x7ff) != 0x2A1) say("display clock's PLL on too early");
+			if (!one || !(at(0x6C058) & 1) || cdSteps != 2) say("display clock's PLL on too early");
 			at(a) = v | (stuck != kDisplayPll ? 1u << 30 : 0);
 			if (stuck != kDisplayPll) at(0x6C060) |= 1;
 			return true;
@@ -791,7 +802,7 @@ static void cold()
 				CHECK(idColdStart(&d) && c.dark(), "%s, port %d: %s", kStart[st], port, c.log.c_str());
 				rules(c, "cold start");
 				CHECK(d.ddi == port && d.link == (k == kDP ? kIDDP : kIDDVI) && d.sink.edidLen == 128 && idCanSetModes(&d) && !d.on, "monitor\n%s", c.log.c_str());
-				CHECK(d.cdclkKHz == (st == kNever ? 337500 : 675000), "%u kHz", d.cdclkKHz);
+				CHECK(d.cdclkKHz == 675000 && (st != kNever || c.letter == 3), "%u kHz, voltage %u", d.cdclkKHz, c.letter);
 				CHECK(idConnected(&d) && idPlugged(&d) == 1u << port, "plugged");
 				d.sink.hdmi = k == kHDMI;
 				for (uint32_t i = 0; i < n; i++) {
@@ -942,8 +953,19 @@ static void leftovers()
 		Chip c = nothing(kNever, 2, false);
 		c.mailLater = 5;
 		IDisp d = driver(c);
-		CHECK(idColdStart(&d) && c.mails == 7 && d.cdclkKHz == 337500, "%d letters\n%s", c.mails, c.log.c_str());
+		CHECK(idColdStart(&d) && c.mails == 7 && d.cdclkKHz == 675000, "%d letters\n%s", c.mails, c.log.c_str());
 		rules(c, "letters");
+	}
+	for (uint32_t fuse = 0; fuse < 4; fuse++) for (uint32_t seen = 0; seen < 5; seen++) {
+		// a clock that is off: the rate it had before the sleep, never more than the fuse allows; and the voltage for it
+		static const uint32_t kHz[5] = {675000, 540000, 450000, 337500, 0};
+		Chip c = nothing(kNever, 2, false);
+		c.at(0x51000) = fuse << 23;
+		IDisp d = driver(c);
+		d.cdclkSeen = kHz[seen];
+		const uint32_t want = seen >= fuse && seen < 4 ? seen : fuse;
+		CHECK(idColdStart(&d) && d.cdclkKHz == kHz[want] && c.letter == 3 - want && c.at(0x46000) >> 19 == (c.at(0x46000) >> 20 << 1), "fuse %u, before %u: %u kHz, voltage %u", fuse, seen, d.cdclkKHz, c.letter);
+		rules(c, "display clock");
 	}
 	{	// a display clock that runs at a rate no Skylake has
 		Chip c = nothing(kReset, 2, false);

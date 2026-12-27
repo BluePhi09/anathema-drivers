@@ -19,4 +19,4 @@ struct FBMode {
 	}
 };
 
-#define FB_MAX_MODES 40
+#define FB_MAX_MODES 64

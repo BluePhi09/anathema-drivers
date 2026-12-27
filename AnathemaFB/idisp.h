@@ -26,11 +26,12 @@ struct IDIO {
 
 // what the monitor says about itself (EDID, for DisplayPort also DPCD)
 struct IDSink {
-	uint8_t  edid[256];
+	uint8_t  edid[512];        // up to 4 blocks; behind edidLen all 0
 	uint32_t edidLen;
 	bool     hdmi;             // has an HDMI vendor block: AVI infoframes and up to maxTMDS
 	bool     fullRangeSel;     // takes the quantization range from the AVI infoframe
-	uint32_t maxTMDSkHz;       // 165 MHz unless the monitor (and the adapter) says more
+	uint32_t maxTMDSkHz;       // what the monitor (and the adapter) takes
+	bool     hdmi2;            // says it takes more than HDMI 1.4 has: knows the video codes above 64
 	bool     otherPin;         // the EDID answered on another port's DDC pins: maybe another monitor's
 	uint8_t  dpcd[16];         // DisplayPort receiver capabilities, dpcd[0] = 0: none read
 };
@@ -75,6 +76,7 @@ struct IDisp {
 	int pipe, trans, ddi, link;       // the output found: pipe 0..2, transcoder 0..2 or 3 (eDP), port 0..4 (A..E)
 	int wrpll;                        // the WRPLL this output uses, 0 or 1
 	uint32_t cdclkKHz;
+	uint32_t cdclkSeen;               // Gen9: the rate it last ran at, for a start after a sleep that lost it
 	uint16_t memLat[5];               // memory latency per watermark level, 0.1 us
 	uint32_t lanesKeep;               // DDI_BUF_CTL bits of the board: lane reversal, DDI A's 4 lanes
 	int pipes;                        // how many were running at the start
@@ -116,7 +118,7 @@ const uint32_t kIDSockets = 0xe;
 
 // ---- pure maths (unit tested against i915's values)
 struct IDPll { uint32_t ctl, kHz; };
-bool idHswWrpll(uint32_t clockHz, IDPll *out);
+bool idHswWrpll(uint32_t clockHz, IDPll *out, uint32_t maxPpm = 5000);
 struct IDWm { uint32_t pipe, lp[3]; };
 void idHswWatermarks(uint32_t pclkKHz, uint32_t htotal, uint32_t width, const uint16_t lat[5], bool cursor, IDWm *out);
 void idHswLatencies(uint32_t sskpdLo, uint32_t sskpdHi, uint16_t lat[5]);
@@ -126,7 +128,13 @@ void idDpMN(uint32_t pclkKHz, const IDDpLink &l, uint32_t *dataM, uint32_t *data
 void idAviInfoframe(const FBMode &m, uint8_t vic, bool fullRangeSel, uint32_t dw[8]);
 
 // ---- EDID (idisp_edid.cpp)
-uint32_t idEdidModes(const uint8_t *e, uint32_t len, FBMode *out, uint32_t max);   // every progressive mode, preferred first
+struct IDEdidWork { uint32_t room[128 * 7]; };     // shared/edid_modes.h's list, too large for a kernel stack
+uint32_t idEdidModes(const uint8_t *e, uint32_t len, FBMode *out, uint32_t max, IDEdidWork *w);   // every progressive mode, preferred first
+#ifndef KERNEL
+inline uint32_t idEdidModes(const uint8_t *e, uint32_t len, FBMode *out, uint32_t max) { IDEdidWork w; return idEdidModes(e, len, out, max, &w); }
+#endif
+bool idEdidFirst(const uint8_t *e, uint32_t len, uint32_t *width, uint32_t *height);             // the size of the preferred one
+uint8_t idAviVic(const IDSink &s, uint8_t vic);                                    // the code the AVI infoframe may name to this monitor
 void idEdidSink(IDSink *s);
 uint8_t idVic(const FBMode &m);                                                    // CTA-861 code, 0: none
 

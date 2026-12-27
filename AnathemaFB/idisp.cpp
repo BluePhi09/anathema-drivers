@@ -65,7 +65,7 @@ const uint32_t kHDMITrans[2] = {0x00FFFFFF, 0x00040006};                        
 // ---- monitor: GMBUS and DP AUX
 const uint32_t GMBUS0 = 0xC5100, GMBUS1 = 0xC5104, GMBUS2 = 0xC5108, GMBUS3 = 0xC510C;
 const uint32_t GM1_CLR = 1u << 31, GM1_RDY = 1u << 30, GM1_WAIT = 1u << 25, GM1_INDEX = 2u << 25, GM1_STOP = 4u << 25;
-const uint32_t GM2_RDY = 1u << 11, GM2_NAK = 1u << 10, GM2_ACTIVE = 1u << 9;
+const uint32_t GM2_WAITS = 1u << 14, GM2_RDY = 1u << 11, GM2_NAK = 1u << 10, GM2_ACTIVE = 1u << 9;
 
 void gmbusReset(IDisp *d)
 {
@@ -74,25 +74,30 @@ void gmbusReset(IDisp *d)
 	wr(d, GMBUS0, 0);
 }
 
-// Test builds only (never in one for users): a monitor that isn't there. IDISP_TEST_EDID names a header with 128 bytes of a
+// Test builds only (never in one for users): a monitor that isn't there. IDISP_TEST_EDID names a header with the bytes of a
 // recorded EDID, answered for port B, so a VM can have the chip as its only display with nothing plugged in.
 #ifdef IDISP_TEST_EDID
-const uint8_t testEdid[128] = {
+const uint8_t testEdid[] = {
 #include IDISP_TEST_EDID
 };
 #endif
 
-// len: a multiple of 4, at most 128
-bool gmbusRead(IDisp *d, uint32_t pin, uint8_t addr, uint8_t offset, uint8_t *buf, uint32_t len)
+// len: a multiple of 4, at most 128. seg: the 256 byte page of an EDID; it is told in the same transfer, a stop forgets it
+bool gmbusRead(IDisp *d, uint32_t pin, uint8_t addr, uint8_t offset, uint8_t *buf, uint32_t len, uint8_t seg = 0)
 {
 #ifdef IDISP_TEST_EDID
-	if (pin != 5 || addr != 0x50 || offset + len > sizeof(testEdid)) return false;
+	if (pin != 5 || addr != 0x50 || seg * 256u + offset + len > sizeof(testEdid)) return false;
 	(void)d;
-	for (uint32_t i = 0; i < len; i++) buf[i] = testEdid[offset + i];
+	for (uint32_t i = 0; i < len; i++) buf[i] = testEdid[seg * 256u + offset + i];
 	return true;
 #endif
 	gmbusReset(d);
 	wr(d, GMBUS0, pin);                // 100 kHz
+	if (seg) {                         // i915 intel_gmbus.c (MIT): the byte, the cycle without a stop, the wait for its end
+		wr(d, GMBUS3, seg);
+		wr(d, GMBUS1, GM1_RDY | GM1_WAIT | 1u << 16 | 0x30u << 1);
+		if (!wait(d, GMBUS2, GM2_WAITS | GM2_NAK, GM2_WAITS, 50000)) { gmbusReset(d); return false; }
+	}
 	wr(d, GMBUS1, GM1_RDY | GM1_INDEX | GM1_WAIT | (len << 16) | ((uint32_t)offset << 8) | ((uint32_t)addr << 1) | 1);
 	for (uint32_t n = 0; n < len; n += 4) {
 		uint32_t st = 0;
@@ -177,17 +182,20 @@ bool dpcdWr(IDisp *d, uint32_t addr, uint8_t v) { return aux(d, 8, addr, &v, 1);
 
 bool isDP(const IDisp *d) { return d->link == kIDDP || d->link == kIDMST; }
 
-bool edidOK(const uint8_t *e)
+bool blockOK(const uint8_t *b)
 {
 	uint8_t sum = 0;
-	for (int i = 0; i < 128; i++) sum = (uint8_t)(sum + e[i]);
-	return e[0] == 0 && e[1] == 0xff && e[6] == 0xff && e[7] == 0 && sum == 0;
+	for (int i = 0; i < 128; i++) sum = (uint8_t)(sum + b[i]);
+	return !sum;
 }
+
+bool edidOK(const uint8_t *e) { return e[0] == 0 && e[1] == 0xff && e[6] == 0xff && e[7] == 0 && blockOK(e); }
 
 bool edidBlock(IDisp *d, uint32_t pin, uint32_t n, uint8_t *b)
 {
-	if (!isDP(d)) return gmbusRead(d, pin, 0x50, (uint8_t)(n * 128), b, 128);
-	uint8_t off = (uint8_t)(n * 128);
+	uint8_t off = (uint8_t)(n * 128), seg = (uint8_t)(n / 2);
+	if (!isDP(d)) return gmbusRead(d, pin, 0x50, off, b, 128, seg);
+	if (seg && !aux(d, 4, 0x30, &seg, 1)) return false;
 	if (!aux(d, 4, 0x50, &off, 1)) return false;
 	for (int i = 0; i < 128; i += 16)
 		if (!aux(d, i + 16 < 128 ? 5 : 1, 0x50, b + i, 16)) return false;
@@ -196,13 +204,24 @@ bool edidBlock(IDisp *d, uint32_t pin, uint32_t n, uint8_t *b)
 
 bool edidOn(IDisp *d, uint32_t pin)
 {
+	for (uint8_t &b : d->sink.edid) b = 0;
+	d->sink.edidLen = 128;
 	for (int tries = 0; tries < 3; tries++) {
 		if (!edidBlock(d, pin, 0, d->sink.edid) || !edidOK(d->sink.edid)) continue;
-		d->sink.edidLen = 128;
-		if (d->sink.edid[126] && edidBlock(d, pin, 1, d->sink.edid + 128)) {
-			uint8_t sum = 0;
-			for (int i = 128; i < 256; i++) sum = (uint8_t)(sum + d->sink.edid[i]);
-			if (!sum) d->sink.edidLen = 256;
+		uint8_t *e = d->sink.edid;
+		uint32_t blocks = 1u + e[126];
+		for (uint32_t n = 1; n < blocks && n < sizeof(d->sink.edid) / 128; n++) {
+			uint8_t *b = e + 128 * n;
+			bool ok = false;
+			for (int again = 0; again < 3 && !ok; again++) ok = edidBlock(d, pin, n, b) && blockOK(b);
+			if (!ok) {                                 // the modes of the blocks before it are still good
+				LOG(d, "EDID block %u of %u can't be read", n, blocks);
+				for (int i = 0; i < 128; i++) b[i] = 0;
+				break;
+			}
+			d->sink.edidLen = 128 * (n + 1);
+			// HDMI Forum: a sink with more blocks than old readers bear says so here
+			if (n == 1 && b[0] == 2 && b[4] == 0xe2 && b[5] == 0x78 && b[6]) blocks = 1u + b[6];
 		}
 		return true;
 	}
@@ -529,7 +548,8 @@ bool idi::dpTrainLink(IDisp *d, const IDState *s) { return dpTrain(d, s); }
 // ---- PLL
 // Out = 2 * LC * N / (P * R) with LC = 2700 MHz and N, R in halves. The reference (LC / R) must be 48..400 MHz and
 // the VCO 2400..4800 MHz. Within the ppm budget of a clock the highest reference * VCO wins, outside it the closest.
-bool idHswWrpll(uint32_t clockHz, IDPll *out)
+// maxPpm: how far from it may a clock land for that's sake: 59.94 beside 60 Hz are 1000 ppm apart
+bool idHswWrpll(uint32_t clockHz, IDPll *out, uint32_t maxPpm)
 {
 	static const uint32_t exact[] = {
 		25175000, 25200000, 27000000, 27027000, 37762500, 37800000, 40500000, 40541000, 54000000, 54054000, 59341000,
@@ -548,6 +568,7 @@ bool idHswWrpll(uint32_t clockHz, IDPll *out)
 	if (clockHz < 20000000 || clockHz > 300000000) return false;
 	for (uint32_t c : exact) if (c == clockHz) budget = 0;
 	for (const auto &c : loose) if (c.hz == clockHz) budget = c.ppm;
+	if (budget > maxPpm) budget = maxPpm;
 	uint64_t bp = 0, bn = 0, br = 0;
 	for (uint64_t r = LC * 2 / 400 + 1; r <= LC * 2 / 48; r++)
 		for (uint64_t n = 2400 * r / LC + 1; n <= 4800 * r / LC; n++)
@@ -844,9 +865,9 @@ bool idReadSink(IDisp *d)
 			for (pin = 1; pin <= 6; pin++) {
 				if (!edidOn(d, pin)) continue;
 				answers++;
-				FBMode m;
-				if (idEdidModes(d->sink.edid, d->sink.edidLen, &m, 1) && m.hActive == d->fwMode.hActive &&
-				    m.vActive == d->fwMode.vActive && !d->cold) break;
+				uint32_t w, h;
+				if (idEdidFirst(d->sink.edid, d->sink.edidLen, &w, &h) && w == d->fwMode.hActive && h == d->fwMode.vActive &&
+				    !d->cold) break;
 				if (!firstPin) { firstPin = pin; first = d->sink; }
 			}
 			if (pin > 6) { pin = firstPin; d->sink = first; }
@@ -883,15 +904,20 @@ bool idCanSetModes(const IDisp *d)
 
 bool idModeOK(const IDisp *d, const FBMode &m)
 {
-	if (m.hActive < 640 || m.vActive < 400 || m.hActive > 4096 || m.vActive > 4096) return false;
+	// one linear 32 bpp plane as wide as the mode: Gen9 5120 (i915 skl_universal_plane.c skl_plane_max_width), Haswell's pipe 4096;
+	// lines, totals and blanks: i915 intel_display.c intel_mode_valid(), intel_cpu_transcoder_mode_valid() (both MIT)
+	if (m.hActive < 640 || m.vActive < 400 || m.hActive > (d->gen == kIDGen9 ? 5120 : 4096) || m.vActive > 4096) return false;
 	if ((uint32_t)m.hActive + m.hBlank > 8192 || (uint32_t)m.vActive + m.vBlank > 8192) return false;
-	if (m.hBlank < 32 || m.vBlank < 5 || !m.hSyncW || !m.vSyncW) return false;
+	if (m.hBlank < 32 || m.vBlank < 5 || !m.hSyncOff || !m.hSyncW || !m.vSyncW) return false;
 	if ((uint32_t)m.hSyncOff + m.hSyncW > m.hBlank || (uint32_t)m.vSyncOff + m.vSyncW > m.vBlank) return false;
-	if (m.pclkKHz > d->cdclkKHz * 95 / 100) return false;
+	// a pixel per display clock: i915 intel_cdclk.c intel_pixel_rate_to_cdclk() (MIT; the 95 % there are Broadwell's), Skylake PRM
+	// vol. 12 "Pipe maximum pixel rate". 4K60 (533.25 MHz) over DisplayPort at 540 MHz is what Intel promises for both
+	if (m.pclkKHz > d->cdclkKHz) return false;
 	if (d->link == kIDDP) {
 		IDDpLink l;
 		return idDpPick(m.pclkKHz, d->sink.dpcd[1] * 27000u, d->sink.dpcd[2] & 0x1f, 0, &l);
 	}
+	// 300 MHz: i915 intel_hdmi.c intel_hdmi_source_max_tmds_clock() (MIT); so 4K ends at 30 Hz on this port
 	return m.pclkKHz >= 25000 && m.pclkKHz <= 300000 && m.pclkKHz <= d->sink.maxTMDSkHz;
 }
 
@@ -918,7 +944,9 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 		dpLink(const_cast<IDisp *>(d), s, l);
 	} else {
 		IDPll pll = {0, m.pclkKHz};
-		if (d->gen == kIDHaswell && !idHswWrpll(m.pclkKHz * 1000, &pll)) return false;
+		// within 20 mHz of the rate asked for: what the mode list calls the same rate
+		const uint32_t mHz = m.refreshMilliHz();
+		if (d->gen == kIDHaswell && (!mHz || !idHswWrpll(m.pclkKHz * 1000, &pll, 20000000 / mHz))) return false;
 		s->pll = pll.ctl;
 		s->pclkKHz = pll.kHz;
 		s->clkSel = CLK_WRPLL1 + ((uint32_t)d->wrpll << 29);
@@ -927,7 +955,7 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 		s->funcCtl |= (uint32_t)(d->sink.hdmi ? kIDHDMI : kIDDVI) << 24;
 		if (d->sink.hdmi) {
 			s->dipCtl = 1u << 12;                  // the AVI infoframe, every frame
-			idAviInfoframe(m, idVic(m), d->sink.fullRangeSel, s->avi);
+			idAviInfoframe(m, idAviVic(d->sink, idVic(m)), d->sink.fullRangeSel, s->avi);
 		}
 	}
 	if (m.srcW != m.hActive || m.srcH != m.vActive) {
