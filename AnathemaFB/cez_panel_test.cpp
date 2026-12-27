@@ -141,7 +141,7 @@ int main()
 	}
 
 	// other rates, places of the latch, the counter's end, a counter that stands still under way, underflow, immediate flips
-	const char *kinds[] = {"hz=48", "hz=144", "vstartup=1", "vstartup=45", "count=16777200", "pitch=1919", "pitch=1920", "underflow=7", "underflow=15"};
+	const char *kinds[] = {"hz=48", "hz=144", "vstartup=1", "vstartup=45", "count=16777200", "pitch=1919", "pitch=1920", "underflow=7", "underflow=15", "immediate=1"};
 	for (const char *n : kinds) { OK(up(n, n)); for (int i = 1; i < 30; i++) { OK(show(i)); OK(seen(i)); live(i % 7); } down(); }
 	OK(up("nocount=1 under way")); OK(show(1)); sw("nocount=1"); for (int i = 2; i < 9; i++) { OK(show(i)); live(300); OK(seen(i)); } down();
 	OK(up("nocount=2 under way")); OK(show(1)); sw("nocount=2"); for (int i = 2; i < 9; i++) { OK(show(i)); live(300); } down();
