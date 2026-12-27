@@ -105,6 +105,18 @@ AcpiPsPeekOpcode (
 }
 
 
+/* Anathema: who frees the package element that Op built */
+
+static void
+AcpiPsMoveObject (
+    ACPI_PARSE_OBJECT       *To,
+    ACPI_PARSE_OBJECT       *From)
+{
+    To->Common.Flags |= From->Common.Flags & ACPI_PARSEOP_OWNS_OBJECT;
+    From->Common.Flags &= ~ACPI_PARSEOP_OWNS_OBJECT;
+}
+
+
 /*******************************************************************************
  *
  * FUNCTION:    AcpiPsCompleteThisOp
@@ -249,6 +261,7 @@ AcpiPsCompleteThisOp (
                 ReplacementOp->Common.Parent = Op->Common.Parent;
                 ReplacementOp->Common.Value.Arg = NULL;
                 ReplacementOp->Common.Node = Op->Common.Node;
+                AcpiPsMoveObject (ReplacementOp, Op); /* Anathema */
                 Op->Common.Parent->Common.Value.Arg = ReplacementOp;
                 ReplacementOp->Common.Next = Op->Common.Next;
             }
@@ -272,6 +285,7 @@ AcpiPsCompleteThisOp (
                     ReplacementOp->Common.Parent = Op->Common.Parent;
                     ReplacementOp->Common.Value.Arg = NULL;
                     ReplacementOp->Common.Node = Op->Common.Node;
+                    AcpiPsMoveObject (ReplacementOp, Op); /* Anathema */
                     Prev->Common.Next = ReplacementOp;
                     ReplacementOp->Common.Next = Op->Common.Next;
                     Next = NULL;

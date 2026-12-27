@@ -497,6 +497,14 @@ AcpiDsCreateOperand (
 
         if (ACPI_FAILURE (Status))
         {
+            /*
+             * Anathema: AE_CTRL_PENDING means "not a name" there, but "go
+             * back to the start of the While" to the parser.
+             */
+            if (Status == AE_CTRL_PENDING)
+            {
+                Status = AE_AML_BAD_NAME;
+            }
             return_ACPI_STATUS (Status);
         }
 

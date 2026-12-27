@@ -165,6 +165,7 @@ AcpiDsBuildInternalBufferObj (
     ACPI_OPERAND_OBJECT     *ObjDesc;
     ACPI_PARSE_OBJECT       *ByteList;
     UINT32                  ByteListLength = 0;
+    BOOLEAN                 Created = FALSE;
 
 
     ACPI_FUNCTION_TRACE (DsBuildInternalBufferObj);
@@ -180,6 +181,7 @@ AcpiDsBuildInternalBufferObj (
     {
         /* Create a new buffer object */
 
+        Created = TRUE;
         ObjDesc = AcpiUtCreateInternalObject (ACPI_TYPE_BUFFER);
         *ObjDescPtr = ObjDesc;
         if (!ObjDesc)
@@ -204,8 +206,14 @@ AcpiDsBuildInternalBufferObj (
                 "Expecting bytelist, found AML opcode 0x%X in op %p",
                 ByteList->Common.AmlOpcode, ByteList));
 
-            AcpiUtRemoveReference (ObjDesc);
-            return (AE_TYPE);
+            /* Anathema: a named buffer's object belongs to its node */
+
+            if (Created)
+            {
+                AcpiUtRemoveReference (ObjDesc);
+                *ObjDescPtr = NULL;
+            }
+            return_ACPI_STATUS (AE_TYPE);
         }
 
         ByteListLength = (UINT32) ByteList->Common.Value.Integer;
@@ -236,7 +244,13 @@ AcpiDsBuildInternalBufferObj (
             ACPI_ALLOCATE_ZEROED (ObjDesc->Buffer.Length);
         if (!ObjDesc->Buffer.Pointer)
         {
-            AcpiUtDeleteObjectDesc (ObjDesc);
+            /* Anathema: a named buffer's object belongs to its node */
+
+            if (Created)
+            {
+                AcpiUtDeleteObjectDesc (ObjDesc);
+                *ObjDescPtr = NULL;
+            }
             return_ACPI_STATUS (AE_NO_MEMORY);
         }
 
@@ -251,6 +265,12 @@ AcpiDsBuildInternalBufferObj (
 
     ObjDesc->Buffer.Flags |= AOPOBJ_DATA_VALID;
     Op->Common.Node = ACPI_CAST_PTR (ACPI_NAMESPACE_NODE, ObjDesc);
+    if (Created && Op->Common.Parent &&
+        ((Op->Common.Parent->Common.AmlOpcode == AML_PACKAGE_OP) ||
+         (Op->Common.Parent->Common.AmlOpcode == AML_VARIABLE_PACKAGE_OP)))
+    {
+        Op->Common.Flags |= ACPI_PARSEOP_OWNS_OBJECT;
+    }
     return_ACPI_STATUS (AE_OK);
 }
 
@@ -529,6 +549,14 @@ AcpiDsInitObjectFromOp (
                 if (Op->Common.Node)
                 {
                     ObjDesc->Reference.Object = Op->Common.Node->Object;
+
+                    /*
+                     * Anathema: deleting the reference takes one off the
+                     * object it names, so it has to count here (as in
+                     * AcpiNsConvertToReference). Without it each run of a
+                     * method with Name (X, Y) freed a little more of Y.
+                     */
+                    AcpiUtAddReference (ObjDesc->Reference.Object);
                 }
                 break;
 

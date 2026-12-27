@@ -3,6 +3,7 @@
  *  - the start, a process for each place (ACPICA starts once). It may refuse, and it may stop with a panic where there
  *    are no processors without the memory. If it says yes and something of the PC is missing, the log has to tell.
  *  - the calls drivers make while macOS runs: an error or the right answer, nothing left behind, and right the next time. */
+#include <sanitizer/lsan_interface.h>
 #include "../test_nomem.h"
 #include <algorithm>
 #include <sys/mman.h>
@@ -200,6 +201,7 @@ static Aml table(const char *sig, const Aml &body) {
 static Aml tables[6];
 static uint64_t at(const Aml &t) { return (uint64_t)(uintptr_t)t.data(); }
 static uint64_t firmware() {
+    const Aml nested = package(4, bytes({1}) + package(2, bytes({1}) + text("in")) + buffer(bytes({7, 8})) + text("two"));
     const Aml link = bytes({0x23, 0x20, 0, 0x18}) + endTag;                                                  // IRQ 5, level, active low
     const Aml resources = bytes({0x47, 1, 0x60, 0, 0x60, 0, 1, 8}) + bytes({0x22, 0x02, 0}) +                // ports 0x60 to 0x67, IRQ 1
                           bytes({0x86, 9, 0, 1, 0, 0, 0xd0, 0xfe, 0, 0x10, 0, 0}) + endTag;                    // memory at 0xfed00000
@@ -217,7 +219,14 @@ static uint64_t firmware() {
             method("BAD_", 0, bytes({0x7b, 0x79, 1, 0x0a, 4, 0, 0, 0x60}) + bytes({0xa4, 0x83, 0x60})) +        // Return (DerefOf (a number)): fails, always
             method("OUTB", 0, bytes({0xa4, 0x72, 1}) + "BAD_" + bytes({0})) +                               // Return (1 + BAD_ ())
             method("NONE", 0, bytes({0xa3})) + method("OUTN", 8, bytes({}) + "NONE" + bytes({0xa4, 1})) +   // NONE (); Return (1)
-            method("NOTE", 0, bytes({0x86}) + "TST0" + bytes({0x0a, 0x80}))));                               // Notify (TST0, 0x80)
+            method("NOTE", 0, bytes({0x86}) + "TST0" + bytes({0x0a, 0x80})) +                                // Notify (TST0, 0x80)
+            // wrong() changes the methods up to here; its seeds stay the same if new ones come below
+            method("STMB", 0, buffer(bytes({7})) + bytes({0xa4, 1})) +                                      // Buffer () {7}; Return (1)
+            method("STMP", 0, package(2, bytes({1}) + text("two")) + bytes({0xa4, 1})) +                    // Package () {1, "two"}; Return (1)
+            method("RETP", 0, bytes({0xa4}) + nested) +     // Return (Package () {1, Package () {1, "in"}, Buffer () {7, 8}, "two"})
+            method("NAMP", 0, name("XPKG", nested) + bytes({0xa4}) + "XPKG") +
+            method("NAMB", 0, name("XBUF", buffer(bytes({7, 8}))) + bytes({0xa4}) + "XBUF") +                // Name (XBUF, Buffer () {7, 8}); Return (XBUF)
+            method("NAMR", 0, name("XREF", "PKG0") + bytes({0xa4, 1}))));                                   // Name (XREF, PKG0); Return (1)
     tables[0] = table("DSDT", sb);
     tables[1] = Aml(64, 0); memcpy(&tables[1][0], "FACS", 4); tables[1][4] = 64;
     ACPI_TABLE_FADT f = {}; f.Facs = 0; f.XFacs = at(tables[1]); f.XDsdt = at(tables[0]); f.SciInterrupt = 9;
@@ -321,15 +330,19 @@ static void answers(const char *what, const char *want, std::initializer_list<OS
 }
 
 // WRONG=N: no memory test. N times a few bytes of the methods are something else, and each is called twice: a PC's firmware has
-// faults too, and the way out of a method that fails is the same one as without memory.
-static void wrong(int n) {
+// faults too, and the way out of a method that fails is the same one as without memory. LIST=1 names every seed that isn't ok.
+static int wrong(int n, int from1, bool quiet) {
     std::string &t = tables[0]; const size_t from = t.find("ADD1"), size = t.find("TST0", t.find("NOTE")) + 7 - from;
     int crashed = 0, hung = 0, lost = 0, ok = 0, first[3] = {-1, -1, -1};
-    for (int seed = atoi(getenv("SEED") ?: "0"), end = seed + n; seed < end; seed++) {
+    for (int seed = from1, end = seed + n; seed < end; seed++) {
         const pid_t p = fork();
         if (!p) {
             limit(); alarm(2); if (!loud) freopen("/dev/null", "w", stderr);
-            srandom(seed); for (int k = 1 + random() % 3; k; k--) t[from + random() % size] = random() % 3 ? "\x60\x68\x70\x72\x83\x88\x12\x11\xa0\xa2\xa4\xa5\x5b\x80\x08\x10\x14\x01\x00\x0a\xa3"[random() % 21] : random();
+            const std::string was = t; srandom(seed); for (int k = 1 + random() % 3; k; k--) t[from + random() % size] = random() % 3 ? "\x60\x68\x70\x72\x83\x88\x12\x11\xa0\xa2\xa4\xa5\x5b\x80\x08\x10\x14\x01\x00\x0a\xa3"[random() % 21] : random();
+            if (loud) for (size_t i = from, m = 0; i < from + size; i++) {
+                if (t[i] == 0x14 && t[i + 1] == was[i + 1] && isupper(was[i + 3])) m = i;
+                if (t[i] != was[i]) fprintf(stderr, "seed %d: byte %zu of %.4s is 0x%02x, was 0x%02x\n", seed, i - m, m ? &was[m + 3] : "?", (uint8_t)t[i], (uint8_t)was[i]);
+            }
             auto *two = OSNumber::withNumber(2, 64); int now = 0;
             for (int round = 0; round < 3; round++) {
                 for (const char *m : { "ADD1", "SERI", "OUTR", "BAD_", "OUTB", "NONE", "OUTN", "PICK", "NOTE" }) {
@@ -339,12 +352,17 @@ static void wrong(int n) {
                 }
                 AcpiPurgeCachedObjects(); if (round == 0) now = blocks;
             }
+            if (loud && blocks != now) __lsan_do_recoverable_leak_check();       // what was lost, with ASAN_OPTIONS=detect_leaks=1
             _exit(blocks == now ? 0 : 97);
         }
-        int st = 0; waitpid(p, &st, 0); const int c = WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        // the time limit's own report can stand still in the allocator's lock: then it is ended from here
+        int st = 0, ms = 0; while (!waitpid(p, &st, WNOHANG)) { usleep(2000); if ((ms += 2) == 10000) kill(p, SIGKILL); }
+        const int c = ms >= 10000 ? 99 : WIFEXITED(st) ? WEXITSTATUS(st) : 1;
+        if (c && getenv("LIST")) printf("seed %d %s\n", seed, c == 97 ? "lost" : c == 98 ? "panic" : c == 99 ? "hung" : "crashed");
         if (!c) ok++; else if (c == 97) { if (!lost++) first[2] = seed; } else if (c == 98 || c == 99) { if (!hung++) first[1] = seed; } else if (!crashed++) first[0] = seed;
     }
-    printf("%d wrong methods: %d ok, %d crashed (first %d), %d hung (first %d), %d lost memory (first %d)\n", n, ok, crashed, first[0], hung, first[1], lost, first[2]);
+    if (!quiet) printf("%d wrong methods: %d ok, %d crashed (first %d), %d hung (first %d), %d lost memory (first %d)\n", n, ok, crashed, first[0], hung, first[1], lost, first[2]);
+    return crashed + hung;
 }
 
 int main(int argc, char **) {
@@ -361,7 +379,7 @@ int main(int argc, char **) {
     auto *h = (OSString *)nub("TST0")->getProperty("hid");
     CHECK(h && h->refs == 1, "a device's hardware id has %d owners, 1 is right", h ? (int)h->refs : 0);
     AcpiPurgeCachedObjects();
-    if (const char *n = getenv("WRONG")) { wrong(atoi(n)); return 0; }
+    if (const char *n = getenv("WRONG")) { return wrong(atoi(n), atoi(getenv("SEED") ?: "0"), false) != 0; }
 
     auto *two = OSNumber::withNumber(2, 64); auto *str = OSString::withCString("chosen"); const OSObject *l[] = { two, str }; auto *list = OSArray::withObjects(l, 2);
     answers("STR0", "words");
@@ -372,6 +390,20 @@ int main(int argc, char **) {
     { const int o = blocks; OSObject *x = nullptr; const IOReturn r = ask("OUTB", &x); AcpiPurgeCachedObjects(); CHECK(r && !x && blocks == o, "a method that calls a wrong one: 0x%x, %d blocks lost", r, blocks - o); }
     answers("OUTN", "1");
     answers("PICK", "chosen", { list });
+    {
+        const std::string good = show([] { OSObject *o = nullptr; ask("RETP", &o); return o; }()); CHECK(good.find("in") != std::string::npos && good.find("two") != std::string::npos, "RETP: %s", good.c_str());
+        answers("RETP", good.c_str()); answers("NAMP", good.c_str());
+        answers("NAMB", show([] { OSObject *o = nullptr; ask("NAMB", &o); return o; }()).c_str());
+    }
+    answers("STMB", "1"); answers("STMP", "1");         // a statement of its own has no parent: read address 0xa
+    {   // each run took one off PKG0's count: gone after the first, and the next run used it
+        const std::string was = show([] { OSObject *o = nullptr; ask("PKG0", &o); return o; }());
+        answers("NAMR", "1"); OSObject *o = nullptr; const IOReturn r = ask("PKG0", &o); CHECK(!r && show(o) == was, "PKG0 after NAMR: 0x%x, %s", r, show(o).c_str());
+    }
+    // Wrong methods that crashed ACPICA, by cause: a region without a name (evrgnini.c), Buffer or Package as the last byte
+    // (dswexec.c), SizeOf or ObjectType as the last byte (exresolv.c), Name () of another object (dsobject.c), a name that is none (dsutils.c)
+    for (int s : { 73, 523, 681, 1729, 2329, 2572, 2664, 3059, 3891, 6662, 8507, 8839,  759, 2044, 3537, 4696, 4960, 5439, 6031, 6516, 6573,
+                   805, 4449,  815, 830, 1284, 2476, 2920, 3439, 3541, 4187, 5026, 6965, 8597,  1487, 1908, 5455 }) CHECK(!wrong(1, s, true), "wrong method %d crashes", s);
     call("NOTE", [&](bool shortOf) { const IOReturn r = ask("NOTE", nullptr); CHECK(shortOf || !r, "Notify: 0x%x", r); });
 
     auto *resolve = OSSymbol::withCString("ResolvePCIInterrupt"), *set = OSSymbol::withCString("SetDeviceInterrupts");

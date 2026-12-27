@@ -614,6 +614,20 @@ AcpiDsExecEndOp (
 
         case AML_TYPE_CREATE_OBJECT:
 
+            /*
+             * Anathema: a Buffer or Package that is a statement of its own in
+             * a method has no parent.
+             */
+            if (!Op->Common.Parent)
+            {
+                Status = AcpiDsEvalDataObjectOperands (WalkState, Op, NULL);
+                if (WalkState->ResultObj)
+                {
+                    Status = AcpiDsResultPush (WalkState->ResultObj, WalkState);
+                }
+                break;
+            }
+
             ACPI_DEBUG_PRINT ((ACPI_DB_EXEC,
                 "Executing CreateObject (Buffer/Package) Op=%p Child=%p ParentOpcode=%4.4X\n",
                 Op, Op->Named.Value.Arg, Op->Common.Parent->Common.AmlOpcode));
