@@ -59,11 +59,11 @@ template <class F> struct ScanQ {
 // The frames that were late, each counted once: the accelerator asks about one again and again. For the log, which gets the first kSay of
 // them one by one and after that one a minute.
 struct ScanLate {
-    static const uint64_t kSay = 100, kEvery = 60000000000ULL;
+    static const uint64_t kSay = 5, kEvery = 60000000000ULL;
     uint64_t seq, givenUp, shown, worstNs, saidAt;
     bool say(uint64_t now)
     {
-        if (givenUp + shown > 2 * kSay && now - saidAt < kEvery) return false;
+        if (givenUp + shown > kSay && now - saidAt < kEvery) return false;
         saidAt = now;
         return true;
     }

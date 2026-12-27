@@ -36,7 +36,8 @@ struct Card {
         return shown = true;
     }
     bool mayRetry() { return !late; }
-    void redraw() { CHECK(shown && held); redraws++; server = surface; }
+    CardState *of = nullptr;        // the mode of before is set again from redraw, and only an awake card is asked for one (fb.cpp)
+    void redraw() { CHECK(shown && held && (!of || *of == kCardAwake)); redraws++; server = surface; }
     bool look() { CHECK(started && there && awayFor <= 0); looks++; return true; }      // plugWatch asks for monitors
     void away() { CHECK(held && !started && !shown); awaySaid++; }
     void lost() { lostSaid++; }
@@ -106,7 +107,7 @@ int main()
     for (int i = 0; i < 8; i++) CHECK(sleepAllowed({(i & 1) != 0, (i & 2) != 0, (i & 4) != 0}) == (i == 1));
 
     plugs();
-    snprintf(now, sizeof(now), "well"); { Card c; S s; naps(s, c, 10); CHECK(s.state == kCardAwake && c.starts == 10 && c.stops == 10 && c.redraws == 10 && !c.lostSaid); }
+    snprintf(now, sizeof(now), "well"); { Card c; S s; c.of = &s.state; naps(s, c, 10); CHECK(s.state == kCardAwake && c.starts == 10 && c.stops == 10 && c.redraws == 10 && !c.lostSaid); }
     snprintf(now, sizeof(now), "never lit"); { Card c; S s; c.shown = false; CHECK(!s.down(c) && !s.up(c) && !c.starts && !c.stops && !c.held && s.state == kCardAwake); }
 
     // every step failing 0 to 3 times, together

@@ -42,7 +42,7 @@ int main()
     CHECK(!l.show(kScanGiveUpNs - 1) && l.show(kScanGiveUpNs) && l.show(3 * kScanGiveUpNs) && l.show(kScanGiveUpNs) && l.shown == 3 && l.worstNs == 3 * kScanGiveUpNs);
     l = {};
     for (uint64_t s = 1; s <= 1200; s++) if (l.giveUp(s)) said += l.say(s * 500000000ULL);
-    CHECK(l.givenUp == 1200 && said >= 200 && said <= 210);
+    CHECK(l.givenUp == 1200 && said >= 5 && said <= 5 + 10);     // ten minutes of a card that never keeps up: a line a minute, no line per frame
 
     // never past the end of the surface's memory
     CHECK(scan_rows(4, 3, 16, 48) == 3 && scan_rows(4, 3, 16, 47) == 2 && scan_rows(4, 3, 16, 15) == 0);

@@ -49,11 +49,12 @@ static void f_rel(struct NvKmsKapiDevice *d) { (void)d; on_heads = 0; }
 static NvBool f_res(struct NvKmsKapiDevice *d, struct NvKmsKapiDeviceResourcesInfo *r) { (void)d; memset(r, 0, sizeof(*r)); r->numHeads = 4; r->caps.pitchAlignment = 256; r->caps.hasVideoMemory = 1; return 1; }
 static NvBool f_disps(struct NvKmsKapiDevice *d, NvU32 *n, NvKmsKapiDisplay *o) { int i; (void)d; for (i = 0; i < SOCKETS; i++) o[i] = 0x100u << i; *n = SOCKETS; return 1; }
 static NvBool f_static(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, struct NvKmsKapiStaticDisplayInfo *s) { (void)d; s->headMask = heads_of[which(x)]; return 1; }
-static NvBool f_conn(struct NvKmsKapiDevice *d, NvKmsKapiConnector x, struct NvKmsKapiConnectorInfo *s) { (void)d; (void)x; (void)s; return 1; }
+static NvBool f_conn(struct NvKmsKapiDevice *d, NvKmsKapiConnector x, struct NvKmsKapiConnectorInfo *s) { (void)d; (void)x; s->type = NVKMS_CONNECTOR_TYPE_HDMI; s->signalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS; return 1; }
 static NvBool f_dyn(struct NvKmsKapiDevice *d, struct NvKmsKapiDynamicDisplayParams *p)
 {
     const int i = which(p->handle);
     (void)d; asks++;
+    { struct NvKmsQueryDpyDynamicDataParams q = { 0 }; struct nvkms_per_open o = { 0 }; q.request.dpyId = nvNvU32ToDpyId(p->handle); nvkms_ioctl_from_kapi(&o, NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA, &q, sizeof(q)); }
     p->connected = sock[i].there != 0;
     if (p->connected && !sock[i].noedid) { p->edid.bufferSize = 256; memset(p->edid.buffer, 0x40 + i + (int)sock[i].h % 100, 256); }
     return 1;
@@ -247,8 +248,10 @@ int main(int argc, char **argv)
     static const NvU32 rates[] = { 59940, 144000, 1, 200000, 59945, 120000, 2 };
     for (i = 0; i < 7; i++) sock[1].more[i] = rates[i];
     core_says = "1920 x 1080 @ 200 Hz\n  Pixel Clock      : 1.00 MHz\nMode is rejected: DP Bandwidth check failed.\n"; look_for = "200.000 Hz, 465920 kHz: refused: DP Bandwidth check failed"; found = 0;
+    look_way = "connector HDMI, sent as TMDS, pixel clock up to 600000 kHz"; look_text = "| Pixel Clock      : 1.00 MHz";
     IS(nvc_display_modes(&l, &d), 5);                                   /* no interlaced one, none the core calls bad, 59.945 is 59.94 */
-    IS(found, 1); look_for = "monitor mode "; found = 0; IS(nvc_display_modes(&l, &d), 5); IS(found, 8);        /* each mode it names has a line, with its reason */
+    IS(found_way, 1); IS(found_text, 1);                                /* all the core says about a refused one, and the way it goes out */
+    IS(found, 1); look_for = "monitor mode "; found = 0; IS(nvc_display_modes(&l, &d), 5); IS(found, 8); IS(found_way, 1); IS(found_text, 1);        /* each mode it names has a line, with its reason */
     core_says = NULL; look_for = "refused: no reason given"; found = 0; IS(nvc_display_modes(&l, &d), 5); IS(found, 1); look_for = NULL; IS((void *)mode_said == NULL, 1);
     IS(l.m[0].t.mhz, 60000); IS(l.m[0].id, 2); IS(l.m[0].preferred, 1); IS(l.m[1].t.mhz, 144000); IS(l.m[2].t.mhz, 120000); IS(l.m[3].preferred, 0); IS(l.m[4].w, 800); IS(l.m[4].pitch, 3328); IS(l.m[0].pitch, 7680);
     /* a change with a flip under way: the head changes only when it is reported or given up, and the next ones are not taken for it */
@@ -280,11 +283,13 @@ int main(int argc, char **argv)
         for (i = 0; i < (int)l.n && !(l.m[i].w == d.mode.width && l.m[i].h == d.mode.height && l.m[i].id != big); i++) { }
         IS(i < (int)l.n, 1); IS(nvc_display_set(&d, &l, &l.m[i]), 0); IS((void *)last_su == (void *)ksurf, 1); nap(100);
         IS(nvc_display_modes(&l, &d), 5); IS(nvc_display_set(&d, &l, modes_find(&l, small)), 0); nap(100); IS(nvc_display_modes(&l, &d), 5); IS(l.m[0].id, small);
-        /* refused, failed, late: the size and the surfaces of before */
+        /* refused, failed, late: the size, the surfaces and the picture of before; macOS would not draw it again */
+        memset(kmem_va, 0x5a, mem_size);
+#define KEPT() do { NvU32 o = 0; for (k = 0; k < 3328 * 600; k++) o += ((unsigned char *)kmem_va)[k] != 0x5a || ((unsigned char *)kmem_va)[surf2_off + k] != 0x5a; IS(o, 0); } while (0)
         no_mhz = 144000; n = sets; IS(nvc_display_set(&d, &l, &l.m[2]), -1); no_mhz = 0; IS(sets, n); nap(100); IS(live, 2); IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(1), 0);
-        fail_mhz = 144000; IS(nvc_display_set(&d, &l, &l.m[2]), -2); fail_mhz = 0; IS(sets, n + 2); nap(100); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800);
+        fail_mhz = 144000; IS(nvc_display_set(&d, &l, &l.m[2]), -2); fail_mhz = 0; IS(sets, n + 2); nap(100); KEPT(); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800);
         IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 0);
-        hang_mhz = 144000; hangs = 1; IS(nvc_display_set(&d, &l, &l.m[2]), -3); hangs = 0; nap(1000); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800); IS(surf_w, 800);
+        hang_mhz = 144000; hangs = 1; IS(nvc_display_set(&d, &l, &l.m[2]), -3); KEPT(); hangs = 0; nap(1000); KEPT(); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800); IS(surf_w, 800);
         IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0);
         /* pulled and back: the size that was chosen */
         keep = 72000; nap(9000); n = lit_count; plugit(1, 0); nap(900); plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1); IS(last_sw, 800); IS(last_dw, 800); IS(lit_w, 800); IS(live, 2);

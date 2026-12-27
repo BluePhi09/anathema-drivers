@@ -53,13 +53,15 @@ void mk_stack_probe(const char *w) { (void)w; }
 void mk_trace_sync(int a, int b) { (void)a; (void)b; }
 #define SAY(f) void f(const char *fmt, ...) { va_list ap; if (!talk) return; va_start(ap, fmt); printf("%8.3f ", (double)(mk_now_ns() / 1000000 % 10000000) / 1000); vprintf(fmt, ap); va_end(ap); putchar('\n'); }
 /* the driver's log; the test counts the lines that have `look_for` in them */
-static const char *volatile look_for;
-static volatile int found;
+static const char *volatile look_for, *volatile look_way, *volatile look_text;
+static volatile int found, found_way, found_text;
 void mk_log(const char *fmt, ...)
 {
     char b[512]; va_list ap; const char *f = look_for;
     va_start(ap, fmt); vsnprintf(b, sizeof(b), fmt, ap); va_end(ap);
     if (f && strstr(b, f)) found++;
+    if (look_way && strstr(b, look_way)) found_way++;
+    if (look_text && strstr(b, look_text)) found_text++;
     if (talk) printf("%8.3f %s\n", (double)(mk_now_ns() / 1000000 % 10000000) / 1000, b);
 }
 SAY(mk_trace) SAY(mk_trace_all) SAY(mk_trace_error) SAY(mk_trace_pin) SAY(mk_trace_pin_error)
@@ -102,6 +104,7 @@ NvBool nvKmsIoctl(void *p, NvU32 c, NvU64 a, const size_t n)
         if (v->request.pInfoString && core_says) snprintf((char *)(uintptr_t)v->request.pInfoString, v->request.infoStringSize, "%s", core_says);
         return 1;
     }
+    if (c == NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA) { ((struct NvKmsQueryDpyDynamicDataParams *)(uintptr_t)a)->reply.maxPixelClockKHz = 600000; return 1; }
     if (c != NVKMS_IOCTL_SET_MODE || n != sizeof(struct NvKmsSetModeParams)) return 0;
     const struct NvKmsSetModeOneDispRequest *d = &((const struct NvKmsSetModeParams *)(uintptr_t)a)->request.disp[0];
     const NvU32 h = (NvU32)__builtin_ctz(d->requestedHeadsBitMask);

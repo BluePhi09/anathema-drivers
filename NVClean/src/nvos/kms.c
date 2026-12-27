@@ -249,6 +249,19 @@ static void scale_head(struct NvKmsSetModeParams *m)
 /* The kernel API says whether a mode is good, not why it isn't; the call under it would. While this is set, the text goes there. Under plug_take(). */
 static char *mode_said;
 
+/* What NVKMS says about each display when it is asked for it: its limit for the pixel clock, which kapi keeps to itself. */
+static struct { NvU32 display, khz; } clock_limit[PLUG_MAX];
+
+static void note_limit(const struct NvKmsQueryDpyDynamicDataParams *q)
+{
+    const NvU32 display = nvDpyIdToNvU32(q->request.dpyId);
+    NvU32 i;
+    for (i = 0; i < PLUG_MAX && clock_limit[i].display && clock_limit[i].display != display; i++) { }
+    if (i == PLUG_MAX) return;
+    clock_limit[i].display = display;
+    clock_limit[i].khz = q->reply.maxPixelClockKHz;
+}
+
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *p, NvU32 cmd, void *params, const size_t size)
 {
     NvBool r;
@@ -264,6 +277,7 @@ NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *p, NvU32 cmd, void *params, 
     else mk_trace_all("nvkms ioctl %u (%s)", cmd, ioctl_name(cmd));
     mk_mutex_lock(kms_lock);
     r = nvKmsIoctl(p->data, cmd, (NvU64)(NvUPtr)params, size);
+    if (r && cmd == NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA && size == sizeof(struct NvKmsQueryDpyDynamicDataParams)) note_limit(params);
     mk_mutex_unlock(kms_lock);
     if (cmd != NVKMS_IOCTL_GET_NEXT_EVENT) mk_trace_all("nvkms ioctl %u (%s) -> %s", cmd, ioctl_name(cmd), r ? "ok" : "FAILED");
     return r;
@@ -1252,6 +1266,40 @@ freed:
 
 /* ---- the modes macOS may choose (src/kext/fb.cpp) ---- */
 
+/* The monitor's way in, for the modes that are refused: once per monitor (its EDID), not at each wake. 1: say the reasons in full too. */
+static int say_way(const nvc_display *d)
+{
+    static const char *const sent_as[] = { "VGA", "LVDS", "TMDS", "DisplayPort", "DSI" };
+    static NvU32 said;
+    struct NvKmsKapiStaticDisplayInfo st;
+    struct NvKmsKapiConnectorInfo conn;
+    NvU32 i, sum = 2166136261u ^ kdisplay;
+    int known;
+    for (i = 0; i < d->edid_len && i < sizeof(d->edid); i++) sum = (sum ^ d->edid[i]) * 16777619u;
+    if (sum == said) return 0;
+    said = sum;
+    mk_memset(&st, 0, sizeof(st));
+    mk_memset(&conn, 0, sizeof(conn));
+    known = kapi.getStaticDisplayInfo(kdev, kdisplay, &st) && kapi.getConnectorInfo(kdev, st.connectorHandle, &conn);
+    for (i = 0; i < PLUG_MAX && clock_limit[i].display != kdisplay; i++) { }
+    mk_log("display: monitor 0x%x: connector %s, sent as %s, pixel clock up to %u kHz", kdisplay, known ? NvKmsConnectorTypeString(conn.type) : "unknown",
+           known && (NvU32)conn.signalFormat < sizeof(sent_as) / sizeof(sent_as[0]) ? sent_as[conn.signalFormat] : "unknown", i < PLUG_MAX ? clock_limit[i].khz : 0);
+    return 1;
+}
+
+/* All that the core wrote about a refused mode, a line of the log for each of its own. */
+static void say_all(NvU32 mode, const char *said)
+{
+    while (*said) {
+        char line[200];
+        NvU32 n = 0;
+        while (*said == '\n' || *said == ' ') said++;
+        while (*said && *said != '\n' && n + 1 < sizeof(line)) line[n++] = *said++;
+        line[n] = 0;
+        if (n) mk_log("display: monitor mode %u: | %s", mode, line);
+    }
+}
+
 /* Every mode the modesetting core names, also those macOS is not offered, and why not. */
 static void say_named(NvU32 i, const nvc_timing *t, int valid, int preferred, int offered)
 {
@@ -1268,6 +1316,7 @@ int nvc_display_modes(nvc_modelist *l, const nvc_display *d)
 {
     struct NvKmsKapiDisplayMode mode;
     NvU32 i;
+    int full;
     modes_clear(l, d->serial);
     if (mock_va) {
         /* the simulated card, for macOS's side: a monitor of four rates */
@@ -1301,6 +1350,7 @@ int nvc_display_modes(nvc_modelist *l, const nvc_display *d)
         /* what is lit is in the list whatever NVKMS says: it may be the standard mode of a monitor that lists nothing */
         modes_add(l, surf_w, surf_h, &d->shown, 0, d->shown.mhz);
         mode_said = mk_alloc(NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH);     /* no memory: the reasons are missing, nothing else */
+        full = say_way(d);
         for (i = 0; !dark; i++) {
             NvBool valid = NV_FALSE, preferred = NV_FALSE;
             nvc_timing t;
@@ -1309,6 +1359,7 @@ int nvc_display_modes(nvc_modelist *l, const nvc_display *d)
             t = timing_of(&mode.timings);
             offered = valid && size_offered(&t) && plug_pitch(t.h, t.v, surf_align, surf_cap);
             say_named(i, &t, valid, preferred, offered);
+            if (!valid && full && mode_said) say_all(i, mode_said);
             if (!valid) continue;
             /* scaled: macOS goes on with a size the monitor hasn't, at any rate of what is lit; the monitor's own sizes are there beside it */
             if (scaled && t.h == d->shown.h && t.v == d->shown.v) modes_add(l, surf_w, surf_h, &t, 0, d->shown.mhz);
@@ -1362,8 +1413,8 @@ static void set_thread(void *arg)
     if (mock_va) {
         if (!plug_take()) goto tell;                /* as with a real card */
         locked = 1;
-        /* nvc_mock_hangmode=HZ: the call for this rate comes back only after nvc_mock_hangs=S */
-        if (mk_boot_arg("nvc_mock_hangmode", 0) == mhz / 1000) mk_sleep_ms((NvU32)mk_boot_arg("nvc_mock_hangs", 20) * 1000);
+        /* nvc_mock_hangmode=HZ, nvc_mock_hangwidth=W: the call for this rate or this size comes back only after nvc_mock_hangs=S */
+        if (mk_boot_arg("nvc_mock_hangmode", 0) == mhz / 1000 || mk_boot_arg("nvc_mock_hangwidth", 0) == want->w) mk_sleep_ms((NvU32)mk_boot_arg("nvc_mock_hangs", 20) * 1000);
         if (mk_boot_arg("nvc_mock_nomode", 0) == mhz / 1000) { DLOG("display: mock: no to %u mHz", mhz); goto tell; }
         d->shown = want->t;
         modes_tell(&d->mode, want->w, want->h, &d->shown);
@@ -1392,7 +1443,6 @@ static void set_thread(void *arg)
     if (plug_lost || set_left(job)) goto tell;
     plug_own = ~0ULL;
     touched = 1;
-    if (resize) clear_surfaces(want->h, pitch);     /* the caller has stopped the display pipe: nobody draws the old size into it */
     if (set_mode(req, reply, khead, kdisplay, &mode, resize ? a : surface, want->w, want->h, NV_TRUE)) {
         rc = 0;
         say_mode(d, &mode, want->w, want->h);
@@ -1461,6 +1511,9 @@ int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *wan
         mk_sleep_ms(2);
     }
     rc = job->rc;
+    /* Another size starts black. Only now that it is lit and counts: until here the memory holds the picture of before, and a change that fails or comes too
+     * late goes back to it; macOS doesn't draw that one again by itself. The display pipe still rests, nobody else draws. */
+    if (!rc && !mock_va && (want->w != d->mode.width || want->h != d->mode.height)) clear_surfaces(want->h, job->d.pitch);
     if (!rc) *d = job->d;
     mk_free(job, sizeof(*job));
     return rc;

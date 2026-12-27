@@ -302,7 +302,7 @@ int nvc_display_light(nvc_display *out);    /* lights it. 0: lit. Another size t
 /* The modes of the lit monitor that the picture d shows can change to: so far the other rates at its size. The caller keeps l (zeroed at first) for as long as the
  * machine runs, for the numbers. Returns how many, 0: d is not what the card shows any more. */
 int nvc_display_modes(nvc_modelist *l, const nvc_display *d);
-/* Changes to want, a mode of l whose picture has d's size; d is told what is shown then. 0: done. -1: refused, nothing has changed. -2: failed; the mode before is back,
+/* Changes to want, a mode of l whose picture has d's size; d is told what is shown then. 0: done. -1: refused, nothing has changed. -2: failed; the mode before is back with its picture,
  * or the screen is dark and nvc_display_look finds the monitor again. */
 int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want);
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */

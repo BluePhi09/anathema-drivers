@@ -1124,6 +1124,10 @@ IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
     if (id == s->cur) return kIOReturnSuccess;
     const nvc_listed *l = listed(id);
     if (!l) return kIOReturnUnsupportedMode;
+    if (!s->sleep.asks([] { return true; })) {      // it sleeps, or it is away: nothing is asked of it
+        mk_log("display: mode %d not set: the card is not awake", (int)id);
+        return kIOReturnNotReady;
+    }
     // Another size: nothing may be drawn with the old one while the memory changes hands
     const bool sized = l->w != s->native.w || l->h != s->native.h;
     if (sized && !scan_rest(s->pipe)) {
