@@ -628,6 +628,10 @@ static void mock_edid(nvc_display *out, NvU32 mm)
     d[12] = (NvU8)mm; d[13] = (NvU8)mv; d[14] = (NvU8)(mm >> 8 << 4 | mv >> 8); d[17] = 0x1e;
     mk_memcpy(e + 72, name, 18);
     e[93] = e[111] = 0x10;
+    if (mk_boot_arg("nvc_mock_edid_rates", 0) && clk <= 0x7fff) {       /* the monitor names 59.94 and twice the rate as well, as detailed timings */
+        const NvU32 other[2] = { (clk * 1000 + 500) / 1001, clk * 2 };
+        for (i = 0; i < 2; i++) { NvU8 *o = e + 90 + 18 * i; mk_memcpy(o, d, 18); o[0] = (NvU8)other[i]; o[1] = (NvU8)(other[i] >> 8); }
+    }
     for (i = 0; i < 127; i++) sum += e[i];
     e[127] = (NvU8)-sum;
     out->edid_len = 128;
