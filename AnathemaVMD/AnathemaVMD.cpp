@@ -57,7 +57,9 @@ public:
 	const OSSymbol *copyName(const IORegistryPlane *plane = nullptr) const override;
 	void fired(unsigned own);
 	uint32_t message(unsigned vector) const { return vmdMessage(vector < kChildVectors && route[vector] != 0xff ? route[vector] : first); }
+	void leave();
 	void deallocateInterrupt(UInt32 vector) override;
+	IOReturn registerInterrupt(IOService *, int, void *, IOInterruptHandler, void *) override;
 	IOReturn unregisterInterrupt(IOService *, int) override;
 	IOReturn enableInterrupt(IOService *, int) override;
 	IOReturn disableInterrupt(IOService *, int) override;
@@ -73,6 +75,7 @@ private:
 	struct Lock { IOSimpleLock *l; IOInterruptState s; void take() { IOInterruptState was = IOSimpleLockLockDisableInterrupt(l); s = was; } void drop() { IOInterruptState was = s; IOSimpleLockUnlockEnableInterrupt(l, was); } } lock;
 	unsigned first, count;
 	const OSSymbol *name;
+	bool left;
 	uint8_t route[kChildVectors];           /* own vector of each child vector, 0xff = none */
 };
 OSDefineMetaClassAndStructors(AnathemaVMDInterrupts, IOPCIMessagedInterruptController)
@@ -133,11 +136,33 @@ IOReturn AnathemaVMDInterrupts::enableInterrupt(IOService *nub, int source) {
 	if (v && v->interruptRegistered && vmdOn(v, lock)) enableVector(n, v);
 	return e;
 }
+/* Devices keep a bare pointer to us, and some drivers give their interrupt back only when they are freed, after leave(). So each registered
+ * source holds us until it is given back. One that never is keeps us, and the kext, in memory: better than a pointer to nothing. */
+IOReturn AnathemaVMDInterrupts::registerInterrupt(IOService *nub, int source, void *target, IOInterruptHandler handler, void *refCon) {
+	retain();
+	IOReturn e = IOPCIMessagedInterruptController::registerInterrupt(nub, source, target, handler, refCon);
+	if (e != kIOReturnSuccess) release();
+	return e;
+}
 IOReturn AnathemaVMDInterrupts::unregisterInterrupt(IOService *nub, int source) {
 	IOInterruptVectorNumber n;
 	IOInterruptVector *v = of(nub, source, &n);
-	if (v && v->interruptRegistered) { disableInterrupt(nub, source); vmdSilence(v, (IOInterruptHandler)&AnathemaVMDInterrupts::nothing); }
-	return IOPCIMessagedInterruptController::unregisterInterrupt(nub, source);
+	bool held = false;
+	if (v && v->interruptRegistered) { disableInterrupt(nub, source); held = vmdSilence(v, (IOInterruptHandler)&AnathemaVMDInterrupts::nothing); }
+	IOReturn e = IOPCIMessagedInterruptController::unregisterInterrupt(nub, source);
+	if (held) release();            /* may have been the last hold: nothing of ours after it */
+	return e;
+}
+/* init() put us into two places that hold us for good: the platform expert's list of controllers, where a device's interrupt is looked up by
+ * name, and the registry. Without leaving both, the kext can't be unloaded any more. Only once everything behind the VMD is stopped and our
+ * own vectors are given back. The family gives a vector back without waiting for a handler that starts at that moment: wait for it here. */
+void AnathemaVMDInterrupts::leave() {
+	if (left) return;
+	left = true;
+	IOSleep(1);
+	for (unsigned own = 0; own < kMostOwn; own++) inside.gone(own);
+	getPlatform()->deregisterInterruptController(const_cast<OSSymbol *>(name));
+	terminate();
 }
 void AnathemaVMDInterrupts::fired(unsigned own) {
 	inside.enter(own);
@@ -285,6 +310,7 @@ void AnathemaVMD::undo() {
 	if (managed) { managed = false; PMstop(); }
 	while (own) { own--; pci->disableInterrupt(firstSource + own); pci->unregisterInterrupt(firstSource + own); }
 	if (running) { running = false; pci->setBusLeadEnable(false); }                     /* nothing behind it writes to memory any more */
+	if (interrupts) interrupts->leave();                                                /* our own hold stays until free(): fired() and the bridge use it */
 	if (opened) { opened = false; pci->close(this); }
 }
 /* The VMD itself is going. IOKit calls stop() only once nobody holds the PCI device, so let go here. Interrupts and bus mastering stay until

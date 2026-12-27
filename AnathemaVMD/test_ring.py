@@ -37,7 +37,7 @@ MISTAKES = [
     ("due) v->interruptDisabledHard = 0;", "due) {}"),
     ("(v->interruptDisabledHard || v->interruptRegistered == 3)", "v->interruptDisabledHard"),
     ("(v->interruptDisabledHard || v->interruptRegistered == 3)", "v->interruptRegistered == 3"),
-    ("__atomic_store_n(&v->handler, nothing, __ATOMIC_SEQ_CST);", "(void)v; (void)nothing;"),
+    ("__atomic_exchange_n(&v->handler, nothing, __ATOMIC_SEQ_CST);", "__atomic_load_n(&v->handler, __ATOMIC_SEQ_CST);"),
     ("if (t & 1) while", "if (0) while"),
     ("void gone(unsigned own) {\n\t\tvmdFence();\n", "void gone(unsigned own) {\n"),
 ]
