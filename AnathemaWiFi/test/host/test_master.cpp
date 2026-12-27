@@ -258,7 +258,7 @@ int MASTER_MAIN()
 				auto &last = ((IwlGen1Backend *)n)->paging[NUM_OF_FW_PAGING_BLOCKS - 1];        /* (taken from the first answer of the firmware on) */
 				NEED(n->allocDma(last, 4096), "no memory");
 			}
-			n->quitting = true;
+			n->quitting = true; n->ctlRunning = false;      /* (threads don't run here) */
 			return n;
 		});
 	}

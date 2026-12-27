@@ -7,6 +7,7 @@ def of(drv, tree):
     d = f"Anathema{drv}"; main = (tree / d / f"{d}.cpp").read_text(); out = []
     out.append(("bus mastering never goes off", [(Q, "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);")]) if drv != "RE" else
                ("bus mastering never goes off", [(f"{d}/{d}.cpp", "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);"), (Q, "pci->setBusMasterEnable(on);", "if (on) pci->setBusMasterEnable(on);")]))
+    out.append(("left on when the card is taken out in order", [(Q, "if (pci->isInactive()) pci->configWrite16(pci->space, kIOPCIConfigCommand, command);", "if (pci->isInactive()) ;")]))
     if "anaPCIQuiet(pci);   /* on again" in main:
         out.append(("on from the start, as before", [(f"{d}/{d}.cpp", "anaPCIQuiet(pci);   /* on again", "pci->setBusMasterEnable(true);   /* on again")]))
     on = next((x for x in ("    irq->enable();\n    anaPCIQuiet(pci);", "    irq->enable();\n    busMaster(false);", "    irq->enable();\n    if (!keepsMaster()) anaPCIQuiet(pci);", "\tirq->enable();\n\tanaPCIQuiet(pci);") if x in main), None)
