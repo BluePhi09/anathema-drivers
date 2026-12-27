@@ -141,7 +141,7 @@ HgtOps AnathemaHSW::ops()
 	o.rd = [](void *c, uint32_t r) { return *(volatile uint32_t *)((volatile uint8_t *)c + r); };
 	o.wr = [](void *c, uint32_t r, uint32_t v) { *(volatile uint32_t *)((volatile uint8_t *)c + r) = v; };
 	o.now = nowNs;
-	o.delay = [](void *, uint32_t us) { IODelay(us); };
+	o.delay = [](void *, uint32_t us) { if (us < 1000) IODelay(us); else IOSleep(us / 1000); };        // the long ones: between two tries to get the engine back
 	o.alloc = dmaAlloc;
 	o.free = dmaFree;
 	o.read = [](void *, uint64_t bus, void *to) {       // no mapping of the page is needed for this

@@ -31,6 +31,18 @@ struct Sim {
 	bool oddStays = false;
 	bool mute = false;                              // the chip's word on its directory at a change of client is lost
 	bool inBatch = false, dead = false, verbose = false, resetWorks = true, wakes = true, resetting = false;
+	// reads of the ring's registers that say something else than the register does: one in wildIn, until wildUntil; the chip itself is well
+	uint32_t wildIn = 0, wildKind = 0; uint64_t wildUntil = ~0ull, wilds = 0, wildSeed = 1;       // kind 0: any number, 1: 0, 2: all ones, 3: the answer before
+	uint32_t wildLast = 0;
+	uint32_t wild(uint32_t r, uint32_t v)
+	{
+		if (!wildIn || r < 0x2000 || r > 0x2fff || t > wildUntil) return v;
+		wildSeed = wildSeed * 6364136223846793005ull + 1442695040888963407ull;
+		const uint32_t before = wildLast; wildLast = v;
+		if ((wildSeed >> 33) % wildIn) return v;
+		wilds++;
+		return wildKind == 0 ? (uint32_t)(wildSeed >> 20) : wildKind == 1 ? 0 : wildKind == 2 ? ~0u : before;
+	}
 	uint32_t bb = 0;
 	bool bbGG = false;                              // the batch comes from the GGTT
 	// the execution units: what the last job left in the registers of each thread and in both halves of local memory, and whose it is
@@ -216,7 +228,7 @@ struct Sim {
 	{
 		HgtOps o;
 		o.ctx = this;
-		o.rd = [](void *c, uint32_t r) { return ((Sim *)c)->rd(r); };
+		o.rd = [](void *c, uint32_t r) { Sim *s = (Sim *)c; return s->wild(r, s->rd(r)); };
 		o.wr = [](void *c, uint32_t r, uint32_t v) { ((Sim *)c)->wr(r, v); };
 		o.now = [](void *c) { Sim *s = (Sim *)c; s->step(); return s->t += 200; };     // the chip works on, looked at or not
 		o.delay = [](void *c, uint32_t us) { Sim *s = (Sim *)c; s->t += us * 1000ull; for (int i = 0; i < 32; i++) s->step(); };

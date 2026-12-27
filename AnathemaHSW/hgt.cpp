@@ -50,19 +50,28 @@ bool asleep(Hgt *h, uint32_t r)
 }
 uint32_t rd(Hgt *h, uint32_t r) { return asleep(h, r) ? 0 : h->ops.rd(h->ops.ctx, r); }
 void wr(Hgt *h, uint32_t r, uint32_t v) { if (!asleep(h, r)) h->ops.wr(h->ops.ctx, r, v); }
-void rmw(Hgt *h, uint32_t r, uint32_t clr, uint32_t set) { wr(h, r, (rd(h, r) & ~clr) | set); }
+// What a register says that doesn't change by itself: the same twice in a row. A single odd answer (18 of them in 6 s once ended the engine of a chip that was well) must neither be
+// written back nor decide about anybody's work
+uint32_t steady(Hgt *h, uint32_t r)
+{
+	uint32_t v = rd(h, r);
+	for (int i = 0; i < 100; i++) { const uint32_t w = rd(h, r); if (w == v) break; v = w; }
+	return v;
+}
+void rmw(Hgt *h, uint32_t r, uint32_t clr, uint32_t set) { wr(h, r, (steady(h, r) & ~clr) | set); }
 void ggtt(Hgt *h, uint32_t page, uint32_t e) { wr(h, GSM + page * 4, e); }
 void ggttFlush(Hgt *h) { rd(h, GSM + (HGT_GGTT_END - 1) * 4); wr(h, GFX_FLSH_CNTL, 1); rd(h, GFX_FLSH_CNTL); }  // the chip forgets the entries it has read
 uint32_t ppDir(const HgtSpace *s) { return s->pdPage * 4 << 10; }
 void barrier() { __asm__ volatile("mfence" ::: "memory"); }
 
-bool until(Hgt *h, uint32_t r, uint32_t mask, uint32_t want, uint32_t us)
+bool until(Hgt *h, uint32_t r, uint32_t mask, uint32_t want, uint32_t us)      // it has to say so twice in a row, see steady()
 {
 	uint64_t end = h->ops.now(h->ops.ctx) + us * 1000ull;
-	for (;;) {
+	for (bool once = false;;) {
 		bool late = h->ops.now(h->ops.ctx) > end;           // read once more after the time is up
-		if ((rd(h, r) & mask) == want) return true;
+		if ((rd(h, r) & mask) == want) { if (once) return true; once = true; continue; }
 		if (late) return false;
+		once = false;
 		h->ops.delay(h->ops.ctx, 1);
 	}
 }
@@ -112,7 +121,7 @@ void workarounds(Hgt *h)
 	wr(h, L3CNTLREG3, L3CNTLREG3_VALUE);
 	// As Mesa's hasvk does on Linux for a split with such a part, which ours has. Without it every atomic goes to memory: t1_15_atomics took 1.9 s instead of 0.1
 	// The split and this are written here only, the same for everybody: the parser lets no client load any of these registers. Once refused, they stay off until the driver starts anew
-	h->noSplit = h->noSplit || rd(h, L3CNTLREG2) != L3CNTLREG2_VALUE || rd(h, L3CNTLREG3) != L3CNTLREG3_VALUE;
+	h->noSplit = h->noSplit || steady(h, L3CNTLREG2) != L3CNTLREG2_VALUE || steady(h, L3CNTLREG3) != L3CNTLREG3_VALUE;
 	if (!h->noSplit) { wr(h, SCRATCH1, 0); wr(h, ROW_CHICKEN3, mDis(ROW3_L3_ATOMICS_DISABLE)); }
 	else LOG(h, "the level 3 cache keeps another split (%x %x): atomics stay slow", rd(h, L3CNTLREG2), rd(h, L3CNTLREG3));
 	rmw(h, FF_THREAD_MODE, FF_VS_REF_CNT_FFME, 0);          // WaVSRefCountFullforceMissDisable
@@ -129,7 +138,7 @@ void workarounds(Hgt *h)
 // its owner, so with a fence in use the bit stays
 void swizzleOff(Hgt *h)
 {
-	const uint32_t t = rd(h, TILECTL);
+	const uint32_t t = steady(h, TILECTL);
 	if (!(t & TILECTL_SWZCTL)) return;
 	for (uint32_t i = 0; i < FENCES; i++) if (rd(h, FENCE0 + i * 8) & FENCE_VALID) { LOG(h, "TILECTL (%x) swizzles tiled memory and fence %u is in use: left on", t, i); return; }
 	h->swizzled = true;
@@ -153,13 +162,13 @@ bool stopEngine(Hgt *h)
 {
 	wr(h, RING_MI_MODE, mEn(STOP_RING));
 	bool idle = until(h, RING_MI_MODE, MODE_IDLE, MODE_IDLE, 2000);
-	wr(h, RING_HEAD, rd(h, RING_TAIL));
+	wr(h, RING_HEAD, steady(h, RING_TAIL));
 	rd(h, RING_HEAD);
 	wr(h, RING_CTL, 0);
 	rd(h, RING_CTL);
 	wr(h, RING_HEAD, 0);
 	wr(h, RING_TAIL, 0);
-	return (rd(h, RING_HEAD) & HEAD_ADDR) == 0 && idle;
+	return until(h, RING_HEAD, HEAD_ADDR, 0, 200) && idle;
 }
 
 // The ring is disabled: loads s's directory and starts from an empty ring
@@ -178,7 +187,7 @@ bool startEngine(Hgt *h, HgtSpace *s)
 	for (int i = 0; i < 1000 && (wr(h, RING_HEAD, 0), rd(h, RING_HEAD)); i++) h->ops.delay(h->ops.ctx, 10);
 	wr(h, RING_TAIL, 0);
 	h->tail = h->ringDone = 0;
-	if (rd(h, RING_HEAD) != rd(h, RING_TAIL)) return false;
+	if (!until(h, RING_HEAD, ~0u, 0, 200) || !until(h, RING_TAIL, ~0u, 0, 200)) return false;
 	wr(h, RING_CTL, (RING_BYTES - 4096) | RING_VALID);
 	if (!until(h, RING_CTL, RING_VALID, RING_VALID, 5000)) return false;
 	wr(h, RING_MI_MODE, mDis(STOP_RING));
@@ -261,7 +270,7 @@ uint32_t stored(Hgt *h, uint32_t dw)
 	for (int i = 0; i < 1000 && !hws(h, dw); i++) h->ops.delay(h->ops.ctx, 1);
 	return hws(h, dw);
 }
-bool ringEmpty(Hgt *h) { return until(h, RING_MI_MODE, MODE_IDLE, MODE_IDLE, 2000) && (rd(h, RING_HEAD) & HEAD_ADDR) == h->tail; }
+bool ringEmpty(Hgt *h) { return until(h, RING_MI_MODE, MODE_IDLE, MODE_IDLE, 2000) && until(h, RING_HEAD, HEAD_ADDR, h->tail, 200); }
 
 // Everything after a reset, up to an engine running in the kernel's own space
 bool bringUp(Hgt *h)
@@ -294,15 +303,31 @@ bool lose(Hgt *h)
 	return false;
 }
 
-bool reset(Hgt *h)
+// Everybody's work waits meanwhile and goes on afterwards, but for the client that had the engine. One that doesn't come back at once is asked again for 5 s: whoever gives it up here
+// takes WindowServer's device away, and what was a hiccup costs the user the session. rested: with the engine stopped again, in nobody's space
+bool leave(Hgt *h);
+bool reset(Hgt *h, bool rested = false)
 {
-	h->st.resets++;
-	h->resetNs = h->ops.now(h->ops.ctx);
-	stopEngine(h);
-	if (!resetEngine(h)) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
-	((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
-	if (!forcewake(h, true) || !bringUp(h)) { LOG(h, "reset: the engine doesn't come back"); return lose(h); }
-	return true;
+	static const uint32_t pauseMs[] = {1, 5, 20, 100, 400, 900, 1000, 1200, 1400};
+	const uint32_t most = sizeof pauseMs / sizeof *pauseMs;
+	for (uint32_t i = 0;; i++) {
+		if (!i || h->awake || forcewake(h, true)) {
+			h->st.resets++;
+			h->resetNs = h->ops.now(h->ops.ctx);
+			stopEngine(h);
+			if (!resetEngine(h)) { LOG(h, "reset: no answer"); h->lost = h->stuck = true; return false; }
+			((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
+			if (forcewake(h, true) && bringUp(h) && (!rested || leave(h))) {
+				if (i) LOG(h, "reset: the engine is back at try %u", i + 1);
+				if (rested) h->cur = nullptr;
+				return true;
+			}
+		}
+		if (i == most) break;
+		h->ops.delay(h->ops.ctx, pauseMs[i] * 1000);
+	}
+	LOG(h, "reset: the engine doesn't come back");
+	return lose(h);
 }
 
 HgtJob &at(Hgt *h, uint32_t i) { return h->job[h->order[i % HGT_JOBS]]; }
@@ -531,19 +556,22 @@ bool enter(Hgt *h, HgtSpace *s)
 	if (h->cur && !leave(h)) {
 		LOG(h, "client %u: the engine didn't come to rest (head %x tail %x ipehr %x)", h->cur->idx, rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; blame(h, h->cur->prog ? h->cur->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
-		if (!reset(h)) return false;
-		if (!leave(h)) return lose(h);
+		if (!reset(h, true)) return false;
 	}
 	h->cur = nullptr;
 	if (s->idx && h->residue && h->residue != s && !h->keepResidue && !clearEU(h, 1)) {  // once more after a reset, then nobody gets the engine
 		if (h->residue != HGT_NOBODY) { LOG(h, "client %u (program %u) left something running", h->residue->idx, h->residue->owner.pid); h->residue->dead = true; h->residue->hangs++; blame(h, h->residue->prog ? h->residue->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
-		if (!reset(h)) return false;
-		if (!leave(h) || !clearEU(h, 4)) return lose(h);
+		if (!reset(h, true)) return false;
+		if (!clearEU(h, 4)) return lose(h);
 		h->cur = nullptr;
 	}
 	if (s->idx) h->residue = s;
 	s->stale = false;
-	if (!startEngine(h, s)) { LOG(h, "client %u: ring doesn't start", s->idx); if (!reset(h)) return false; h->cur = nullptr; stopEngine(h); if (!startEngine(h, s)) return lose(h); }
+	for (int i = 0; !startEngine(h, s); i++) {
+		LOG(h, "client %u: ring doesn't start", s->idx);
+		if (i == 3) return lose(h);
+		if (!reset(h, true)) return false;
+	}
 	part(h, 5);
 	((volatile uint32_t *)h->hws.cpu)[HGT_HWS_DIR] = 0;     // the client may have had it before: an old value must not pass for the new one
 	barrier();
@@ -734,7 +762,7 @@ bool ranAtHome(Hgt *h, const HgtPart &j)
 	if (before == want && after == want) return true;
 	// Read while it changes: the right address, but bit 0 set, and the register right when asked a moment later. 970 times in 19 million readings around jobs, no wrong word or sum (2026-12-23, README).
 	// The address names the space: such a job was at home
-	if (!(((before ^ want) | (after ^ want)) & 0xffff0000) && rd(h, PP_DIR_BASE) == want) {
+	if (!(((before ^ want) | (after ^ want)) & 0xffff0000) && until(h, PP_DIR_BASE, ~0u, want, 100)) {
 		if (h->st.oddDir++ < 50) LOG(h, "client %u: directory read as %x before its job and %x after it, %x is right, and what the register says now", h->cur->idx, before, after, want);
 		return true;
 	}
@@ -776,7 +804,7 @@ void off(Hgt *h)
 	if (!resetEngine(h)) { h->stuck = h->lost = true; return; }     // it forgets every address it had
 	if (!forcewake(h, true)) return;
 	wr(h, RENDER_HWS_PGA, 0);
-	if (uint32_t c = rd(h, RP_STATE_CAP) >> 16 & 0xff) wr(h, RPNSWREQ, c << 24);
+	if (uint32_t c = steady(h, RP_STATE_CAP) >> 16 & 0xff) wr(h, RPNSWREQ, c << 24);
 	wr(h, RP_CONTROL, 0);
 }
 
@@ -853,7 +881,7 @@ int hgtStart(Hgt *h, const HgtOps *ops, uint64_t aperture)
 	}
 	dropSpace(h, g);
 	if (e) { hgtStop(h); return e; }
-	uint32_t cap = rd(h, RP_STATE_CAP);
+	uint32_t cap = steady(h, RP_STATE_CAP);
 	if (cap & 0xff) clock(h, cap & 0xff);                   // the fastest non-turbo step, as long as the driver runs
 	h->st = HgtStats{};
 	h->ops.delay(h->ops.ctx, 1000);
@@ -920,7 +948,7 @@ int hgtWake(Hgt *h)
 	swizzleOff(h);
 	if (!h->residue) h->residue = HGT_NOBODY;               // what the units hold after it is anybody's guess
 	if (!reset(h)) { hgtPump(h); return HGT_ELOST; }
-	if (uint32_t cap = rd(h, RP_STATE_CAP) & 0xff) clock(h, cap);
+	if (uint32_t cap = steady(h, RP_STATE_CAP) & 0xff) clock(h, cap);
 	h->startNs = h->issueNs = h->wakeNs = h->ops.now(h->ops.ctx);
 	h->waitNs = 0;
 	hgtPump(h);

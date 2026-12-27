@@ -123,6 +123,40 @@ int main(int argc, char **)
 		}
 		CHECK(!r.s.violations);
 	}
+	// some reads of the ring's registers are odd while the chip is well (on the real one, 18 odd ones in 6 s ended the engine for good and the desktop stood still): nobody's
+	// work is lost, whatever they say and wherever they fall
+	for (uint32_t kind = 0; kind < 4; kind++) for (uint32_t in : {50u, 10u}) {
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q; uint32_t wrong = 0, dead = 0, i = 1;
+		r.s.wildKind = kind; r.s.wildIn = in; r.s.wildSeed = kind * 100 + in;
+		{
+			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+			for (; i <= 3000 && !r.h->lost && !dead; i++) {
+				ca.store(0x10800, i); cb.store(0x10800, ~i);
+				if (ca.go(&q) || cb.go(&q)) { dead++; break; }
+				r.run();
+				dead += a->dead + b->dead; wrong += ca.p()[512] != i || cb.p()[512] != ~i;
+			}
+			if (v || r.h->lost || dead || wrong) printf("  odd reads, kind %u, one in %u: %llu of them, %u rounds, resets %llu, lost %d, dead %u, wrong %u\n", kind, in, (unsigned long long)r.s.wilds, i - 1, (unsigned long long)r.h->st.resets, r.h->lost, dead, wrong);
+			CHECK(!r.h->lost && !dead && !wrong && r.s.wilds > 100 && !r.s.violations);
+		}
+	}
+	for (uint32_t kind : {1u, 2u}) {                                // every read is wrong for a second: the one who had the engine may be out, the others' work comes afterwards
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q;
+		{
+			Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+			ca.store(0x10800, 1); ca.go(&q); r.run();
+			r.s.wildKind = kind; r.s.wildIn = 1; r.s.wildUntil = r.s.t + 1000000000;
+			cb.store(0x10800, 2); CHECK(!cb.go(&q)); r.run();
+			if (v || r.h->lost) printf("  every read odd for 1 s, kind %u: resets %llu, lost %d\n", kind, (unsigned long long)r.h->st.resets, r.h->lost);
+			CHECK(!r.h->lost && !b->dead && cb.p()[512] == 2 && r.s.t > r.s.wildUntil && !r.s.violations);
+		}
+		// and for good: given up within 8 s, not tried for ever
+		{
+			HgtSpace *c = open(r); Buf cc(r, c, 0x10000, 1); r.s.wildUntil = ~0ull; const uint64_t t0 = r.s.t;
+			cc.store(0x10800, 3); if (!cc.go(&q)) r.run();
+			CHECK(r.h->lost && c->dead && r.s.t - t0 < 8000000000ull && !r.s.violations);
+		}
+	}
 	{   // a chip whose engine doesn't wake up, whose main clock is off, or that isn't there: given up without touching the engine
 		for (int k = 0; k < 4; k++) {
 			Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()};
