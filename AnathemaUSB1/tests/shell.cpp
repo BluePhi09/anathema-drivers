@@ -79,11 +79,15 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 };
 struct IOMemoryMap : OSObject { uint64_t getVirtualAddress() { return 0; } uint64_t getLength() { return 0x1000; } };
 static std::atomic<bool> gPin, gPinOff;     // our pin raised for no reason; switched off in the configuration space
+union IOPCIAddressSpace { uint32_t bits; };
 struct IOPCIDevice : IOService {
 	bool isopen = false, master = false; std::map<int, uint32_t> c;
 	bool open(IOService *) { return isopen = true; } void close(IOService *) { isopen = false; }
 	uint32_t configRead32(int o) { return o == 0 ? 0x24d28086 : o == 8 ? (gOhci ? 0x0c031001 : 0x0c030001) : c[o]; } uint16_t configRead16(int o) { return o == 6 ? (gPin && modelWaits() ? 8 : 0) : o == 4 ? master * 4 | (gPinOff ? 0x400 : 0) : (uint16_t)configRead32(o & ~3); } uint8_t configRead8(int o) { return (uint8_t)c[o]; }
 	void configWrite32(int o, uint32_t v) { c[o] = v; } void configWrite16(int o, uint16_t v) { if (o == 4) gPinOff = v & 0x400; else c[o] = v; } void configWrite8(int o, uint8_t v) { c[o] = v; }
+	// asked through the bridge (shared/pci_quiet.h): the one way to a device macOS has ended already
+	IOPCIAddressSpace space = {}; uint16_t configRead16(IOPCIAddressSpace, uint8_t o) { return configRead16((int)o); }
+	void configWrite16(IOPCIAddressSpace, uint8_t o, uint16_t v) { if (o == 4) setBusMasterEnable(v & 4); configWrite16((int)o, v); }
 	void setMemoryEnable(bool) {} void setIOEnable(bool) {} void setBusMasterEnable(bool on) { std::lock_guard<std::recursive_mutex> g(gM); master = on; modelMaster(on); }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return refuse("map") ? NULL : new IOMemoryMap; }
 	IOReturn getInterruptType(int i, int *t) { *t = 0; return i ? kIOReturnNoResources : 0; }
