@@ -18,7 +18,7 @@ enum { kernel_task = 0, kIODirectionNone = 0, kIODirectionInOut = 3, kIOMemoryTy
 #define OSTypeAlloc(T) (kit::may() ? new T() : nullptr)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
 namespace kit {
-extern uint64_t now; extern int failAt, live; extern bool keep; extern int refuse; extern unsigned lines; extern int task; extern void (*drawing)();   // drawing: somebody draws just before the block
+extern uint64_t now; extern int failAt, live; extern bool keep; extern int refuse; extern unsigned lines; extern int task; extern int bootArg; extern void (*drawing)();   // drawing: somebody draws just before the block
 [[noreturn]] void broke(const char *what);
 inline bool may() { if (failAt < 0) return false; if (failAt > 0 && !--failAt) { if (keep) failAt = -1; return false; } return true; }
 }
@@ -46,6 +46,7 @@ struct OSObject {
 };
 struct IOService : OSObject { bool shown = false; void setProperty(const char *, bool v) { shown = v; } };
 
+static inline bool PE_parse_boot_argn(const char *, void *to, int n) { if (kit::bootArg < 0) return false; memcpy(to, &kit::bootArg, n); return true; }
 static inline task_t current_task() { return kit::task; }
 enum { PAGE_MASK = 15 };                    // the test vector is not page aligned; malloc gives 16
 typedef uint64_t IOPhysicalAddress, IOPhysicalLength;

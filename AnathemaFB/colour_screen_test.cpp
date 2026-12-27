@@ -4,7 +4,7 @@
 #include "colour_screen.cpp"
 #include <assert.h>
 
-namespace kit { uint64_t now = 1; int failAt, live, refuse; bool keep; unsigned lines; int task; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
+namespace kit { uint64_t now = 1; int failAt, live, refuse; bool keep; unsigned lines; int task, bootArg = -1; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
 std::set<IOMemoryMap *> IOMemoryMap::all; int IOMemoryMap::made; IOMemoryMap *IOMemoryMap::last;
 std::vector<Mem> IODeviceMemory::cards;
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
@@ -89,6 +89,7 @@ int main()
 	{
 		Screen s(Screen::H, true); kit::task = 1; IODeviceMemory *d = s.video(); kit::task = kernel_task; CHECK(d == s.ap && d->_length == Screen::S * Screen::H); d->release();
 	}
+	kit::bootArg = 0; CHECK(!AnathemaFBColourScreen::make(nullptr, "test")); kit::bootArg = -1;     // ancolour=0
 	// a table before there is a picture, a fade that never stands still, more WindowServers than are remembered
 	{ Screen s; s.c->stop(); s.table(true); s.run(1000); s.map(); s.draw(s.ws, 1, 1, 0x0f0f0f); s.run(1000); CHECK(s.card(1, 1) == 0xf0f0f0); }
 	{ Screen s; for (int i = 0; i < 40; i++) { s.table(true); s.run(50); CHECK(!s.owner->shown); } }

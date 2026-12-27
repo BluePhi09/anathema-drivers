@@ -60,8 +60,15 @@ IOMemoryMap *AnathemaFBAperture::makeMapping(IOMemoryDescriptor *, task_t task, 
 	return m;
 }
 
+bool AnathemaFBColourScreen::wanted()
+{
+	uint32_t n = 1;
+	return !PE_parse_boot_argn("ancolour", &n, sizeof(n)) || n;
+}
+
 AnathemaFBColourScreen *AnathemaFBColourScreen::make(IOService *owner, const char *who)
 {
+	if (!wanted()) return nullptr;
 	AnathemaFBColourScreen *s = OSTypeAlloc(AnathemaFBColourScreen);
 	if (!s) return nullptr;
 	if (!s->init()) { s->release(); return nullptr; }

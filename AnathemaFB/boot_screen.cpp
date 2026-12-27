@@ -28,9 +28,7 @@ OSDefineMetaClassAndStructors(AnathemaBootScreen, IONDRVFramebuffer)
 
 IOService *AnathemaBootScreen::probe(IOService *provider, SInt32 *score)
 {
-	uint32_t off = 0;
-	// ancolour=0: Apple's class itself, as before
-	if (PE_parse_boot_argn("ancolour", &off, sizeof(off)) && !off) return nullptr;
+	if (!AnathemaFBColourScreen::wanted()) return nullptr;     // Apple's class itself, as before
 	return IONDRVFramebuffer::probe(provider, score);
 }
 

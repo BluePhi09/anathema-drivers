@@ -9,6 +9,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOLib.h>
+#include <pexpert/pexpert.h>
 #include "colour.h"
 #include "colour_policy.h"
 #include "refresh_pace.h"
@@ -82,7 +83,8 @@ class AnathemaFBColourScreen : public OSObject
 	uint64_t age();
 	IOByteCount picture(IOMemoryDescriptor *range);     // as much of it as the present mode shows
 public:
-	static AnathemaFBColourScreen *make(IOService *owner, const char *who);
+	static bool wanted();           // ancolour=0: no
+	static AnathemaFBColourScreen *make(IOService *owner, const char *who);      // null too when not wanted
 	void free() override;
 	// The range macOS is to map, for a mode of 32-bit pixels. Takes the reference on `range`, returns one.
 	IODeviceMemory *aperture(IODeviceMemory *range, uint32_t width, uint32_t height, uint32_t rowBytes);
