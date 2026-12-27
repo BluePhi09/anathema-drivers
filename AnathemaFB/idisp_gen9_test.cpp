@@ -1049,6 +1049,30 @@ static void interrupts()
 		idIrqEnable(&d, true, true);
 		CHECK(!(c.at(0x44200) & kOn), "off stays off");
 	}
+	// one register read wrong or one write lost, at each place: with the next look at the latest the frames are told again
+	uint32_t healed = 0;
+	for (int kind = -1; kind < 4; kind++)
+		for (uint32_t n = 1;; n++) {
+			Chip c = nothing(kReset, 2, false);
+			IDisp d = driver(c);
+			FBMode list[16];
+			CHECK(idEdidModes(kEdid, 128, list, 16) > 3 && idColdStart(&d) && mode(&d, list[0]), "start");
+			const uint32_t at0 = kind < 0 ? c.writes : c.reads;
+			if (kind < 0) c.lostWrite = at0 + n;
+			else { c.oddRead = at0 + n; c.oddKind = (uint32_t)kind; }
+			idIrqEnable(&d, true, true);
+			for (int i = 0; i < 3; i++) { c.vblank(); if (c.told) idIrq(&d); }
+			c.plug(1, true);
+			if (c.told) idIrq(&d);
+			const bool over = (kind < 0 ? c.writes : c.reads) < at0 + n;
+			for (int i = 0; i < 2; i++) { healed += idIrqCheck(&d); if (c.told) idIrq(&d); }
+			c.vblank();
+			CHECK(c.told && idIrq(&d) & kIDEvVblank && !c.told && !d.irqOff, "fault %d at %u: no frame is told any more", kind, n);
+			c.plug(3, true);
+			CHECK(c.told && idIrq(&d) & kIDEvHotplug && d.plugSeen & 8, "fault %d at %u: no monitor is told any more", kind, n);
+			if (over) break;
+		}
+	CHECK(healed, "the look at the registers never had anything to do");
 	{	// started from nothing: the sockets too
 		Chip c = nothing(kReset, 2, false);
 		IDisp d = driver(c);

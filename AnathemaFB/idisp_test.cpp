@@ -151,7 +151,7 @@ struct Sim {
 		if (a == 0x46104 && get(0x64100) >> 31) badOrder++;
 		if (a == 0x60400 && !(v >> 31) && get(0x70008) >> 31) badOrder++;
 		if (a == 0x44008 || a == 0xC4008 || a == 0x44040) { r[a] = get(a) & ~v; return; }
-		if (a == 0xC4030) { r[a] = (v & ~3u) | (get(a) & 3 & ~v); return; }
+		if (a == 0xC4030) { r[a] = (v & ~0x030303u) | (get(a) & 0x030303 & ~v); return; }
 		if (a == 0xC5104) edidAt = 0;
 		if (pllStuck && (a == 0x46040 || a == 0x46060)) return;
 		uint32_t cs = get(0x46104) >> 29;

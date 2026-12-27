@@ -1037,14 +1037,21 @@ static uint32_t hswLive(IDisp *d)
 	return s == ~0u ? 0 : s >> 20 & kIDSockets;    // all ones: no chip answers
 }
 
+// detection on in these sockets, their events cleared; the bits are set, never taken from what was read: a wrong read would turn
+// detection off for good
+static void detect(IDisp *d, uint32_t on)
+{
+	uint32_t bits = 0;
+	for (int p = 1; p <= 3; p++) if (on & 1u << p) bits |= 0x13u << (8 * (p - 1));
+	if (bits) wr(d, SHOTPLUG, rd(d, SHOTPLUG) | bits);
+}
+
 static void hswWatch(IDisp *d, uint32_t on)
 {
 	wr(d, SDEIER, 0);
 	wr(d, SDEIMR, ~(on << 20));
 	wr(d, SDEIIR, rd(d, SDEIIR));
-	uint32_t bits = 0;
-	for (int p = 1; p <= 3; p++) if (on & 1u << p) bits |= 0x13u << (8 * (p - 1));
-	if (bits) wr(d, SHOTPLUG, rd(d, SHOTPLUG) | bits);       // detection on, old events cleared
+	detect(d, on);
 	if (on) wr(d, SDEIER, on << 20);
 }
 
@@ -1052,7 +1059,7 @@ static uint32_t hswEvent(IDisp *d)
 {
 	const uint32_t s = rd(d, SDEIIR), at = s >> 20 & d->irqHpd;
 	if (s == ~0u) return 0;
-	if (at) wr(d, SHOTPLUG, rd(d, SHOTPLUG));      // its status bits clear by writing them back
+	if (at) detect(d, d->irqHpd);
 	wr(d, SDEIIR, s);
 	return at;
 }
