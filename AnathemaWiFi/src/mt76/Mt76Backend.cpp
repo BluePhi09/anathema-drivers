@@ -264,7 +264,7 @@ public:
 	uint32_t irqMask = 0;
 	bool dmaOn = false;
 	/* a dead interrupt would only make everything slower, for the poll beside it finds the work: count both */
-	uint32_t irqCount = 0, irqSeen = 0, pollFound = 0, pollOnly = 0;
+	uint32_t irqCount = 0, irqSeen = 0, pollFound = 0, pollOnly = 0, pollSoon = 0;
 	uint32_t rxHoles = 0;
 	bool irqDead = false;
 
@@ -922,7 +922,7 @@ void Mt76Backend::dmaEnable()
 	    MT_INT_TX_DONE_BAND0 | MT_INT_TX_DONE_FWDL | MT_INT_TX_DONE_MCU_WM | MT_INT_MCU_CMD;
 	if (!irq)
 		irqMask = 0;                    /* polling only: or the card holds its interrupt line, and nobody answers */
-	irqCount = irqSeen = pollFound = pollOnly = 0;
+	irqCount = irqSeen = pollFound = pollOnly = pollSoon = 0;
 	irqDead = false;
 	wr(MT_WFDMA0_HOST_INT_ENA, irqMask);
 	rmw(MT_MCU2HOST_SW_INT_ENA, 0, MT_MCU_CMD_WAKE_RX_PCIE);
@@ -976,6 +976,9 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		pollFound++;
 		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
 		pollOnly = irqCount == irqSeen ? pollOnly + 1 : 0;
+		/* one lost seldom comes alone, and each costs the time to the next look: come back soon for a second */
+		if (pollOnly)
+			pollSoon = 200;
 		if (irq && !irqDead && pollOnly >= 20) {
 			irqDead = true;
 			LOG("the card's interrupt does not arrive (%u so far): polling every 5 ms", irqCount);
@@ -986,7 +989,9 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		LOG("the card's interrupt arrives again");
 	}
 	irqSeen = irqCount;
-	t->setTimeoutMS(storming ? 1 : irq && !irqDead ? 100 : 5);
+	t->setTimeoutMS(storming ? 1 : irq && !irqDead && !pollSoon ? 100 : 5);
+	if (pollSoon)
+		pollSoon--;
 }
 
 /* The card says "filled" in the descriptor itself. If that one word is lost or damaged on its way, the card goes on and

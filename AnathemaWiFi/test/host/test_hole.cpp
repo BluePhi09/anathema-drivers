@@ -171,6 +171,17 @@ int main()
 			for (int i = 0; i < 200; i++) { c.put(q, ok); cause(bits[q], false); run(10); }
 			T(came == 200, "%u of the next 200 frames had an interrupt", came);
 			T(!c.b->irqDead, "given up for good");
+			/* every third one lost: no frame may wait for the slow look each time, but the fast one must end */
+			if (what != kRx) continue;
+			unsigned waited = 0;
+			for (int i = 0; i < 300; i++) {
+				c.put(q, ok); cause(bits[q], i % 3 == 0);
+				for (; !c.heard() && waited < 100000; waited++) run(1);
+				run(2);
+			}
+			T(waited < 1000, "300 frames, 100 interrupts lost: %u ms of waiting", waited);
+			run(3000);
+			T(c.t.due - kitNs > 5000000ull, "still looking every 5 ms 3 s later");
 		}
 	printf("test_hole: %d checks, %d bad\n", checks, bad);
 	return bad != 0;
