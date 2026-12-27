@@ -10,7 +10,7 @@ sed -i 's/^\tint mcu(uint32_t cmd, const void/\tvirtual int mcu(uint32_t cmd, co
 [ "$(cmp -l "$S/src/mt76/Mt76Backend.cpp" "$t/src/mt76/Mt76Backend.cpp" 2>/dev/null | wc -l)" -gt 0 ] && [ "$(grep -c '^	virtual int \(mcu\|sendMgmt\)(' "$t/src/mt76/Mt76Backend.cpp")" = 2 ] || { echo "join_tries: the MediaTek seam is not where it was"; exit 1; }
 sed -i 's/IwlGen1Backend final/IwlGen1Backend/' "$t/src/iwl/gen1/IwlGen1.inc"
 F="-w -g -O1 -fsanitize=address,undefined"
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do clang $F -Isrc/crypto -Isrc/iwl -c $f -o "$d/o/$(basename $f).o" || exit 1; done
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do clang $F -Isrc/crypto -Isrc/iwl -c $f -o "$d/o/$(basename $f).o" || exit 1; done
 for f in src/mt76/mt76_fw.c src/mt76/mt76_air.c; do clang $F -c $f -o "$d/o/m-$(basename $f).o" || exit 1; done
 # what Rtw89Backend asks the chip's part besides the join: nothing here calls it with an answer that matters
 for f in rtw_os_firmware rtw_os_lock rtw_os_unlock rtw_sta_{channel_rule,get,info,poll,probe,radio_off,remove,scan,scan_abort,set_key,start,start_anew,stop,tx}; do echo "long $f(void) { return 0; }"; done > "$d/rest.c"
