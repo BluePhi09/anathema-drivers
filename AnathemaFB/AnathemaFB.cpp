@@ -302,6 +302,11 @@ bool AnathemaFB::start(IOService *provider)
 		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
 		setProperty("IOFBDependentIndex", hw.head, 32);
+		// and a place of its own in the registry (AnathemaFB@0, AnathemaFB@1): macOS writes this path into its saved arrangement
+		// (IODisplayLocation), where both monitors had the same one. This alone doesn't bring an arrangement back after a restart.
+		char place[12];
+		snprintf(place, sizeof place, "%x", (unsigned)hw.head);
+		setLocation(place);
 	}
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
@@ -816,7 +821,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (idx == hw.curMode) return kIOReturnSuccess;
 	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx) : hw.kind == kFBSvga ? svgaSetMode(&hw, idx)
 	                                                      : intelSetMode(&hw, idx);
-	FB_LOG("mode %u (%ux%u) %s", (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
+	FB_LOG("output %u: mode %u (%ux%u) %s", hw.head, (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
 	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
 	return ok ? kIOReturnSuccess : kIOReturnError;
