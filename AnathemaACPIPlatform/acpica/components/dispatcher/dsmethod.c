@@ -553,6 +553,7 @@ AcpiDsCallControlMethod (
         MethodNode, ObjDesc, ThisWalkState);
     if (ACPI_FAILURE (Status))
     {
+        AcpiDsClearOperands (ThisWalkState);    /* Anathema: they leaked */
         return_ACPI_STATUS (Status);
     }
 
@@ -645,6 +646,7 @@ Cleanup:
 
     AcpiDsTerminateControlMethod (ObjDesc, NextWalkState);
     AcpiDsDeleteWalkState (NextWalkState);
+    AcpiDsClearOperands (ThisWalkState);        /* Anathema: they leaked */
 
     return_ACPI_STATUS (Status);
 }
@@ -854,25 +856,29 @@ AcpiDsTerminateControlMethod (
                     ~ACPI_METHOD_MODIFIED_NAMESPACE;
             }
         }
+    }
 
-        /*
-         * If method is serialized, release the mutex and restore the
-         * current sync level for this thread
-         */
-        if (MethodDesc->Method.Mutex)
+    /*
+     * If method is serialized, release the mutex and restore the
+     * current sync level for this thread. Anathema: also when there was no
+     * memory for the walk state or for its thread.
+     */
+    if (MethodDesc->Method.Mutex)
+    {
+        /* Acquisition Depth handles recursive calls */
+
+        MethodDesc->Method.Mutex->Mutex.AcquisitionDepth--;
+        if (!MethodDesc->Method.Mutex->Mutex.AcquisitionDepth)
         {
-            /* Acquisition Depth handles recursive calls */
-
-            MethodDesc->Method.Mutex->Mutex.AcquisitionDepth--;
-            if (!MethodDesc->Method.Mutex->Mutex.AcquisitionDepth)
+            if (WalkState && WalkState->Thread)
             {
                 WalkState->Thread->CurrentSyncLevel =
                     MethodDesc->Method.Mutex->Mutex.OriginalSyncLevel;
-
-                AcpiOsReleaseMutex (
-                    MethodDesc->Method.Mutex->Mutex.OsMutex);
-                MethodDesc->Method.Mutex->Mutex.ThreadId = 0;
             }
+
+            AcpiOsReleaseMutex (
+                MethodDesc->Method.Mutex->Mutex.OsMutex);
+            MethodDesc->Method.Mutex->Mutex.ThreadId = 0;
         }
     }
 

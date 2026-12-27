@@ -597,6 +597,13 @@ AcpiPsCompleteOp (
                     AcpiPsDeleteParseTree (*Op);
                 }
 
+                /*
+                 * Anathema: OpInfo was still that of the op that failed.
+                 * If that was an argument, no op of a called method was
+                 * deleted here, nor anywhere else.
+                 */
+                WalkState->OpInfo =
+                    AcpiPsGetOpcodeInfo ((*Op)->Common.AmlOpcode);
                 Status2 = AcpiPsCompleteThisOp (WalkState, *Op);
                 if (ACPI_FAILURE (Status2))
                 {
@@ -623,7 +630,11 @@ AcpiPsCompleteOp (
         WalkState->PrevOp = NULL;
         WalkState->PrevArgTypes = WalkState->ArgTypes;
 
-        if (WalkState->ParseFlags & ACPI_PARSE_MODULE_LEVEL)
+        /*
+         * Anathema: without memory the load of the table ends. Going on left
+         * devices out, and with no memory at all it never got past one opcode.
+         */
+        if ((WalkState->ParseFlags & ACPI_PARSE_MODULE_LEVEL) && Status != AE_NO_MEMORY)
         {
             /*
              * There was something that went wrong while executing code at the

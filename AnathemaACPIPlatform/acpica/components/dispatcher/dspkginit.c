@@ -70,6 +70,7 @@ AcpiDsBuildInternalPackageObj (
     ACPI_PARSE_OBJECT       *Arg;
     ACPI_PARSE_OBJECT       *Parent;
     ACPI_OPERAND_OBJECT     *ObjDesc = NULL;
+    BOOLEAN                 Created = FALSE;
     ACPI_STATUS             Status = AE_OK;
     BOOLEAN                 ModuleLevelCode = FALSE;
     UINT16                  ReferenceCount;
@@ -104,6 +105,7 @@ AcpiDsBuildInternalPackageObj (
     ObjDesc = *ObjDescPtr;
     if (!ObjDesc)
     {
+        Created = TRUE;
         ObjDesc = AcpiUtCreateInternalObject (ACPI_TYPE_PACKAGE);
         *ObjDescPtr = ObjDesc;
         if (!ObjDesc)
@@ -132,7 +134,15 @@ AcpiDsBuildInternalPackageObj (
 
         if (!ObjDesc->Package.Elements)
         {
-            AcpiUtDeleteObjectDesc (ObjDesc);
+            /*
+             * Anathema: only what was created above. A Named package object
+             * belongs to its node, which would go on using the freed memory.
+             */
+            if (Created)
+            {
+                AcpiUtDeleteObjectDesc (ObjDesc);
+                *ObjDescPtr = NULL;
+            }
             return_ACPI_STATUS (AE_NO_MEMORY);
         }
 

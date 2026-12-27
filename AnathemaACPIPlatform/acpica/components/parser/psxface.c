@@ -142,10 +142,16 @@ AcpiPsExecuteMethod (
 
     /* Create and init a Root Node */
 
+    /*
+     * Anathema: the method has begun, so every way out before AcpiPsParseAml
+     * must end it: a serialized method kept its mutex, and the next thread
+     * to call it waited for ever.
+     */
     Op = AcpiPsCreateScopeOp (Info->ObjDesc->Method.AmlStart);
     if (!Op)
     {
         Status = AE_NO_MEMORY;
+        AcpiDsTerminateControlMethod (Info->ObjDesc, NULL);
         goto Cleanup;
     }
 
@@ -157,6 +163,7 @@ AcpiPsExecuteMethod (
     if (!WalkState)
     {
         Status = AE_NO_MEMORY;
+        AcpiDsTerminateControlMethod (Info->ObjDesc, NULL);
         goto Cleanup;
     }
 
@@ -165,6 +172,7 @@ AcpiPsExecuteMethod (
         Info->ObjDesc->Method.AmlLength, Info, Info->PassNumber);
     if (ACPI_FAILURE (Status))
     {
+        AcpiDsTerminateControlMethod (Info->ObjDesc, WalkState);
         AcpiDsDeleteWalkState (WalkState);
         goto Cleanup;
     }
@@ -204,6 +212,7 @@ AcpiPsExecuteMethod (
         if (!WalkState->ImplicitReturnObj)
         {
             Status = AE_NO_MEMORY;
+            AcpiDsTerminateControlMethod (Info->ObjDesc, WalkState);
             AcpiDsDeleteWalkState (WalkState);
             goto Cleanup;
         }

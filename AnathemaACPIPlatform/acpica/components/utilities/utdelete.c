@@ -530,6 +530,11 @@ AcpiUtUpdateObjectReference (
     ACPI_FUNCTION_NAME (UtUpdateObjectReference);
 
 
+    /*
+     * Anathema: without memory for an entry of the stack below, the function
+     * calls itself for that sub-object. Giving up half way left counts too
+     * low, and the object was deleted while its node still had it.
+     */
     while (Object)
     {
         /* Make sure that this isn't a namespace handle */
@@ -610,7 +615,7 @@ AcpiUtUpdateObjectReference (
                         NextObject, Action, &StateList);
                     if (ACPI_FAILURE (Status))
                     {
-                        goto ErrorExit;
+                        Status = AcpiUtUpdateObjectReference (NextObject, Action);
                     }
                     break;
                 }
@@ -631,7 +636,7 @@ AcpiUtUpdateObjectReference (
                 Object->BankField.RegionObj, Action, &StateList);
             if (ACPI_FAILURE (Status))
             {
-                goto ErrorExit;
+                Status = AcpiUtUpdateObjectReference (Object->BankField.RegionObj, Action);
             }
             break;
 
@@ -642,7 +647,7 @@ AcpiUtUpdateObjectReference (
                 Object->IndexField.DataObj, Action, &StateList);
             if (ACPI_FAILURE (Status))
             {
-                goto ErrorExit;
+                Status = AcpiUtUpdateObjectReference (Object->IndexField.DataObj, Action);
             }
             break;
 
@@ -690,22 +695,6 @@ AcpiUtUpdateObjectReference (
     }
 
     return (AE_OK);
-
-
-ErrorExit:
-
-    ACPI_EXCEPTION ((AE_INFO, Status,
-        "Could not update object reference count"));
-
-    /* Free any stacked Update State objects */
-
-    while (StateList)
-    {
-        State = AcpiUtPopGenericState (&StateList);
-        AcpiUtDeleteGenericState (State);
-    }
-
-    return (Status);
 }
 
 
