@@ -473,17 +473,44 @@ static void namesBack(IOUSBHostDevice *d)
 	OSSafeReleaseNULL(own[1]);
 }
 
+static bool serviceRuns()               /* it keeps a client open there, with or without an adapter */
+{
+	bool is = false;
+	OSDictionary *m = IOService::serviceMatching("IOBluetoothHCIController");
+	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+	while (OSObject *o = it && !is ? it->getNextObject() : nullptr) {
+		auto *s = OSDynamicCast(IOService, o);
+		OSIterator *in = s ? s->getClientIterator() : nullptr;
+		while (OSObject *c = in && !is ? in->getNextObject() : nullptr) {
+			auto *e = OSDynamicCast(IORegistryEntry, c);
+			OSObject *by = e ? e->copyProperty("IOUserClientCreator") : nullptr;
+			OSString *t = OSDynamicCast(OSString, by);
+			is = t && btname_service(t->getCStringNoCopy());
+			OSSafeReleaseNULL(by);
+		}
+		OSSafeReleaseNULL(in);
+	}
+	OSSafeReleaseNULL(it);
+	OSSafeReleaseNULL(m);
+	return is;
+}
+
 static void nameWatch(void *p, wait_result_t)
 {
 	auto *d = (IOUSBHostDevice *)p;
-	uint64_t t = nowMs(), ms = 0;
+	uint64_t t = nowMs(), last = t, ran = 0, ms = 0;
 	enum btname_next n;
-	while ((n = btname_next(d->isInactive(), stored(0), stored(1), ms = nowMs() - t)) == BTNAME_WAIT)
+	while ((n = btname_next(d->isInactive(), stored(0), stored(1), ran)) == BTNAME_WAIT) {
 		IOSleep(500);
+		ms = nowMs();
+		ran = btname_ran(ran, serviceRuns(), ms - last);
+		last = ms;
+	}
+	ms = nowMs() - t;
 	if (n != BTNAME_LEFT)
 		namesBack(d);
-	LOG("%s after %llu ms", n == BTNAME_BACK_WRITTEN ? "own name again, the service has written its values" :
-	    n == BTNAME_BACK_LATE ? "own name again, the service has written nothing" : "adapter gone under its other name", ms);
+	LOG("%s after %llu ms (service seen for %llu ms)", n == BTNAME_BACK_WRITTEN ? "own name again, the service has written its values" :
+	    n == BTNAME_BACK_LATE ? "own name again, the service has written nothing" : "adapter gone under its other name", ms, ran);
 	IOLockLock(gPastLock);
 	if (gNamed == d)
 		gNamed = nullptr;

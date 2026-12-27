@@ -18,6 +18,21 @@ int main(void)
 	IS(btname_next(false, true, false, BTNAME_MS), BTNAME_BACK_LATE);
 	IS(btname_next(true, true, true, BTNAME_MS), BTNAME_LEFT);
 	IS(btname_next(true, false, false, 0), BTNAME_LEFT);
+	IS(btname_service("pid 462, bluetoothd"), true);
+	IS(btname_service("pid 462, bluetoothdx"), false);
+	IS(btname_service("pid 90, blued"), false);
+	IS(btname_service(", bluetoothd"), false);
+	IS(btname_service(0), false);
+	uint64_t ran = 0;                       /* 10 minutes without the service: the name stays */
+	for (int i = 0; i < 1200; i++)
+		ran = btname_ran(ran, false, 500);
+	IS(btname_next(false, false, false, ran), BTNAME_WAIT);
+	ran = btname_ran(ran, true, 3600000);   /* the machine slept an hour */
+	IS(btname_next(false, false, false, ran), BTNAME_WAIT);
+	int looks = 0;                          /* then the service runs and writes nothing */
+	for (; btname_next(false, false, false, ran) == BTNAME_WAIT && looks < 1000; looks++)
+		ran = btname_ran(ran, true, 500);
+	IS(looks, 238);
 	printf("name: %u checks, %u failed\n", n, bad);
 	return bad != 0;
 }
