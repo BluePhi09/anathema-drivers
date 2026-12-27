@@ -141,8 +141,12 @@ struct DeafCard {
 			return false;
 		if (!scans++)
 			since = t0;
-		if (scans < kScans || now - since < kMs || restarts >= kRestarts ||
-		    (restarts && now - restartAt < kPauseMs << (restarts - 1)))
+		return scans >= kScans && now - since >= kMs && restart(now);
+	}
+	/* a restart is wanted. True: go ahead */
+	bool restart(uint64_t now)
+	{
+		if (restarts >= kRestarts || (restarts && now - restartAt < kPauseMs << (restarts - 1)))
 			return false;
 		scans = 0;
 		restarts++;
@@ -1421,6 +1425,10 @@ void Rtw89Backend::ctlLoop()
 			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
 				LOG("every frame from the access point counts as sent before: the link is made anew");
 				doDisconnect(1 /* unspecified */, true);
+			}
+			if (rtw_sta_start_anew() && !(got & EV_FW_ERROR) && deaf.restart(nowMs())) {
+				LOG("the card answered wrongly for a time and is right again: it starts anew (%u)", deaf.restarts);
+				got |= EV_FW_ERROR;
 			}
 		}
 		if (got & EV_FW_ERROR) {

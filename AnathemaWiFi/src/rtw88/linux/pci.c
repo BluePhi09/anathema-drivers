@@ -885,12 +885,28 @@ out_unlock:
 	return 0;
 }
 
+/* Anathema: asks 32 times for the receive ring's address, which we wrote. How
+ * many answers were wrong; -1 if none was right (the card is gone, or never
+ * tells this)
+ */
+static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	u32 dma = rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r.dma;
+	int i, wrong = 0;
+
+	for (i = 0; i < 32; i++)
+		wrong += rtw_read32(rtwdev, RTK_PCI_RXBD_DESA_MPDUQ) != dma;
+
+	return wrong == 32 ? -1 : wrong;
+}
+
 static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
 					u32 size)
 {
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	struct sk_buff *skb;
 	struct rtw_tx_pkt_info pkt_info = {0};
-	u8 reg_bcn_work;
 	int ret;
 
 	skb = rtw_tx_write_data_rsvd_page_get(rtwdev, &pkt_info, buf, size);
@@ -903,10 +919,13 @@ static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
 		return ret;
 	}
 
-	/* reserved pages go through beacon queue */
-	reg_bcn_work = rtw_read8(rtwdev, RTK_PCI_TXBD_BCN_WORK);
-	reg_bcn_work |= BIT_PCI_BCNQ_FLAG;
-	rtw_write8(rtwdev, RTK_PCI_TXBD_BCN_WORK, reg_bcn_work);
+	/* reserved pages go through beacon queue. Anathema: the byte is also the
+	 * upper half of the receive ring's length (RTK_PCI_RXBD_NUM_MPDUQ). It is
+	 * written from what we know: added to a wrong answer of the card, it made
+	 * the ring longer than it is, and the card went on behind its end.
+	 */
+	rtw_write8(rtwdev, RTK_PCI_TXBD_BCN_WORK, BIT_PCI_BCNQ_FLAG |
+		   (rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r.len & TRX_BD_IDX_MASK) >> 8);
 
 	return 0;
 }
@@ -1678,6 +1697,7 @@ static const struct rtw_hci_ops rtw_pci_ops = {
 	.interface_cfg = rtw_pci_interface_cfg,
 	.dynamic_rx_agg = NULL,
 	.write_firmware_page = rtw_write_firmware_page,
+	.wrong_answers = rtw_pci_wrong_answers,
 
 	.read8 = rtw_pci_read8,
 	.read16 = rtw_pci_read16,

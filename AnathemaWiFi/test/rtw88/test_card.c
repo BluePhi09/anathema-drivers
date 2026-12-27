@@ -332,7 +332,7 @@ static void *slow_air(void *x)
 	return x;
 }
 
-static u32 polled_at, polls;
+static u32 polled_at, polls, lies, lie; static bool deaf_reg;
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -344,6 +344,10 @@ u32 host_mmio_read(const volatile void *p, int size)
 	}
 	if (absent)						/* pulled out, or fallen off the bus */
 		return ~0u >> (32 - 8 * size);
+	if (lies && !(++lie % lies))				/* one answer in LIES is wrong */
+		return (lie * 2654435761u ^ 0x5bd1e995u) >> (32 - 8 * size);
+	if (deaf_reg && a == RXBASE)
+		return 0;
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if (!on && !pcie(a))
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
@@ -581,9 +585,15 @@ static void numbers_go_wrong(u8 *f, u32 pn)
 			if (bad == 9 && k == 7) { for (int s = 0; s < 8; s++) rtw_sta_poll(); OK(!rtw_sta_numbers_lost()); }	/* twelve refused: too few */
 		}
 	usleep(5000); got = rx_got - got;
-	while (seconds < 20 && !rtw_sta_numbers_lost()) { rtw_sta_poll(); seconds++; }
+	for (int s = 0; s < 20; s++) rtw_sta_poll();		/* nothing comes in any more: nothing is lost either */
+	OK(!rtw_sta_numbers_lost());
+	while (seconds < 20 && !rtw_sta_numbers_lost()) {	/* the genuine frames go on, one a second */
+		pn++; put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)pn; f[27] = (u8)(pn >> 8); put_unaligned_le32(pn >> 16, f + 30);
+		rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(2000);
+		rtw_sta_poll(); seconds++;
+	}
 	printf("  wrong bits in packet numbers: %u of 105 frames taken, said to be lost after %u s\n", got, seconds);
-	OK(got < 60); OK(seconds == 5); OK(!rtw_sta_numbers_lost());
+	OK(got < 60); OK(seconds == 4 || seconds == 5);	/* (the frames before count as one second, if they were enough) */ OK(!rtw_sta_numbers_lost());
 	feed = false; usleep(2000);
 	OK(rtw_sta_set_key(1, 0, key, NULL) == 0);
 }
@@ -684,6 +694,33 @@ static void test_scan(bool joined)
 	OK(rtw_sta_scan(&all) == 0); usleep(1000); rtw_sta_scan_abort();
 	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
 	OK(scan_ends == 1 && scan_error == -ECANCELED);
+}
+
+static void a_second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+/* Some answers of the card are wrong for 30 s, while it scans and pages are written into it: the ring keeps its length, and
+ * once the answers are right again the driver wants a new start. Not before that, not for one wrong answer, and not for a
+ * register that never tells what was written */
+static void test_wrong_answers(void)
+{
+	struct rtw_sta_scan all = { 0 };
+	u32 seconds = 0, len = R16(RXNUM) & 0xfff, longer = 0;
+	for (int i = 0; i < 20; i++) a_second();
+	OK(!rtw_sta_start_anew());
+	deaf_reg = true; for (int i = 0; i < 20; i++) a_second();
+	deaf_reg = false; for (int i = 0; i < 8; i++) a_second();
+	OK(!rtw_sta_start_anew());
+	host_quiet = 1;
+	lie = 0; lies = 23; for (int i = 0; i < 30; i++) {	/* some of the 32 of every look */
+		if (!(i % 6)) { scan_ends = 0; rtw_sta_scan(&all); }
+		a_second(); longer += (R16(RXNUM) & 0xfff) != len;
+	}
+	OK(!rtw_sta_start_anew());
+	lies = 0;
+	for (; seconds < 60 && !rtw_sta_start_anew(); seconds++) a_second();
+	host_quiet = 0;
+	OK(seconds >= 6 && seconds <= 14); OK(!longer);
+	printf("  wrong answers for 30 s: a new start wanted %u s after them; the ring's length was wrong %u times\n", seconds, longer);
+	rtw_sta_scan_abort(); usleep(20000);
 }
 
 /* the card sends, but its interrupts get lost: the look every second finds that out */
@@ -827,7 +864,8 @@ int main(void)
 		OK(r == 0);
 		if (r) break;
 		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
-		if (round == 0) test_scan(false);
+		if (round == 0) { test_scan(false); test_wrong_answers(); }
+		if (round == 1) OK(!rtw_sta_start_anew());	/* the new start has settled it */
 		if (round >= 2) {
 			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
 			memcpy(ht, beacon + 36, 36); ht[66] = (u8)b.channel;

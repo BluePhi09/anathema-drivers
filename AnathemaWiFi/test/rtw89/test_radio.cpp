@@ -15,6 +15,7 @@ unsigned card_complaints(void); void rtw_os_delay_us(uint32_t); void rtw_os_bus_
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
+extern "C" void rtw_want_start(void);
 extern "C" {                                            /* no handshake here */
 int anx_wpa_pmk_from_passphrase(uint8_t *, const char *, const uint8_t *, size_t) { return 0; }
 void anx_wpa_reset(struct anx_wpa *, const uint8_t *, const uint8_t *, size_t) {}
@@ -130,6 +131,10 @@ int main()
 		unsigned was = card_taken(), pn = 1;
 		for (int i = 0; i < 20; i++, pn += 20) { card_hears(0, pn, 20); loopFor(1); }
 		T(card_taken() - was == 400 && b->linkState == kLinkUp, "%u of 400 frames taken", card_taken() - was);
+		/* recorded ones, sent again on a quiet link: none is taken, and nobody is thrown off by them */
+		was = card_taken(); cl.down = 0;
+		for (int i = 0; i < 15; i++) { card_hears(0, 1 + 20 * (i % 20), 20); loopFor(1); }
+		T(card_taken() == was && !cl.down && b->linkState == kLinkUp, "recorded frames: %u taken, link down %d times", card_taken() - was, cl.down);
 		card_hears(0x100, pn, 1); was = card_taken(); cl.down = 0;
 		int s = 0;
 		for (; s < 30 && !cl.down; s++, pn += 20) { card_hears(0, pn, 20); loopFor(1); }
@@ -138,6 +143,41 @@ int main()
 		join(); card_hears(0, 1, 20);
 		T(card_taken() - was == 20, "%u of 20 frames on the new link", card_taken() - was);
 		b->setLink(kLinkDown, 0);
+	}
+	/* a card that answers and hears nothing more, where there were networks: started anew, three times at most, with a pause */
+	{
+		uint8_t ch[2] = { 1, 6 };
+		auto scan = [&](uint8_t channel) { WiFiScanRequest q{}; ch[0] = channel; q.channels[0] = ch[0]; q.nChannels = 1; T(b->startScan(q) == kWiFiOK, "no scan"); return goesOn(4); };
+		int was = cl.fatal, at[4] = {}, n = 0;
+		for (int i = 0; i < 10; i++) scan(6);
+		T(cl.fatal == was, "restarted %d times where there never was a network", cl.fatal - was);
+		b->deaf.heard(6, nowMs());
+		for (int i = 0; i < 10; i++) scan(1);
+		T(cl.fatal == was, "restarted %d times for a channel where nothing was", cl.fatal - was);
+		uint64_t t0 = nowMs();		/* (a scan that hears nothing takes its whole time limit here) */
+		for (int i = 0; i < 60; i++) { int f = cl.fatal; scan(6); if (cl.fatal != f && n < 4) at[n++] = (int)((nowMs() - t0) / 1000); }
+		T(nowMs() - t0 >= 400000, "only %d s looked at", (int)((nowMs() - t0) / 1000));
+		T(n == 3 && at[0] >= 10 && at[1] - at[0] >= 60 && at[2] - at[1] >= 120, "%d restarts, after %d, %d, %d s", cl.fatal - was, at[0], at[1], at[2]);
+		b->deaf.heard(6, nowMs());
+		for (int i = 0; i < 3; i++) scan(6);
+		b->deaf.heard(6, nowMs());
+		was = cl.fatal;
+		for (int i = 0; i < 3; i++) scan(6);
+		T(cl.fatal == was && b->up, "restarted though it hears now and then");
+		scan(6);
+		T(cl.fatal == was + 1 && b->up && card_running(), "after a good time: %d restarts, up %d", cl.fatal - was, b->up);
+	}
+	/* the driver wants a new start, and wants it again as soon as the card runs: under the same limit */
+	{
+		b->deaf = {};
+		int was = cl.fatal, at[4] = {}, n = 0;
+		for (int i = 0; i < 400; i++) {
+			int f = cl.fatal;
+			rtw_want_start(); goesOn(1);
+			if (cl.fatal != f && n < 4) at[n++] = i;
+		}
+		T(n == 3 && at[0] <= 2 && at[1] - at[0] >= 58 && at[2] - at[1] >= 116 && b->up && card_running(),
+		  "wanted all the time: %d restarts, after %d, %d, %d s, up %d", cl.fatal - was, at[0], at[1], at[2], b->up);
 	}
 	b->powerOff(); b->unprobe();
 	T(card_given_back(), "not everything was given back");

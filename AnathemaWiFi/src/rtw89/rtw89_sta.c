@@ -26,7 +26,7 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
-void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
+void rtw_want_start(void); void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
 #ifndef rtw_given_up			/* the other drivers have their own */
 void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the same */
@@ -66,6 +66,7 @@ static struct sta_ctx {
 	struct { u32 n, still, idle; } wait;		/* settle() */
 	struct { bool heard; u32 quiet; } ap;		/* listen_for_ap() */
 	struct anx_replay_row row; bool numbers_lost;	/* replay_row.h */
+	bool want_start;
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -2168,7 +2169,7 @@ int rtw_sta_start(const uint8_t mac[6])
 		vif_free();
 		goto out;
 	}
-	S.dead = false;
+	S.dead = S.want_start = false;
 	S.stopped = false;
 	if ((ret = S.hw->ops->start(S.hw))) {
 		vif_free();
@@ -2236,6 +2237,16 @@ void rtw_sta_poll(void)
 }
 
 /* true, once: every frame from the access point is refused as sent before. The link has to be made anew */
+/* a driver's own word that its card has to be started anew (rtw88: rtw_check_answers) */
+void rtw_want_start(void) { S.want_start = true; }
+int rtw_sta_start_anew(void)
+{
+	bool want;
+	ENTER();
+	want = S.started && !S.dead && S.want_start;
+	LEAVE();
+	return want;
+}
 int rtw_sta_numbers_lost(void)
 {
 	bool lost;

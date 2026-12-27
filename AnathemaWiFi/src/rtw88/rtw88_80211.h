@@ -19,6 +19,7 @@
 #include "../rtw89/rtw89_80211.h"
 
 /* A card that answers nonsense gives a reason to complain with every frame and every interrupt: not the whole log full of it */
+void rtw_want_start(void);					/* rtw89_sta.c: this card has to be started anew */
 bool rtw88_may_say(void);					/* rtw88_card.c */
 #undef dev_err
 #undef dev_warn
