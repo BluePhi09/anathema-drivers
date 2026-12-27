@@ -899,7 +899,13 @@ void AnathemaFB::close()
 {
 	deskAt = 0;
 	deskTask = nullptr;
+	// The family may paint the screen black here. As at the wake (setAttribute): nothing is written to a card that is not
+	// there, a restart waited 15 s for that (VMware's card in QEMU).
+	volatile unsigned char *const picture = fFrameBuffer;
+	const bool there = !picture || cardAnswers();
+	if (!there) { FB_LOG("closed: output %u: no card, the screen is not painted black", hw.head); fFrameBuffer = nullptr; }
 	IOFramebuffer::close();
+	if (!there && !fFrameBuffer) fFrameBuffer = picture;
 }
 
 // IOFramebuffer runs the power management and hands each new state (enableController's table) down here. State 0 is a
