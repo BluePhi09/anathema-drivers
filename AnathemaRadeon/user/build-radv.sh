@@ -3,8 +3,8 @@
 # cross-built on Linux: libdrm and libdrm_amdgpu with user/andrm.c standing for /dev/dri (patches/libdrm-anathema.patch), then
 # Mesa (patches/mesa-radv-anathema.patch). Sources are fetched at pinned versions and checked; nothing of theirs is committed.
 #   usage: SDK=path user/build-radv.sh
-#   SDK   a whole macOS SDK (userland headers and .tbd stubs): tools/m27/kext/fetch_kernel_headers.py --full. Its .tbd files
-#         are edited in place when the linker cannot read them (tbd_for_lld.py)
+#   SDK   a whole macOS SDK (userland headers and .tbd stubs): tools/m27/kext/fetch_kernel_headers.py --full. Only read:
+#         if the linker cannot read its .tbd files, the build uses a copy in OUT/sdk (tbd_for_lld.py)
 #   OUT   work and output directory (default ~/m27/radv)
 #   needs: clang/lld/llvm-ar 17+, meson >= 1.4, ninja, pkg-config, python3 with mako, yaml and packaging, glslangValidator >= 12.2
 #   output: $OUT/anathema-radv-macos-x86_64.tar.gz (unpack at / as root)
@@ -23,10 +23,13 @@ for t in clang clang++ llvm-ar llvm-strip llvm-objdump llvm-install-name-tool me
 	command -v $t >/dev/null || die "missing tool: $t"
 done
 [ -f "$SDK/usr/lib/libSystem.tbd" ] && [ -f "$SDK/usr/include/stdio.h" ] || die "$SDK is not a whole macOS SDK"
-# the 27.3 SDK's stubs name a CPU the linker does not know
-if grep -q 'arm64e\.x1-' "$SDK/usr/lib/libSystem.tbd"; then python3 "$here/tbd_for_lld.py" "$SDK"; fi
 python3 -c 'import mako, yaml, packaging' || die "python3 needs mako, yaml and packaging (Mesa's generators)"
 mkdir -p "$OUT/dl" "$OUT/src" "$OUT/build"
+# the 27.3 SDK's stubs name a CPU the linker does not know
+if grep -q 'arm64e\.x1-' "$SDK/usr/lib/libSystem.tbd"; then
+	[ -d "$OUT/sdk" ] || python3 "$here/tbd_for_lld.py" "$SDK" "$OUT/sdk"
+	SDK=$OUT/sdk
+fi
 
 fetch() { # name url sha256
 	local f=$OUT/dl/$1
