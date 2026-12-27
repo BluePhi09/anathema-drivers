@@ -32,7 +32,7 @@ for b in mt76/Mt76 qwx/Qwx; do
 	try ${b%/*} src/${b}Backend.cpp 'the rings wait' '		poller->setTimeoutMS(1);' ';'
 done
 try mt76 src/mt76/Mt76Backend.cpp 'reads the rings, then lets the card interrupt' 'storming = anaStormTick(&storm, nowMs() * 1000000, pci, irq);' 'storming = quiet; if (quiet) look(); storming = anaStormTick(&storm, nowMs() * 1000000, pci, irq); quiet = false; if (!storming) { t->setTimeoutMS(100); return; }'
-try mt76 src/mt76/Mt76Backend.cpp 'what the card reports stays set after a storm' '	if (quiet) {' '	if (0) {'
+try mt76 src/mt76/Mt76Backend.cpp 'what the card reports stays set after a storm' '	uint32_t found = look();' '	uint32_t found = rxPass();'
 try qwx src/qwx/QwxBackend.cpp 'reads the rings, then lets the card interrupt' '	if (timer)' '	if (0)'
 try qwx src/qwx/QwxBackend.cpp 'frames are no work' 'count, found, pci' 'count, 0, pci'
 R=src/rtw89/rtw89_xnu.cpp

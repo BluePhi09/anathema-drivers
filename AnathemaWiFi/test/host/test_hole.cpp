@@ -138,6 +138,40 @@ int main()
 		    [] { RxRing &r = on->b->rx[0]; return (int)(on->reg(r.reg + 12) != r.tail || on->reg(MT_WFDMA0_HOST_INT_STA) >> 31); },
 		    c.b->pci, c.b->irq, c.b->poller, &c.b->storm);
 	}
+	/* A message that got lost. The card sends one when the first cause appears among those it may report, and none for a
+	 * further one while any is still set: the driver has to clear the cause without having been called. (The top bit is
+	 * ours: a register written by the driver no longer has it) */
+	enum { kRx, kOther, kDeaf };
+	for (int what : { kRx, kOther, kDeaf })
+		for (int q = 0; q < 3; q++) {
+			const char *name = what == kRx ? "lost interrupt" : what == kOther ? "lost interrupt, nothing in the rings" : "enable that never arrived";
+			static const uint32_t bits[] = { MT_INT_RX_DONE(MT7921_RXQ_MCU_WM), MT_INT_RX_DONE(MT7921_RXQ_DATA), MT_INT_RX_DONE(MT7921_RXQ_MCU_WM2) };
+			Card c;
+			auto *o = OSTypeAlloc(AnxMt76Target); o->initTarget(c.b);
+			c.b->irq = IOInterruptEventSource::interruptEventSource(o, [](OSObject *, IOInterruptEventSource *, int) {});
+			uint32_t &sta = c.reg(MT_WFDMA0_HOST_INT_STA), &ena = c.reg(MT_WFDMA0_HOST_INT_ENA);
+			c.b->irqMask = ena = bits[0] | bits[1] | bits[2] | MT_INT_TX_DONE_BAND0;
+			unsigned came = 0;
+			auto cause = [&](uint32_t bit, bool lost) {
+				if (sta >> 31) { sta |= bit; return; }
+				sta = 1u << 31 | bit;
+				if (!(ena & bit) || lost) return;
+				came++;
+				c.b->interrupt();
+			};
+			auto run = [&](unsigned ms) { for (; ms; ms--) { kitNs += 1000000; if (c.t.due <= kitNs) c.b->pollTick(&c.t); } };
+			c.t.setTimeoutMS(100);
+			for (int i = 0; i < 5; i++) { c.put(q, ok); cause(bits[q], false); }
+			T(came == 5, "%u of 5 interrupts before the fault", came);
+			if (what == kDeaf) ena = 0;
+			if (what != kOther) c.put(q, ok);
+			cause(what == kOther ? MT_INT_TX_DONE_BAND0 : bits[q], true);
+			run(200);
+			came = 0;
+			for (int i = 0; i < 200; i++) { c.put(q, ok); cause(bits[q], false); run(10); }
+			T(came == 200, "%u of the next 200 frames had an interrupt", came);
+			T(!c.b->irqDead, "given up for good");
+		}
 	printf("test_hole: %d checks, %d bad\n", checks, bad);
 	return bad != 0;
 }

@@ -967,10 +967,12 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 	bool quiet = storm.end, storming = anaStormTick(&storm, nowMs() * 1000000, pci, irq);
 	for (auto &r : rx)
 		rxHole(r);
+	/* the card sends no further message while a cause it reported is still set. If one gets lost, nobody but us clears it:
+	 * reading the rings alone would leave the card without interrupts until its next reset */
+	uint32_t found = look();
 	if (quiet) {
-		look();
 		pollOnly = 0;
-	} else if (rxPass()) {
+	} else if (found) {
 		pollFound++;
 		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
 		pollOnly = irqCount == irqSeen ? pollOnly + 1 : 0;
