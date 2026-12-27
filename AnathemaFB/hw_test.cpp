@@ -287,11 +287,11 @@ static void testBochs()
 	}
 }
 
-// a card that answers only some time after the wake gets its mode then; one that never answers is left alone after ten tries
+// a card that answers only some time after the wake gets its mode then; one that never answers is asked on, seldom
 static void testSvgaWake()
 {
 	static uint32_t ring[65536 / 4];
-	for (uint32_t late : {0u, 200u, 100000u}) {
+	for (uint32_t late : {0u, 200u, 5000u, 100000u}) {
 		FBHW h = FBHW{};
 		vmw::Svga s;
 		memset(cardReg, 0, sizeof(cardReg));
@@ -306,11 +306,42 @@ static void testSvgaWake()
 		cardAway = late;
 		CHECK(vmw::svgaWake(&h) == !late);
 		bool sent = false;
-		for (uint32_t i = 0; i < 1000; i++) { if (i == late) cardAway = false; vmw::svgaRefresh(&h, &sent); }
-		CHECK(s.card.up == (late < 1000) && s.card.vram == 16u << 20);
-		CHECK(late > 1000 || (cardReg[kSvgaRegWidth] == 1280 && cardReg[kSvgaRegEnable] & 1));
-		CHECK(!s.again && !s.wakes);
+		for (uint32_t i = 0; i < 10000; i++) { if (i == late) cardAway = false; vmw::svgaRefresh(&h, &sent); }
+		CHECK(s.card.up == (late < 10000) && s.card.vram == 16u << 20);
+		CHECK(late > 10000 || (cardReg[kSvgaRegWidth] == 1280 && cardReg[kSvgaRegEnable] & 1));
+		CHECK(late > 10000 ? s.again && s.again <= 3600 : !s.again && !s.wakes);
 		cardAway = false;
+	}
+}
+
+// A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
+// is back soon after the card works again, however long that took.
+static void testSvgaBusy()
+{
+	static uint32_t ring[65536 / 4];
+	for (uint32_t back : {20000u, 400000u}) {
+		FBHW h = FBHW{};
+		vmw::Svga s;
+		memset(cardReg, 0, sizeof(cardReg));
+		cardReg[kSvgaRegMaxWidth] = 2560; cardReg[kSvgaRegMaxHeight] = 1600; cardReg[kSvgaRegVramSize] = 16 << 20;
+		cardReg[kSvgaRegMemSize] = sizeof(ring); cardReg[kSvgaRegMemRegs] = 293; cardReg[kSvgaRegBusy] = 1;
+		s.io.port = 0x10; s.io.fifo = ring; s.io.fifoBytes = sizeof(ring); s.lock = &aLock; s.card.vram = 16 << 20;
+		h.kind = kFBSvga; h.pci = &pci; h.svga = &s;
+		h.modes[0].srcW = 1280; h.modes[0].srcH = 800; h.modeCount = 1;
+		CHECK(vmw::svgaSetMode(&h, 0));                     // no shadow here: the whole screen at every look
+		uint64_t longest = 0, all = 0;
+		uint32_t sentLate = 0;
+		for (uint32_t i = 0; i < back + 10000; i++) {
+			if (i >= back) { cardReg[kSvgaRegBusy] = 0; if (s.card.up) ring[kSvgaFifoStop] = ring[kSvgaFifoNext]; }
+			bool sent = false;
+			delayed = 0;
+			vmw::svgaRefresh(&h, &sent);
+			if (delayed > longest) longest = delayed;
+			all += delayed;
+			if (i >= back + 3700) sentLate += sent;
+		}
+		CHECK(longest && longest <= 20000 && all / (back + 10000) < 100);
+		CHECK(sentLate == 10000 - 3700);
 	}
 }
 
@@ -323,5 +354,6 @@ int main(int argc, char **argv)
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
+	if (!only || only == 7) testSvgaBusy();
 	printf("hw: ok\n");
 }

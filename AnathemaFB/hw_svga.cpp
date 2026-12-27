@@ -33,11 +33,12 @@ struct Svga {
 	bool wasOn, compare, watching; // the card was in its own mode at the start; compare with the shadow; the card watches by itself
 	uint32_t asked;                // first of the three mode places for sizes asked for
 	uint32_t last;                 // which of them was used last
-	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was
+	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was without a long good time between
+	uint32_t good;                 // looks since the last trouble
 	uint32_t wakes;                // tries left for a card that did not come back after a sleep
 	SvgaStats st;
 	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), drawnW(0), drawnH(0), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
-	         watching(false), asked(0), last(2), again(0), resets(0), wakes(0), st() {}
+	         watching(false), asked(0), last(2), again(0), resets(0), good(0), wakes(0), st() {}
 };
 
 static Svga *S(FBHW *h) { return (Svga *)h->svga; }
@@ -235,16 +236,22 @@ void svgaSleep(FBHW *h)
 	IOLockUnlock(s->lock);
 }
 
+// Looks until the next try: about 1 s, doubled each time up to a minute. Never the end: nobody else would bring the picture back.
+static uint32_t pause(uint32_t tries) { return tries < 6 ? 60u << tries : 3600; }
+
 // from the refresh timer
 void svgaRefresh(FBHW *h, bool *sent)
 {
 	Svga *s = S(h);
 	IOLockLock(s->lock);
 	if (!s->card.up && s->again && !--s->again) {
-		if (!s->wakes) setMode(h, h->curMode);
+		if (!s->wakes) { if (!setMode(h, h->curMode)) s->again = pause(++s->resets); }
 		else if (wakeCard(h)) { FB_LOG("svga: the card is back after the sleep"); }
-		else if (--s->wakes) s->again = 60;
-		else FB_LOG("svga: the card did not come back after the sleep");
+		else if (s->wakes > 1) { s->wakes--; s->again = 60; }
+		else {
+			if (!s->resets++) FB_LOG("svga: the card did not come back after the sleep, asked again once a minute");
+			s->again = 3600;
+		}
 	}
 	if (s->card.up && !s->watching) {
 		const uint64_t t0 = mach_absolute_time();
@@ -253,11 +260,13 @@ void svgaRefresh(FBHW *h, bool *sent)
 		bool ok = true;
 		for (uint32_t i = 0; i < n && ok; i++) { ok = s->card.update(r[i]); s->st.rects++; s->st.pixels += (uint64_t)r[i].w * r[i].h; }
 		if (n && ok) { s->card.kick(); s->st.frames++; *sent = true; }
+		if (ok && s->resets && ++s->good >= 36000) s->resets = 0;      // about ten minutes
 		if (!ok) {
 			s->card.up = false;
-			if (s->resets++ < 8) s->again = 60;
-			else s->card.watch(true);
-			FB_LOG("svga: the card takes no more commands (%u. time), %s", s->resets, s->again ? "a new ring follows" : "its own watch takes over if it has one");
+			s->again = pause(s->resets);
+			s->good = 0;
+			if (s->resets++) s->card.watch(true);                 // until then, if it has a watch of its own
+			if (s->resets <= 8) FB_LOG("svga: the card takes no more commands (%u. time), a new ring follows", s->resets);
 		}
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
