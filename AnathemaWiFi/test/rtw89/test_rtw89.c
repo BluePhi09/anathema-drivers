@@ -502,27 +502,19 @@ static void test_power(const char *what)
 	OK(above == 0 && most > 10 && most <= 46);
 }
 
-/* waits for the driver's answer. It asks for sessions of its own too, when its work gets to it: such a request may leave first and is
- * not the answer (one run in three failed on it). Looked at under the lock: only then the frame's copy is finished */
-static unsigned answer(unsigned before)
-{
-	for (int i = 0; i < 100000; i++, usleep(100)) {
-		rtw_os_lock();
-		while (nframes != before && frame[before % 64].d[24] == 3 && frame[before % 64].d[25] == 0) before++;
-		bool there = nframes != before; rtw_os_unlock();
-		if (there) break;
-	}
-	return before;
-}
-
 /* a block ack session for TID 0 from the access point */
 static void session(u16 ssn, u16 size)
 {
 	u16 p = (u16)(3 | size << 6); unsigned before = nframes;
 	u8 a[9] = { 3, 0, 7, (u8)p, (u8)(p >> 8), 0, 0, (u8)(ssn << 4), (u8)(ssn >> 4) };
 	rx(air(0x00d0, me, ap, ap, 9, a, 9, 0, 5180));
-	before = answer(before);
-	OK(nframes == before + 1 && frame[before % 64].d[25] == 1 && !frame[before % 64].d[27] && !(frame[before % 64].d[29] & 1));	/* yes, but no A-MSDUs */
+	const u8 *d = NULL;						/* (our own request for a session may go out before or after the answer) */
+	for (int i = 0; i < 100000 && !d; i++) {
+		usleep(100); rtw_os_lock();
+		for (unsigned k = before; k < nframes; k++) if (frame[k % 64].d[24] == 3 && frame[k % 64].d[25] == 1) d = frame[k % 64].d;
+		rtw_os_unlock();
+	}
+	OK(d && nframes - before <= 2 && !d[27] && !(d[29] & 1));	/* yes, but no A-MSDUs */
 	OK(S.rx_ba[0].r.on && S.rx_ba[0].r.head == ssn && S.rx_ba[0].r.size == size);
 }
 static void bare(u16 ssn)						/* a block ack request, which anybody can send */
@@ -723,7 +715,7 @@ static void test_join(void)
 	rx(air(0x4208, me, ap, ap, 5, "\0\0\0", 3, RX_FLAG_DECRYPTED, 5180)); OK(got_data == 1);
 	rx(air(0x0208, me, ap, ap, 6, "\xaa\xaa\x03\0\0\0\x08\0Z", 9, 0, 5180)); OK(got_data == 1);	/* in clear text: refused */
 	before = nframes; rx(air(0x00d0, me, ap, ap, 9, addba, 9, 0, 5180));
-	before = answer(before);
+	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	OK(nframes == before + 1 && frame[before % 64].d[24] == 3 && frame[before % 64].d[25] == 1 && frame[before % 64].d[26] == 7 && !frame[before % 64].d[27]);
 	got_data = 0;
 	rx_data(0, 1601, 12, 11); rx_data(0, 1602, 13, 12); OK(got_data == 0);	/* 1600 is missing */

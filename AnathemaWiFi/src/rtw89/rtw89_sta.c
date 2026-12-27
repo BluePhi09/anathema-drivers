@@ -65,7 +65,7 @@ static struct sta_ctx {
 	struct { u32 done, still, idle; } look;			/* look_after() */
 	struct { u32 n, still, idle; } wait;		/* settle() */
 	struct { bool heard; u32 quiet; } ap;		/* listen_for_ap() */
-	struct anx_replay_row row; bool numbers_lost;	/* replay_row.h */
+	u64 silent_at; struct anx_replay_row row; bool numbers_lost;	/* replay_row.h */
 	bool want_start;
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
@@ -2181,6 +2181,7 @@ int rtw_sta_start(const uint8_t mac[6])
 		goto out;
 	}
 	S.started = true;
+	S.silent_at = 0;
 	S.hold = S.keyless = S.changing = S.capped = false;
 	S.in_flight = 0;
 	anx_tx_meter_init(&S.meter, CARD_MAX);
@@ -2215,6 +2216,20 @@ void rtw_sta_stop(void)
 	rtw_os_unlock();
 }
 
+/* The silence is measured by the clock, which goes on while the PC stands still, and then what the firmware said is still unread. So one
+ * look is not enough: what came is read before the next */
+static bool silent_twice(void)
+{
+	u64 now = rtw_os_now_ns();
+	if (!rtw_firmware_silent(S.hw)) {
+		S.silent_at = 0;
+		return false;
+	}
+	if (!S.silent_at)
+		S.silent_at = now;
+	return now - S.silent_at >= NSEC_PER_SEC / 2;
+}
+
 void rtw_sta_poll(void)
 {
 	ENTER();
@@ -2222,7 +2237,7 @@ void rtw_sta_poll(void)
 	 * only way back for one that stands still for the switch */
 	if (S.registered && (!S.dead || !S.started) && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
-	if (S.started && !S.dead && rtw_firmware_silent(S.hw)) {
+	if (S.started && !S.dead && silent_twice()) {
 		rtw_os_log(RTW_LOG_NAME ": the firmware has stopped answering\n");
 		ieee80211_restart_hw(S.hw);
 	}
