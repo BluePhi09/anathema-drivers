@@ -50,9 +50,11 @@ static uint32_t verb(uint32_t v)
 }
 static void answer(uint32_t r, uint32_t from) { UInt16 wp = (dev->r16(HDA_RIRBWP) + 1) % 256; dev->rirb[wp] = (uint64_t)from << 32 | r; dev->w16(HDA_RIRBWP, wp); }
 static void displayTurn(uint32_t v); static void displayLate();
+static bool pchTurn();
 void hostDelay()
 {
 	static bool up;
+	if (pchTurn()) return;
 	if (dev && dev->regs) {
 		bool now = dev->r32(HDA_GCTL) & HDA_GCTL_CRST;
 		if (now && !up) { resets++; corbDone = 0; }
@@ -250,6 +252,7 @@ static void machine(uint32_t sub)
 }
 #include "screens.h"
 #include "faults.h"
+#include "pch.h"
 #include "lineout.h"
 int main(int argc, char **argv)
 {
@@ -260,7 +263,7 @@ int main(int argc, char **argv)
 		if (sscanf(l, "codec %x", &a) == 1) { now = {}; now.vid = a; }
 		else if (sscanf(l, "node %x %x %x %x %x %x %n", &a, &b, &c, &d, &e, &g, &u) == 6) { Node &w = now.n[a]; w.w = b; w.pin = c; w.ai = d; w.ao = e; w.pcm = g; for (char *q = strtok(l + u, ",\n"); q && *q != '-'; q = strtok(nullptr, ",\n")) w.c.push_back(strtoul(q, nullptr, 16)); }
 		else if (sscanf(l, "machine %x %63s %n", &a, o, &u) == 2) {
-			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && strcmp(only, "lineout") && a != 0x102806bb) continue;
+			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && strcmp(only, "pch") && strcmp(only, "lineout") && a != 0x102806bb) continue;
 			chip = now; for (char *q = strtok(l + u, " \n"); q; q = strtok(nullptr, " \n")) if (sscanf(q, "%x=%x", &b, &c) == 2) chip.n[b].cfg = c;
 			if (a == 0x102806bb) desktop = chip;
 			everyChip.push_back(chip);
@@ -272,6 +275,7 @@ int main(int argc, char **argv)
 	if (!only || !strcmp(only, "screens")) { int before = bad; run++; allScreens(); failed += bad != before; }
 	if (!only || !strcmp(only, "faults")) { int before = bad; run++; allFaults(); failed += bad != before; }
 	if (!only || !strcmp(only, "lineout")) { int before = bad; run++; allLineOuts(); failed += bad != before; }
+	if (!only || !strcmp(only, "pch")) { int before = bad; run++; allPch((std::string(argv[1]).substr(0, std::string(argv[1]).rfind('/')) + "/../Info.plist").c_str()); failed += bad != before; }
 	printf("%d machines, %d with faults, %d faults\n", run, failed, bad);
 	return bad || !run;
 }

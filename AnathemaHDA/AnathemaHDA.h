@@ -85,6 +85,11 @@ private:
 
 	void setUpPCI();
 	bool resetController();
+	void stopDMA();
+	UInt32 pipes();
+	void streamsToLink();
+	bool ringsAnswer();
+	void checkRings();
 	bool setupRings();
 	bool pollRing(UInt32 *resp, UInt32 from = 0);
 	bool openCodec();
@@ -96,6 +101,7 @@ private:
 	void dropEngine(int at);
 	static bool hdmiCommand(void *to, UInt32 verb, UInt32 *resp);
 	static void screenTimer(OSObject *owner, IOTimerEventSource *src);
+	static void silentTimer(OSObject *owner, IOTimerEventSource *src);
 	void eapdToVerb();
 	void setUpRouting();
 	void askForJackEvents();
@@ -140,6 +146,7 @@ private:
 	IOFilterInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *jackDelay = nullptr;
 	IOTimerEventSource *screenDelay = nullptr;
+	IOTimerEventSource *silentDelay = nullptr;	// a stream that has just started: does it move?
 	IOTimerEventSource *again = nullptr;	// after a stuck interrupt, or for a codec that was lost
 
 	IOLock *cmdLock = nullptr;
@@ -148,6 +155,9 @@ private:
 	volatile UInt32 *corb = nullptr;
 	volatile UInt64 *rirb = nullptr;
 	UInt16 corbEntries = 0, rirbEntries = 0, rirbRead = 0;
+	bool pch = false;	// one of the ids that are matched whatever their class is (kPCH)
+	bool ungated = false;	// its resets need clock saving off, checkRings() found
+	bool gateTold = false;
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
 	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
 	bool waking = false;
@@ -258,5 +268,6 @@ private:
 	UInt32 bits = 16, channels = 2;
 	UInt32 frameBytes = 4;
 	bool running = false;
+	bool fresh = false;	// started, and not looked at yet by silentTimer()
 	UInt32 wraps = 0, fifoErrors = 0;
 };
