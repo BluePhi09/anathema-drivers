@@ -679,8 +679,8 @@ static void test_interrupts_lost(void)
 
 static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
 static void second_with_beacon(void) { u32 m = mgmt_seen; for (int i = 0; i < 100000 && mgmt_seen == m; i++) usleep(100); second(); }
-/* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it (the made-up one never
- * does: then we must keep out of it); for all others the station code has to notice */
+/* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it, and gets
+ * more time for it (the made-up one never does, as one that lost its state); for all others the station code has to notice */
 static void test_ap_silent(void)
 {
 	struct rtw_sta_scan all = { 0 };
@@ -692,10 +692,10 @@ static void test_ap_silent(void)
 	OK(!lost);						/* it is there */
 	silent = true; usleep(20000);
 	for (; !lost && seconds < 60; seconds++) second();
-	OK(own ? !lost : lost == 1 && seconds >= 3 && seconds <= 7);
-	printf("  an access point without power: %s after %u s\n", lost ? "noticed" : own ? "left to the firmware" : "NOT noticed", seconds);
-	for (int i = 0; i < 10; i++) second();
-	OK(own ? !lost : lost >= 2);				/* and said again */
+	OK(lost == 1 && seconds >= (own ? 28 : 3) && seconds <= (own ? 32 : 7));
+	printf("  an access point without power: %s after %u s\n", lost ? "noticed" : "NOT noticed", seconds);
+	for (int i = 0; i < (own ? 35 : 10); i++) second();
+	OK(lost >= 2);				/* and said again */
 	lost = 0; scan_ends = 0;				/* on other channels nobody can hear it */
 	OK(rtw_sta_scan(&all) == 0);
 	for (int i = 0; i < 30 && !scan_ends; i++) { rtw_os_lock(); if (S.scanning) for (int k = 0; k < 2; k++) listen_for_ap(); rtw_os_unlock(); usleep(500); }

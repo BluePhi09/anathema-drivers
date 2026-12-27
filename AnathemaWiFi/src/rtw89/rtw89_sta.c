@@ -732,15 +732,17 @@ static void send_held(void)
 
 /* Every second. An access point that lost its power says nothing about it. Many firmwares count its beacons and report when they
  * stop; for the others (all of RTL8821C's, RTL8852A's) nobody would notice, and the link would stay up for ever. Any frame of it will do.
- * Whoever gets the report asks the access point before he leaves it */
+ * Whoever gets the report asks the access point before he leaves it. A firmware that counts gets half a minute, then it isn't believed any
+ * more: one that lost its state in the middle of a scan stays on another channel, says nothing, and the link was up and dead for good */
 #define QUIET 5
+#define QUIET_FW 30
 static void listen_for_ap(void)
 {
-	if (S.ap.heard || !S.assoc || S.scanning || ieee80211_hw_check(S.hw, CONNECTION_MONITOR) ||
-	    (S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER)) {
+	bool fw = ieee80211_hw_check(S.hw, CONNECTION_MONITOR) || (S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER);
+	if (S.ap.heard || !S.assoc) {
 		S.ap.heard = false;
 		S.ap.quiet = 0;
-	} else if (++S.ap.quiet >= QUIET) {
+	} else if (!S.scanning && ++S.ap.quiet >= (fw ? QUIET_FW : QUIET)) {	/* (nobody hears it from another channel) */
 		S.ap.quiet = 0;						/* and again, should it stay */
 		ieee80211_beacon_loss(S.vif);
 	}

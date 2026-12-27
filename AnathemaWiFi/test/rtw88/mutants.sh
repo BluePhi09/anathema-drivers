@@ -37,8 +37,9 @@ try src/rtw89/rtw89_sta.c 'every frame has the same number' 'atomic64_inc_return
 try $P 'a full ring is not reported' 'ieee80211_stop_queue(rtwdev->hw, skb_get_queue_mapping(skb));' ''
 try $M 'a stopped queue never goes on' 'M.wake |= BIT(ac);' ''
 T=src/rtw89/rtw89_sta.c
-try $T 'nobody listens for the access point' '++S.ap.quiet >= QUIET' 'false'
-try $T 'not hearing it while scanning counts' '|| S.scanning ||' '||'
+try $T 'nobody listens for the access point' '++S.ap.quiet >= (fw ? QUIET_FW : QUIET)' 'false'
+CHIP_=8822c try $T 'a firmware that counts beacons is believed for ever' '(fw ? QUIET_FW : QUIET)' '(fw ? ~0u : QUIET)'
+try $T 'not hearing it while scanning counts' '!S.scanning && ++S.ap.quiet' '++S.ap.quiet'
 try $T 'what the access point sends is not heard' 'S.ap.heard = true;' ''
 try $T 'a session begins with older frames on their way' '!older_out()' 'false'
 try $T 'what the card has fetched counts as sent' '(!ieee80211_hw_check(S.hw, FETCHED_IS_DONE) || rtw_tx_idle(S.hw))' 'true'
