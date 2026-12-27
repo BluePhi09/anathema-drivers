@@ -1065,6 +1065,8 @@ const IDPlug *idPlug(const IDisp *d)
 	return d->gen == kIDHaswell ? &hsw : nullptr;
 }
 
+bool idAnswers(IDisp *d) { return d->gen == kIDHaswell && rd(d, SDEISR) != ~0u; }
+
 uint32_t idPlugged(IDisp *d)
 {
 	const IDPlug *p = idPlug(d);

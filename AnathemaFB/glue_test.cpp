@@ -80,7 +80,8 @@ static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
-static bool intelSeesUnplug(FBHW *) { return true; }
+static bool there = true;
+static bool intelMonitorThere(FBHW *) { return there; }
 #define kReportsUnplug "AnathemaReportsUnplug"
 static bool changed;
 static uint32_t lookIn;
@@ -112,7 +113,8 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
-	bool poweredOff = false;
+	bool poweredOff = false, monitorIn = false, seen = false;
+	void monitorSeen(bool there) { seen = there; }
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	void setProperty(const char *, unsigned long long, int = 0) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
@@ -242,6 +244,18 @@ static void testPlugTold()
 		AnathemaFB::plugSettled(&fb, &t);
 		CHECK(l.calls == calls[i]);
 	}
+	// the lid's rule: seen at this look, or not; asleep nobody looks
+	CHECK(fb.seen);
+	there = false;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(!fb.seen);
+	there = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(fb.seen);
+	fb.poweredOff = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(!fb.seen);
+	fb.poweredOff = false;
 	replugSays = 3;
 	fb.unregisterInterrupt(ref);
 }

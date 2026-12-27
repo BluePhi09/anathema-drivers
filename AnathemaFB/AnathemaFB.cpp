@@ -28,6 +28,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "refresh_pace.h"
 #include "vmrpc_core.h"
 #include "probe_policy.h"
+#include "../AnathemaPlatform/laptop_glue.h"      // edid_external
 #include "irq_client.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
@@ -188,6 +189,8 @@ public:
 	IOReturn getAppleSense(IOIndex index, UInt32 *senseType, UInt32 *primary, UInt32 *extended,
 	                       UInt32 *displayType) override;
 	bool builtIn();
+	void monitorSeen(bool there);
+	bool monitorIn;                // at the last look
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
 	                     IOByteCount *length) override;
@@ -416,8 +419,18 @@ void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 	t->setTimeoutMS(1000);
 }
 
-// AnathemaPlatform looks for it (laptop_glue.h): macOS hears of a pulled monitor from here
+// AnathemaPlatform looks for it (laptop_glue.h): with the lid closed only a monitor counts that was seen in its socket seconds ago
 #define kReportsUnplug "AnathemaReportsUnplug"
+
+// after every look at the socket: when it was, or nothing if the monitor is gone or nobody can tell
+void AnathemaFB::monitorSeen(bool there)
+{
+	clock_sec_t s;
+	clock_nsec_t ns;
+	clock_get_system_nanotime(&s, &ns);
+	if (there) setProperty(kReportsUnplug, (unsigned long long)s, 64);
+	else removeProperty(kReportsUnplug);
+}
 
 void AnathemaFB::startInterrupts()
 {
@@ -447,13 +460,14 @@ void AnathemaFB::startInterrupts()
 		FB_LOG("intel: interrupt %d (%s): %llu vblanks in 100 ms", index, type & kIOInterruptTypePCIMessaged ? "MSI" : "line", vblanks);
 		setProperty("AnathemaFBVblankInterrupt", vblanks != 0);
 	}
-	if (intelSeesUnplug(&hw)) setProperty(kReportsUnplug, true);
+	monitorSeen(intelMonitorThere(&hw));
 	if (uint32_t ms = intelLookAgain(&hw)) plugTimer->setTimeoutMS(ms);
 }
 
 void AnathemaFB::stopInterrupts()
 {
 	if (!plugTimer) return;
+	monitorSeen(false);
 	if (irqSource) {
 		intelIrqEnable(&hw, false);
 		irqSource->disable();
@@ -492,14 +506,17 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	AnathemaFB *fb = (AnathemaFB *)owner;
 	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time
 	int r = 0;
+	fb->monitorIn = false;
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
 		AnathemaFB *fb = (AnathemaFB *)o;
 		if (fb->poweredOff) return kIOReturnSuccess;
 		*(int *)res = fb->plugAsked || intelSocketsChanged(&fb->hw) ? intelReplug(&fb->hw) : 5;
+		fb->monitorIn = intelMonitorThere(&fb->hw);
 		return kIOReturnSuccess;
 	};
 	if (IOWorkLoop *wl = fb->getWorkLoop()) wl->runAction(look, fb, &r);
 	else look(fb, &r, nullptr, nullptr, nullptr);
+	fb->monitorSeen(fb->monitorIn);                            // before macOS hears of it
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	fb->plugAsked = false;
 	if (uint32_t ms = intelLookAgain(&fb->hw)) fb->plugTimer->setTimeoutMS(ms);
@@ -507,7 +524,6 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	FB_LOG("intel: hot plug: %s", r == 1 ? "monitor unplugged (the output keeps running)" : r == 2 ? "the same monitor" : "a monitor");
 	if (r == 2) return;
 	fb->setProperty("AnathemaFBModes", fb->hw.modeCount, 32);
-	if (intelSeesUnplug(&fb->hw)) fb->setProperty(kReportsUnplug, true);
 	fb->irqClient[1].call();                                   // macOS asks getAttributeForConnection whether one is there
 }
 
@@ -860,6 +876,7 @@ void AnathemaFB::hardwareSleep()
 	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
+	if (hw.intel) monitorSeen(false);                          // it may be pulled now, and nobody looks
 	FB_LOG("sleep: output %u off", hw.head);
 }
 
@@ -978,10 +995,12 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 }
 
 // This adapter has a laptop's panel with a backlight in the ACPI tables: AnathemaPlatform's service "backlight" says
-// which adapter that is (device and function on bus 0).
+// which adapter that is (device and function on bus 0). Not a monitor in a socket of its own that is watched: idisp drives a
+// single pipe, so the panel is off and shows nothing of it.
 bool AnathemaFB::builtIn()
 {
 	if (!hw.pci || hw.pci->getBusNumber()) return false;
+	if (hw.kind == kFBIntelHSW && intelSeesUnplug(&hw) && edid_external(hw.edid, hw.edidLen)) return false;
 	OSDictionary *matching = IOService::nameMatching("backlight");
 	OSIterator *it = matching ? IOService::getMatchingServices(matching) : nullptr;
 	OSSafeReleaseNULL(matching);

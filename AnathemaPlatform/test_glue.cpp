@@ -118,6 +118,9 @@ static void lid() {
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.empty = true; l.run(g, 0, 50); IS(l, "oDc"); l.empty = false; l.run(g, 0, 5); IS(l, "C"); }
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.run(g, 0, 5); l.empty = true; l.run(g, 0, 50); IS(l, "oDC"); }
     { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); IS(l, "o"); l.ok = false; l.run(g, 0, 50); IS(l, ""); }                         // no answer
+    { Lid l; LidGlue g; g.begin(l); l.run(g, 1, 5); l.ext = true; l.run(g, 0, 5); IS(l, "oC"); l.ok = false; l.run(g, 1, 5); IS(l, "");   // closed, then no answer
+      l.ext = false; l.run(g, 1, 1); IS(l, "D"); }
+    { Lid l; LidGlue g; g.begin(l); l.ext = true; l.run(g, 0, 50); IS(l, "c"); l.ext = false; l.run(g, 0, 1); IS(l, "D"); }          // on since the start with the lid closed
 }
 
 struct Edid {
@@ -170,6 +173,9 @@ static void screens() {
     assert(dark({intelMonitor}) && dark({firmwareMonitor}) && dark({nvPanel, firmwareMonitor}));    // may be on the panel too
     // A driver that says nothing of a pulled monitor: it would count as in use for ever, so the lid counts, as if there were none.
     Screen mute = {false, false, monitor.external(), false};
+    assert(monitor_seen(100, 100) && monitor_seen(100, 108) && !monitor_seen(100, 109));        // the driver stopped looking
+    assert(!monitor_seen(0, 3) && !monitor_seen(101, 100) && !monitor_seen(~0ull, 100));
+    assert(!dark({{false, false, monitor.external(), true}}));      // AnathemaFB with the panel's pipe off: the monitor alone
     assert(dark({mute}) && dark({nvPanel, mute}) && dark({intelPanel, mute}) && !dark({mute, nvMonitor}));
 }
 int main() { battery(); lid(); screens(); puts("laptop_glue: ok"); }

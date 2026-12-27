@@ -172,6 +172,8 @@ bool idProbe(IDisp *d)
 }
 bool idCanSetModes(const IDisp *) { return true; }
 bool idColdStart(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
+static bool answers = true;
+bool idAnswers(IDisp *) { return answers; }
 uint32_t idPlugged(IDisp *) { return plugged; }
 const IDPlug *idPlug(const IDisp *) { static const IDPlug p = {}; return &p; }
 bool idFindMonitor(IDisp *d, uint32_t at)
@@ -391,13 +393,22 @@ static void testPulled()
 	later(60);
 	intelReplug(&h);                                        // the firmware's link here isn't what the search finds
 	CHECK(intelReplug(&h) == 2 && intelSeesUnplug(&h));
+	CHECK(intelMonitorThere(&h));
+	in->d.irqHpd = kIDSockets;                              // the interrupt works: looked at all the same, an edge may be lost
+	CHECK(intelLookAgain(&h) == 2000);
+	in->d.irqHpd = 0;
+	answers = false;                                        // the chip is gone
+	CHECK(!intelMonitorThere(&h));
+	answers = true;
 	sets = 0;
 	sockets(0, 0, 0, 0);
 	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4 && intelLookAgain(&h) == 1000 && !intelNoMonitor(&h));
 	later(1);
 	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4);
 	later(1);
+	CHECK(intelMonitorThere(&h));                           // not sure yet
 	CHECK(intelReplug(&h) == 1 && intelNoMonitor(&h) && !sets && in->d.on);      // the picture runs on
+	CHECK(!intelMonitorThere(&h));
 	CHECK(intelSocketsChanged(&h) && intelReplug(&h) == 4 && intelLookAgain(&h) == 2000);
 	back();
 	CHECK(intelReplug(&h) == 3 && !intelNoMonitor(&h) && in->d.on);              // the same one, and macOS has to hear of it
@@ -425,6 +436,31 @@ static void testPulled()
 	sockets(0, 0, 0, 0);
 	CHECK(intelReplug(&h) == 4 && intelPower(&h, true) && intelReplug(&h) == 4);
 	later(11);
+	CHECK(intelReplug(&h) == 1 && intelNoMonitor(&h));
+	// pulled while WindowServer starts over and over (the 3D driver gave up) and turns the output on every five seconds: told all the same
+	back();
+	CHECK(intelReplug(&h) == 3 && intelMonitorThere(&h));
+	later(11);
+	CHECK(intelReplug(&h) == 2);
+	sockets(0, 0, 0, 0);
+	{
+		int s = 0;
+		for (; s < 60 && !intelNoMonitor(&h); s++) {
+			if (s % 5 == 0) CHECK(intelPower(&h, false) && intelPower(&h, true));
+			intelReplug(&h);
+			later(1);
+		}
+		CHECK(s > 10 && s <= 26 && !intelMonitorThere(&h));
+	}
+	// the next time a monitor that wakes slowly has its ten seconds again
+	back();
+	CHECK(intelReplug(&h) == 3 && intelPower(&h, false));
+	sockets(0, 0, 0, 0);
+	CHECK(intelReplug(&h) == 4);
+	later(30);
+	CHECK(intelPower(&h, true));
+	for (int i = 0; i < 6; i++) { CHECK(intelReplug(&h) == 4 && !intelNoMonitor(&h)); later(1); }
+	later(5);
 	CHECK(intelReplug(&h) == 1 && intelNoMonitor(&h));
 	// macOS turns the output off, and something is plugged in that doesn't talk at once: then the same monitor
 	CHECK(intelPower(&h, false));
@@ -457,6 +493,7 @@ static void testFirmwareAlone()
 	CHECK(intelProbe(&h) && intelStart(&h) && intelSetsModes(&h) && !intelNoMonitor(&h) && h.modeCount == 1 && !sets && I(&h)->d.on);
 	later(60);
 	CHECK(intelReplug(&h) == 4 && !sets && !intelNoMonitor(&h));      // no socket ever showed one: nothing was pulled
+	CHECK(!intelMonitorThere(&h));                          // and nobody may count on hearing of it
 	later(60);
 	CHECK(intelReplug(&h) == 4 && !intelNoMonitor(&h) && !intelSeesUnplug(&h));
 	plugged = 2;

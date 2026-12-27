@@ -22,7 +22,12 @@ while read -r line; do
     broken "$file" "$line" "$T/$n" >> "$T/missed" 2>/dev/null &
 done <<'M'
 == laptop_policy.h
-asks = 1; last = seconds;\n => asks++; last = seconds;\n
+asks = 1; last = seconds;\n            return external => asks++; last = seconds;\n            return external
+asks = 1; last = gone = seconds; => asks++; last = gone = seconds;
+asks = 1; last = gone = seconds; => asks = 1; last = seconds;
+seconds - gone < kAskAgainAfter => true
+fresh ? kPulledAgain : kAskAgainAfter => kPulledAgain
+if (!fresh) asks++; => asks++;
 { opened = seconds; return kLidLight; } => { opened = seconds; return kLidNothing; }
 { opened = seconds; return kLidLight; } => return kLidLight;
 settling(seconds) && !lit ? => !lit ?
@@ -37,8 +42,17 @@ external ? kLidNothing : kLidDark => kLidDark
 asks >= kMostAsks => false
 || !lit || => ||
 !lit || external => !lit
-seconds - last < kAskAgainAfter => false
-asks++; last = seconds; => asks++;
+seconds - last < (fresh ? kPulledAgain : kAskAgainAfter) => false
+if (external) there = true; => if (external && before != -1) there = true;
+if (external) there = true; => if (external) there = false;
+else if (there && lit && => else if (there &&
+else if (there && lit && => else if (lit &&
+else if (there && lit && => else if (there && asks && lit &&
+!(awake && seconds - awake < kWakes) => true
+!(awake && seconds - awake < kWakes) => !awake
+seconds - awake < kWakes => seconds - awake <= kWakes
+{ awake = seconds; if => { if
+asks++;\n        last = seconds; => asks++;
 if (closed == 1 && asks) => if (closed == 1)
 { asks = 1; last = seconds; } } => { last = seconds; } }
 { asks = 1; last = seconds; } } => { asks = 1; } }
@@ -96,6 +110,10 @@ up ? kPaceEmpty : =>
 void sleeps(H &h) { lost(h); => void sleeps(H &h) {
 s[i].external && => true &&
 s[i].unplug && =>
+return looked && => return
+seconds - looked <= kLookedWithin => true
+seconds - looked <= kLookedWithin => seconds - looked < kLookedWithin
+if (policy.closed != 1) return; open = 0; => return;
 && !s[i].firmware =>
 (count > 1 || !s[i].builtIn) => true
 (count > 1 || !s[i].builtIn) => !s[i].builtIn
@@ -119,7 +137,7 @@ x[i + 1] == 0x03 && =>
 x[i + 2] == 0x0c && =>
 "anlid_sleep" => "anlid_dark"
 maySleep = may != 0; => maySleep = may == 0;
-if (!h.lid(&open)) return; => h.lid(&open);
+if (!h.lid(&open)) { => h.lid(&open); if (false) {
 if (awoke) policy.woke(h.seconds()); =>
 h.screenPower() > 1 => true
 h.screenPower() > 1 => h.screenPower() > 0

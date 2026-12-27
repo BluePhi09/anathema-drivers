@@ -57,6 +57,7 @@ struct Intel {
 	bool gone;                             // it was pulled, and macOS has been told. The output runs on
 	uint64_t awayAt;                       // since when its socket is empty; 0: it isn't
 	uint64_t litAt;                        // when macOS turned the output on last
+	uint32_t relit;                        // so often since the socket is empty
 	uint32_t live;                         // sockets that have shown a monitor: only there does an empty one mean anything
 	uint32_t sockets;                      // with something in them at the last look without an interrupt
 	uint32_t looks;                        // at sockets with something in them that says nothing, in a row
@@ -679,7 +680,7 @@ bool intelPower(FBHW *h, bool on)
 	intelFlipHome(h, false);
 	h->curVisible = false;
 	in->asleep = !on;
-	if (on) in->litAt = nowNS();
+	if (on && (!in->awayAt || ++in->relit <= 3)) in->litAt = nowNS();     // a WindowServer that starts over and over would put off the answer for ever
 	if (on) flipBindAgain(h);
 	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);   // gone after a system sleep
 	if (on && h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, curGuard(h));
@@ -717,6 +718,8 @@ bool intelNoMonitor(FBHW *h) { return I(h) && (I(h)->none || I(h)->gone); }
 // does an empty socket say that the monitor was pulled? Not where nothing shows it, and not with an adapter that never did
 bool intelSeesUnplug(FBHW *h) { return intelSetsModes(h) && idPlug(&I(h)->d) && I(h)->live & ownSocket(I(h)); }
 
+bool intelMonitorThere(FBHW *h) { return intelSeesUnplug(h) && !intelNoMonitor(h) && idAnswers(&I(h)->d); }
+
 // The monitor's socket is empty: is that the moment to tell macOS? Not for a cable that is only moved, and not while the screen
 // is off or has just come on: many monitors leave the socket when they sleep and need seconds to come back. macOS would take
 // the display away and move every window for that
@@ -727,6 +730,7 @@ static bool pulled(FBHW *h)
 	const uint64_t now = nowNS();
 	if (!in->awayAt) {
 		in->awayAt = now;
+		in->relit = 0;
 		FB_LOG("intel: the monitor's socket is empty%s", in->asleep ? " while the screen is off" : "");
 	}
 	if (in->asleep || now - in->awayAt < 1500000000ull || now - in->litAt < 10000000000ull) return false;
@@ -744,7 +748,8 @@ uint32_t intelLookAgain(FBHW *h)
 #endif
 	if (in->awayAt && !in->gone && !in->asleep) return 1000;
 	const bool waiting = in->none || in->looks || in->awayAt;
-	return in->looks >= 30 ? 30000 : waiting || !in->d.irqHpd ? 2000 : 0;
+	// a monitor that can be pulled is looked at all the time: one lost edge, and a closed laptop would stay on without a screen
+	return in->looks >= 30 && !(in->live & ownSocket(in)) ? 30000 : waiting || !in->d.irqHpd || intelSeesUnplug(h) ? 2000 : 0;
 }
 
 // for the looks nobody asked for (no interrupt here, or it was turned off): is there anything to do for intelReplug?

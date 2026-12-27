@@ -525,7 +525,10 @@ class AnathemaLid : public AnathemaPolled {
             OSSafeReleaseNULL(property);
             for (IORegistryEntry *e = (IORegistryEntry *)o; e; e = e->getParentEntry(gIOServicePlane)) {
                 if (e->metaCast("IONDRVFramebuffer") || e->metaCast("IOBootFramebuffer")) screen.firmware = true;
-                if (e->getProperty(kReportsUnplugKey) == kOSBooleanTrue) screen.unplug = true;
+                OSObject *looked = e->copyProperty(kReportsUnplugKey);       // the driver may take it away at any time
+                if (OSNumber *at = OSDynamicCast(OSNumber, looked))
+                    if (monitor_seen(at->unsigned64BitValue(), uptime())) screen.unplug = true;
+                OSSafeReleaseNULL(looked);
             }
         }
         OSSafeReleaseNULL(it);
