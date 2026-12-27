@@ -48,8 +48,9 @@ template<class V, class L> static inline bool vmdOn(V *v, L &lock) {
 	lock.drop();
 	return due;
 }
-/* Switched off and quiet already: whatever fires while the family wipes the vector gets a handler that does nothing. */
-template<class V, class H> static inline void vmdSilence(V *v, H nothing) { __atomic_store_n(&v->handler, nothing, __ATOMIC_SEQ_CST); }
+/* Switched off and quiet already: whatever fires while the family wipes the vector gets a handler that does nothing.
+ * True for the one caller who took the device's handler away, however many come. */
+template<class V, class H> static inline bool vmdSilence(V *v, H nothing) { const H was = __atomic_exchange_n(&v->handler, nothing, __ATOMIC_SEQ_CST); return was && was != nothing; }
 
 /* Which own vector is inside its handler: odd = inside. The memory of a list may go once its route is gone and gone() came back. */
 struct VMDInside {
