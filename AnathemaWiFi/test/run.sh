@@ -99,6 +99,10 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# the machine stands still for seconds while the link is up: it stays, and an access point that is gone is still noticed
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_stall.cpp $O -o "$t/test_stall"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_stall"
+OBJS=$O INC=$t/rekey bash test/mutants_stall.sh
 # and a "filled" word of the receive rings that never arrives
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_hole.cpp $O -o "$t/test_hole"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_hole"
@@ -119,6 +123,14 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/iw
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# there the machine stands still for seconds in the middle of a wait, and while the watchdog of qwx_xnu.c counts
+mkdir -p "$t/noinc/libkern"; : > "$t/noinc/libkern/libkern.h"
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_stall_qwx.cpp $O -o "$t/test_stall_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_stall_qwx"
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_stall_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_stall_qwx_c"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_stall_qwx_c"
+OBJS=$O INC=$t/rekey NOINC=$t/noinc bash test/mutants_stall_qwx.sh
 # a card that interrupts without end (test/host/storm.h: test_hole, test_lost_qwx, test_storm_rtw)
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" test/host/test_storm_rtw.cpp -o "$t/test_storm_rtw"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_storm_rtw"

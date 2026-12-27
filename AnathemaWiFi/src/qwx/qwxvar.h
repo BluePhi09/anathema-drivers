@@ -1902,7 +1902,7 @@ struct qwx_softc {
 	struct anx_tx_meter	sc_tx_meter;			/* how many data frames the card may have now */
 	uint32_t		sc_tx_nth, sc_tx_done_nth;	/* data frames given to the card; the latest one reported */
 	int			sc_tx_doubt, sc_tx_asked;	/* the watchdog took frames back; it sent an empty one */
-	uint64_t		sc_tx_done_at, sc_tx_look_at;
+	uint64_t		sc_tx_done_at, sc_tx_look_at, sc_looked_at;
 	uint32_t		qfullmsk;
 #define	QWX_MGMT_QUEUE_ID	31
 

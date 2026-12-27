@@ -347,6 +347,12 @@ qwx_card_timeouts(struct qwx_softc *sc, uint64_t now)
 	}
 	if (sc->sc_running)
 		qwx_dp_rx_refill_missing(sc);
+	/* A look comes every 100 ms at least. A far longer gap: the machine itself stood still, and the card may have as well */
+	if (sc->sc_looked_at && now - sc->sc_looked_at > 1000) {
+		sc->sc_tx_done_at += now - sc->sc_looked_at;
+		sc->sc_tx_look_at = now + 1000;		/* (nor is a frame lost because it got old meanwhile) */
+	}
+	sc->sc_looked_at = now;
 	/*
 	 * The transmit watchdog: frames are waiting and the chip has finished none for five seconds (what Linux gives it
 	 * to empty its queues), or ten while it is away from the channel for a scan. A frame nobody acknowledges is
