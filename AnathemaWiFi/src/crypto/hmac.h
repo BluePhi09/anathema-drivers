@@ -25,6 +25,14 @@ typedef struct _HMAC_SHA1_CTX {
 	u_int		key_len;
 } HMAC_SHA1_CTX;
 
+#ifdef _SHA2_H_
+typedef struct _HMAC_SHA256_CTX {
+	SHA2_CTX	ctx;
+	u_int8_t	key[SHA256_BLOCK_LENGTH];
+	u_int		key_len;
+} HMAC_SHA256_CTX;
+#endif
+
 __BEGIN_DECLS
 
 
@@ -35,6 +43,11 @@ void	 HMAC_SHA1_Update(HMAC_SHA1_CTX *, const u_int8_t *, u_int)
 void	 HMAC_SHA1_Final(u_int8_t [SHA1_DIGEST_LENGTH], HMAC_SHA1_CTX *)
 		__attribute__((__bounded__(__minbytes__,1,SHA1_DIGEST_LENGTH)));
 
+#ifdef _SHA2_H_
+void	 HMAC_SHA256_Init(HMAC_SHA256_CTX *, const u_int8_t *, u_int);
+void	 HMAC_SHA256_Update(HMAC_SHA256_CTX *, const u_int8_t *, u_int);
+void	 HMAC_SHA256_Final(u_int8_t [SHA256_DIGEST_LENGTH], HMAC_SHA256_CTX *);
+#endif
 
 __END_DECLS
 

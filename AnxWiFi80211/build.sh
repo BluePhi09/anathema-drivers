@@ -32,8 +32,10 @@ if [ -z "${NO_INTEL:-}" ]; then
 	done; fi
 	[ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW, or NO_INTEL=1)" >&2; exit 1; }
 	python3 -I $INTEL/src/iwl/fw_blob.py "$B/fw_blob.c" "${FWS[@]}"
-	for c in sha1 hmac aes key_wrap pkcs5_pbkdf2; do cc1 $INTEL/src/crypto/$c.c c_$c; done
+	for c in sha1 hmac aes key_wrap pkcs5_pbkdf2 cmac sha2 ec_p256_m31; do cc1 $INTEL/src/crypto/$c.c c_$c; done
 	cc1 $INTEL/src/wpa/wpa.c wpa
+	cc1 $INTEL/src/wpa/pmf.c pmf
+	cc1 $INTEL/src/wpa/sae.c sae
 	cc1 $INTEL/src/iwl/fw.c fw
 	cc1 $INTEL/src/iwl/iwl_devices.c devices
 	cc1 $INTEL/src/iwl/bss_params.c bssparams

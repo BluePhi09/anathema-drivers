@@ -91,6 +91,7 @@ static void give(B *b, uint8_t key)
 #endif
 }
 
+#ifndef KEYNUM_ONLY_PARTS                       /* test_secrets.cpp has its own */
 int main()
 {
 	static Host host;
@@ -177,3 +178,4 @@ int main()
 	printf("test_keynum: %d failed\n", bad2);
 	return bad2 != 0;
 }
+#endif

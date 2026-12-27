@@ -180,6 +180,7 @@ static_assert(sizeof(struct iwl_tfd) == 128, "gen1 TFD");
 #define LQ_CMD                          0x4e
 #define SCD_QUEUE_CFG                   0x1d
 #define ADD_STA_KEY                     0x17
+#define MGMT_MCAST_KEY                  0x1f
 #define TIME_EVENT_CMD                  0x29
 #define TIME_EVENT_NOTIFICATION         0x2a
 #define DQA_ENABLE_CMD                  0x00    /* DATA_PATH_GROUP */
@@ -323,6 +324,7 @@ enum { IWL_STA_AUX_ACTIVITY = 4 };
 #define STA_KEY_FLG_KEYID_MSK           (3 << STA_KEY_FLG_KEYID_POS)
 #define STA_KEY_NOT_VALID               IWL_BIT(11)
 #define STA_KEY_MULTICAST               IWL_BIT(14)
+#define STA_KEY_MFP                     IWL_BIT(15)     /* management frames as well */
 struct iwl_mvm_add_sta_key_cmd_v1 {
 	uint8_t sta_id;                 /* struct iwl_mvm_add_sta_key_common */
 	uint8_t key_offset;             /* the slot in the firmware's key table */
@@ -334,6 +336,15 @@ struct iwl_mvm_add_sta_key_cmd_v1 {
 	uint16_t tkip_rx_ttak[5];
 } IWL_PACKED;
 static_assert(sizeof(struct iwl_mvm_add_sta_key_cmd_v1) == 64, "add sta key v1");
+/* fw/api/sta.h, version 2, for firmware with IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT (both "-46" files have it) */
+struct iwl_mvm_mgmt_mcast_key_cmd {
+	uint32_t ctrl_flags;
+	uint8_t igtk[32];
+	uint32_t key_id;
+	uint32_t sta_id;
+	uint64_t receive_seq_cnt;
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_mvm_mgmt_mcast_key_cmd) == 52, "mgmt mcast key v2");
 
 /* fw/api/time-event.h, version 2 */
 enum { TE_BSS_STA_AGGRESSIVE_ASSOC = 0 };

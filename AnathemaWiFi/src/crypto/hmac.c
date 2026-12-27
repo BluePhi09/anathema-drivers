@@ -23,6 +23,7 @@
 
 #include "obsd_compat.h"
 #include "sha1.h"
+#include "sha2.h"
 #include "hmac.h"
 
 void
@@ -79,3 +80,57 @@ HMAC_SHA1_Final(u_int8_t digest[SHA1_DIGEST_LENGTH], HMAC_SHA1_CTX *ctx)
 	explicit_bzero(k_opad, sizeof k_opad);
 }
 
+
+void
+HMAC_SHA256_Init(HMAC_SHA256_CTX *ctx, const u_int8_t *key, u_int key_len)
+{
+	u_int8_t k_ipad[SHA256_BLOCK_LENGTH];
+	int i;
+
+	if (key_len > SHA256_BLOCK_LENGTH) {
+		SHA256Init(&ctx->ctx);
+		SHA256Update(&ctx->ctx, key, key_len);
+		SHA256Final(ctx->key, &ctx->ctx);
+		ctx->key_len = SHA256_DIGEST_LENGTH;
+	} else {
+		bcopy(key, ctx->key, key_len);
+		ctx->key_len = key_len;
+	}
+
+	bzero(k_ipad, SHA256_BLOCK_LENGTH);
+	memcpy(k_ipad, ctx->key, ctx->key_len);
+	for (i = 0; i < SHA256_BLOCK_LENGTH; i++)
+		k_ipad[i] ^= 0x36;
+
+	SHA256Init(&ctx->ctx);
+	SHA256Update(&ctx->ctx, k_ipad, SHA256_BLOCK_LENGTH);
+
+	explicit_bzero(k_ipad, sizeof k_ipad);
+}
+
+void
+HMAC_SHA256_Update(HMAC_SHA256_CTX *ctx, const u_int8_t *data, u_int len)
+{
+	SHA256Update(&ctx->ctx, data, len);
+}
+
+void
+HMAC_SHA256_Final(u_int8_t digest[SHA256_DIGEST_LENGTH], HMAC_SHA256_CTX *ctx)
+{
+	u_int8_t k_opad[SHA256_BLOCK_LENGTH];
+	int i;
+
+	SHA256Final(digest, &ctx->ctx);
+
+	bzero(k_opad, SHA256_BLOCK_LENGTH);
+	memcpy(k_opad, ctx->key, ctx->key_len);
+	for (i = 0; i < SHA256_BLOCK_LENGTH; i++)
+		k_opad[i] ^= 0x5c;
+
+	SHA256Init(&ctx->ctx);
+	SHA256Update(&ctx->ctx, k_opad, SHA256_BLOCK_LENGTH);
+	SHA256Update(&ctx->ctx, digest, SHA256_DIGEST_LENGTH);
+	SHA256Final(digest, &ctx->ctx);
+
+	explicit_bzero(k_opad, sizeof k_opad);
+}

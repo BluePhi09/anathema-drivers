@@ -252,6 +252,8 @@ struct iwl_cmd_header_wide {
 #define CT_KILL_NOTIFICATION            0xfe    /* PHY_OPS_GROUP */
 #define CHANNEL_SWITCH_START_NOTIF      0xff    /* MAC_CONF_GROUP */
 #define IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW 74
+#define IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT 68
+#define IWL_UCODE_TLV_CAPA_STA_EXP_MFP_SUPPORT 114
 /* fw/api/nvm-reg.h (GPL-2.0 OR BSD-3-Clause) */
 #define MCC_SOURCE_OLD_FW               0
 #define MCC_SOURCE_GET_CURRENT          0x10
@@ -569,6 +571,7 @@ static inline int iwl_scd_queue_made(const struct iwl_tx_queue_cfg_rsp *r, uint3
 	return len == sizeof *r && r->queue_number != 0 && r->queue_number < 512 ? r->queue_number : -1;
 }
 #define IWL_SEC_KEY_FLAG_CIPHER_CCMP    0x02
+#define IWL_SEC_KEY_FLAG_MFP            IWL_BIT(5)      /* the key is for management frames as well */
 #define IWL_SEC_KEY_FLAG_MCAST_KEY      IWL_BIT(6)
 struct iwl_sec_key_cmd {
 	uint32_t action;

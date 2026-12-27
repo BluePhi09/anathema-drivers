@@ -57,6 +57,7 @@ public:
 	int addDataQueue() override;
 	bool allocRings() override;
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc) override;
+	int installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6]) override;
 	void removePairwiseKey() override;
 	void configureTlc() override;
 	int protectSession() override;
@@ -1374,7 +1375,7 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 	k.sta_id = kStaId;
 	k.key_offset = pairwise ? 0 : 1 + (idx & 3);
 	k.key_flags = STA_KEY_FLG_CCM | STA_KEY_FLG_WEP_KEY_MAP |
-	    (((uint16_t)idx << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK) | (pairwise ? 0 : STA_KEY_MULTICAST);
+	    (((uint16_t)idx << STA_KEY_FLG_KEYID_POS) & STA_KEY_FLG_KEYID_MSK) | (!pairwise ? STA_KEY_MULTICAST : pmf.on ? STA_KEY_MFP : 0);
 	memcpy(k.key, key, len > 16 ? 16 : len);
 	if (rsc) {
 		/* the packet number, most significant byte first (rsc has it the other way around), with a hole at bytes 2
@@ -1398,6 +1399,23 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 	int r = sendCmd(ADD_STA_KEY, 0, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	keyTaken(pairwise, idx, key, len, !r);
+	return r;
+}
+
+/* iwl_mvm_send_sta_igtk */
+int IwlGen1Backend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6])
+{
+	if (!(fw.capa[IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT / 32] & 1u << IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT % 32))
+		return kWiFiErrUnsupported;             /* another layout, of older firmware */
+	iwl_mvm_mgmt_mcast_key_cmd k;
+	bzero(&k, sizeof k);
+	k.ctrl_flags = STA_KEY_FLG_CCM;
+	memcpy(k.igtk, key, 16);
+	k.key_id = idx;
+	k.sta_id = kStaId;
+	k.receive_seq_cnt = anx_ccmp_pn_le(ipn);
+	int r = sendCmd(MGMT_MCAST_KEY, 0, &k, sizeof k);
+	anxWipe(&k, sizeof k);
 	return r;
 }
 
