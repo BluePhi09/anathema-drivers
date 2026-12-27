@@ -11,7 +11,7 @@ struct Card {
     bool started = true, shown = true, there = true, held = false, late = false, asleep = false;
     int startFails = 0, showFails = 0, awayFor = 0;     // how often each step fails from here on; ms until the card answers
     bool lateAtStart = false, lateAtShow = false;
-    int starts = 0, stops = 0, lostSaid = 0, redraws = 0, waited = 0, surface = 1, server = 1;
+    int starts = 0, stops = 0, looks = 0, lostSaid = 0, awaySaid = 0, redraws = 0, waited = 0, surface = 1, server = 1;
     const CardState *state = nullptr;
     bool lit() { CHECK(!state || *state == kCardAwake); return started && shown; }
     void hold() { CHECK(!held); held = true; }
@@ -37,10 +37,14 @@ struct Card {
     }
     bool mayRetry() { return !late; }
     void redraw() { CHECK(shown && held); redraws++; server = surface; }
+    bool look() { CHECK(started && there && awayFor <= 0); looks++; return true; }      // plugWatch asks for monitors
+    void away() { CHECK(held && !started && !shown); awaySaid++; }
     void lost() { lostSaid++; }
     void ms(unsigned n) { waited += n; awayFor -= (int)n; }
 };
 typedef CardSleep<Card> S;
+// a look for monitors at any time: only an awake card is asked
+static void look(S &s, Card &c) { const int n = c.looks; CHECK(s.asks([&c] { return c.look(); }) == (s.state == kCardAwake) && c.looks - n == (s.state == kCardAwake)); }
 
 // n sleeps; the card loses everything in each
 static void naps(S &s, Card &c, int n)
@@ -51,10 +55,12 @@ static void naps(S &s, Card &c, int n)
         CHECK(stopped == (s.state == kCardResting));
         CHECK(s.state == kCardLost || (!c.started && !c.shown));   // nothing runs on the card when its power goes
         CHECK(!s.down(c));                                         // told twice
+        look(s, c);
         c.asleep = true; c.asleep = false;
         const bool lit = s.up(c);
         CHECK(lit == (s.state == kCardAwake));
         CHECK(!s.up(c));
+        look(s, c);
         if (lit) CHECK(c.started && c.shown && !c.held && c.server == c.surface);
         else CHECK(c.held && c.lostSaid == 1);
     }
@@ -84,7 +90,15 @@ int main()
     snprintf(now, sizeof(now), "late at the display"); { Card c; S s; c.lateAtShow = true; naps(s, c, 3); CHECK(s.state == kCardLost && c.starts == 1 && c.stops == 1); }
     // slow to come back, and gone
     snprintf(now, sizeof(now), "slow"); { Card c; S s; c.awayFor = 700; naps(s, c, 1); CHECK(s.state == kCardAwake && c.waited == 700); }
-    snprintf(now, sizeof(now), "gone"); { Card c; S s; CHECK(s.down(c)); c.there = false; CHECK(!s.up(c) && s.state == kCardLost && !c.starts && c.waited == kWakeAnswerMs && c.held); }
+    snprintf(now, sizeof(now), "gone"); { Card c; S s; CHECK(s.down(c)); c.there = false; CHECK(!s.up(c) && !c.starts && c.waited == kWakeAnswerMs && c.held);
+        for (int i = 0; i < 5; i++) { c.asleep = true; CHECK(!s.down(c)); c.asleep = false; CHECK(!s.up(c) && !c.starts && c.held); }     // the machine sleeps on without it
+        CHECK(c.awaySaid + c.lostSaid == 1); }
+    snprintf(now, sizeof(now), "back after 5 s"); { Card c; S s; CHECK(s.down(c)); c.awayFor = 5000; CHECK(!s.up(c) && !c.starts); while (c.awayFor > 0) { look(s, c); c.ms(1000); }
+        CHECK(s.up(c) && c.starts == 1 && c.shown && !c.held && !c.lostSaid); naps(s, c, 3); CHECK(s.state == kCardAwake && !c.lostSaid); }
+    snprintf(now, sizeof(now), "back at the second wake"); { Card c; S s; CHECK(s.down(c)); c.there = false; CHECK(!s.up(c) && !s.down(c)); look(s, c); c.there = true;
+        CHECK(s.up(c) && c.starts == 1 && c.shown && !c.held); }
+    snprintf(now, sizeof(now), "back, but it does not start"); { Card c; S s; CHECK(s.down(c)); c.awayFor = 5000; CHECK(!s.up(c)); c.awayFor = 0; c.startFails = 9;
+        CHECK(!s.up(c) && c.starts == kWakeTries && c.lostSaid == 1 && c.held); CHECK(!s.up(c) && c.starts == kWakeTries); }
 
     if (fails) return 1;
     printf("sleepcheck: all ok\n");

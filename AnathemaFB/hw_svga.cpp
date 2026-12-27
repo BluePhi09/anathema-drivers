@@ -3,6 +3,7 @@
 #include "hw.h"
 #include "svga_core.h"
 #include "edid_make.h"
+#include "../shared/pci_back.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
 
@@ -33,11 +34,15 @@ struct Svga {
 	bool wasOn, compare, watching; // the card was in its own mode at the start; compare with the shadow; the card watches by itself
 	uint32_t asked;                // first of the three mode places for sizes asked for
 	uint32_t last;                 // which of them was used last
-	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was
+	uint32_t again, resets;        // looks until a stuck ring is set up again, and how often it was without a long good time between
+	uint32_t good;                 // looks since the last trouble
 	uint32_t wakes;                // tries left for a card that did not come back after a sleep
+	bool away;                     // said that it did not come back
+	bool dark;                     // woke without the card: what its memory still shows is from before the screen was locked
 	SvgaStats st;
+	AnaPCIBack back;               // the card's config space as it was while it ran
 	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), drawnW(0), drawnH(0), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
-	         watching(false), asked(0), last(2), again(0), resets(0), wakes(0), st() {}
+	         watching(false), asked(0), last(2), again(0), resets(0), good(0), wakes(0), away(false), dark(false), st(), back() {}
 };
 
 static Svga *S(FBHW *h) { return (Svga *)h->svga; }
@@ -112,11 +117,13 @@ static bool setMode(FBHW *h, uint32_t idx)
 	h->stride = s->card.stride;
 	h->curMode = idx;
 	s->wakes = 0;
+	s->away = false;
 	// Rows of another width would stand there torn until WindowServer draws, and with the display dark it doesn't.
-	// Waking up in the same size keeps the picture.
-	if (s->vram && (s->drawnW != m.srcW || s->drawnH != m.srcH)) bzero(s->vram, (size_t)m.srcW * m.srcH * 4);
+	// Waking up in the same size keeps the picture, unless the card missed the wake: the family could not write the locked screen's.
+	if (s->vram && (s->dark || s->drawnW != m.srcW || s->drawnH != m.srcH)) bzero(s->vram, (size_t)m.srcW * m.srcH * 4);
 	s->drawnW = m.srcW;
 	s->drawnH = m.srcH;
+	s->dark = false;
 	const uint64_t need = s->compare ? (uint64_t)m.srcW * m.srcH * 4 : 0;
 	if (need != s->shadowBytes) {
 		if (s->shadow) IOFreePageable(s->shadow, s->shadowBytes);
@@ -165,6 +172,7 @@ bool svgaStart(FBHW *h)
 	if (!ok && !s->wasOn) s->card.off();                           // back to the firmware's picture for whoever takes the card then
 	IOLockUnlock(s->lock);
 	if (!ok) return false;
+	anaPCIBack(&s->back, h->pci, kIOPCIConfigBaseAddress1, true);
 	FB_LOG("svga: %u modes, updates %s", h->modeCount, s->shadow ? "by changed rectangles" : s->watching ? "by the card's own watch" : "of the whole screen");
 	return true;
 }
@@ -203,9 +211,18 @@ bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh)
 	return true;
 }
 
+// All ones: no card at these ports. Off: it was reset behind our back.
+static bool lost(Svga *s) { const uint32_t on = s->io.rd(kSvgaRegEnable); return on == ~0u || !(on & 1); }
+
+// Never while the machine goes to sleep or wakes the bus. A card that was away for a moment has no addresses any more, and after
+// a wake that found no card IOPCIFamily does not write them back either, at this wake and every later one.
 static bool wakeCard(FBHW *h)
 {
 	Svga *s = S(h);
+	if (s->io.rd(kSvgaRegEnable) == ~0u && anaPCIBack(&s->back, h->pci, kIOPCIConfigBaseAddress1, false)) {
+		if (s->back.command & 4) h->pci->setBusMasterEnable(true);     // no ring of ours lies in RAM: nothing to wait for
+		FB_LOG("svga: the card had lost its addresses, written back");
+	}
 	const uint32_t vram = s->card.vram;
 	const bool ok = s->card.probe() && s->card.vram >= vram;
 	s->card.vram = vram;                                           // never more than what was mapped at the start
@@ -221,9 +238,19 @@ bool svgaWake(FBHW *h)
 	const bool set = wakeCard(h);
 	// macOS sets no mode after a wake, so without another try the picture stood still from here on
 	s->wakes = set ? 0 : 10;
+	s->dark = !set;
 	s->again = set ? 0 : 60;
 	IOLockUnlock(s->lock);
 	return set;
+}
+
+bool svgaAnswers(FBHW *h)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	const bool ok = s->io.rd(kSvgaRegEnable) != ~0u;
+	IOLockUnlock(s->lock);
+	return ok;
 }
 
 void svgaSleep(FBHW *h)
@@ -235,16 +262,32 @@ void svgaSleep(FBHW *h)
 	IOLockUnlock(s->lock);
 }
 
+// Looks until the next try: about 1 s, doubled each time up to a minute. Never the end: nobody else would bring the picture back.
+static uint32_t pause(uint32_t tries) { return tries < 6 ? 60u << tries : 3600; }
+
 // from the refresh timer
 void svgaRefresh(FBHW *h, bool *sent)
 {
 	Svga *s = S(h);
 	IOLockLock(s->lock);
+	// before the picture is compared: memory that is not on the bus takes seconds to read through in a VM, at every look
+	if (s->card.up && lost(s)) {
+		s->card.up = false;
+		s->wakes = 10;
+		s->again = 60;
+		s->good = 0;
+		if (s->resets++ < 8) FB_LOG("svga: the card is gone or was reset, asked again every second");
+	}
 	if (!s->card.up && s->again && !--s->again) {
-		if (!s->wakes) setMode(h, h->curMode);
-		else if (wakeCard(h)) { FB_LOG("svga: the card is back after the sleep"); }
-		else if (--s->wakes) s->again = 60;
-		else FB_LOG("svga: the card did not come back after the sleep");
+		if (!s->wakes) { if (!setMode(h, h->curMode)) s->again = pause(++s->resets); }
+		else if (wakeCard(h)) { FB_LOG("svga: the card is back"); }
+		else if (s->wakes > 1) { s->wakes--; s->again = 60; }
+		else {
+			if (!s->away) FB_LOG("svga: the card did not come back, still asked");
+			s->away = true;
+			// one port read while nothing answers there; a card that answers and refuses its mode costs more
+			s->again = s->io.rd(kSvgaRegEnable) == ~0u ? 120 : 3600;
+		}
 	}
 	if (s->card.up && !s->watching) {
 		const uint64_t t0 = mach_absolute_time();
@@ -253,11 +296,13 @@ void svgaRefresh(FBHW *h, bool *sent)
 		bool ok = true;
 		for (uint32_t i = 0; i < n && ok; i++) { ok = s->card.update(r[i]); s->st.rects++; s->st.pixels += (uint64_t)r[i].w * r[i].h; }
 		if (n && ok) { s->card.kick(); s->st.frames++; *sent = true; }
+		if (ok && s->resets && ++s->good >= 36000) s->resets = 0;      // about ten minutes
 		if (!ok) {
 			s->card.up = false;
-			if (s->resets++ < 8) s->again = 60;
-			else s->card.watch(true);
-			FB_LOG("svga: the card takes no more commands (%u. time), %s", s->resets, s->again ? "a new ring follows" : "its own watch takes over if it has one");
+			s->again = pause(s->resets);
+			s->good = 0;
+			if (s->resets++) s->card.watch(true);                 // until then, if it has a watch of its own
+			if (s->resets <= 8) FB_LOG("svga: the card takes no more commands (%u. time), a new ring follows", s->resets);
 		}
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);

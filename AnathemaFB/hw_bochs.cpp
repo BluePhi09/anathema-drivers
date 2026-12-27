@@ -3,6 +3,7 @@
 // Interface (QEMU docs/specs/standard-vga.rst): BAR0 = VRAM, BAR2 = MMIO with the EDID blob at 0x000,
 // Bochs DISPI registers at 0x500 (16-bit, index * 2).
 #include "hw.h"
+#include "../shared/pci_back.h"
 
 enum {
 	DISPI = 0x500,
@@ -12,6 +13,18 @@ enum {
 
 static uint16_t dr(FBHW *h, int i) { return rd16(h, DISPI + i * 2); }
 static void dw(FBHW *h, int i, uint16_t v) { wr16(h, DISPI + i * 2, v); }
+static bool answers(FBHW *h) { const uint16_t id = dr(h, ID); return id >= 0xB0C0 && id <= 0xB0CF; }
+
+// Never while the machine goes to sleep or wakes the bus. A card that was away for a moment has no addresses any more, and after
+// a wake that found no card IOPCIFamily does not write them back either, at this wake and every later one.
+static bool there(FBHW *h)
+{
+	if (answers(h)) return true;
+	if (!h->bochsBack || !anaPCIBack(h->bochsBack, h->pci, kIOPCIConfigBaseAddress0, false)) return false;
+	const bool ok = answers(h);
+	FB_LOG("bochs: the card had lost its addresses, written back%s", ok ? "" : ", but it does not answer");
+	return ok;
+}
 
 bool bochsProbe(FBHW *h)
 {
@@ -72,37 +85,102 @@ bool bochsStart(FBHW *h)
 	}
 	addStdModes(h, h->native, false, 4096, 2160, h->surfMax);
 	h->curMode = 0;
+	h->bochsLock = IOLockAlloc();
+	if (!h->bochsLock) return false;
+	h->bochsUp = true;
+	h->bochsBack = (AnaPCIBack *)IOMalloc(sizeof(AnaPCIBack));
+	if (h->bochsBack) { bzero(h->bochsBack, sizeof(AnaPCIBack)); anaPCIBack(h->bochsBack, h->pci, kIOPCIConfigBaseAddress0, true); }
 	FB_LOG("bochs: EDID %u bytes, %u modes", h->edidLen, h->modeCount);
 	return true;
 }
 
-static bool setMode(FBHW *h, uint32_t idx, uint16_t flags)
+// rowPixels: distance between rows. The memory is cleared only with EN_NOCLEAR missing from flags.
+static bool program(FBHW *h, const FBMode &m, uint32_t rowPixels, uint16_t flags)
 {
-	const FBMode &m = h->modes[idx];
 	dw(h, ENABLE, 0);
 	dw(h, XRES, (uint16_t)m.srcW);
 	dw(h, YRES, (uint16_t)m.srcH);
 	dw(h, BPP, 32);
-	dw(h, VIRT_W, (uint16_t)m.srcW);
+	dw(h, VIRT_W, (uint16_t)rowPixels);
 	dw(h, VIRT_H, (uint16_t)m.srcH);
 	dw(h, X_OFF, 0);
 	dw(h, Y_OFF, 0);
 	dw(h, ENABLE, EN_ON | EN_LFB | flags);
-	if (dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH) {
-		FB_LOG("bochs: mode %ux%u refused", m.srcW, m.srcH);
+	return dr(h, XRES) == m.srcW && dr(h, YRES) == m.srcH;
+}
+
+// The card says only after it was switched on whether it takes a mode. macOS goes on with the old one after a refusal, so the
+// old size, row length and picture have to be there again: nothing is cleared before the new mode is taken.
+static bool setMode(FBHW *h, uint32_t idx, uint16_t flags)
+{
+	const FBMode &m = h->modes[idx];
+	if (!program(h, m, m.srcW, EN_NOCLEAR)) {
+		const bool back = idx != h->curMode && program(h, h->modes[h->curMode], h->stride / 4, EN_NOCLEAR);
+		FB_LOG("bochs: mode %ux%u refused%s", m.srcW, m.srcH, back ? ", the previous one is back" : "");
 		return false;
+	}
+	if (!(flags & EN_NOCLEAR)) {
+		dw(h, ENABLE, 0);
+		dw(h, ENABLE, EN_ON | EN_LFB);
 	}
 	h->stride = m.srcW * 4;
 	h->curMode = idx;
 	return true;
 }
 
-bool bochsSetMode(FBHW *h, uint32_t idx) { return setMode(h, idx, 0); }
+bool bochsSetMode(FBHW *h, uint32_t idx)
+{
+	IOLockLock(h->bochsLock);
+	const bool ok = setMode(h, idx, 0);
+	IOLockUnlock(h->bochsLock);
+	return ok;
+}
 
 // after S3: the registers are gone and nothing has run the firmware's display driver. The picture is still in VRAM, which
 // QEMU keeps; the kernel's console would not draw it again.
 bool bochsWake(FBHW *h)
 {
+	IOLockLock(h->bochsLock);
 	h->pci->setMemoryEnable(true);
-	return setMode(h, h->curMode, EN_NOCLEAR);
+	const FBMode &m = h->modes[h->curMode];
+	const bool on = there(h);
+	const bool ok = on && program(h, m, h->stride / 4, EN_NOCLEAR);      // the row length macOS draws with, the firmware's too
+	if (!ok) FB_LOG("bochs: %s after the sleep, looked at again every %u s", on ? "mode refused" : "no answer from the card", kBochsLookMs / 1000);
+	h->bochsUp = true;
+	h->bochsDark = !ok;
+	IOLockUnlock(h->bochsLock);
+	return ok;
+}
+
+void bochsSleep(FBHW *h)
+{
+	IOLockLock(h->bochsLock);
+	h->bochsUp = false;
+	IOLockUnlock(h->bochsLock);
+}
+
+// macOS sets no mode after a wake, and hears nothing of a card that lost its registers and came back: without this the screen
+// stayed dark until somebody chose another mode. A card that missed the wake missed the locked screen's picture too: its memory is
+// cleared, or the desktop from before the sleep would stand there until WindowServer draws. Four reads when all is well; config space only when the card does not answer.
+void bochsLook(FBHW *h)
+{
+	IOLockLock(h->bochsLock);
+	const FBMode &m = h->modes[h->curMode];
+	if (h->bochsUp && there(h) && (h->bochsDark || (dr(h, ENABLE) & (EN_ON | EN_LFB)) != (EN_ON | EN_LFB) || dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH)) {
+		const bool ok = program(h, m, h->stride / 4, h->bochsDark ? 0 : EN_NOCLEAR);
+		if (ok) h->bochsDark = false;
+		if (h->bochsLost < 8 && ++h->bochsLost) FB_LOG("bochs: the card had lost its mode, %ux%u %s", m.srcW, m.srcH, ok ? "set again" : "refused");
+	}
+	IOLockUnlock(h->bochsLock);
+}
+
+// The lock isn't taken: one read, for the thread that has just woken the card.
+bool bochsAnswers(FBHW *h) { return answers(h); }
+
+void bochsStop(FBHW *h)
+{
+	if (h->bochsBack) IOFree(h->bochsBack, sizeof(AnaPCIBack));
+	h->bochsBack = nullptr;
+	if (h->bochsLock) IOLockFree(h->bochsLock);
+	h->bochsLock = nullptr;
 }
