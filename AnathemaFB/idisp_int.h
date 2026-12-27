@@ -21,6 +21,16 @@ inline uint32_t D(const IDisp *d) { return (uint32_t)d->ddi * 0x100; }
 inline uint32_t up(uint64_t a, uint32_t b) { return (uint32_t)((a + b - 1) / b); }
 inline uint32_t smaller(uint32_t a, uint32_t b) { return a < b ? a : b; }
 
+inline bool shared(const IDisp *d) { return idChip(d)->out[0]; }              // more than one output
+// By number: a copy of an output (idFindMonitor's) is no other one
+inline IDisp *other(const IDisp *d, uint32_t i) { IDisp *o = idChip(d)->out[i]; return o && o->num != d->num ? o : nullptr; }
+inline IDisp *nth(IDisp *d, uint32_t i) { return shared(d) ? idChip(d)->out[i] : i ? nullptr : d; }
+inline bool othersOn(const IDisp *d)
+{
+	for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = other(d, i)) if (o->on) return true;
+	return false;
+}
+
 inline bool wait(const IDisp *d, uint32_t reg, uint32_t mask, uint32_t val, uint32_t us)
 {
 	for (uint32_t t = 0;; t += 10) {

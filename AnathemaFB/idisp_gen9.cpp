@@ -114,6 +114,41 @@ inline uint32_t pllOf(const IDisp *d, uint32_t ctrl2) { return ctrl2 >> (3 * d->
 inline uint32_t wellBits(const IDisp *d) { return 1u << 30 | 1u << 28 | 1u << (2 + 2 * d->ddi); }     // wells 2 and 1, the port's own
 inline uint32_t audioBit(const IDisp *d, uint32_t bit) { return 1u << (4 * d->trans + bit); }          // 0: ELD valid, 2: output on
 
+// DPLL 1 to 3 make the ports' clocks, one for each output; DPLL 0 is the display's own
+inline uint32_t ownPll(const IDisp *d) { return 1 + d->num; }
+const uint32_t kPllOn[4] = {LCPLL1, LCPLL2, WRPLL1, WRPLL2};
+
+// for a word whose other bits must stay: what two reads in a row agree on
+bool steady(const IDisp *d, uint32_t reg, uint32_t *v)
+{
+	for (int i = 0; i < 4; i++) {
+		*v = rd(d, reg);
+		if (*v == rd(d, reg) && *v != ~0u) return true;
+	}
+	return false;
+}
+
+// Two words have bits of every output, and the other one may have changed its own since this one was read: DPLL_CTRL2 ...
+void portClock(IDisp *d, bool run)
+{
+	uint32_t w = d->g9.v[CTRL2] | (run ? 0 : clockOff(d));
+	const uint32_t mine = clockOff(d) | 7u << (3 * d->ddi);
+	if (shared(d)) w = idChip(d)->ctrl2 = (idChip(d)->ctrl2 & ~mine) | (w & mine);
+	put(d, CTRL2, w);
+	flush(d, CTRL2);
+}
+// ... and the sound's
+void sound(IDisp *d, uint32_t w)
+{
+	const uint32_t mine = 0xfu << (4 * d->trans);
+	uint32_t now;
+	if (shared(d)) {
+		if (!steady(d, at(d, AUDIO), &now)) return;
+		w = (now & ~mine) | (w & mine);
+	}
+	put(d, AUDIO, w);
+}
+
 // off the bus: every register reads as ones
 bool gone(IDisp *d)
 {
@@ -207,8 +242,8 @@ void planesOn(IDisp *d)
 bool down(IDisp *d)
 {
 	const uint32_t *v = d->g9.v;
-	uint32_t sound = v[AUDIO] & ~audioBit(d, 0);
-	if (v[AUDIO] & audioBit(d, 0)) put(d, AUDIO, sound);          // the sound driver hears that its monitor goes
+	const uint32_t quiet = v[AUDIO] & ~audioBit(d, 0);
+	if (v[AUDIO] & audioBit(d, 0)) sound(d, quiet);          // the sound driver hears that its monitor goes
 	if (v[FBC] & ON) put(d, FBC, v[FBC] & ~ON);
 	put(d, CURSOR + kCurCtl, 0);
 	put(d, CURSOR + kCurBase, 0);
@@ -220,7 +255,7 @@ bool down(IDisp *d)
 	}
 	flush(d, PLANE + kPlaneSurf);
 	usleep_(d, 45000);                                            // one frame at 24 Hz, two at 60: the planes are off before the pipe is
-	if (sound & audioBit(d, 2)) put(d, AUDIO, sound & ~audioBit(d, 2));
+	if (quiet & audioBit(d, 2)) sound(d, quiet & ~audioBit(d, 2));
 	put(d, CONF, v[CONF] & ~(ON | CONF_RUNS));
 	flush(d, CONF);
 	for (int i = 0; i < 2; i++)                                   // twice: one wrong "stopped" would take the clock from a running pipe
@@ -248,8 +283,7 @@ bool down(IDisp *d)
 		if (!gone(d)) LOG(d, "gen9: pipe %08x, transcoder %08x, port %08x still on: their clock stays", conf, func, buf);
 		return true;
 	}
-	put(d, CTRL2, v[CTRL2] | clockOff(d));
-	flush(d, CTRL2);
+	portClock(d, false);
 	return true;
 }
 
@@ -288,8 +322,7 @@ Up upAgain(IDisp *d)
 		}
 		for (int i = 0; i < 16; i++) d->sink.dpcd[i] = cap[i];
 	}
-	back(d, CTRL2);
-	flush(d, CTRL2);
+	portClock(d, true);
 	for (uint32_t i = 0; i < 20; i++) back(d, TRANS + i);
 	if (isDP(d) && !dpTrainLink(d, &link)) return kFailed;
 	back(d, CLKSEL);
@@ -322,11 +355,43 @@ Up upAgain(IDisp *d)
 	if (!idRunning(d, nullptr)) { if (!gone(d)) LOG(d, "gen9: pipe %c counts no frames", 'A' + d->pipe); return kFailed; }
 	if (!lit(d)) return kFailed;
 	if (v[AUDIO] & (audioBit(d, 0) | audioBit(d, 2))) {
-		put(d, AUDIO, v[AUDIO] & ~audioBit(d, 0));
+		sound(d, v[AUDIO] & ~audioBit(d, 0));
 		usleep_(d, 45000);
-		back(d, AUDIO);
+		sound(d, v[AUDIO]);
 	}
 	return kUp;
+}
+
+const uint32_t MAIL = 0x138124, MAIL_LO = 0x138128, MAIL_HI = 0x13812C, MAIL_CDCLK = 7, MAIL_SAGV = 0x21;
+
+// tell the power controller something, again and again until its answer has one of the bits wanted
+bool mail(IDisp *d, uint32_t what, uint32_t value, uint32_t wanted)
+{
+	for (int i = 0; i < 30; i++) {
+		if (!wait(d, MAIL, ON, 0, 1000)) return false;
+		wr(d, MAIL_LO, value);
+		wr(d, MAIL_HI, 0);
+		wr(d, MAIL, ON | what);
+		if (!wait(d, MAIL, ON, 0, 1000)) return false;
+		if (!wanted || rd(d, MAIL_LO) & wanted) return true;
+		usleep_(d, 100);
+	}
+	return false;
+}
+
+// The chip may stop the memory for up to 30 us to change its clock (SAGV). i915 allows that for one pipe only
+// (skl_watermark.c, intel_pcode, both MIT). A chip that doesn't know the request keeps its buffers' 38 us at 4K60, see gen9Mode()
+void memoryClock(IDisp *d, bool two)
+{
+	IDChip *c = idChip(d);
+	if (!shared(d) || c->sagvNone || two == c->sagvOff) return;
+	if (!mail(d, MAIL_SAGV, two ? 0 : 3, two ? 1 : 0)) {
+		if (!two || gone(d)) return;
+		c->sagvNone = true;
+		LOG(d, "gen9: the memory's clock can't be held: two monitors run without that");
+		return;
+	}
+	c->sagvOff = two;
 }
 
 bool off(IDisp *d)
@@ -340,13 +405,14 @@ bool off(IDisp *d)
 	if (!warm(d)) return false;
 	if (down(d)) {
 		d->on = false;
+		if (!gone(d)) memoryClock(d, false);
 		return !gone(d);
 	}
 	if (gone(d)) return false;
 	d->g9.offFails++;
 	put(d, CONF, (d->g9.v[CONF] & ~CONF_RUNS) | ON);
 	planesOn(d);
-	back(d, AUDIO);
+	sound(d, d->g9.v[AUDIO]);
 	LOG(d, "gen9: pipe %c doesn't stop (%08x): the picture %s%s", 'A' + d->pipe, get(d, CONF), idRunning(d, nullptr) ? "is back" : "STAYS AWAY",
 	    d->g9.offFails >= 2 ? ", the output isn't turned off any more" : "");
 	return false;
@@ -354,6 +420,7 @@ bool off(IDisp *d)
 
 bool on(IDisp *d)
 {
+	if (othersOn(d) && !gone(d)) memoryClock(d, true);
 	for (int i = 0; i < 2; i++) {
 		if (gone(d)) return false;
 		Up u = upAgain(d);
@@ -380,18 +447,6 @@ bool on(IDisp *d)
 
 // ---- from nothing: no picture of the firmware to copy, after a reset for example
 const uint32_t RESET_WARN = 0x46408, FUSES = 0x42000, IO_BOOST = 0x6C00C;
-const uint32_t MAIL = 0x138124, MAIL_LO = 0x138128, MAIL_HI = 0x13812C, MAIL_CDCLK = ON | 7;
-const uint32_t PLL = 1;                                           // DPLL1 (LCPLL2) makes the port's clock, DPLL0 the display's own
-
-// for a word whose other bits must stay: what two reads in a row agree on
-bool steady(const IDisp *d, uint32_t reg, uint32_t *v)
-{
-	for (int i = 0; i < 4; i++) {
-		*v = rd(d, reg);
-		if (*v == rd(d, reg) && *v != ~0u) return true;
-	}
-	return false;
-}
 
 bool well(IDisp *d, uint32_t *asked, uint32_t requests)           // a request's state is the bit below it
 {
@@ -411,19 +466,7 @@ bool fuses(IDisp *d, uint32_t group)                              // is the powe
 }
 
 // the power controller has to know before the display clock changes, and what it is afterwards
-bool clockMail(IDisp *d, uint32_t value, uint32_t wanted)
-{
-	for (int i = 0; i < 30; i++) {
-		if (!wait(d, MAIL, ON, 0, 1000)) return false;
-		wr(d, MAIL_LO, value);
-		wr(d, MAIL_HI, 0);
-		wr(d, MAIL, MAIL_CDCLK);
-		if (!wait(d, MAIL, ON, 0, 1000)) return false;
-		if (!wanted || rd(d, MAIL_LO) & wanted) return true;
-		usleep_(d, 100);
-	}
-	return false;
-}
+bool clockMail(IDisp *d, uint32_t value, uint32_t wanted) { return mail(d, MAIL_CDCLK, value, wanted); }
 
 // The display clock's rates, by the fuse that limits them (i915_reg.h SKL_DFSM_CDCLK_LIMIT), their select field (CDCLK_CTL) and the
 // voltage step the power controller has to hear (intel_cdclk.c skl_calc_voltage_level); all MIT
@@ -472,15 +515,20 @@ bool displayClock(IDisp *d)
 
 } // namespace
 
-// Every pipe, ports B to D and their PLLs, whoever set them. false: a pipe doesn't stop, its port and clock are left on
+// Every pipe, ports B to D and this output's PLL, whoever set them, but not what another output of ours shows. false: a pipe doesn't stop, its port and clock are left on
 bool idi::gen9AllOff(IDisp *d)
 {
 	uint32_t conf[3], ctrl2;
 	bool any = false;
+	uint32_t pipes = 0, ports = 0;                                // the other outputs'
+	for (uint32_t i = 0; i < kIDOuts; i++)
+		if (const IDisp *o = other(d, i)) if (o->on) { pipes |= 1u << o->pipe; ports |= 1u << o->ddi; }
 	put(d, FBC, 0);
-	put(d, AUDIO, 0);
+	if (!pipes) put(d, AUDIO, 0);
+	else if (d->trans >= 0) sound(d, 0);
 	for (uint32_t p = 0; p < 3; p++) {
 		const uint32_t o = p * 0x1000;
+		if (pipes & 1u << p) continue;
 		if (!steady(d, 0x70008 + o, &conf[p])) return false;
 		any = any || conf[p] & (ON | CONF_RUNS);
 		wr(d, 0x70080 + o, 0);
@@ -490,6 +538,7 @@ bool idi::gen9AllOff(IDisp *d)
 	if (any) usleep_(d, 45000);
 	for (uint32_t p = 0; p < 3; p++) {
 		const uint32_t o = p * 0x1000;
+		if (pipes & 1u << p) continue;
 		if (conf[p] & (ON | CONF_RUNS)) {
 			wr(d, 0x70008 + o, conf[p] & ~(ON | CONF_RUNS));
 			for (int i = 0; i < 2; i++)
@@ -504,6 +553,7 @@ bool idi::gen9AllOff(IDisp *d)
 	for (uint32_t p = 1; p <= 3; p++) {
 		const uint32_t b = 0x64000 + 0x100 * p;
 		uint32_t v;
+		if (ports & 1u << p) continue;
 		if (!steady(d, b, &v)) return false;
 		if (!(v & ON)) continue;
 		wr(d, b, v & ~(ON | BUF_IDLE));
@@ -511,9 +561,10 @@ bool idi::gen9AllOff(IDisp *d)
 		if (!wait(d, b, BUF_IDLE, BUF_IDLE, 10000)) LOG(d, "gen9: port %c doesn't go idle", 'A' + (int)p);
 	}
 	if (!steady(d, at(d, CTRL2), &ctrl2)) return false;
-	put(d, CTRL2, ctrl2 | 7u << 16);
+	idChip(d)->ctrl2 = ctrl2 | (~ports & 0xe) << 15;
+	put(d, CTRL2, idChip(d)->ctrl2);
 	flush(d, CTRL2);
-	put(d, LCPLL2, 0);
+	put(d, kPllOn[ownPll(d)], 0);
 	d->on = false;
 	return true;
 }
@@ -523,7 +574,12 @@ bool idi::gen9Cold(IDisp *d)
 {
 	uint32_t v, asked;
 	d->g9 = IDGen9Out{};
-	idChip(d)->cdclkKHz = 0;
+	if (!steady(d, at(d, LCPLL1), &v)) { LOG(d, "gen9: no answer from the chip"); return false; }
+	if ((v & LOCKED) != LOCKED) {                                 // a sleep: whatever another output believes, it is off
+		for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = other(d, i)) o->on = false;
+		idChip(d)->sagvOff = false;
+	}
+	if (!othersOn(d)) idChip(d)->cdclkKHz = 0;
 	if (!steady(d, RESET_WARN, &v)) { LOG(d, "gen9: no answer from the chip"); return false; }
 	if (!(v & 1u << 4)) wr(d, RESET_WARN, v | 1u << 4);
 	if (!fuses(d, 0)) return false;
@@ -577,9 +633,10 @@ bool idi::gen9Compute(const IDisp *d, const IDSurface &surf, IDState *s)
 bool idi::gen9Mode(IDisp *d, const IDState *s)
 {
 	uint32_t *v = d->g9.v, c1, c2, boost, chicken;
+	const uint32_t PLL = ownPll(d), cfg = 2 * (PLL - 1);
 	if (d->dead || (d->on && !off(d) && !gen9Cold(d))) return false;
 	d->link = (int)(s->funcCtl >> 24 & 7);
-	put(d, LCPLL2, 0);
+	put(d, kPllOn[PLL], 0);
 	if (!wait(d, DPLL_STATUS, 1u << (8 * PLL), 0, 5000) || !steady(d, at(d, CTRL1), &c1) || !steady(d, at(d, CTRL2), &c2) ||
 	    !steady(d, IO_BOOST, &boost) || !steady(d, at(d, CHICKEN), &chicken)) {
 		if (!gone(d)) LOG(d, "gen9: the port's PLL isn't free");
@@ -590,11 +647,11 @@ bool idi::gen9Mode(IDisp *d, const IDState *s)
 	put(d, CTRL1, c1);
 	flush(d, CTRL1);
 	if (!isDP(d)) {
-		put(d, CFG1_1, s->pll);
-		put(d, CFG2_1, s->clkSel);
-		flush(d, CFG2_1);
+		put(d, CFG1_1 + cfg, s->pll);
+		put(d, CFG2_1 + cfg, s->clkSel);
+		flush(d, CFG2_1 + cfg);
 	}
-	put(d, LCPLL2, ON);
+	put(d, kPllOn[PLL], ON);
 	if (!wait(d, DPLL_STATUS, 1u << (8 * PLL), 1u << (8 * PLL), 5000)) { LOG(d, "gen9: the port's PLL doesn't lock"); return false; }
 	const uint32_t step = 8 + 3 * (uint32_t)d->ddi;
 	if (!(boost >> step & 7)) wr(d, IO_BOOST, (boost & ~(0x1fu << 23)) | 1u << step);
@@ -624,7 +681,9 @@ bool idi::gen9Mode(IDisp *d, const IDState *s)
 	v[PLANE + 0] = s->planeStride;
 	v[PLANE + 2] = (s->pipesrc & 0x1fff) << 16 | s->pipesrc >> 16;
 	v[PLANE + 8] = ON | 2u << 14 | 160;
-	v[PLANE + 18] = 859u << 16;
+	// Several outputs: each has its fixed part from the first mode on, monitor or not, so that none ever has to shrink while it runs
+	const uint32_t part = 896 / kIDOuts, from = part * d->num;
+	v[PLANE + 18] = shared(d) ? (from + part - 19) << 16 | from : 859u << 16;
 	v[PLANE + kPlaneCtl] = s->planeCtl;
 	v[PLANE + kPlaneSurf] = s->planeSurf;
 	d->g9.armed = true;
@@ -664,17 +723,19 @@ bool idi::gen9Power(IDisp *d, bool want)
 // SDE_INTERRUPT and SHOTPLUG_CTL (ports B to D as on Haswell)
 namespace {
 const uint32_t MASTER = 0x44200, MASTER_PCH = 1u << 23, VBLANK_EV = 1;
+const uint32_t PIPES = 7;                  // of irqBits: bit n = pipe n's vblank is wanted
 const uint32_t UNDERRUN = 1u << 31;        // only a pulse: IIR keeps it if IMR lets it through. No interrupt of its own: read with the next vblank
 inline uint32_t masterPipe(const IDisp *d) { return 1u << (16 + d->pipe); }
 inline uint32_t pipeIrq(const IDisp *d, uint32_t reg) { return 0x44400 + 0x10 * (uint32_t)d->pipe + reg; }
 enum { IMR = 4, IIR = 8, IER = 12 };
 // the render and the copy engine: they wait in the same word, and their driver clears and switches them itself
 const uint32_t MASTER_GT = 3, GT_IER = 0x4430C;
+inline uint32_t vblankOf(const IDisp *d) { return idChip(d)->irqBits >> d->pipe & 1 ? VBLANK_EV : 0; }
 inline uint32_t masterOn(const IDisp *d) { return idChip(d)->irqBits || idChip(d)->gt ? DE_MASTER : 0; }
 
 void sources(IDisp *d)
 {
-	const uint32_t want = idChip(d)->irqBits & VBLANK_EV;
+	const uint32_t want = vblankOf(d);
 	wr(d, pipeIrq(d, IER), 0);
 	wr(d, pipeIrq(d, IMR), ~(want ? want | UNDERRUN : 0));
 	for (int i = 0; i < 2; i++) { wr(d, pipeIrq(d, IIR), ~0u); (void)rd(d, pipeIrq(d, IIR)); }
@@ -686,10 +747,14 @@ void idi::gen9IrqOn(IDisp *d, bool vblank, bool hotplug)
 {
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
-	idChip(d)->irqBits = vblank || hotplug ? DE_MASTER | (vblank ? VBLANK_EV : 0) | (hotplug ? DE_PCH : 0) : 0;
-	idChip(d)->irqHpd = hotplug ? kIDSockets : 0;
+	IDChip *c = idChip(d);
+	const uint32_t mine = 1u << d->pipe, was = c->irqHpd, ev = (c->irqBits & PIPES & ~mine) | (vblank ? mine : 0);
+	c->hpdFor = (c->hpdFor & ~mine) | (hotplug ? mine : 0);
+	c->irqHpd = c->hpdFor ? kIDSockets : 0;
+	c->irqBits = ev || c->hpdFor ? DE_MASTER | ev | (c->hpdFor ? DE_PCH : 0) : 0;
 	sources(d);
-	if (const IDPlug *p = idPlug(d)) p->watch(d, idChip(d)->irqHpd);
+	if (!shared(d) || c->irqHpd != was)                // watch() forgets the events that wait: another output may need them
+		if (const IDPlug *p = idPlug(d)) p->watch(d, c->irqHpd);
 	wr(d, MASTER, masterOn(d));                        // the 3D driver's interrupts go on
 	(void)rd(d, MASTER);
 }
@@ -712,24 +777,35 @@ void idi::gen9IrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 
 bool idi::gen9IrqCheck(IDisp *d)
 {
-	const uint32_t m = rd(d, MASTER), want = idChip(d)->irqBits & VBLANK_EV, hpd = idChip(d)->irqHpd << 20;
+	const uint32_t m = rd(d, MASTER), hpd = idChip(d)->irqHpd << 20;
 	const bool ours = idChip(d)->irqBits != 0;                 // else only the 3D driver's: the pipe's registers may have no power
 	const bool sockets = ours && idPlug(d);            // else those registers are the firmware's
 	// SDEIMR keeps only the bits the chip has (HD 530: 03020000 after ff1fffff): ours alone count, SDEIER stops the others
 	if (m == ~0u) return false;                        // no chip answers: next time
 	if (idChip(d)->gt && idChip(d)->gtOff && !--idChip(d)->gtOff) wr(d, GT_IER, idChip(d)->gtIer);
-	const uint32_t imr = ~(want ? want | UNDERRUN : 0);
-	const uint32_t saw[6] = {m, ours ? rd(d, pipeIrq(d, IMR)) : imr, ours ? rd(d, pipeIrq(d, IER)) : 0, ours ? rd(d, pipeIrq(d, IIR)) : 0, sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd};
+	uint32_t saw[6] = {m, 0, 0, 0, sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd}, pipes = 0;
+	bool set = true;
+	for (uint32_t i = 0; ours && i < kIDOuts; i++) {   // what is kept to be told is the first wrong pipe's, else the last one's
+		const IDisp *o = nth(d, i);
+		if (!o) continue;
+		pipes |= masterPipe(o);
+		if (!set) continue;
+		const uint32_t want = vblankOf(o);
+		saw[1] = rd(d, pipeIrq(o, IMR));
+		saw[2] = rd(d, pipeIrq(o, IER));
+		saw[3] = rd(d, pipeIrq(o, IIR));
+		set = saw[1] == ~(want ? want | UNDERRUN : 0) && saw[2] == want;
+	}
 	// an event that waits is a lost message only if none came since the last look; else it may just be on its way, and
 	// setting up again would swallow it
-	const bool waits = m & ((ours ? masterPipe(d) | MASTER_PCH : 0) | (idChip(d)->gt ? MASTER_GT : 0)), came = idChip(d)->irqs != idChip(d)->irqsLooked;
+	const bool waits = m & ((ours ? pipes | MASTER_PCH : 0) | (idChip(d)->gt ? MASTER_GT : 0)), came = idChip(d)->irqs != idChip(d)->irqsLooked;
 	idChip(d)->irqsLooked = idChip(d)->irqs;
-	const bool good = m >> 31 && saw[1] == imr && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd;
+	const bool good = m >> 31 && set && !(saw[4] & hpd) && saw[5] == hpd;
 	if (good && (!waits || came)) return false;
 	for (int i = 0; i < 6; i++) idChip(d)->irqSaw[i] = saw[i];
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
-	if (ours) sources(d);
+	for (uint32_t i = 0; ours && i < kIDOuts; i++) if (IDisp *o = nth(d, i)) sources(o);
 	if (sockets) {                                     // not watch(): an event that waits there is still to come
 		wr(d, SDEIMR, ~hpd);
 		wr(d, SDEIER, hpd);
@@ -741,18 +817,21 @@ bool idi::gen9IrqCheck(IDisp *d)
 
 uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 {
-	uint32_t ev = 0;
+	uint32_t ev = 0, pipes = 0;
 	wr(d, MASTER, 0);
 	const uint32_t m = rd(d, MASTER);
 	const bool gone = m == ~0u;
 	if (idChip(d)->irqHpd) wr(d, SDEIER, 0);                   // as in idIrq()
 	if (!gone && idChip(d)->irqHpd && m & MASTER_PCH)
 		if (const uint32_t at = idPlug(d)->event(d)) { idChip(d)->plugSeen |= at; ev |= kIDEvHotplug; }
-	if (!gone && m & masterPipe(d)) {
-		const uint32_t is = rd(d, pipeIrq(d, IIR));
-		wr(d, pipeIrq(d, IIR), is);
-		if (is != ~0u && is & idChip(d)->irqBits & VBLANK_EV) ev |= kIDEvVblank;
-		if (is != ~0u && is & UNDERRUN) d->dry++;
+	for (uint32_t i = 0; !gone && i < kIDOuts; i++) {
+		IDisp *o = nth(d, i);
+		if (!o || !(m & masterPipe(o))) continue;
+		pipes |= masterPipe(o);
+		const uint32_t is = rd(d, pipeIrq(o, IIR));
+		wr(d, pipeIrq(o, IIR), is);
+		if (is != ~0u && is & vblankOf(o)) ev |= idEvVblank(i);
+		if (is != ~0u && is & UNDERRUN) o->dry++;
 	}
 	if (ms - idChip(d)->irqSince >= 1000) { idChip(d)->irqSince = ms; idChip(d)->irqCount = idChip(d)->irqAll = 0; }
 	if (idChip(d)->gt && !gone && m & MASTER_GT) {
@@ -767,8 +846,8 @@ uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 			ev |= kIDEvGTStorm;
 		}
 	}
-	if (!gone && m & (masterPipe(d) | MASTER_PCH) && ++idChip(d)->irqCount > 5000) {
-		gen9IrqOn(d, false, false);
+	if (!gone && m & (pipes | MASTER_PCH) && ++idChip(d)->irqCount > 5000) {
+		for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = nth(d, i)) gen9IrqOn(o, false, false);
 		idChip(d)->irqOff = true;
 		return ev | kIDEvStorm;
 	}

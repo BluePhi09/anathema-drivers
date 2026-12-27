@@ -773,8 +773,40 @@ bool idColdStart(IDisp *d)
 	return true;
 }
 
+bool idJoin(IDisp *d, IDisp *lead)
+{
+	uint32_t n = 1;
+	if (lead->gen != kIDGen9 || lead->lead || !lead->cold || lead->on || lead->dead) return false;
+	while (n < kIDOuts && lead->out[n]) n++;
+	if (n == kIDOuts) return false;
+	*d = IDisp{};
+	d->io = lead->io;
+	d->gen = lead->gen;
+	d->ultULX = lead->ultULX;
+	d->lead = lead;
+	d->num = n;
+	d->pipe = d->trans = (int)n;
+	d->ddi = 1;
+	d->link = kIDDVI;
+	d->cold = true;
+	lead->out[0] = lead;
+	lead->out[n] = d;
+	return true;
+}
+
+uint32_t idTaken(const IDisp *d)
+{
+	uint32_t m = 0;
+	for (uint32_t i = 0; i < kIDOuts; i++)
+		if (const IDisp *o = other(d, i)) if (o->on || o->sink.edidLen) m |= 1u << o->ddi;
+	return m;
+}
+
+void idDrop(IDisp *d) { d->sink = IDSink{}; }
+
 bool idFindMonitor(IDisp *d, uint32_t sockets)
 {
+	sockets &= ~idTaken(d);
 	const int ddi = d->ddi, link = d->link;
 	const uint32_t keep = d->lanesKeep;
 	const IDSink sink = d->sink;
@@ -858,12 +890,14 @@ bool idReadSink(IDisp *d)
 		// is on screen
 		static const uint8_t usual[3] = {5, 4, 6};
 		// (Gen9 with the firmware's picture: always so, Cannon Point numbers the pins differently)
-		uint32_t pin = (d->gen == kIDHaswell || d->cold) && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
+		uint32_t pin = (d->gen == kIDHaswell || d->cold) && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0, theirs = 0;
+		for (uint32_t i = 0; i < kIDOuts; i++) if (const IDisp *o = other(d, i)) if (o->sink.pin) theirs |= 1u << o->sink.pin;
+		if (pin && theirs & 1u << pin) pin = 0;
 		if (!pin || !edidOn(d, pin)) {
 			IDSink first = IDSink{};
 			uint32_t firstPin = 0, answers = 0;
 			for (pin = 1; pin <= 6; pin++) {
-				if (!edidOn(d, pin)) continue;
+				if (theirs & 1u << pin || !edidOn(d, pin)) continue;
 				answers++;
 				uint32_t w, h;
 				if (idEdidFirst(d->sink.edid, d->sink.edidLen, &w, &h) && w == d->fwMode.hActive && h == d->fwMode.vActive &&
@@ -873,9 +907,10 @@ bool idReadSink(IDisp *d)
 			if (pin > 6) { pin = firstPin; d->sink = first; }
 			if (!pin) return false;
 			// one monitor and one answer belong together, whatever the pin's number
-			d->sink.otherPin = d->gen != kIDGen9 || !d->cold || answers != 1 || idPlugged(d) != 1u << d->ddi;
+			d->sink.otherPin = d->gen != kIDGen9 || !d->cold || answers != 1 || (idPlugged(d) & ~idTaken(d)) != 1u << d->ddi;
 		}
 		idEdidSink(&d->sink);
+		d->sink.pin = (uint8_t)pin;
 		// a DisplayPort-to-HDMI adapter names itself at 0x40: one without its own limit is good for 165 MHz
 		uint8_t id[32];
 		static const char name[] = "DP-HDMI ADAPTOR\x04";
@@ -1020,7 +1055,12 @@ bool idSetMode(IDisp *d, IDState *s)
 {
 	if (!idCanSetModes(d)) return false;
 	uint32_t irq = idChip(d)->irqBits, hpd = idChip(d)->irqHpd;
-	if (irq) idIrqDisable(d);
+	if (irq && shared(d)) {                        // the other output's vblanks and the sockets' events go on
+		irq = irq & 1u << d->pipe ? 1 : 0;
+		hpd = idChip(d)->hpdFor & 1u << d->pipe;
+		if (irq) idIrqEnable(d, false, hpd);
+	}
+	else if (irq) idIrqDisable(d);
 	if (d->on && d->gen == kIDHaswell) outputOff(d);
 	bool ok = !d->dead;
 	if (ok) {
