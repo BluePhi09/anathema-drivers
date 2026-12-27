@@ -80,8 +80,11 @@ static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
-static bool changed, setsModes = true;
+static bool setsModes = true;
 static bool intelSetsModes(FBHW *) { return setsModes; }
+static bool intelSeesUnplug(FBHW *) { return true; }
+#define kReportsUnplug "AnathemaReportsUnplug"
+static bool changed;
 static uint32_t lookIn;
 static bool intelSocketsChanged(FBHW *) { return changed; }
 static uint32_t intelLookAgain(FBHW *) { return lookIn; }
@@ -224,6 +227,27 @@ static void testPlugAsleep()
 	lookIn = 0;
 }
 
+// macOS hears of a pulled monitor and of one that came, not of one that was back before anybody was told
+static void testPlugTold()
+{
+	AnathemaFB fb;
+	IOTimerEventSource t;
+	Listener l;
+	void *ref;
+	fb.plugTimer = &t;
+	fb.hw.kind = kFBIntelHSW;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess);
+	const int says[5] = {1, 3, 2, 4, 5}, calls[5] = {1, 2, 2, 2, 2};
+	for (int i = 0; i < 5; i++) {
+		fb.plugAsked = true;
+		replugSays = says[i];
+		AnathemaFB::plugSettled(&fb, &t);
+		CHECK(l.calls == calls[i]);
+	}
+	replugSays = 3;
+	fb.unregisterInterrupt(ref);
+}
+
 static void testEdidBlock()
 {
 	AnathemaFB fb;
@@ -261,6 +285,7 @@ int main()
 	testTakenOver();
 	testStartRefused();
 	testPlugAsleep();
+	testPlugTold();
 	testEdidBlock();
 	printf("glue: ok\n");
 }
