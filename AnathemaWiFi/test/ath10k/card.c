@@ -171,7 +171,7 @@ static void wmi_up(u32 id, u16 tag, const void *p, u32 len, u16 tag2, const void
 }
 static void service_ready(void)
 {
-	struct { u8 id[4]; struct wmi_tlv t1; struct wmi_tlv_svc_rdy_ev ev; struct wmi_tlv t2; struct hal_reg_capabilities reg; struct wmi_tlv t3; __le32 map[64]; struct wmi_tlv t4; } __packed m;
+	struct { u8 id[4]; struct wmi_tlv t1; struct wmi_tlv_svc_rdy_ev ev; struct wmi_tlv t2; struct hal_reg_capabilities reg; struct wmi_tlv t3; __le32 map[64]; struct wmi_tlv t4, t5; struct wlan_host_mem_req req; } __packed m;
 	static const u16 has[] = { WMI_TLV_SERVICE_RX_FULL_REORDER, WMI_TLV_SERVICE_STA_PWRSAVE };	/* (no management frames by WMI: none of the firmware files has that) */
 	memset(&m, 0, sizeof m);
 	m.id[0] = (u8)WMI_TLV_SERVICE_READY_EVENTID; put_unaligned_le32(WMI_TLV_SERVICE_READY_EVENTID, m.id);
@@ -185,7 +185,12 @@ static void service_ready(void)
 	m.t3.tag = cpu_to_le16(WMI_TLV_TAG_ARRAY_UINT32); m.t3.len = cpu_to_le16(sizeof m.map);
 	for (u32 i = 0; i < ARRAY_SIZE(has); i++) m.map[has[i] / 4] |= cpu_to_le32(1u << has[i] % 4);	/* (four to a word: so the driver reads it) */
 	m.t4.tag = cpu_to_le16(WMI_TLV_TAG_ARRAY_STRUCT);
-	htc_up(wmi_in, ep_wmi, &m, sizeof m);
+	if (card_sw.wants.says) {
+		m.ev.num_mem_reqs = cpu_to_le32(card_sw.wants.says); m.t4.len = cpu_to_le16(sizeof m.t5 + sizeof m.req);
+		m.t5.tag = cpu_to_le16(WMI_TLV_TAG_STRUCT_WLAN_HOST_MEM_REQ); m.t5.len = cpu_to_le16(sizeof m.req);
+		m.req.req_id = cpu_to_le32(1); m.req.num_units = cpu_to_le32(card_sw.wants.units); m.req.unit_size = cpu_to_le32(card_sw.wants.size);
+	}
+	htc_up(wmi_in, ep_wmi, &m, card_sw.wants.says ? sizeof m : offsetof(typeof(m), t5));
 }
 void card_beacon_now(uint32_t freq)
 {
@@ -392,7 +397,7 @@ void card_step(void)
 {
 	if (card_sw.gone) return;
 	if (!up) return;
-	for (int n = 0; n < 5; n++) if (R(CE(n) + SRN)) engine(n);
+	for (int n = 0; n < 5; n++) if (R(CE(n) + SRN) && !(n == 4 && card_sw.lag)) engine(n);
 	if (scan.on && !scan.wait--) {
 		scan.wait = 3;
 		if (scan.at == scan.n) { if (!card_sw.no_scan_end) { scan_says(WMI_SCAN_EVENT_COMPLETED, WMI_SCAN_REASON_COMPLETED, 0); scan.on = false; } else scan.wait = 1000; }
@@ -477,7 +482,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	switch (a) {
 	case FW_IND: if (init_reads && !--init_reads) R(FW_IND) |= 2; break;
 	case CE_SUM: return summary();
-	case CE(0) + SRRI: case CE(3) + SRRI: case CE(4) + SRRI: return R(a) + card_sw.ahead;
+	case CE(0) + SRRI: case CE(3) + SRRI: case CE(4) + SRRI: return card_sw.ahead ? R(a - SRRI + SW) + card_sw.ahead : R(a);
 	case IRQ_CAUSE: return R(IRQ_CAUSE) | summary() << 3;
 	case CHIP_ID: return card_type->chip_id;
 	}
@@ -504,7 +509,7 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	R(a) = v;
 	switch (a) {
 	case GLOBAL_RESET: if (v & 1 && !(old & 1)) cpu_reset(); break;
-	case SOC_RESET: if (v & 0x40) { cpu_reset(); R(SOC_RESET) &= ~0x40u; }	/* (goes back by itself) */
+	case SOC_RESET: if (v & 0x40) { cpu_reset(); R(SOC_RESET) &= ~0x40u; if (card_sw.long_reset) rtw_os_delay_us(60000); }	/* (goes back by itself) */
 		 if (v & 1 && !(old & 1)) for (int i = 0; i < 8; i++) memset(&R(CE(i)), 0, 0x400); break;
 	case FW_IND: if (!(v & 1)) R(IRQ_CAUSE) &= ~0x400u; break;
 	case IRQ_CLEAR: R(IRQ_CLEAR) = 0; break;

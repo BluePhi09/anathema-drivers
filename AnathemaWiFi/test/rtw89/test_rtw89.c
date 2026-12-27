@@ -438,7 +438,7 @@ static struct sk_buff *air(u16 fc, const u8 *a1, const u8 *a2, const u8 *a3, u16
 static void rx(struct sk_buff *s) { rtw_os_lock(); ieee80211_rx_napi(S.hw, NULL, s, NULL); rtw_os_unlock(); }
 static void rx_data(u8 tid, u16 sn, u64 pn, u8 mark)
 {
-	u8 b[2 + 8 + 8 + 1 + 8] = { tid, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), 0, 0, 0, 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, mark };
+	u8 b[2 + 8 + 8 + 1 + 8] = { tid, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), (u8)(pn >> 24), (u8)(pn >> 32), (u8)(pn >> 40), 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, mark };
 	rx(air(0x4288, me, ap, ap, sn, b, sizeof b, RX_FLAG_DECRYPTED, 5180));
 }
 
@@ -508,8 +508,13 @@ static void session(u16 ssn, u16 size)
 	u16 p = (u16)(3 | size << 6); unsigned before = nframes;
 	u8 a[9] = { 3, 0, 7, (u8)p, (u8)(p >> 8), 0, 0, (u8)(ssn << 4), (u8)(ssn >> 4) };
 	rx(air(0x00d0, me, ap, ap, 9, a, 9, 0, 5180));
-	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
-	OK(nframes == before + 1 && frame[before % 64].d[25] == 1 && !frame[before % 64].d[27] && !(frame[before % 64].d[29] & 1));	/* yes, but no A-MSDUs */
+	const u8 *d = NULL;						/* (our own request for a session may go out before or after the answer) */
+	for (int i = 0; i < 100000 && !d; i++) {
+		usleep(100); rtw_os_lock();
+		for (unsigned k = before; k < nframes; k++) if (frame[k % 64].d[24] == 3 && frame[k % 64].d[25] == 1) d = frame[k % 64].d;
+		rtw_os_unlock();
+	}
+	OK(d && nframes - before <= 2 && !d[27] && !(d[29] & 1));	/* yes, but no A-MSDUs */
 	OK(S.rx_ba[0].r.on && S.rx_ba[0].r.head == ssn && S.rx_ba[0].r.size == size);
 }
 static void bare(u16 ssn)						/* a block ack request, which anybody can send */
@@ -522,6 +527,42 @@ static void forged(u16 fc, u16 sn, u64 pn, u32 flags)			/* a frame in the access
 {
 	u8 b[2 + 8 + 8 + 1 + 8] = { 0, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), 0, 0, 0, 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, 66 };
 	rx(air(fc, me, ap, ap, sn, b, sizeof b, flags, 5180));
+}
+
+/* One wrong bit in the numbers of one frame, as a failing card or bus leaves it. In the sequence number: a few frames are lost. In
+ * the packet number: the counter never goes back within a key, so nothing more is taken, and the link has to be made anew */
+static void test_wrong_bit(void)
+{
+	u64 pn = S.rx_ptk.last[0] + 1000; u16 sn = 300; unsigned worst = 0;
+	for (int bit = 0; bit < 7; bit++) {
+		unsigned from = got_data;
+		u64 bad = pn ^ 1ull << (14 + 5 * bit);
+		session(sn, 64);
+		rx_data(0, sn, bad, 1); usleep(20000); rtw_os_lock(); rtw_os_unlock();
+		OK(got_data == from + 1 && S.rx_ptk.last[0] == bad);
+		for (int s = 0; s < 6; s++) {
+			for (int i = 0; i < 20; i++) rx_data(0, (u16)(sn + 1 + i), pn + 1 + i, 1);	/* genuine or not, one cannot tell */
+			usleep(20000); rtw_os_lock();
+			OK(!S.numbers_lost && S.rx_ptk.last[0] == bad);
+			if (s == 5) OK(S.row.row[0][0] == ANX_ROW);
+			anx_replay_row_anew(&S.row); rtw_os_unlock();
+		}
+		OK(got_data == from + 1);
+		pn += 1000;
+		rtw_os_lock(); anx_ccmp_replay_reset(&S.rx_ptk, 0); rtw_os_unlock();	/* the new link's key */
+	}
+	session(sn, 64);
+	for (int bit = 0; bit < 12; bit++) {
+		unsigned from = got_data, lost;
+		for (int i = 0; i < 40; i++, sn++, pn++)
+			rx_data(0, i == 5 ? sn ^ (u16)(1 << bit) : sn & 0xfff, pn, 1);
+		usleep(150000); rtw_os_lock(); rtw_os_unlock();
+		lost = 40 - min_t(unsigned, got_data - from, 40);
+		if (lost > 5) printf("  sequence number, bit %d: %u of 40 frames lost\n", bit, lost);
+		worst = max_t(unsigned, worst, lost);
+	}
+	printf("  one wrong bit in a frame's sequence number: at most %u of 40 frames lost\n", worst);
+	OK(worst <= 5);
 }
 
 /* A stranger can send in the access point's name, repeat what he heard under another number, and ask for the window to move.
@@ -684,7 +725,7 @@ static void test_join(void)
 	for (int i = 0; i < 20000 && got_data == 3; i++) usleep(100);
 	OK(got_data == 4 && S.rx_ba[0].r.head == 1605);				/* after the wait it goes on without 1603 */
 	rx_data(0, 1605 + 70, 90, 15); OK(got_data == 4 && S.rx_ba[0].r.head == 1605 + 70 - 63);
-	test_strangers(); test_windows(); test_key_number(); test_new_key();
+	test_strangers(); test_windows(); test_key_number(); test_new_key(); test_wrong_bit();
 	rtw_sta_leave(0); OK(!S.sta && !S.ctx && S.vif && !S.assoc);
 	OK(rtw_sta_tx(eth, 60) == -ENOTCONN);
 	n = rtw_sta_join(&b); if (n) printf("  joined again: %d, %s\n", n, S.dead ? "the card is dead" : "it lives"); OK(n == 0); rtw_sta_leave(0);

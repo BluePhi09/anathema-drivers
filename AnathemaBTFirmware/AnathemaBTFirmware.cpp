@@ -1,0 +1,646 @@
+// SPDX-License-Identifier: MIT
+/* AnathemaBTFirmware: gives Intel's, Realtek's, MediaTek's and Qualcomm's USB Bluetooth controllers their firmware, then gets out of the way.
+ *
+ * It takes the whole device (IOUSBHostDevice) before any other driver, asks the chip what it is (btfw.h) and
+ *  - lets go at once when the chip runs already or there is nothing we could give it: start() returns false and the next
+ *    driver gets the device as if we had never been there;
+ *  - else holds it, waits for the files on the Data volume (shared/fw_file.h), loads them and has the device enumerated
+ *    anew. It comes back as a standard Bluetooth controller, which start() then lets go.
+ * The bytes on the wire are btfw*.c, tested on the host; here is only what IOKit wants.
+ *
+ * Who closes: the thread that loads, or didTerminate() when the device goes away. Closing makes every transfer return, so
+ * nobody waits for anybody; the thread keeps this object, the device and the pipes alive until it has ended. */
+#include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
+#include <IOKit/IOService.h>
+/* RootDomain.h (pulled in by IOUSBHostDevice.h) uses these without declaring them in this SDK; as in AnathemaAXEN */
+typedef uint64_t IOPMDriverAssertionID;
+typedef uint64_t IOPMDriverAssertionType;
+typedef uint32_t IOPMDriverAssertionLevel;
+#include <IOKit/usb/IOUSBHostDevice.h>
+#include <IOKit/usb/IOUSBHostInterface.h>
+#include <IOKit/usb/IOUSBHostPipe.h>
+#include <kern/clock.h>
+#include <kern/thread.h>
+#include "../shared/anx_off.h"
+#include "../shared/fw_file.h"
+#include "btfw.h"
+
+#define LOG(fmt, ...) IOLog("AnathemaBTFirmware: " fmt "\n", ##__VA_ARGS__)
+
+enum { kBuf = 1024, kIo = 4096, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek = 0x0bda, kVendorMediaTek = 0x0e8d };
+
+/* on the device object: it lives exactly as long as the chip keeps what we gave it */
+static const char kReady[] = "AnathemaBTReady";
+
+/* the host family has two numbers for it: IOReturn.h's, and kIOUSBTransactionTimeout of USB.h */
+static bool timedOut(IOReturn r) { return r == kIOReturnTimeout || r == (IOReturn)0xe0004051; }
+
+static uint64_t nowMs()
+{
+	uint64_t t, ns;
+	clock_get_uptime(&t);
+	absolutetime_to_nanoseconds(t, &ns);
+	return ns / 1000000;
+}
+
+/* What happened at a port before the device was enumerated anew: the object that knew it is gone by then. */
+struct Past {
+	uint32_t location, ids;
+	uint64_t at;                    /* 0: free */
+	uint8_t loads, failures;        /* in a row, without the chip running afterwards */
+};
+static Past gPast[16];
+static IOLock *gPastLock;
+static unsigned gWorkers;       /* threads in this kext's code, under gPastLock */
+enum { kPastMs = 60000, kTries = 3, kLeaveMs = 3000 };
+
+static Past past(uint32_t location, uint32_t ids)
+{
+	Past p = { location, ids, 0, 0, 0 };
+	IOLockLock(gPastLock);
+	for (auto &x : gPast)
+		if (x.at && x.location == location && x.ids == ids && nowMs() - x.at < kPastMs)
+			p = x;
+	IOLockUnlock(gPastLock);
+	return p;
+}
+
+static void remember(const Past &p)         /* at 0: forget */
+{
+	Past *to = &gPast[0];
+	IOLockLock(gPastLock);
+	for (auto &x : gPast)
+		if (x.location == p.location && x.ids == p.ids) {
+			to = &x;
+			break;
+		} else if (x.at < to->at)
+			to = &x;
+	*to = p;
+	IOLockUnlock(gPastLock);
+}
+
+static void addWorker(int n)
+{
+	IOLockLock(gPastLock);
+	gWorkers += n;
+	IOLockWakeup(gPastLock, &gWorkers, false);
+	IOLockUnlock(gPastLock);
+}
+
+class AnathemaBTFirmware : public IOService {
+	OSDeclareDefaultStructors(AnathemaBTFirmware)
+public:
+	bool init(OSDictionary *d) override;
+	void free() override;
+	IOService *probe(IOService *provider, SInt32 *score) override;
+	bool start(IOService *provider) override;
+	bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+	bool finalize(IOOptionBits options) override;
+	void stop(IOService *provider) override;
+
+private:
+	IOUSBHostDevice *dev;
+	IOUSBHostInterface *intf;
+	IOUSBHostPipe *evtPipe, *inPipe, *outPipe;
+	IOBufferMemoryDescriptor *evtBuf, *ioBuf;
+	IOLock *lock;
+	bool devOpen, intfOpen, gone;
+	bool loading, unloaded;         /* unloaded: by hand, in the middle of a load */
+	IOOptionBits later;
+	/* the read of the interrupt endpoint: it stays posted until something comes */
+	bool posted, arrived;
+	IOReturn evtStatus;
+	uint32_t evtLen, evtMax;
+	uint32_t location, ids;
+	struct btfw core;
+
+	bool take(IOUSBHostDevice *d);
+	void letGo();
+	bool endLoad();
+	void giveBack();
+	void quiet();
+	bool haveFiles();
+	void work();
+	static void worker(void *me, wait_result_t);
+	static void eventDone(void *owner, void *, IOReturn status, uint32_t bytes);
+
+	static int opControl(void *, const uint8_t *, uint32_t, uint32_t);
+	static int opEvent(void *, uint8_t *, uint32_t, uint32_t);
+	static int opOut(void *, const uint8_t *, uint32_t, uint32_t);
+	static int opIn(void *, uint8_t *, uint32_t, uint32_t);
+	static int opSetup(void *, uint8_t, uint8_t, uint16_t, uint16_t, uint8_t *, uint32_t, uint32_t);
+	static uint64_t opNow(void *) { return nowMs(); }
+	static void opSleep(void *, uint32_t ms) { IOSleep(ms); }
+	static bool opKnown(void *, const char *n) { return anx_fw_pin_index(n) >= 0; }
+	static bool opFile(void *, const char *n, const uint8_t **d, size_t *l) { return anx_fw_get(n, d, l); }
+	static void *opAlloc(size_t n) { return IOMallocData(n); }
+	static void opRelease(void *p, size_t n) { IOFreeData(p, n); }
+	static void opSay(void *, const char *t) { LOG("%s", t); }
+	static const struct btfw_ops ops;
+};
+
+#define super IOService
+OSDefineMetaClassAndStructors(AnathemaBTFirmware, IOService)
+
+const struct btfw_ops AnathemaBTFirmware::ops = { opControl, opEvent, opOut, opIn, opSetup, opNow, opSleep, opKnown, opFile, opAlloc, opRelease, opSay };
+
+/* ---- transfers ---- */
+
+int AnathemaBTFirmware::opControl(void *c, const uint8_t *d, uint32_t n, uint32_t ms)
+{
+	auto *me = (AnathemaBTFirmware *)c;
+	StandardUSB::DeviceRequest q = {};
+	q.bmRequestType = 0x20;         /* class, device, out: a command (Core specification, part B, 2.2.2) */
+	q.wLength = OSSwapHostToLittleInt16((uint16_t)n);
+	uint32_t done = 0;
+	if (n > kBuf || me->gone)
+		return -1;
+	memcpy(me->ioBuf->getBytesNoCopy(), d, n);
+	/* through the interface: the device keeps a reference to whoever asks it directly until it is unplugged, and we could
+	 * not be unloaded (26C62) */
+	IOReturn r = me->intf->deviceRequest(q, me->ioBuf, done, ms);
+	return r == kIOReturnSuccess && done == n ? (int)n : timedOut(r) ? BTFW_TIMEOUT : -1;
+}
+
+void AnathemaBTFirmware::eventDone(void *owner, void *, IOReturn status, uint32_t bytes)
+{
+	auto *me = (AnathemaBTFirmware *)owner;
+	IOLockLock(me->lock);
+	me->evtStatus = status;
+	me->evtLen = bytes;
+	me->posted = false;
+	me->arrived = true;
+	IOLockWakeup(me->lock, &me->arrived, false);
+	IOLockUnlock(me->lock);
+}
+
+int AnathemaBTFirmware::opEvent(void *c, uint8_t *buf, uint32_t size, uint32_t ms)
+{
+	auto *me = (AnathemaBTFirmware *)c;
+	uint64_t end;
+	clock_interval_to_deadline(ms, kMillisecondScale, &end);
+	IOLockLock(me->lock);
+	if (!me->posted && !me->arrived && !me->gone) {
+		IOUSBHostCompletion done = { me, eventDone, nullptr };
+		me->posted = true;
+		IOLockUnlock(me->lock);         /* the completion may come before io() is back */
+		IOReturn r = me->evtPipe->io(me->evtBuf, me->evtMax, &done, 0);
+		IOLockLock(me->lock);
+		if (r != kIOReturnSuccess) {
+			me->posted = false;
+			IOLockUnlock(me->lock);
+			return -1;
+		}
+	}
+	while (!me->arrived && !me->gone)
+		if (IOLockSleepDeadline(me->lock, &me->arrived, end, THREAD_UNINT) == THREAD_TIMED_OUT)
+			break;
+	int n = BTFW_TIMEOUT;
+	if (me->arrived) {
+		me->arrived = false;
+		n = me->evtStatus != kIOReturnSuccess || me->evtLen > size ? -1 : (int)me->evtLen;
+		if (n > 0)
+			memcpy(buf, me->evtBuf->getBytesNoCopy(), (size_t)n);
+	} else if (me->gone)
+		n = -1;
+	IOLockUnlock(me->lock);
+	return n;
+}
+
+int AnathemaBTFirmware::opOut(void *c, const uint8_t *d, uint32_t n, uint32_t ms)
+{
+	auto *me = (AnathemaBTFirmware *)c;
+	uint32_t done = 0;
+	if (n > kIo || me->gone || !me->outPipe)
+		return -1;
+	memcpy(me->ioBuf->getBytesNoCopy(), d, n);
+	IOReturn r = me->outPipe->io(me->ioBuf, n, done, ms);
+	return r == kIOReturnSuccess ? (int)done : -1;
+}
+
+int AnathemaBTFirmware::opIn(void *c, uint8_t *buf, uint32_t size, uint32_t ms)
+{
+	auto *me = (AnathemaBTFirmware *)c;
+	uint32_t done = 0;
+	if (me->gone || !me->inPipe)
+		return -1;
+	/* a whole number of packets, or a longer answer than asked for would be an error on the bus */
+	IOReturn r = me->inPipe->io(me->ioBuf, kIn, done, ms);
+	if (r != kIOReturnSuccess || done > size)
+		return timedOut(r) ? BTFW_TIMEOUT : -1;
+	memcpy(buf, me->ioBuf->getBytesNoCopy(), done);
+	return (int)done;
+}
+
+int AnathemaBTFirmware::opSetup(void *c, uint8_t type, uint8_t request, uint16_t value, uint16_t index, uint8_t *buf, uint32_t n, uint32_t ms)
+{
+	auto *me = (AnathemaBTFirmware *)c;
+	StandardUSB::DeviceRequest q = {};
+	q.bmRequestType = type;
+	q.bRequest = request;
+	q.wValue = OSSwapHostToLittleInt16(value);
+	q.wIndex = OSSwapHostToLittleInt16(index);
+	q.wLength = OSSwapHostToLittleInt16((uint16_t)n);
+	uint32_t done = 0;
+	if (n > kBuf || me->gone)
+		return -1;
+	if (n && !(type & 0x80))
+		memcpy(me->ioBuf->getBytesNoCopy(), buf, n);
+	/* a request without data gets no buffer; through the interface as in opControl() */
+	IOReturn r = me->intf->deviceRequest(q, n ? me->ioBuf : (IOMemoryDescriptor *)nullptr, done, ms);
+	if (r != kIOReturnSuccess && !me->gone)
+		LOG("request %02x %02x %04x %04x: %x", type, request, value, index, r);
+	if (r != kIOReturnSuccess || done > n)
+		return timedOut(r) ? BTFW_TIMEOUT : -1;
+	if (type & 0x80)
+		memcpy(buf, me->ioBuf->getBytesNoCopy(), done);
+	return (int)done;
+}
+
+/* ---- the device ---- */
+
+bool AnathemaBTFirmware::init(OSDictionary *d)
+{
+	if (!super::init(d))
+		return false;
+	if (!gPastLock) {
+		IOLock *l = IOLockAlloc();
+		if (l && !OSCompareAndSwapPtr(nullptr, l, &gPastLock))
+			IOLockFree(l);
+	}
+	lock = IOLockAlloc();
+	return lock && gPastLock;
+}
+
+void AnathemaBTFirmware::free()
+{
+	OSSafeReleaseNULL(evtPipe);
+	OSSafeReleaseNULL(inPipe);
+	OSSafeReleaseNULL(outPipe);
+	OSSafeReleaseNULL(intf);
+	OSSafeReleaseNULL(dev);
+	OSSafeReleaseNULL(evtBuf);
+	OSSafeReleaseNULL(ioBuf);
+	if (lock)
+		IOLockFree(lock);
+	super::free();
+}
+
+/* for a device that says of itself only "see my interfaces": is the first one Bluetooth's? MediaTek also makes phones */
+static bool bluetoothFirst(IOUSBHostDevice *d)
+{
+	auto *c = (const uint8_t *)d->getConfigurationDescriptor(0);
+	uint32_t len = c ? c[2] | c[3] << 8 : 0;
+	for (uint32_t i = 0; i + 9 <= len && c[i] >= 2; i += c[i])
+		if (c[i + 1] == 4)
+			return c[i] >= 9 && c[i + 5] == 0xe0 && c[i + 6] == 1 && c[i + 7] == 1;
+	return false;
+}
+
+IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
+{
+	auto *d = OSDynamicCast(IOUSBHostDevice, provider);
+	const StandardUSB::DeviceDescriptor *dd = d ? d->getDeviceDescriptor() : nullptr;
+	if (!dd || !super::probe(provider, score))
+		return nullptr;
+	/* the personalities for a class are there for Realtek's and MediaTek's own ids, the others have one each */
+	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor);
+	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek)
+		return nullptr;
+	if (getProperty("AnathemaLookInside") && vendor != kVendorMediaTek)
+		return nullptr;         /* this personality is offered every device with several functions, webcams too */
+	if (getProperty("AnathemaLookInside") && !bluetoothFirst(d)) {
+		LOG("%04x:%04x is not a Bluetooth controller first of all, left alone", vendor, OSSwapLittleToHostInt16(dd->idProduct));
+		return nullptr;
+	}
+	if (d->getProperty(kReady))
+		return nullptr;         /* we are through with it: the next driver's */
+	return anxOff("btfirmware") ? nullptr : this;
+}
+
+/* opens the device and its first interface; false: closed again */
+bool AnathemaBTFirmware::take(IOUSBHostDevice *d)
+{
+	const StandardUSB::ConfigurationDescriptor *cd;
+	const StandardUSB::EndpointDescriptor *ep;
+	OSIterator *it = nullptr;
+	evtBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kBuf, PAGE_SIZE);
+	ioBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kIo, PAGE_SIZE);
+	if (!evtBuf || !ioBuf)
+		return false;
+	d->retain();
+	dev = d;
+	if (!d->open(this)) {
+		LOG("the device is taken already");
+		return false;
+	}
+	devOpen = true;
+	/* without `matchInterfaces` no other driver sees the interfaces while they are ours */
+	cd = d->getConfigurationDescriptor(0);
+	if (!cd || d->setConfiguration(cd->bConfigurationValue, false) != kIOReturnSuccess)
+		goto no;
+	it = d->getChildIterator(gIOServicePlane);
+	while (OSObject *o = it ? it->getNextObject() : nullptr) {
+		auto *i = OSDynamicCast(IOUSBHostInterface, o);
+		const StandardUSB::InterfaceDescriptor *id = i ? i->getInterfaceDescriptor() : nullptr;
+		if (id && id->bInterfaceNumber == 0) {
+			i->retain();
+			intf = i;
+			break;
+		}
+	}
+	OSSafeReleaseNULL(it);
+	if (!intf || !intf->open(this))
+		goto no;
+	intfOpen = true;
+	evtPipe = intf->copyPipe(0x81);
+	inPipe = intf->copyPipe(0x82);
+	outPipe = intf->copyPipe(0x02);
+	ep = evtPipe ? evtPipe->getEndpointDescriptor() : nullptr;
+	if (!ep)
+		goto no;
+	/* one packet a read: an event may end with a full one, and nothing would tell the end */
+	evtMax = OSSwapLittleToHostInt16(ep->wMaxPacketSize) & 0x7ff;
+	if (evtMax && evtMax <= kBuf)
+		return true;
+no:
+	LOG("the device has no first interface as Bluetooth controllers have it");
+	giveBack();
+	return false;
+}
+
+/* from any thread, more than once. Every transfer returns */
+void AnathemaBTFirmware::letGo()
+{
+	IOLockLock(lock);
+	bool i = intfOpen, d = devOpen;
+	gone = true;
+	intfOpen = devOpen = false;
+	IOLockWakeup(lock, &arrived, false);
+	IOLockUnlock(lock);
+	if (i)
+		intf->close(this);
+	if (d)
+		dev->close(this);
+}
+
+/* start() does not want it: the next driver gets the device as it came. Interfaces of the configuration we chose would
+ * stay for ever without being offered to anybody (26C62). Something keeps a reference to this object until the device is
+ * gone, so what is big goes here and not in free() */
+void AnathemaBTFirmware::giveBack()
+{
+	IOLockLock(lock);
+	bool i = intfOpen;
+	intfOpen = false;
+	IOLockUnlock(lock);
+	if (i)
+		intf->close(this);
+	OSSafeReleaseNULL(evtPipe);
+	OSSafeReleaseNULL(inPipe);
+	OSSafeReleaseNULL(outPipe);
+	OSSafeReleaseNULL(intf);
+	if (devOpen)
+		dev->setConfiguration(0, false);
+	OSSafeReleaseNULL(evtBuf);
+	OSSafeReleaseNULL(ioBuf);
+	letGo();
+}
+
+/* nobody writes into our memory any more, and no completion comes */
+void AnathemaBTFirmware::quiet()
+{
+	IOLockLock(lock);
+	while (posted) {
+		IOLockUnlock(lock);
+		evtPipe->abort(IOUSBHostIOSource::kAbortSynchronous);          /* no client named: only control endpoints may, here it would abort nothing */
+		IOLockLock(lock);
+		uint64_t end;
+		clock_interval_to_deadline(100, kMillisecondScale, &end);
+		if (posted)
+			IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT);
+	}
+	arrived = false;
+	IOLockUnlock(lock);
+}
+
+bool AnathemaBTFirmware::haveFiles()
+{
+	const uint8_t *d;
+	size_t l;
+	for (unsigned i = 0; i < core.nfiles; i++)
+		if (!anx_fw_get(core.files[i], &d, &l))
+			return false;
+	return true;
+}
+
+bool AnathemaBTFirmware::start(IOService *provider)
+{
+	auto *d = OSDynamicCast(IOUSBHostDevice, provider);
+	const StandardUSB::DeviceDescriptor *dd = d ? d->getDeviceDescriptor() : nullptr;
+	if (!dd || !super::start(provider))
+		return false;
+	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor), product = OSSwapLittleToHostInt16(dd->idProduct);
+	ids = (uint32_t)vendor << 16 | product;
+	if (OSNumber *n = OSDynamicCast(OSNumber, provider->getProperty("locationID")))
+		location = n->unsigned32BitValue();
+	enum btfw_state st = BTFW_FAILED;
+	if (take(d)) {
+		btfw_init(&core, &ops, this, vendor == kVendorIntel ? BTFW_INTEL : getProperty("AnathemaQualcomm") ? BTFW_QUALCOMM :
+		    getProperty("AnathemaMediaTek") || vendor == kVendorMediaTek ? BTFW_MEDIATEK : BTFW_REALTEK, product);
+		core.release = OSSwapLittleToHostInt16(dd->bcdDevice);
+		st = btfw_identify(&core);
+		quiet();
+	}
+	Past p = past(location, ids);
+	const char *why = nullptr;
+	bool bootloader = core.maker == BTFW_MEDIATEK || core.maker == BTFW_QUALCOMM || (core.maker == BTFW_INTEL && !core.reset_first);       /* no Bluetooth at all without its firmware */
+	switch (st) {
+	case BTFW_RUNNING:
+		why = p.loads ? "runs with its new firmware" : "needs nothing from us";
+		break;
+	case BTFW_FAILED:
+		why = "does not answer";
+		break;
+	case BTFW_REFUSED:
+		setProperty("AnathemaBTState", "no firmware for it");
+		LOG("%04x:%04x stays off: no driver could do anything with it", vendor, product);
+		break;
+	case BTFW_NEEDS:
+		if (p.loads && !bootloader)
+			why = "works, and looks the same after its firmware was loaded";
+		else if (p.loads + p.failures >= kTries && !bootloader)
+			why = "does not take its firmware, left as it is";
+		else if (p.loads + p.failures >= kTries) {
+			setProperty("AnathemaBTState", "does not take its firmware");
+			LOG("%04x:%04x does not take %s, stays off", vendor, product, core.files[0]);
+			st = BTFW_REFUSED;
+		}
+		break;
+	}
+	if (why) {
+		LOG("%04x:%04x %s", vendor, product, why);
+		if (st != BTFW_FAILED)
+			remember({ location, ids, 0, 0, 0 });
+		giveBack();
+		super::stop(provider);
+		return false;
+	}
+	if (st == BTFW_REFUSED)
+		return true;
+	setProperty("AnathemaBTState", "waiting for its firmware");
+	setProperty("AnathemaBTFirmware", core.files[0]);
+	LOG("%04x:%04x wants %s%s%s", vendor, product, core.files[0], core.nfiles > 1 ? " and " : "", core.nfiles > 1 ? core.files[1] : "");
+	char files[2][sizeof core.files[0]];                    /* the thread asks the chip again and writes core's */
+	memcpy(files, core.files, sizeof files);
+	const char *names[2] = { files[0], files[1] };
+	unsigned count = core.nfiles;
+	retain();                       /* the thread's; the object keeps the kext loaded */
+	addWorker(1);
+	thread_t t;
+	if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) {
+		addWorker(-1);
+		release();
+		letGo();
+		super::stop(provider);
+		return false;
+	}
+	thread_deallocate(t);
+	/* last: the thread that waits for the files holds this object until stop(), which a start() that failed doesn't get */
+	if (!anx_fw_need(names, count))
+		anxFwAwait(this, "AnathemaBTFirmware");
+	return true;
+}
+
+void AnathemaBTFirmware::worker(void *me, wait_result_t)
+{
+	((AnathemaBTFirmware *)me)->work();
+	if (((AnathemaBTFirmware *)me)->endLoad()) {
+		((AnathemaBTFirmware *)me)->letGo();
+		((AnathemaBTFirmware *)me)->super::finalize(((AnathemaBTFirmware *)me)->later);
+	}
+	/* once the last object is gone the kext may be unloaded, with this thread still in it: btfwStop() waits for it. Holding
+	 * the kext instead, macOS would not even ask a driver that waits for its file to stop (26C62) */
+	((AnathemaBTFirmware *)me)->release();
+	addWorker(-1);
+	/* returning ends the thread in the kernel's code, not in ours */
+}
+
+/* from the kext's stop routine, when no object is left */
+extern "C" void btfwStop(void)
+{
+	if (!gPastLock)
+		return;
+	IOLockLock(gPastLock);
+	while (gWorkers)
+		IOLockSleep(gPastLock, &gWorkers, THREAD_UNINT);
+	IOLockUnlock(gPastLock);
+	IOSleep(100);                   /* the last thread has a few instructions of ours left after its unlock */
+	IOLockFree(gPastLock);
+	gPastLock = nullptr;
+}
+
+bool AnathemaBTFirmware::endLoad()
+{
+	IOLockLock(lock);
+	loading = false;
+	bool u = unloaded;
+	IOLockUnlock(lock);
+	return u;
+}
+
+/* The kext unloaded by hand: macOS comes here without didTerminate(), and from here stops, closes and detaches at once
+ * (26C62). In the middle of a load that waits for its end, a few seconds: cut off, the chip keeps half a firmware and takes
+ * the next driver's questions for more of it, and a reset is refused by then ("not ready"). The unload is refused until then */
+bool AnathemaBTFirmware::finalize(IOOptionBits options)
+{
+	IOLockLock(lock);
+	unloaded = loading && !dev->isInactive();
+	later = options;
+	bool wait = unloaded;
+	IOLockUnlock(lock);
+	return wait ? true : super::finalize(options);
+}
+
+void AnathemaBTFirmware::work()
+{
+	IOLockLock(lock);
+	while (!gone && !haveFiles()) {
+		uint64_t end;
+		clock_interval_to_deadline(500, kMillisecondScale, &end);
+		IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT);
+	}
+	bool off = gone;
+	loading = !off;
+	IOLockUnlock(lock);
+	if (off)
+		return;
+	setProperty("AnathemaBTState", "loading its firmware");
+	uint64_t t = nowMs();
+	Past p = past(location, ids);
+	/* days may lie between start() and the files, with sleep in between: ask again */
+	enum btfw_state st = btfw_identify(&core);
+	int r = st == BTFW_NEEDS ? btfw_load(&core) : -1;
+	quiet();
+	bool leaves = !r && core.maker == BTFW_QUALCOMM;        /* the bus by itself, now or in a moment */
+	if (gone && !leaves)
+		return;                 /* unplugged, or asleep: whoever comes next starts from the beginning */
+	if (r == BTFW_NOT_NEEDED || (!r && core.maker == BTFW_MEDIATEK)) {
+		/* MediaTek: a reset might switch it off again, and its own driver elsewhere sends none: hand it over as it is */
+		if (!r)
+			LOG("%s loaded in %llu ms", core.files[0], nowMs() - t);
+		remember({ location, ids, 0, 0, 0 });
+		dev->setProperty(kReady, kOSBooleanTrue);
+		giveBack();
+		if (!endLoad() && terminate(kIOServiceSynchronous))
+			dev->registerService();
+		return;
+	}
+	if (!r) {
+		p.loads++;
+		LOG("%s loaded in %llu ms, the device starts anew", core.files[0], nowMs() - t);
+	} else if (st != BTFW_RUNNING) {
+		p.failures++;
+		LOG("%s could not be loaded (try %u), the device starts anew", core.files[0], p.failures);
+	}
+	p.at = nowMs();
+	remember(p);
+	if (leaves) {
+		/* looked at as well: once the kext was unloaded, nobody tells us that the device went */
+		IOLockLock(lock);
+		for (uint64_t t0 = nowMs(); !gone && !dev->isInactive() && nowMs() - t0 < kLeaveMs;) {
+			uint64_t end;
+			clock_interval_to_deadline(100, kMillisecondScale, &end);
+			IOLockSleepDeadline(lock, &arrived, end, THREAD_UNINT);
+		}
+		off = gone || dev->isInactive();
+		IOLockUnlock(lock);
+		if (off)
+			return;
+		LOG("%04x:%04x did not leave by itself", ids >> 16, ids & 0xffff);
+	}
+	/* while the device is open: closed first, it answers "not ready" (26C62). The reset ends the device object, and with
+	 * it us; didTerminate() closes */
+	IOReturn e = dev->reset();
+	if (e == kIOReturnSuccess || e == kIOReturnNoDevice)
+		return;                 /* no device: this object of it is gone already, as it should be */
+	LOG("the device could not be reset: %x", e);
+	letGo();
+	/* somebody else may want it as it is; one that is gone takes no notice of this */
+	if (!endLoad() && terminate(kIOServiceSynchronous))
+		dev->registerService();
+}
+
+bool AnathemaBTFirmware::didTerminate(IOService *provider, IOOptionBits options, bool *defer)
+{
+	letGo();                        /* stop() is only called once nobody has the device open */
+	return super::didTerminate(provider, options, defer);
+}
+
+void AnathemaBTFirmware::stop(IOService *provider)
+{
+	letGo();
+	anxFwGone(this);                /* the thread waiting for our files holds us: the kext could not be unloaded */
+	super::stop(provider);
+}

@@ -10,6 +10,7 @@
 #include <map>
 #include "../../src/qwx/QwxBackend.cpp"
 #include "../../src/mlme/tx_meter.h"
+#include "storm.h"
 struct FakeClient : WiFiBackendClient {
 	void wifiScanResult(const WiFiScanResult &) override {}
 	void wifiScanDone(int) override {}
@@ -20,6 +21,8 @@ struct FakeClient : WiFiBackendClient {
 	void wifiTxSpace() override {}
 };
 static int bad;
+struct mbuf { mbuf *next; };
+static int stormFrames;
 struct qwx_softc {
 	struct F { uint32_t nth; bool null, ghost; };         /* GHOST: the watchdog took it back, the card has it all the same */
 	std::deque<F> has, late;
@@ -86,7 +89,14 @@ void qwx_card_detach(struct qwx_softc *) { }
 void qwx_card_down(struct qwx_softc *) { }
 uint32_t qwx_card_fwver(struct qwx_softc *) { return {}; }
 int qwx_card_has_5ghz(struct qwx_softc *) { return {}; }
-int qwx_card_intr(struct qwx_softc *) { return {}; }
+int qwx_card_intr(struct qwx_softc *c)
+{
+	static mbuf some[64];
+	if (!stormFrames) return 0;
+	for (int i = 0; i < stormFrames; i++) { some[i].next = c->b->rxHead; c->b->rxHead = &some[i]; }
+	stormFrames = 0;
+	return 1;
+}
 const uint8_t *qwx_card_mac(struct qwx_softc *) { static uint8_t m[6]; return m; }
 const char *qwx_card_name(struct qwx_softc *) { return ""; }
 int qwx_card_rssi(struct qwx_softc *) { return {}; }
@@ -96,11 +106,12 @@ void qwx_card_timeouts(struct qwx_softc *, uint64_t now_ms) { }
 uint64_t qwx_card_tx_errors(struct qwx_softc *) { return {}; }
 int qwx_card_tx_rate(struct qwx_softc *) { return {}; }
 int (*cardUp)();	/* test_master.cpp */
+bool cardDead; int qwx_card_is_dead(struct qwx_softc *) { return cardDead; }
 int qwx_card_up(struct qwx_softc *, const uint8_t *mac) { return cardUp ? cardUp() : 0; }
-uint8_t *qwx_frame_data(struct mbuf *, int *len) { return {}; }
+uint8_t *qwx_frame_data(struct mbuf *, int *len) { *len = 0; return {}; }
 void qwx_frame_free(struct mbuf *) { }
 const uint8_t *qwx_frame_iv(struct mbuf *) { return {}; }
-struct mbuf *qwx_frame_next(struct mbuf *) { return {}; }
+struct mbuf *qwx_frame_next(struct mbuf *m) { return m->next; }
 void qwx_frame_note(struct mbuf *, uint64_t) { }
 uint64_t qwx_frame_noted(struct mbuf *) { return {}; }
 void qwx_frame_set_next(struct mbuf *, struct mbuf *) { }
@@ -158,6 +169,15 @@ int main()
 		T(longest <= o.most + (late ? 700 : 0), "a key took %llu ms", (unsigned long long)longest);
 		printf("%s%s: %llu ms at most, %lu sent, %lu lost, %lu thrown away, refused %u, anew %u of 20\n", o.what, late ? ", one frame overtaken" : "",
 		    (unsigned long long)longest, card.sent, card.lost, thrown, down, anew);
+	}
+	{       /* and a card that interrupts without end */
+		FakeClient cl; IOPCIDevice pci; card = {};
+		QwxBackend &b = *new QwxBackend(&pci, &pci, &cl);
+		b.card = &card; b.cardLock = IOLockAlloc(); b.evLock = IOLockAlloc(); card.b = &b; b.up = true;
+		auto *o = OSTypeAlloc(AnxQwxTarget); o->initTarget(&b);
+		b.irq = IOInterruptEventSource::interruptEventSource(o, [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxQwxTarget *)o)->be->interrupt(n); });
+		b.poller = IOTimerEventSource::timerEventSource(o, [](OSObject *o, IOTimerEventSource *) { ((AnxQwxTarget *)o)->be->service(true); });
+		bad += stormTest("qwx", [](int n) { stormFrames = n; }, [] { return stormFrames; }, &pci, b.irq, b.poller, &b.storm);
 	}
 	printf(bad ? "%d FAILED\n" : "test_lost_qwx: ok\n", bad);
 	return bad != 0;

@@ -199,6 +199,7 @@ int	rge_gone(struct rge_softc *);
 void	rge_fault(struct rge_softc *);
 int	rge_recover(struct rge_softc *);
 void	rge_stop(struct rge_softc *);
+void	rge_phy_off(struct rge_softc *);
 void	rge_iff(struct rge_softc *);
 int	rge_intr(struct rge_softc *);
 int	rge_rxeof(struct rge_softc *);

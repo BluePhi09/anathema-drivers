@@ -13,7 +13,17 @@
 #include <sys/vnode.h>
 #include <sys/vnode_if.h>
 
-enum { kMaxPins = 64 };
+enum { kMaxPins = 192 };         // Bluetooth has over a hundred files
+
+// a set of files, by their places in the table
+struct Pins {
+	uint64_t w[kMaxPins / 64];
+	bool has(int i) const { return w[i / 64] >> (i % 64) & 1; }
+	void add(int i) { w[i / 64] |= 1ull << (i % 64); }
+	void add(const Pins &o) { for (unsigned k = 0; k < kMaxPins / 64; k++) w[k] |= o.w[k]; }
+	bool none() const { for (uint64_t x : w) if (x) return false; return true; }
+};
+
 static const uint8_t *volatile gData[kMaxPins];  // set once, after the check, freed when the kext is unloaded: drivers keep pointers into it
 static uint8_t gSaid[kMaxPins];                  // what the waiting thread has logged about a file: 1 + the reason
 static const char *gDriver;
@@ -23,7 +33,7 @@ static const char kMissing[] = "AnathemaFirmwareMissing";
 // board, one in a slot) start at the same time and each has to wait for its own files only.
 struct Need {
 	void *volatile by;
-	uint64_t pins;
+	Pins pins;
 };
 static Need gNeed[8];
 
@@ -34,12 +44,12 @@ static unsigned gWaiters;       // under gLock, as all of these
 static IOService *gHeld[8];     // what they hold
 static bool gStop;
 
-static void noteNeed(uint64_t pins)
+static void noteNeed(const Pins &pins)
 {
 	void *me = current_thread();
 	for (auto &n : gNeed)
 		if (n.by == me) {
-			n.pins |= pins;
+			n.pins.add(pins);
 			return;
 		}
 	for (auto &n : gNeed)
@@ -50,18 +60,18 @@ static void noteNeed(uint64_t pins)
 	IOLog("Anathema: firmware: too many cards ask at once\n");
 }
 
-static uint64_t takeNeed()
+static Pins takeNeed()
 {
 	void *me = current_thread();
 	for (auto &n : gNeed)
 		if (n.by == me) {
-			uint64_t pins = n.pins;
-			n.pins = 0;
+			Pins pins = n.pins;
+			n.pins = Pins();
 			__sync_synchronize();
 			n.by = nullptr;
 			return pins;
 		}
-	return 0;
+	return Pins();
 }
 
 #define LOG(fmt, ...) IOLog("%s: firmware: " fmt "\n", gDriver, ##__VA_ARGS__)
@@ -80,18 +90,18 @@ bool anx_fw_get(const char *name, const uint8_t **data, size_t *len)
 bool anx_fw_need(const char *const *names, unsigned count)
 {
 	bool all = true;
-	uint64_t missing = 0;
+	Pins missing = {};
 	for (unsigned n = 0; n < count; n++) {
 		int i = anx_fw_pin_index(names[n]);
 		if (i < 0 || i >= kMaxPins) {
 			IOLog("Anathema: firmware %s is not in this kext's table\n", names[n]);
 			all = false;
 		} else if (!gData[i]) {
-			missing |= 1ull << i;
+			missing.add(i);
 			all = false;
 		}
 	}
-	if (missing)
+	if (!missing.none())
 		noteNeed(missing);
 	return all;
 }
@@ -174,12 +184,12 @@ static bool load(int pin)
 }
 
 // the names of those of `pins` that aren't in memory, as the card's property; false: all are there
-static bool publish(IOService *nub, uint64_t pins)
+static bool publish(IOService *nub, const Pins &pins)
 {
 	OSArray *a = OSArray::withCapacity(4);
 	bool missing = false;
 	for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++) {
-		if (!(pins >> i & 1) || gData[i])
+		if (!pins.has(i) || gData[i])
 			continue;
 		missing = true;
 		OSString *s = a ? OSString::withCString(anx_fw_pins[i].name) : nullptr;
@@ -198,8 +208,9 @@ static bool publish(IOService *nub, uint64_t pins)
 
 struct Wait {
 	IOService *nub;
-	uint64_t pins;
+	Pins pins;
 	uint32_t ms;            // 0: wait for the files `pins`. Otherwise a pause before the card is matched again
+	void (*first)(void);    // called before that, or null
 };
 
 // gLock is held in both
@@ -248,8 +259,11 @@ static void waiter(void *arg, wait_result_t)
 	IOFree(arg, sizeof w);
 	if (w.ms) {
 		nap(w.nub, w.ms);
-		if (!w.nub->isInactive() && !stopped())
+		if (!w.nub->isInactive() && !stopped()) {
+			if (w.first)
+				w.first();
 			w.nub->registerService();
+		}
 	}
 	for (uint32_t t = 0; !w.ms && !w.nub->isInactive() && !stopped();) {
 		// before the root volume is there a path lookup in the kernel has nothing to start from
@@ -257,7 +271,7 @@ static void waiter(void *arg, wait_result_t)
 		if (root) {
 			vnode_put(root);
 			for (int i = 0; i < kMaxPins && anx_fw_pins[i].name; i++)
-				if ((w.pins >> i & 1) && !gData[i] && !stopped())
+				if (w.pins.has(i) && !gData[i] && !stopped())
 					load(i);
 			if (!publish(w.nub, w.pins)) {
 				LOG("complete, starting the card");
@@ -298,6 +312,23 @@ void anxFwGone(IOService *nub)
 	IOLockUnlock(gLock);
 }
 
+bool anxFwIdle(uint32_t ms)
+{
+	if (!gLock)
+		return true;
+	AbsoluteTime until;
+	clock_interval_to_deadline(ms, kMillisecondScale, reinterpret_cast<uint64_t *>(&until));
+	IOLockLock(gLock);
+	gStop = true;
+	IOLockWakeup(gLock, &gStop, false);
+	while (gWaiters && IOLockSleepDeadline(gLock, &gWaiters, until, THREAD_UNINT) != THREAD_TIMED_OUT)
+		;
+	bool idle = !gWaiters;
+	gStop = false;
+	IOLockUnlock(gLock);
+	return idle;
+}
+
 void anxFwStop()
 {
 	if (gLock) {
@@ -320,7 +351,7 @@ void anxFwStop()
 }
 
 // a thread that holds `nub` until it is done, or until anxFwGone() or anxFwStop()
-static bool hire(IOService *nub, uint64_t pins, uint32_t ms)
+static bool hire(IOService *nub, const Pins &pins, uint32_t ms, void (*first)(void))
 {
 	if (!gLock) {           // two cards may be first at the same time
 		IOLock *l = IOLockAlloc();
@@ -335,8 +366,9 @@ static bool hire(IOService *nub, uint64_t pins, uint32_t ms)
 	w->nub = nub;
 	w->pins = pins;
 	w->ms = ms;
+	w->first = first;
 	nub->retain();
-	if (pins)
+	if (!pins.none())
 		publish(nub, pins);
 	IOLockLock(gLock);
 	bool room = enter(nub);
@@ -347,7 +379,7 @@ static bool hire(IOService *nub, uint64_t pins, uint32_t ms)
 		if (room)
 			leave(nub);
 		IOLockUnlock(gLock);
-		if (pins)
+		if (!pins.none())
 			nub->removeProperty(kMissing);
 		nub->release();
 		IOFree(w, sizeof *w);
@@ -359,8 +391,8 @@ static bool hire(IOService *nub, uint64_t pins, uint32_t ms)
 
 bool anxFwAwait(IOService *nub, const char *driver)
 {
-	uint64_t pins = takeNeed();
-	if (!pins || !nub)
+	Pins pins = takeNeed();
+	if (pins.none() || !nub)
 		return false;
 	gDriver = driver;
 	OSObject *before = nub->copyProperty(kMissing);
@@ -368,7 +400,7 @@ bool anxFwAwait(IOService *nub, const char *driver)
 		before->release();
 		return true;
 	}
-	return hire(nub, pins, 0);
+	return hire(nub, pins, 0, nullptr);
 }
 
-bool anxFwLater(IOService *nub, uint32_t ms) { return hire(nub, 0, ms ? ms : 1); }
+bool anxFwLater(IOService *nub, uint32_t ms, void (*first)(void)) { return hire(nub, Pins(), ms ? ms : 1, first); }

@@ -214,10 +214,23 @@ rge_set_phy_power(struct rge_softc *sc, int on)
 			DELAY(1000);
 		}
 	} else {
+		uint8_t pmch = RGE_READ_1(sc, RGE_PMCH), ppsw = RGE_READ_1(sc, RGE_PPSW);
+
 		rge_write_phy(sc, 0, MII_BMCR, BMCR_AUTOEN | BMCR_PDOWN);
-		RGE_CLRBIT_1(sc, RGE_PMCH, 0x80);
-		RGE_CLRBIT_1(sc, RGE_PPSW, 0x40);
+		/* one odd answer must not be written back */
+		if (rge_dead(sc) || RGE_READ_1(sc, RGE_PMCH) != pmch || RGE_READ_1(sc, RGE_PPSW) != ppsw)
+			return;
+		RGE_WRITE_1(sc, RGE_PMCH, pmch & ~0x80);
+		RGE_WRITE_1(sc, RGE_PPSW, ppsw & ~0x40);
 	}
+}
+
+/* for sleep in D3, after rge_stop */
+void
+rge_phy_off(struct rge_softc *sc)
+{
+	if (rge_begin(sc, 100))
+		rge_set_phy_power(sc, 0);
 }
 
 void

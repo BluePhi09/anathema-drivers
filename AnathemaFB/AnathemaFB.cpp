@@ -95,6 +95,8 @@ class AnathemaFB : public IOFramebuffer {
 	// WindowServer's accelerated/unaccelerated state ('wsrv') is accepted where AnathemaGA offers the Metal layer on this
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
+	// does the picture come back after a system sleep
+	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep); }
 	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
@@ -111,6 +113,8 @@ class AnathemaFB : public IOFramebuffer {
 	IOTimerEventSource *plugTimer;
 	IOTimerEventSource *darkTimer; // Gen9: the output is to be on and isn't, the next try
 	static void stillDark(OSObject *owner, IOTimerEventSource *t);
+	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
+	uint32_t gtStormsSaid;
 	volatile bool plugAsked;       // by the interrupt; else a look of our own
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
@@ -328,6 +332,8 @@ bool AnathemaFB::start(IOService *provider)
 	}
 	if (hw.kind == kFBSvga) startTools();
 	sleepWake = registerPrioritySleepWakeInterest(systemPower, this);
+	// read by the start-up job that greys Sleep out where the display refuses it (anathema-sleep-switch)
+	setProperty("AnathemaSystemSleep", restoresPicture() ? kOSBooleanTrue : kOSBooleanFalse);
 	FB_LOG("started: %u modes, current %ux%u", hw.modeCount, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH);
 	publishModeSize();
 	return true;
@@ -399,6 +405,10 @@ void AnathemaFB::stop(IOService *provider)
 void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
+	if (fb->gtStorms != fb->gtStormsSaid) {
+		fb->gtStormsSaid = fb->gtStorms;
+		if (fb->gtStormsSaid <= 8) FB_LOG("intel: the 3D interrupt didn't stop: off for a while (%u)", fb->gtStormsSaid);
+	}
 	if (!fb->poweredOff) {
 		intelFlipCheck(&fb->hw);
 		if (fb->irqSource && intelIrqCheck(&fb->hw) && fb->irqBack++ < 8) FB_LOG("intel: interrupts had stopped: on again");
@@ -461,6 +471,7 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 		fb->vblankAt = mach_absolute_time();
 		fb->irqClient[0].call();
 	}
+	if (ev & kIDEvGTStorm) fb->gtStorms++;
 	return ev & (kIDEvHotplug | kIDEvStorm);
 }
 
@@ -564,8 +575,7 @@ IOReturn AnathemaFB::enableController()
 		{kIOPMPowerStateVersion1, kIOPMPreventSystemSleep, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 		{kIOPMPowerStateVersion1, kIOPMDeviceUsable | kIOPMPreventSystemSleep, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
 	};
-	bool restores = hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep);
-	registerPowerDriver(this, restores ? canSleep : keepsAwake, 3);
+	registerPowerDriver(this, restoresPicture() ? canSleep : keepsAwake, 3);
 	managed = true;
 	temporaryPowerClampOn();
 	changePowerStateTo(1);
@@ -1249,6 +1259,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		d->pid = deskPid;
 		d->frames = intelFlipFrames(&hw);
 		d->pipe = intelFlipAsked(&hw, false);
+		d->dark = intelNoMonitor(&hw);
 		return kIOReturnSuccess;
 	}
 	if (name->isEqualTo(kIntelDeskMark)) {

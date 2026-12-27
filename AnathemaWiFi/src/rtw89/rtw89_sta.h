@@ -37,6 +37,7 @@ void rtw_sta_info(uint8_t mac[6], char fw[32], unsigned *bands);
 int rtw_sta_start(const uint8_t mac[6]);		/* MAC: NULL for the card's own */
 void rtw_sta_stop(void);
 int rtw_sta_numbers_lost(void);			/* after rtw_sta_poll(): true once if the link has to be made anew (../wpa/replay_row.h) */
+int rtw_sta_start_anew(void);			/* true if the driver wants the card started anew, until it is */
 void rtw_sta_poll(void);				/* every second: the radio switch, and whether the firmware lives */
 
 struct rtw_sta_scan {
@@ -95,7 +96,7 @@ void rtw_lnx_start(void);			/* before the two threads that call rtw_lnx_worker(0
 void rtw_lnx_worker(int wiphy);			/* returns after rtw_lnx_stop() */
 void rtw_lnx_stop(void);
 /* from the interrupt thread, HARD: an interrupt came, or may have. One round of reception and transmission reports */
-enum { RTW_LNX_MORE = 1, RTW_LNX_WORK = 2 };	/* call it again (HARD 0); there was something to do */
+enum { RTW_LNX_MORE = 1, RTW_LNX_WORK = 2 };	/* call it again (HARD 0); there was something to do: how much, from bit 8 on */
 int rtw_lnx_interrupt(int hard);
 unsigned rtw_lnx_reserve(void);			/* memory for a card not started yet; how many pieces could not be had */
 void rtw_lnx_receive_all(void);			/* returns when all that the card had received by now went through; sleeps */

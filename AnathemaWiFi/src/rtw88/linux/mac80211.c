@@ -237,6 +237,14 @@ static void rtw_ops_remove_interface(struct ieee80211_hw *hw,
 
 	mutex_lock(&rtwdev->mutex);
 
+	/* ANX: a card given up in a scan never ends it here. The interface is freed after this, and the flag would refuse every later scan */
+	if (rtwdev->scan_info.scanning_vif == vif)
+		rtwdev->scan_info.scanning_vif = NULL;
+	rtwvif->scan_req = NULL;
+	rtwvif->scan_ies = NULL;
+	clear_bit(RTW_FLAG_SCANNING, rtwdev->flags);
+	clear_bit(RTW_FLAG_DIG_DISABLE, rtwdev->flags);
+
 	rtw_leave_lps_deep(rtwdev);
 
 	rtw_txq_cleanup(rtwdev, vif->txq);

@@ -23,6 +23,8 @@ enum { DEVICE = 0xc852 };
 
 extern "C" {
 extern struct card_counts { unsigned long data, clear, keyless, eapol, bye, early, lost, back, thrown, orphans; } card_seen;
+extern unsigned card_asked, card_answers;
+extern void (*card_on_mgmt)(void), card_pull(bool out), (*card_answer)(const uint8_t *f, unsigned len);
 extern int card_lose, card_dumb, card_stuck, card_has_key, card_slow;
 uint64_t rtw_os_now_ns(void); void host_settle(void); extern void (*host_on_worker_sleep)(void); int card_begin(void); int card_associate(uint8_t bssid[6]); void card_time(unsigned); unsigned card_keeps(void); unsigned card_unreported(void); void card_anew(void);
 void card_second(void); unsigned card_limit(unsigned set); bool card_given_up(void); extern uint64_t (*host_clock)(void); void card_on_sleep(void (*)(void)); void card_commands(unsigned);
@@ -126,6 +128,22 @@ static bool clean(const char *what)
 	T(ok, "%s: %lu frames of the wrong kind, %lu at the wrong moment, of %lu", what, card_seen.clear, card_seen.keyless, card_seen.data);
 	memset(&card_seen, 0, sizeof card_seen);
 	return ok;
+}
+/* the driver is stopped, or the card pulled out, in the middle of the question: that ends within a second, and the order is still there */
+static void cut(bool gone)
+{
+	static int step; static bool pulled;
+	if (b->linkState != kLinkDown) b->doDisconnect(3, true);
+	joined();
+	load = false; while (card_keeps()) IOSleep(1);
+	step = 0; pulled = gone; card_asked = card_answers = 0;
+	uint64_t t0 = kitNs;
+	card_on_mgmt = [] { if (++step == 2) { if (pulled) card_pull(true); b->post(pulled ? EV_FW_ERROR : EV_QUIT); } };
+	b->checkAp();
+	card_on_mgmt = NULL;
+	T(step >= 2 && kitNs - t0 <= 1100000000ull, "%s in the middle of the question: %d asked, %llu ms", gone ? "pulled out" : "stopped", step, (unsigned long long)(kitNs - t0) / 1000000);
+	T(b->events & (gone ? EV_FW_ERROR : EV_QUIT), "the order got lost in the question");
+	b->events = 0;
 }
 /* the queue as long as it can get, and frames in the card: the last new key lets go of it in its own time */
 static unsigned fillCard()
@@ -305,6 +323,37 @@ int main()
 		T(before > 100 && card_seen.data == before, "of %lu frames sent at once only %lu went out", before, card_seen.data);
 		clean("many frames at once, then none");
 	}
+	{       /* a scan without an end: nobody knows on which channel the card is now, so the access point is asked. Not when a scan ends well */
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		WiFiScanRequest q = {};
+		b->events = 0;
+		/* (40 s without anything to do; and time passes while the end of the scan waits for its last frame) */
+		auto was = kitOnSleep; auto clock = host_clock; kitOnSleep = NULL;
+		static uint64_t t0; static auto real = [] { timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; };
+		t0 = real(); host_clock = []() -> uint64_t { return kitNs + (real() - t0); };
+		int r = b->doScan(q);
+		kitNs = host_clock(); kitOnSleep = was; host_clock = clock;
+		T(r == kWiFiErrTimeout, "a scan without an end: %d", r);
+		T(b->linkState == kLinkUp && (b->events & EV_BEACON_MISS), "a scan without an end, and nobody asks the access point");
+		card_answer = [](const uint8_t *f, unsigned n) { b->handleMgmt(f, n, -50, 36); };
+		card_asked = 0; card_answers = 3;               /* two answers lost: a good link stays */
+		b->checkAp();
+		T(b->linkState == kLinkUp && card_asked == 3, "left an access point that answered question 3 (%u asked)", card_asked);
+		card_asked = card_answers = 0;
+		b->checkAp();
+		T(b->linkState == kLinkDown && card_asked == 3, "still up without an answer (%u asked)", card_asked);
+		memset(&card_seen, 0, sizeof card_seen);        /* (the empty frame that ends a scan goes out in the clear, as it may) */
+		/* a good link without a single frame for 5 minutes: asked every 30 s, two of three answers lost each time, and never left */
+		joined();
+		load = false; while (card_keeps()) IOSleep(1);
+		for (int i = 1; i <= 10; i++) {
+			card_asked = 0; card_answers = 3;
+			b->checkAp();
+			T(b->linkState == kLinkUp && card_asked == 3, "left a silent but good link at question %d", i);
+		}
+		cut(false);                                     /* macOS stops the driver in the middle of the question */
+	}
 	joined();
 	fill();                                                 /* up, but no key was ever set */
 	b->doDisconnect(3, false); IOSleep(1);
@@ -313,6 +362,7 @@ int main()
 	T(offered == was, "frames taken before the key");
 	b->setLink(kLinkDown, 0);
 	joined();
+	cut(true);
 	fill(); b->probed = false; b->fatal();                  /* the firmware is gone, macOS goes on sending */
 	T(b->SEND("\2\0\0\0\0\1\2\0\0\0\0\2\x08\0 ", 15) != kWiFiOK, "a frame taken after the crash");
 	printf(bad ? "%d FAILED\n" : "test_sending: ok\n", bad);

@@ -169,6 +169,14 @@ void AnathemaPlatform::startNVRAM(void) {
     // properties, so it is carried over as a variable
     OSData *uuid = OSDynamicCast(OSData, options->getProperty("platform-uuid"));
     if (uuid) uuid->retain();
+    // the generated identity's MLB and ROM, only there when the installer was asked for one (\anathema\xmacid). The
+    // loader cannot name them in /options itself: their names are longer than a device tree property name.
+    OSData *mlb = OSDynamicCast(OSData, chosen->getProperty("anathema-mlb"));
+    OSData *rom = OSDynamicCast(OSData, chosen->getProperty("anathema-rom"));
+    if (mlb) mlb->retain();
+    if (rom) rom->retain();
+    chosen->removeProperty("anathema-mlb");
+    chosen->removeProperty("anathema-rom");
 
     setChosen(chosen, "nvram-bank-size", kBankSize);
     setChosen(chosen, "nvram-bank-count", 1);
@@ -184,6 +192,8 @@ void AnathemaPlatform::startNVRAM(void) {
         if (nv) nv->release();
         options->release();
         if (uuid) uuid->release();
+        if (mlb) mlb->release();
+        if (rom) rom->release();
         return;
     }
     options->release();
@@ -192,6 +202,17 @@ void AnathemaPlatform::startNVRAM(void) {
         if (k) { nv->setProperty(k, uuid); k->release(); }
         uuid->release();
     }
+    if (mlb && rom) {
+        // as an Intel Mac's firmware keeps them: the board serial as text, the ROM as its 6 bytes
+        const OSSymbol *km = OSSymbol::withCString("4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:MLB");
+        const OSSymbol *kr = OSSymbol::withCString("4D1EDE05-38C7-4A6A-9CC6-4BCCA8B38C14:ROM");
+        bool ok = km && kr && nv->setProperty(km, mlb) && nv->setProperty(kr, rom);
+        IOLog("AnathemaACPI: nvram: generated identity: MLB and ROM %s\n", ok ? "set" : "NOT set");
+        if (km) km->release();
+        if (kr) kr->release();
+    }
+    if (mlb) mlb->release();
+    if (rom) rom->release();
     // the kernel's store starts with boot-args empty; on a Mac the variable holds what the kernel booted with
     // (airportd and others read it), here the loader's arguments
     const OSSymbol *bk = OSSymbol::withCString("boot-args");

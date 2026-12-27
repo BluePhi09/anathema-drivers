@@ -2056,14 +2056,17 @@ static int _rtw_hw_scan_update_probe_req(struct rtw_dev *rtwdev, u8 num_probes,
 	pages = page_offset + num_probes * page_cnt;
 
 	buf = kzalloc(page_size * pages, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
+	if (!buf) {
+		ret = -ENOMEM;
+		goto out;		/* ANX: the list is ours to free */
+	}
 
 	buf_offset -= tx_desc_sz;
 	skb_queue_walk_safe(probe_req_list, skb, tmp) {
 		skb_unlink(skb, probe_req_list);
 		rtw_fill_rsvd_page_desc(rtwdev, skb, RSVD_PROBE_REQ);
 		if (skb->len > page_size * page_cnt) {
+			kfree_skb(skb);		/* ANX: no longer in the list */
 			ret = -EINVAL;
 			goto out;
 		}
@@ -2114,10 +2117,9 @@ static int rtw_hw_scan_update_probe_req(struct rtw_dev *rtwdev,
 		}
 		ret = rtw_append_probe_req_ie(rtwdev, skb, &list, &bands,
 					      rtwvif);
+		kfree_skb(skb);			/* ANX: after a failure too */
 		if (ret)
 			goto out;
-
-		kfree_skb(skb);
 	}
 
 	return _rtw_hw_scan_update_probe_req(rtwdev, num * bands, &list);

@@ -1524,6 +1524,52 @@ static bool bound(int n, int ms) { while (ms-- > 0 && model_bound() != n) usleep
 // Turing doesn't show whether a channel is off the card: none gets buffers there, and the time limit has to do
 static bool shown(void) { return model_turing != 1; }
 static uint64_t worstTurn(Party &p, int n) { uint64_t w = 0; while (n--) { const uint64_t t = turn(p, 6000); if (t > w) w = t; usleep(5000); } return w; }
+// What fb.cpp learns of WindowServer's work (nvc_server_jobs): "nobody looked yet", "none is out" and a job's age; another program's job is none of it
+static AccelJobs jobs(void) { return accelJobsUnpack(nvc_server_jobs()); }
+static void serverWork(int)
+{
+    ruleArg();
+    CHECK(!jobs().known);
+    Party other = slowParty(150, 4, false);
+    CHECK(within([] { return jobs().known; }));
+    usleep(100000);
+    CHECK(!jobs().out && !jobs().submitted && finished(other, 5000));
+    model_slow_ms = 400;
+    Party ws = party(88, (task_t)8);
+    model_slow_ms = 0;
+    agpu_sync s = { AGPU_SYNC_TIMELINE, ws.sync, ++ws.n };
+    const uint64_t t0 = msNow();
+    CHECK(!execN((uint32_t)ws.ch, nullptr, 0, nullptr, 0, &s, 1));
+    CHECK(within([] { return jobs().out && jobs().ageMs >= 200; }));
+    const AccelJobs j = jobs();
+    CHECK(j.ageMs <= msNow() - t0 && j.submitted > j.finished);
+    CHECK(finished(ws, 5000) && within([] { return !jobs().out; }) && jobs().known && jobs().submitted == jobs().finished && jobs().submitted);
+    CHECK(!IOServiceClose(ws.c) && !IOServiceClose(other.c));
+}
+// WindowServer's job is out for long behind four other programs', but the card goes on finishing theirs: it doesn't stand still. No rules, so
+// that nobody makes room for it. In this model a job is only seen to end at its channel's next turn, so the first round of all five shows nothing
+static void serverBehind(int)
+{
+    bootArgs[3] = { "nvc_rules", 0 }; model_solid = 1;
+    Party bad[4];
+    for (int i = 0; i < 4; i++) { test_pid = 2 + i; bad[i] = slowParty(150, 6, false); }
+    test_pid = 1; model_slow_ms = 150;
+    Party ws = party(88, (task_t)8);
+    model_slow_ms = 0;
+    agpu_sync s = { AGPU_SYNC_TIMELINE, ws.sync, ++ws.n };
+    const uint64_t t0 = msNow();
+    CHECK(!execN((uint32_t)ws.ch, nullptr, 0, nullptr, 0, &s, 1));
+    agpu_sync_point first = { bad[0].sync, 0, 1 };
+    C = bad[0].c;
+    CHECK(!waitPoints(&first, 1, 5000000000ull));
+    uint32_t most = 0;
+    uint64_t out = 0;
+    for (usleep(20000); jobs().out; usleep(2000)) { const uint32_t age = jobs().ageMs; out = msNow() - t0; if (age > most) most = age; }
+    printf("clientcheck: WindowServer's job was out for %llu ms behind four others, the card stood still for %u ms at most\n", (unsigned long long)out, most);
+    CHECK(out >= 900 && most >= 50 && most < 450);
+    CHECK(finished(ws, 5000) && !IOServiceClose(ws.c));
+    for (Party &p : bad) CHECK(!IOServiceClose(p.c));
+}
 static void longJob(int)
 {
     ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
@@ -2127,7 +2173,7 @@ int main(int argc, char **argv)
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS

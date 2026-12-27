@@ -690,9 +690,14 @@ static void rtw_pci_release_rsvd_page(struct rtw_pci *rtwpci,
 	dev_kfree_skb_any(prev);
 }
 
-static void rtw_pci_dma_check(struct rtw_dev *rtwdev,
+/* ANX: false = the card has put nothing into this place since it was handed over: no number, and no length in the frame's own head (both are
+ * cleared then; a card that doesn't number its frames still says a length). Without this, a card that counts its ring differently (a wrong
+ * index, a length it lost) made us take old frames once more at every round: some of them of an earlier connection, with high packet
+ * numbers, and after one of those every frame of the new connection was a repetition
+ */
+static bool rtw_pci_dma_check(struct rtw_dev *rtwdev,
 			      struct rtw_pci_rx_ring *rx_ring,
-			      u32 idx)
+			      u32 idx, const u8 *head)
 {
 	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	const struct rtw_chip_info *chip = rtwdev->chip;
@@ -703,12 +708,16 @@ static void rtw_pci_dma_check(struct rtw_dev *rtwdev,
 	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
 						     idx * desc_sz);
 	total_pkt_size = le16_to_cpu(buf_desc->total_pkt_size);
+	if (!total_pkt_size && !*(const u32 *)head)
+		return false;
 
 	/* rx tag mismatch, throw a warning */
 	if (total_pkt_size != rtwpci->rx_tag)
 		rtw_warn(rtwdev, "pci bus timeout, check dma status\n");
 
-	rtwpci->rx_tag = (rtwpci->rx_tag + 1) % RX_TAG_MAX;
+	/* ANX: on from the card's own number, or one lost frame makes every later one a mismatch */
+	rtwpci->rx_tag = (total_pkt_size + 1) % RX_TAG_MAX;
+	return true;
 }
 
 static u32 __pci_get_hw_tx_ring_rp(struct rtw_dev *rtwdev, u8 pci_q)
@@ -876,12 +885,28 @@ out_unlock:
 	return 0;
 }
 
+/* Anathema: asks 32 times for the receive ring's address, which we wrote. How
+ * many answers were wrong; -1 if none was right (the card is gone, or never
+ * tells this)
+ */
+static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev)
+{
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
+	u32 dma = rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r.dma;
+	int i, wrong = 0;
+
+	for (i = 0; i < 32; i++)
+		wrong += rtw_read32(rtwdev, RTK_PCI_RXBD_DESA_MPDUQ) != dma;
+
+	return wrong == 32 ? -1 : wrong;
+}
+
 static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
 					u32 size)
 {
+	struct rtw_pci *rtwpci = (struct rtw_pci *)rtwdev->priv;
 	struct sk_buff *skb;
 	struct rtw_tx_pkt_info pkt_info = {0};
-	u8 reg_bcn_work;
 	int ret;
 
 	skb = rtw_tx_write_data_rsvd_page_get(rtwdev, &pkt_info, buf, size);
@@ -894,10 +919,13 @@ static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
 		return ret;
 	}
 
-	/* reserved pages go through beacon queue */
-	reg_bcn_work = rtw_read8(rtwdev, RTK_PCI_TXBD_BCN_WORK);
-	reg_bcn_work |= BIT_PCI_BCNQ_FLAG;
-	rtw_write8(rtwdev, RTK_PCI_TXBD_BCN_WORK, reg_bcn_work);
+	/* reserved pages go through beacon queue. Anathema: the byte is also the
+	 * upper half of the receive ring's length (RTK_PCI_RXBD_NUM_MPDUQ). It is
+	 * written from what we know: added to a wrong answer of the card, it made
+	 * the ring longer than it is, and the card went on behind its end.
+	 */
+	rtw_write8(rtwdev, RTK_PCI_TXBD_BCN_WORK, BIT_PCI_BCNQ_FLAG |
+		   (rtwpci->rx_rings[RTW_RX_QUEUE_MPDU].r.len & TRX_BD_IDX_MASK) >> 8);
 
 	return 0;
 }
@@ -973,6 +1001,8 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 		count = cur_rp - ring->r.rp;
 	else
 		count = ring->r.len - (ring->r.rp - cur_rp);
+	if (count > skb_queue_len(&ring->queue))	/* ANX: past the last one it was given: read wrong */
+		return;
 
 	while (count--) {
 		skb = skb_dequeue(&ring->queue);
@@ -1095,7 +1125,7 @@ static u32 rtw_pci_rx_napi(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 	struct rtw_rx_pkt_stat pkt_stat;
 	struct sk_buff *skb, *new;
 	u32 cur_rp = ring->r.rp;
-	u32 count, rx_done = 0;
+	u32 count, rx_done = 0, empty = 0;
 	u32 pkt_offset;
 	dma_addr_t dma;
 	u32 new_len;
@@ -1106,11 +1136,14 @@ static u32 rtw_pci_rx_napi(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 	count = min(count, limit);
 
 	while (count--) {
-		rtw_pci_dma_check(rtwdev, ring, cur_rp);
 		skb = ring->buf[cur_rp];
 		dma = *((dma_addr_t *)skb->cb);
 		dma_sync_single_for_cpu(rtwdev->dev, dma, RTK_PCI_RX_BUF_SIZE,
 					DMA_FROM_DEVICE);
+		if (!rtw_pci_dma_check(rtwdev, ring, cur_rp, skb->data)) {
+			empty++;
+			goto next_rp;
+		}
 		rx_desc = skb->data;
 		ret = rtw_rx_query_rx_desc(rtwdev, rx_desc,
 					   &pkt_stat, &rx_status);
@@ -1152,6 +1185,7 @@ static u32 rtw_pci_rx_napi(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 
 next_rp:
 		/* new skb delivered to mac80211, re-enable original skb DMA */
+		*(u32 *)skb->data = 0; /* ANX: see rtw_pci_dma_check */
 		rtw_pci_sync_rx_desc_device(rtwdev, dma, ring, cur_rp,
 					    buf_desc_sz);
 
@@ -1160,6 +1194,10 @@ next_rp:
 			cur_rp = 0;
 	}
 
+	if (empty)
+		rtw_warn(rtwdev, "%u empty places taken for frames, %u to %u of %u; the card says index %#x, length %#x, control %#x\n",
+			 empty, ring->r.rp, cur_rp, ring->r.len, rtw_read32(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ),
+			 rtw_read16(rtwdev, RTK_PCI_RXBD_NUM_MPDUQ), rtw_read32(rtwdev, RTK_PCI_CTRL));
 	ring->r.rp = cur_rp;
 	/* 'rp', the last position we have read, is seen as previous posistion
 	 * of 'wp' that is used to calculate 'count' next time.
@@ -1659,6 +1697,7 @@ static const struct rtw_hci_ops rtw_pci_ops = {
 	.interface_cfg = rtw_pci_interface_cfg,
 	.dynamic_rx_agg = NULL,
 	.write_firmware_page = rtw_write_firmware_page,
+	.wrong_answers = rtw_pci_wrong_answers,
 
 	.read8 = rtw_pci_read8,
 	.read16 = rtw_pci_read16,

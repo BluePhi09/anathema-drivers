@@ -15,8 +15,10 @@ void hswWork() { works++; if (pump && h) { hswLock(); hgtPump(h); hswUnlock(); }
 static void (*meanwhile)(); void hswSleepMs(uint32_t) { if (meanwhile) meanwhile(); hswLock(); hgtPump(h); sim->t += 1000000; hswUnlock(); }
 static HgtOwner self; HgtOwner hswSelf() { return self; }
 static int leavingNow; int hswLeaving() { return leavingNow; }
-void *hswAlloc(size_t n) { return calloc(1, n); }
-void hswFree(void *p, size_t) { free(p); }
+static int asked, refuse, blocks;                        // requests for memory: the refuse-th is refused, negative: and all later ones, 0: none
+static bool no() { asked++; return refuse && (refuse < 0 ? asked >= -refuse : asked == refuse); }
+void *hswAlloc(size_t n) { if (no()) return nullptr; blocks++; return calloc(1, n); }
+void hswFree(void *p, size_t) { blocks -= p != nullptr; free(p); }
 
 struct Prog {                                           // what a program has: a connection, a channel, a page of commands and one of data
 	nvc_accel_conn *c = nullptr; nvc_accel_chan *ch = nullptr; nvc_accel_bo *b = nullptr; HgtMem m{}; uint64_t seq = 0; HgtOps o;
@@ -26,8 +28,43 @@ struct Prog {                                           // what a program has: a
 	int store(uint32_t v, uint32_t n = 1) { const uint32_t d[] = {MI(OP_STORE_DW, 2), 0, 0x11000, v, MI(OP_BATCH_END, 0), 0}; memcpy(p(), d, sizeof d); std::vector<agpu_exec_push> x(n, {0x10000, sizeof d, 0}); return nvc_accel_chan_push(ch, x.data(), n, &seq); }
 	void wait() { for (int i = 0; i < 100000 && nvc_accel_chan_completed(ch) < seq && !nvc_accel_chan_error(ch); i++) hswSleepMs(1); }
 };
+// no memory: each request refused once, alone and with all later ones, from the engine's start to a program's end. Whoever gets no memory
+// is told, the others' jobs go on, and nothing is left behind
+static void noMemory()
+{
+	int places = 0;
+	for (int all = 0; all < 2; all++) for (int at = 1;; at++) {
+		std::unique_ptr<Sim> s(new Sim()); sim = s.get();
+		std::unique_ptr<Hgt> hp(new Hgt());
+		static bool (*real)(void *, uint32_t, HgtMem *);
+		HgtOps o = s->ops(); real = o.alloc;
+		o.alloc = [](void *x, uint32_t n, HgtMem *m) { return !no() && real(x, n, m); };
+		const int had = blocks; bool past = false;
+		asked = 0; refuse = all ? -at : at;
+		if (!hgtStart(hp.get(), &o, (uint64_t)BORDER << 12)) {
+			h = hp.get(); hswAccelUse(h, 0x412);
+			{ refuse = 0; const int upTo = asked; Prog other; CHECK(!other.store(40)); other.wait(); asked = upTo; refuse = all ? -at : at;       // a program that draws already
+			nvc_accel_conn *c = nullptr; nvc_accel_bo *b = nullptr; nvc_accel_chan *ch = nullptr; HgtMem m{}; CHECK(real(sim->ops().ctx, 2, &m));
+			const bool ok = !nvc_accel_open(&c) && !nvc_accel_vm_init(c, 0, 0) && !nvc_accel_bo_pages(c, m.bus, 2, 1, &b) && !nvc_accel_map(c, b, 0, 0x10000, 8192, 0) && !nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, nullptr, nullptr, 0, 0, &ch);
+			CHECK(ok || (refuse && asked >= at));
+			CHECK(!other.store(41)); other.wait(); CHECK(other.p()[1024] == 41);
+			past = asked < at; refuse = 0;
+			if (ch) nvc_accel_chan_free(c, ch);
+			if (c) { nvc_accel_unmap(c, 0x10000, 8192); if (b) nvc_accel_bo_free(c, b); nvc_accel_close(c); }
+			sim->ops().free(sim->ops().ctx, &m);
+			Prog later; CHECK(!later.store(42)); later.wait(); CHECK(later.p()[1024] == 42); }                        // there is memory again
+			hswLock(); hswAccelUse(nullptr, 0); hgtStop(h); hswUnlock(); h = nullptr;
+		} else { refuse = 0; hgtStop(hp.get()); }
+		if (s->allocs || s->violations || locked || blocks != had) { printf("FAIL accel: place %d%s: %d buffers, %d blocks left, %d violations, lock %d\n", at, all ? " and later" : "", s->allocs, blocks - had, s->violations, locked); fails++; }
+		if (past) break;
+		places++;
+	}
+	CHECK(places > 20); printf("accel: no memory: %d places\n", places);
+	sim = nullptr;
+}
 int main()
 {
+	noMemory();
 	std::unique_ptr<Sim> s(new Sim()); sim = s.get();
 	std::unique_ptr<Hgt> hp(new Hgt()); h = hp.get();
 	nvc_accel_conn *none;

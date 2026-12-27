@@ -92,13 +92,14 @@ struct IDisp {
 	uint32_t irqHpd;                  // the sockets whose hot plug interrupt is on, as a mask (IDPlug)
 	uint32_t plugSeen;                // sockets with an event nobody has looked at yet
 	uint64_t irqSince;             // a cause that doesn't clear: events since then (ms), too many a second turn the interrupt off
-	uint32_t irqCount;
+	uint32_t irqCount, irqAll;     // the display's, and all of them
 	bool irqOff;
+	uint8_t gtOff, gtPause;        // the 3D part is off after a storm: seconds until it gets another try, and how long the last pause was
 	void (*gt)(void *ctx);            // the 3D driver's part of the interrupt: idIrq() calls it with the master bit off
 	void *gtCtx;
 };
 
-enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8 };
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8, kIDEvGTStorm = 16 };
 
 // ---- which socket has a monitor now, per generation. Sockets are a mask: bit n = port n (1 = B, 2 = C, 3 = D), as in ddi
 struct IDPlug {

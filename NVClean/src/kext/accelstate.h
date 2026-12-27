@@ -5,6 +5,8 @@
 //   a start that ended in order after some minutes of pictures          -> good
 //   one that ended in order before that (shut down at the login)        -> no verdict, the next one tries as this one did
 //   a start in which acceleration failed and was switched off by itself -> the next one tries once more
+//   one in which the time for the first picture ran out, and no job of
+//   WindowServer's was stuck on the card: a slow PC                     -> no verdict, however often: the next one tries as this one did
 //   the card stopped answering under the desktop (cardlost.h): the PC is
 //   started again by the driver, however long it had run                -> the next one is plain and says why, the one after tries once more
 //   the same before the first picture, or twice within a day            -> off, until the user turns it on again
@@ -85,6 +87,8 @@ static inline void accelFailed(AccelRecord &r)
     r.bad++;
     r.state = r.bad >= kAccelBadMax ? kAccelOff : kAccelFailed;
 }
+// The time for the first picture ran out, but nothing says that the card is to blame: this start goes on without it, and nothing is counted.
+static inline void accelSlow(AccelRecord &r) { if (r.state == kAccelTrying) r.state = kAccelEnded; }
 // The card is gone from under the desktop, and only a new start brings it back, if anything does. shown: this start had shown pictures by then.
 // now: seconds since 1970. Never a loop: lost before the first picture, or for the second time within a day, whatever was good in between, it
 // stays off until the user turns it on again, over updates of the driver, too. A clock that went back counts as the same day.
@@ -125,12 +129,51 @@ static inline bool accelServerGone(uint32_t &shortLives, uint64_t lifeNs)
 // From WindowServer's opening the display pipe to its first picture. Seen: 9 s on an RTX 3070, up to 19 s on a busy machine with a CPU for a card.
 static const uint64_t kAccelFirstPictureNs = 45000000000ULL;
 // A PC with a slow disk needs longer for it, and its card is not to blame: with 150 reads a second WindowServer opened the display after 307 s and
-// had drawn nothing 48 s later. How slow it is shows in the time macOS took to the first WindowServer's open; half as long again is given, five
-// minutes at most.
-static inline uint64_t accelPictureLimitNs(uint64_t firstOpenNs)
+// had drawn nothing 48 s later. The same RTX 3070 on a loaded PC: opened after 59 s, first picture 23 s later; on a fuller one opened after 91 s
+// and nothing drawn 47 s later. How slow it is shows in the time macOS took to the first WindowServer's open: twice that is given, five minutes at
+// most. least: what this card's driver gives in any case.
+static const uint64_t kAccelPictureMostNs = 300000000000ULL;
+static inline uint64_t accelPictureLimitNs(uint64_t firstOpenNs, uint64_t least = kAccelFirstPictureNs)
 {
-    const uint64_t half = firstOpenNs / 2, most = 300000000000ULL;
-    return half <= kAccelFirstPictureNs ? kAccelFirstPictureNs : half < most ? half : most;
+    if (firstOpenNs >= kAccelPictureMostNs / 2) return kAccelPictureMostNs;
+    return firstOpenNs * 2 > least ? firstOpenNs * 2 : least;
+}
+
+// WindowServer's work on the card in one word, so that the poller (gpuclient.cpp) can publish it with one store and others read it without
+// its lock: the age of the oldest job that is out, in ms, and how many jobs were submitted and finished. Each stops at its field's end.
+// The age counts from the last job that the card finished, of anyone's, if that was later: a job that waits behind others' is not stuck.
+// The age and not the time the job went out: a poller that gets no processor time sees no job finish, and by a start time the last job it saw
+// would look older and older on a card that is well. An age stands still then.
+// The counts are for the log only: a channel that is closed takes its jobs out of both.
+struct AccelJobs {
+    bool known;             // the poller has looked at least once
+    bool out;               // a job of WindowServer's is out,
+    uint32_t ageMs;         // and the card has finished nothing for so long
+    uint32_t submitted, finished;
+};
+static const uint32_t kAccelAgeField = 0xffffff, kAccelCountField = 0xfffff;     // 24 + 20 + 20 bits
+static const uint32_t kAccelAgeNotRun = 0, kAccelAgeNoJob = 1, kAccelAgeFirst = 2;       // in the age's field; from the last on: the age + 2
+static inline uint64_t accelJobsPack(bool out, uint64_t ageNs, uint64_t submitted, uint64_t finished)
+{
+    const uint64_t ms = ageNs / 1000000, most = kAccelAgeField - kAccelAgeFirst;
+    const uint64_t age = !out ? kAccelAgeNoJob : kAccelAgeFirst + (ms < most ? ms : most);
+    return age << 40 | (submitted < kAccelCountField ? submitted : kAccelCountField) << 20 | (finished < kAccelCountField ? finished : kAccelCountField);
+}
+static inline AccelJobs accelJobsUnpack(uint64_t w)
+{
+    const uint32_t age = (uint32_t)(w >> 40);
+    return { age != kAccelAgeNotRun, age >= kAccelAgeFirst, age >= kAccelAgeFirst ? age - kAccelAgeFirst : 0,
+             (uint32_t)(w >> 20) & kAccelCountField, (uint32_t)w & kAccelCountField };
+}
+
+// WindowServer has a pipe and no picture came for `waited`. From `least` on, a job of its that is out longer than the card's own limit for a job
+// (jobLimitMs) is a card that stands still. Without one, or before the poller has looked, the PC is slow, and is given `limit`.
+enum AccelWait { kAccelWaits, kAccelStuck, kAccelTooSlow };
+static inline AccelWait accelNoPicture(uint64_t waited, uint64_t least, uint64_t limit, const AccelJobs &j, uint32_t jobLimitMs)
+{
+    if (waited < least) return kAccelWaits;
+    if (j.known && j.out && j.ageMs > jobLimitMs) return kAccelStuck;
+    return waited < limit ? kAccelWaits : kAccelTooSlow;
 }
 // From its first picture, which is the login screen's: long enough to say something when WindowServer then ends in order, and
 // long enough to say it while it still runs.

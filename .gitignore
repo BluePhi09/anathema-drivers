@@ -5,6 +5,7 @@ __pycache__/
 *.o
 AnathemaPS2/AnathemaPS2
 AnathemaVMX/AnathemaVMX
+AnathemaBTFirmware/AnathemaBTFirmware
 AnathemaPlatform/AnathemaPlatform
 AnathemaI2CHID/AnathemaI2CHID
 AnathemaDriveGuard/AnathemaDriveGuard
@@ -14,3 +15,4 @@ AnathemaCPPC/AnathemaCPPC
 AnathemaPVSCSI/AnathemaPVSCSI
 AnathemaSD/AnathemaSD
 AnathemaUSB2/AnathemaUSB2
+AnathemaUSB1/AnathemaUSB1

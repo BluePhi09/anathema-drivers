@@ -43,7 +43,7 @@ int main()
 			KIT_CHECK(!b->fwDead, "%s: a wrong country stopped the card", x.card.name);
 		}
 		kitOnSleep = nullptr;
-		b->quitting = true; delete b;
+		b->quitting = true; b->ctlRunning = false; delete b;
 		printf("test_country: %s ok\n", x.card.name);
 	}
 	return 0;

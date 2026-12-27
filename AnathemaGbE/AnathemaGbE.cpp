@@ -16,7 +16,9 @@
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -63,6 +65,10 @@ public:
         if (provider == pci && provider->isOpen(this)) provider->close(this);
         return IOEthernetController::didTerminate(provider, options, defer);
     }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
+    }
     void free() override;
 
     bool createWorkLoop() override;
@@ -74,6 +80,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    IOReturn sleepGated(void *stopping, void *, void *, void *);
     void systemWillShutdown(IOOptionBits specifier) override {
         anaNetShutdown(this, workLoop, specifier);
         if (pci && keepsMaster() && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
@@ -120,6 +127,8 @@ private:
     /* the I219 may need transfers until its reset is done: on from start() to stop() or shutdown, see AnathemaEM */
     bool keepsMaster() const { return hw.mac == kMacSPT || hw.mac == kMacCNP; }
     bool up;                 /* the interface is up; enabled: and the chip runs */
+    bool sleepsD3, attached; /* attached: start() is through and stop() has not begun */
+    bool inD3() const { return asleep && sleepsD3; }   /* no register answers */
     bool enabled, promisc, allMulti, msi, asleep, irqOff;
     AnaCard card;            /* is it there, how long may a call wait for it */
     AnaPCIBack back;         /* its configuration space, for when it comes back without */
@@ -345,6 +354,7 @@ void AnathemaGbE::setK1(bool on) {
 }
 
 void AnathemaGbE::writeFilters() {
+    if (inD3()) return;     /* bringUp() calls it again */
     hw.writeFilters(mta, mtaRegs, promisc, allMulti, enabled);
 }
 
@@ -531,6 +541,7 @@ void AnathemaGbE::receive() {
 }
 
 bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
+    if (inD3()) return false;   /* a neighbour on the same line, or a late message */
     uint32_t icr = hw.claimInterrupt(msi);
     if (!icr) return !msi && anaNotOurs(&card);
     __sync_fetch_and_or(&pendingCause, icr);
@@ -538,6 +549,7 @@ bool AnathemaGbE::interruptFilter(IOFilterInterruptEventSource *) {
 }
 
 void AnathemaGbE::interrupt(IOInterruptEventSource *, int) {
+    if (inD3()) return;
     uint32_t cause = __sync_fetch_and_and(&pendingCause, 0), rx = rxNext, tx = txHead;
     if (anaLook(&card) && !(enabled && holdsRings() && listens())) { cardLost(); return; }
     if (!enabled) return;
@@ -562,6 +574,7 @@ void AnathemaGbE::cardLost() {
 
 void AnathemaGbE::tick(IOTimerEventSource *src) {
     if (!up) return;
+    if (inD3()) { src->setTimeoutMS(1000); return; }
     src->setTimeoutMS(1000);
     anaBegin(&card, 2000);
     if (enabled && !holdsRings()) cardLost();
@@ -610,7 +623,7 @@ bool AnathemaGbE::start(IOService *provider) {
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
-    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     if (keepsMaster()) pci->setBusMasterEnable(true);
     else anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
@@ -680,7 +693,8 @@ bool AnathemaGbE::start(IOService *provider) {
 
     queue = getOutputQueue();
     if (!queue) { LOG("no output queue"); goto fail; }
-    if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
+    attached = true;
+    if (!attachInterface((IONetworkInterface **)&netif, false)) { attached = false; LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
     registerService();
@@ -694,6 +708,8 @@ fail:
 }
 
 void AnathemaGbE::stop(IOService *provider) {
+    if (workLoop)   /* no sleepGated beside or after this */
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaGbE::sleepGated), this, this);
     if (netif) {
         detachInterface(netif, true);
         netif->release();
@@ -763,6 +779,17 @@ IOReturn AnathemaGbE::registerWithPolicyMaker(IOService *policyMaker) {
     return policyMaker->registerPowerDriver(this, states, 2);
 }
 
+/* before D3: the chip stopped, also if the family left the interface up; the tick starts it again after waking */
+IOReturn AnathemaGbE::sleepGated(void *stopping, void *, void *, void *) {
+    if (stopping) attached = false;
+    if (!attached || !enabled) return kIOReturnSuccess;
+    anaBegin(&card, 2000);
+    stopHardware();
+    enabled = false;
+    card.next = 0;
+    return kIOReturnSuccess;
+}
+
 IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
     anaPCIBackForget(&back);
     if (state && pci && asleep) {
@@ -772,6 +799,8 @@ IOReturn AnathemaGbE::setPowerState(unsigned long state, IOService *) {
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
+    if (!state && !asleep && sleepsD3 && attached)
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaGbE::sleepGated), this);
     asleep = state == 0;
     return IOPMAckImplied;
 }
@@ -783,7 +812,7 @@ IOReturn AnathemaGbE::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaGbE::setHardwareAddress(const IOEthernetAddress *addr) {
     macAddr = *addr;
-    hw.writeRar0(macAddr.bytes);
+    if (!inD3()) hw.writeRar0(macAddr.bytes);
     return kIOReturnSuccess;
 }
 

@@ -55,12 +55,14 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "../mlme/tx_meter.h"
 #include "../mlme/card_back.h"
 #include "../mlme/join_tries.h"
 #include "../mlme/start_gate.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
+#include "../wpa/replay_row.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
 
@@ -127,6 +129,7 @@ enum : uint32_t {
 	EV_COUNTRY = 1u << 15,    /* setCountry(), or the firmware found out where it is */
 	EV_PNVM_DONE = 1u << 11,  /* gen3 */
 	EV_WOKE = 1u << 16,       /* the machine slept, and the card was in use before */
+	EV_NUMBERS = 1u << 17,    /* the packet numbers are lost (replay_row.h) */
 	EV_QUIT = 1u << 31,
 };
 
@@ -240,7 +243,8 @@ public:
 
 	/* control thread and its requests */
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	volatile bool asleep = false;         /* the machine sleeps or goes down: the card stays off */
 	bool slept = false;                   /* ... and the front end wants it back afterwards */
 	StartGate gate;                       /* powerOn() or powerOff() runs */
@@ -314,13 +318,40 @@ public:
 	uint32_t irqCount = 0, pollFound = 0;
 	uint32_t irqEmpty = 0;                /* interrupts in a row that brought nothing received */
 	uint32_t irqSeen = 0, pollSoon = 0;   /* pollTick(): irqCount at its last visit, short waits still to come */
-	bool irqOn = false;
+	volatile bool irqOn = false;
+	volatile bool irqHeld = false;        /* switched off by interrupt() for a moment, pollTick() switches it on again */
+	uint8_t msixAt = 0;                   /* where the PCI configuration has the MSI-X control word */
+	/* the mask over all vectors: the card then keeps its messages to itself, one waits until the mask is gone */
+	void irqMask(bool closed)
+	{
+		uint16_t c = msixAt ? pci->configRead16(msixAt + 2) : 0xffff;
+		if (c == 0xffff || !(c & 0x8000) || !!(c & 0x4000) == closed)
+			return;                 /* no card there, MSI-X off, or nothing to change */
+		pci->configWrite16(msixAt + 2, closed ? c | 0x4000 : c & ~0x4000);
+	}
 	void irqSwitch(bool on)
 	{
 		if (!irq || on == irqOn)
 			return;
 		irqOn = on;
+		__sync_synchronize();
+		irqHeld = false;
+		if (on)
+			irqMask(false);         /* also one that a sleep brought back, or a hold just before the switch */
 		if (on) irq->enable(); else irq->disable();
+	}
+	void irqRelease()
+	{
+		if (!irqHeld || !irqOn)
+			return;
+		irqHeld = false;
+		irq->enable();
+		irqMask(false);
+		__sync_synchronize();
+		if (!irqOn) {                   /* the control thread switched it off meanwhile */
+			irq->disable();
+			irqHeld = true;
+		}
 	}
 
 	/* 802.11 duplicate detection: the last sequence number from the AP per TID, then non-QoS data, management */
@@ -349,6 +380,7 @@ public:
 	 * a few instructions, with nothing called under it) */
 	IOSimpleLock *pnLock = nullptr;
 	struct anx_ccmp_replay rxPtk = {};
+	struct anx_replay_row row = {};       /* pnLock */
 	struct anx_ccmp_replay rxGtk[4] = {};
 
 	WiFiStats stats{};
@@ -397,6 +429,13 @@ public:
 	virtual bool allocRings();
 	bool noFiles = false;                 /* this start ends for want of the firmware files: another one follows */
 	void freeDma(DmaBlock &b);
+	/* blocks of a derived class, whose destructor runs while the card may still be on the bus: ~IwlBackend() frees them */
+	void leave(DmaBlock &b) { if (b.va) { left[nLeft++] = b; b = {}; } }
+	DmaBlock left[40]{};
+	unsigned nLeft = 0;
+	bool ran = false;               /* the card was told where our memory is */
+	bool loose = false;             /* and may go on writing there after we left */
+	uint32_t kept = 0;              /* KB left to it */
 
 	virtual bool transInit();
 	virtual void transStop();
@@ -429,6 +468,7 @@ public:
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
+	void ctlEnd();
 	uint32_t waitEvents(uint32_t mask, uint32_t ms);
 	uint32_t waitScan(uint32_t mask, uint32_t ms);
 	virtual int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
@@ -847,6 +887,11 @@ bool IwlBackend::allocDma(DmaBlock &b, size_t len)
 
 void IwlBackend::freeDma(DmaBlock &b)
 {
+	if (loose) {
+		kept += b.va ? (uint32_t)(b.len >> 10) : 0;
+		b = {};
+		return;
+	}
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md && noFiles && b.va && b.len >= kKeepFrom && keepMem(b.md))
 		b.md = nullptr;
@@ -961,6 +1006,8 @@ bool IwlBackend::attach()
 	/* registering a message interrupt switches bus mastering on: the card must have forgotten earlier rings by then */
 	stopMaster();
 	swReset();
+	if (irqIndex >= 0 && !pci->findPCICapability(kIOPCIMSIXCapability, &msixAt))
+		msixAt = 0;
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
 		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, 0); },
@@ -979,8 +1026,12 @@ bool IwlBackend::attach()
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
 
-	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&IwlBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and wake: the card will not work after a sleep");
@@ -1026,23 +1077,30 @@ IOReturn IwlBackend::onSleepWake(void *self, void *, UInt32 what, IOService *, v
 	return kIOReturnSuccess;
 }
 
-IwlBackend::~IwlBackend()
+/* The control thread ends. The first thing every destructor does: the thread uses what a subclass owns, and its functions */
+void IwlBackend::ctlEnd()
 {
-	if (sleepWake)
+	if (sleepWake) {
 		sleepWake->remove();
+		sleepWake = nullptr;
+	}
 	asleep = true;
+	quitting = true;
 	__sync_synchronize();
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: Intel");
 	}
+}
+
+IwlBackend::~IwlBackend()
+{
+	ctlEnd();
 	stopCard();
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	loose = !anaPCIOff(pci) && ran;
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	OSSafeReleaseNULL(map);
@@ -1056,6 +1114,10 @@ IwlBackend::~IwlBackend()
 		freeDma(*b);
 	for (auto &b : pnvmSeg)
 		freeDma(b);
+	for (auto &b : left)
+		freeDma(b);
+	if (kept)
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	if (cmdLock) IOLockFree(cmdLock);
 	if (evLock) IOLockFree(evLock);
 	if (txLock) IOSimpleLockFree(txLock);
@@ -1125,6 +1187,7 @@ bool IwlBackend::transInit()
  * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
 void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
 {
+	ran = true;
 	anaPCIMaster(pci, !gate.late());
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
@@ -1339,10 +1402,19 @@ void IwlBackend::interrupt(IOInterruptEventSource *, int)
 	rxHandle();
 	/* MSI-X auto-masks the vector after it fires: unmask vector 0. But not at once if nothing came of it time and
 	 * again: a card whose causes read as zero, or as some old value, never gets them taken back, sends the next message
-	 * the moment the vector opens, and a processor does nothing else any more. pollTick() opens it then */
+	 * the moment the vector opens, and a processor does nothing else any more. pollTick() opens it then. A card that
+	 * sends messages whether its vector is closed or not (20000 in a second kept 1.3 processors busy) has all
+	 * its messages masked in the PCI configuration until then. To stop listening alone saves nothing: measured, the
+	 * delivery costs a whole processor */
 	irqEmpty = rxRead != before ? 0 : irqEmpty + 1;
-	if (irq && irqEmpty >= kEmptyIrqs)
+	if (irq && irqEmpty >= kEmptyIrqs) {
+		if (irqOn && !irqHeld) {
+			irqHeld = true;
+			irq->disable();
+			irqMask(true);
+		}
 		return;
+	}
 	wr(CSR_MSIX_AUTOMASK_ST_AD, 1);
 }
 
@@ -1376,6 +1448,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 		else if (pollSoon)
 			pollSoon--;
 		irqSeen = n;
+		irqRelease();
 	}
 	t->setTimeoutMS(irq && !pollSoon ? 100 : 5);
 }
@@ -1402,13 +1475,13 @@ uint32_t IwlBackend::waitEvents(uint32_t mask, uint32_t ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask)) {
+	while (!(events & mask) && !givesUp()) {
 		if (fwDead && !(mask & EV_FW_ERROR))
 			break;                          /* nothing will come any more */
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
 	}
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -1436,7 +1509,7 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 	uint32_t hdr = group ? sizeof(iwl_cmd_header_wide) : sizeof(iwl_cmd_header);
 	if (hdr + len > kCmdBufSize)
 		return kWiFiErrInval;
-	if (fwDead)
+	if (fwDead || givesUp())
 		return kWiFiErrIO;
 	IOLockLock(cmdLock);
 	uint32_t idx = cmdWrite & (cmdQueueSize - 1);
@@ -1472,9 +1545,11 @@ int IwlBackend::sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t
 
 	int ret = kWiFiOK;
 	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
-		LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
-		ret = fwDead ? kWiFiErrIO : kWiFiErrTimeout;
-		if (!fwDead)
+		bool cut = givesUp();                   /* says nothing about the firmware */
+		if (!cut)
+			LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");
+		ret = fwDead || cut ? kWiFiErrIO : kWiFiErrTimeout;
+		if (!fwDead && !cut)
 			fwFailed("command timeout");
 	} else if (resp && respLen) {
 		uint32_t n = cmdRespLen < *respLen ? cmdRespLen : *respLen;
@@ -1906,8 +1981,16 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
 		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;
 		IOSimpleLockLock(pnLock);
-		int fresh = anx_ccmp_replay_check(rc, anx_ccmp_replay_counter(f, len), anx_ccmp_hdr_pn(ch));
+		int ctr = anx_ccmp_replay_counter(f, len);
+		uint64_t pn = anx_ccmp_hdr_pn(ch), now = nowMs();
+		int fresh = anx_ccmp_replay_check(rc, ctr, pn), lost = 0;
+		if (fresh)
+			anx_replay_row_note(&row, rc, f[4] & 1, ctr, pn, 1);
+		else
+			lost = anx_replay_row_refused(&row, rc, f[4] & 1, ctr, pn, now);
 		IOSimpleLockUnlock(pnLock);
+		if (lost)
+			post(EV_NUMBERS);
 		if (!fresh) {
 			stats.rxDropped++;
 			stats.dropReplayed++;
@@ -3085,6 +3168,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	anx_ccmp_replay_reset(&rxPtk, 0);
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
+	anx_replay_row_anew(&row);
 	IOSimpleLockUnlock(pnLock);
 	if (p.security == kWiFiSecWPA2PSK && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
@@ -3110,7 +3194,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	}
 	/* stay on the channel for the exchange (iwl_mvm_protect_assoc / session protection) */
 	IOLockLock(evLock);
-	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH);
+	events &= ~(EV_SESSION_START | EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_NUMBERS);
 	assocDone = false;
 	answerWanted = 0xb0;
 	earlyEapolLen = 0;
@@ -3579,8 +3663,7 @@ void IwlBackend::dumpFwError()
 void IwlBackend::ctlMain(void *arg, wait_result_t)
 {
 	((IwlBackend *)arg)->ctlLoop();
-	((IwlBackend *)arg)->ctlThread = nullptr;
-	thread_terminate(current_thread());
+	anaThreadOver(&((IwlBackend *)arg)->ctlRunning);
 }
 
 /* the TX watchdog (iwx_watchdog): frames wait and the firmware answers none */
@@ -3602,7 +3685,7 @@ void IwlBackend::ctlLoop()
 		uint64_t sw = csaAt, now = nowMs();
 		if (sw)
 			wait = sw <= now ? 1 : sw - now < wait ? (uint32_t)(sw - now) : wait;
-		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
+		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_NUMBERS | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BSS_CHANGED | EV_RF_KILL |
 		    EV_CT_KILL | EV_COUNTRY | EV_WOKE, wait);
 		if (quitting || (got & EV_QUIT))
 			break;
@@ -3659,6 +3742,10 @@ void IwlBackend::ctlLoop()
 		}
 		if ((got & EV_DEAUTH) && linkState != kLinkDown) {
 			doDisconnect(deauthReason, false);
+		}
+		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
+			LOG("every frame from the access point counts as sent before: the link is made anew");
+			doDisconnect(1 /* unspecified */, true);
 		}
 		if ((got & EV_EAPOL) && linkState == kLinkUp && keysSet && !externalSupplicant)
 			groupRekey();

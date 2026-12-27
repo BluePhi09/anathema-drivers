@@ -162,11 +162,36 @@ int main()
     CHECK(!accelServerGone(lives, 5000000000ULL) && accelServerGone(lives, 5000000000ULL));
     lives = 0;
     CHECK(!accelServerGone(lives, 5000000000ULL) && !accelServerGone(lives, 600000000000ULL) && !accelServerGone(lives, 5000000000ULL));
-    // the wait for the first picture: 45 s on a PC that got to WindowServer within 90 s, longer on a slow one, never without an end
+    // the wait for the first picture: twice the time to WindowServer's first open, 45 s at least, never without an end
     const uint64_t second = 1000000000ULL;
-    CHECK(accelPictureLimitNs(0) == 45 * second && accelPictureLimitNs(20 * second) == 45 * second && accelPictureLimitNs(90 * second) == 45 * second);
-    CHECK(accelPictureLimitNs(307 * second) > 150 * second && accelPictureLimitNs(307 * second) < 155 * second);
+    CHECK(accelPictureLimitNs(0) == 45 * second && accelPictureLimitNs(20 * second) == 45 * second && accelPictureLimitNs(22 * second) == 45 * second);
+    CHECK(accelPictureLimitNs(91 * second) == 182 * second && accelPictureLimitNs(149 * second) == 298 * second && accelPictureLimitNs(150 * second) == 300 * second);
+    CHECK(accelPictureLimitNs(20 * second, 180 * second) == 180 * second && accelPictureLimitNs(91 * second, 180 * second) == 182 * second);
     CHECK(accelPictureLimitNs(3600 * second) == 300 * second && accelPictureLimitNs(~0ULL) == 300 * second);
+    // WindowServer's jobs in one word: "not looked yet", "none out" and "out for 0 ms" are three things; every field stops at its end
+    AccelJobs j = accelJobsUnpack(0);
+    CHECK(!j.known && !j.out);
+    j = accelJobsUnpack(accelJobsPack(false, 5 * second, 7, 7)); CHECK(j.known && !j.out && !j.ageMs && j.submitted == 7 && j.finished == 7);
+    j = accelJobsUnpack(accelJobsPack(true, 0, 1, 0)); CHECK(j.known && j.out && !j.ageMs && j.submitted == 1 && !j.finished);
+    j = accelJobsUnpack(accelJobsPack(true, 1001 * 1000000ULL, 1048574, 1048573)); CHECK(j.out && j.ageMs == 1001 && j.submitted == 1048574 && j.finished == 1048573);
+    j = accelJobsUnpack(accelJobsPack(true, 16777213ULL * 1000000, 1048575, 1048576)); CHECK(j.ageMs == 16777213 && j.submitted == 1048575 && j.finished == 1048575);
+    j = accelJobsUnpack(accelJobsPack(true, 16777214ULL * 1000000, 0, ~0ULL)); CHECK(j.known && j.out && j.ageMs == 16777213 && !j.submitted && j.finished == 1048575);
+    j = accelJobsUnpack(accelJobsPack(true, 0, 1048576, 0)); CHECK(j.out && !j.ageMs && j.submitted == 1048575 && !j.finished);
+    j = accelJobsUnpack(accelJobsPack(true, ~0ULL, ~0ULL, 0)); CHECK(j.known && j.out && j.ageMs == 16777213 && j.submitted == 1048575 && !j.finished);
+    // no picture: a job that is out for longer than a job may take is a stuck card, from 45 s on; everything else is a slow PC, at the limit
+    const auto wait = [&](uint64_t waited, uint64_t word) { return accelNoPicture(waited * second, 45 * second, 182 * second, accelJobsUnpack(word), 1000); };
+    const uint64_t none = accelJobsPack(false, 0, 40, 40), brief = accelJobsPack(true, second, 40, 39), hung = accelJobsPack(true, 1001 * 1000000ULL, 40, 39);
+    CHECK(wait(44, hung) == kAccelWaits && wait(45, hung) == kAccelStuck && wait(500, hung) == kAccelStuck);
+    const uint64_t well[] = { 0, none, brief };
+    for (uint64_t w : well) CHECK(wait(45, w) == kAccelWaits && wait(181, w) == kAccelWaits && wait(182, w) == kAccelTooSlow);
+    CHECK(wait(182, accelJobsPack(false, 0, 900, 1)) == kAccelTooSlow);     // the counts decide nothing
+    // too slow ten times in a row is never off; one failure before it stays what it was, and a second one is still the second
+    r = {};
+    for (int i = 0; i < 10; i++) { CHECK(accelAtStart(r, true, false)); accelSlow(r); CHECK(r.state == kAccelEnded && !r.bad); }
+    r = {}; accelAtStart(r, true, false); accelFailed(r);
+    for (int i = 0; i < 3; i++) { CHECK(accelAtStart(r, true, false)); accelSlow(r); CHECK(r.state == kAccelEnded && r.bad == 1); }
+    CHECK(accelAtStart(r, true, false)); accelFailed(r); CHECK(r.state == kAccelOff);
+    r = {}; accelAtStart(r, true, false); accelGood(r); accelSlow(r); CHECK(r.state == kAccelGood);
     if (!fails) printf("accelstatecheck: ok\n");
     return fails != 0;
 }

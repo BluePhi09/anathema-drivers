@@ -26,14 +26,14 @@
 #define QUEUE_MAX 512			/* frames waiting for the driver */
 #define CARD_MAX 1024			/* more than the driver's rings hold */
 #define SEEN_MAX 256			/* networks remembered; a block of flats has more than 100 */
-void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
+void rtw_want_start(void); void rtw_watch_start(struct ieee80211_hw *hw); bool rtw_firmware_silent(struct ieee80211_hw *hw); bool rtw_firmware_scans(struct ieee80211_hw *hw);	/* rtw89_watch.c */
 u8 rtw_command_number(struct ieee80211_hw *hw); bool rtw_address_told(u8 since); bool rtw_address_speaks(void); bool rtw_mute(struct ieee80211_hw *hw); bool rtw_tx_idle(struct ieee80211_hw *hw); u32 rtw_take_back(struct ieee80211_hw *hw);	/* the same */
 #ifndef rtw_given_up			/* the other drivers have their own */
 void rtw_given_up(struct ieee80211_hw *hw, struct ieee80211_sta *sta);		/* the same */
 #endif
 
 enum { BA_NONE, BA_WANTED, BA_ASKED, BA_ON, BA_STOPPING, BA_NEVER };
-struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; };	/* BAR: see bar() */
+struct rx_ba { struct anx_reorder r; struct sk_buff *slot[REORDER]; u64 pn[REORDER]; u16 bar; bool bar_on; u8 behind; };	/* BAR: see bar() */
 struct mlme { struct sk_buff_head q; struct wiphy_work work; };
 
 static struct sta_ctx {
@@ -65,7 +65,8 @@ static struct sta_ctx {
 	struct { u32 done, still, idle; } look;			/* look_after() */
 	struct { u32 n, still, idle; } wait;		/* settle() */
 	struct { bool heard; u32 quiet; } ap;		/* listen_for_ap() */
-	struct anx_replay_row row; bool numbers_lost;	/* replay_row.h */
+	u64 silent_at; struct anx_replay_row row; bool numbers_lost;	/* replay_row.h */
+	bool want_start;
 	/* what the last beacons said about narrow resource units (cfg80211_bss_iter) */
 	struct seen { u8 bssid[6]; u16 freq; u8 ext[2 + 16]; u8 ext_len; u64 at; } seen[SEEN_MAX]; u32 nseen;
 	struct rtw_sta_state st; bool rfkill;
@@ -732,15 +733,17 @@ static void send_held(void)
 
 /* Every second. An access point that lost its power says nothing about it. Many firmwares count its beacons and report when they
  * stop; for the others (all of RTL8821C's, RTL8852A's) nobody would notice, and the link would stay up for ever. Any frame of it will do.
- * Whoever gets the report asks the access point before he leaves it */
+ * Whoever gets the report asks the access point before he leaves it. A firmware that counts gets half a minute, then it isn't believed any
+ * more: one that lost its state in the middle of a scan stays on another channel, says nothing, and the link was up and dead for good */
 #define QUIET 5
+#define QUIET_FW 30
 static void listen_for_ap(void)
 {
-	if (S.ap.heard || !S.assoc || S.scanning || ieee80211_hw_check(S.hw, CONNECTION_MONITOR) ||
-	    (S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER)) {
+	bool fw = ieee80211_hw_check(S.hw, CONNECTION_MONITOR) || (S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER);
+	if (S.ap.heard || !S.assoc) {
 		S.ap.heard = false;
 		S.ap.quiet = 0;
-	} else if (++S.ap.quiet >= QUIET) {
+	} else if (!S.scanning && ++S.ap.quiet >= (fw ? QUIET_FW : QUIET)) {	/* (nobody hears it from another channel) */
 		S.ap.quiet = 0;						/* and again, should it stay */
 		ieee80211_beacon_loss(S.vif);
 	}
@@ -978,11 +981,11 @@ static void deliver(struct sk_buff *s)
 		if ((group ? !S.gtk[iv[3] >> 6] : !S.ptk) ||
 		    !anx_ccmp_replay_check(r, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv))) {
 			S.st.rx_replayed++;
-			anx_replay_row_note(&S.row, group, anx_ccmp_replay_counter(s->data, s->len), 0);
+			anx_replay_row_note(&S.row, r, group, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv), 0);
 			kfree_skb(s);
 			return;
 		}
-		anx_replay_row_note(&S.row, group, anx_ccmp_replay_counter(s->data, s->len), 1);
+		anx_replay_row_note(&S.row, r, group, anx_ccmp_replay_counter(s->data, s->len), anx_ccmp_hdr_pn(iv), 1);
 		hl += 8;
 		skb_trim(s, s->len - 8);
 	} else if (S.secure) {
@@ -1038,7 +1041,7 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	if (c >= 0 && *pn > r->last[c])
 		return true;
 	S.st.rx_replayed++;
-	anx_replay_row_note(&S.row, h->addr1[0] & 1, c, 0);
+	anx_replay_row_note(&S.row, r, h->addr1[0] & 1, c, *pn, 0);
 	return false;
 }
 
@@ -1087,6 +1090,15 @@ static void reorder(u8 tid, struct sk_buff *s, u64 pn)
 	}
 	while ((at = anx_reorder_rx(&b->r, sn, now_ms())) == ANX_REORDER_MOVED)
 		drain(b);
+	/* Behind the window, yet with packet numbers that are new, one after the other: one wrong number has put the window too far ahead */
+	if (at == ANX_REORDER_DROP && sn_behind(b->r.head, sn) && ++b->behind >= (pn ? 3 : 16)) {
+		anx_reorder_flush(&b->r);
+		drain(b);
+		anx_reorder_start(&b->r, sn, b->r.size);
+		at = anx_reorder_rx(&b->r, sn, now_ms());
+	}
+	if (at != ANX_REORDER_DROP)
+		b->behind = 0;
 	if (at == ANX_REORDER_DROP) {
 		drop(s);				/* it came already, or too late */
 		return;
@@ -2157,7 +2169,7 @@ int rtw_sta_start(const uint8_t mac[6])
 		vif_free();
 		goto out;
 	}
-	S.dead = false;
+	S.dead = S.want_start = false;
 	S.stopped = false;
 	if ((ret = S.hw->ops->start(S.hw))) {
 		vif_free();
@@ -2169,6 +2181,7 @@ int rtw_sta_start(const uint8_t mac[6])
 		goto out;
 	}
 	S.started = true;
+	S.silent_at = 0;
 	S.hold = S.keyless = S.changing = S.capped = false;
 	S.in_flight = 0;
 	anx_tx_meter_init(&S.meter, CARD_MAX);
@@ -2203,6 +2216,20 @@ void rtw_sta_stop(void)
 	rtw_os_unlock();
 }
 
+/* The silence is measured by the clock, which goes on while the PC stands still, and then what the firmware said is still unread. So one
+ * look is not enough: what came is read before the next */
+static bool silent_twice(void)
+{
+	u64 now = rtw_os_now_ns();
+	if (!rtw_firmware_silent(S.hw)) {
+		S.silent_at = 0;
+		return false;
+	}
+	if (!S.silent_at)
+		S.silent_at = now;
+	return now - S.silent_at >= NSEC_PER_SEC / 2;
+}
+
 void rtw_sta_poll(void)
 {
 	ENTER();
@@ -2210,7 +2237,7 @@ void rtw_sta_poll(void)
 	 * only way back for one that stands still for the switch */
 	if (S.registered && (!S.dead || !S.started) && S.hw->ops->rfkill_poll)
 		S.hw->ops->rfkill_poll(S.hw);
-	if (S.started && !S.dead && rtw_firmware_silent(S.hw)) {
+	if (S.started && !S.dead && silent_twice()) {
 		rtw_os_log(RTW_LOG_NAME ": the firmware has stopped answering\n");
 		ieee80211_restart_hw(S.hw);
 	}
@@ -2225,6 +2252,16 @@ void rtw_sta_poll(void)
 }
 
 /* true, once: every frame from the access point is refused as sent before. The link has to be made anew */
+/* a driver's own word that its card has to be started anew (rtw88: rtw_check_answers) */
+void rtw_want_start(void) { S.want_start = true; }
+int rtw_sta_start_anew(void)
+{
+	bool want;
+	ENTER();
+	want = S.started && !S.dead && S.want_start;
+	LEAVE();
+	return want;
+}
 int rtw_sta_numbers_lost(void)
 {
 	bool lost;

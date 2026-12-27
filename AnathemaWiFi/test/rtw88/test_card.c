@@ -36,7 +36,7 @@ static const struct { u16 base, num, idx; u8 irq; const char *name; } txr[7] = {
 #define RXBASE 0x338
 #define RXNUM 0x382
 #define RXIDX 0x3b4
-static u32 txhw[7], rxhw, rxtag;
+static u32 txhw[7], rxhw, rxtag, index_lie;		/* index_lie: 0x1000 | what the next question about the receive index gets */
 static struct { u32 fw_bytes, downloads, h2c, boxes, frames, rx_full, irqs, reports, pages, cam; } n;
 static u32 old_at;				/* 8723D: the next byte of the firmware */
 static bool on, running, hung, stuck, absent, hold, lose;		/* power; the firmware; it is dead; reports wait; interrupts for sent frames are lost */
@@ -332,7 +332,7 @@ static void *slow_air(void *x)
 	return x;
 }
 
-static u32 polled_at, polls;
+static u32 polled_at, polls, lies, lie; static bool deaf_reg;
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -344,6 +344,10 @@ u32 host_mmio_read(const volatile void *p, int size)
 	}
 	if (absent)						/* pulled out, or fallen off the bus */
 		return ~0u >> (32 - 8 * size);
+	if (lies && (!(++lie % lies) || a == 0x383))		/* one answer in LIES is wrong, and always the one about the ring's length */
+		return (lie * 2654435761u ^ 0x5bd1e995u) >> (32 - 8 * size);
+	if (deaf_reg && a == RXBASE)
+		return 0;
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if (!on && !pcie(a))
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
@@ -356,6 +360,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	}
 	v = 0;
 	memcpy(&v, card + a, (size_t)size);
+	if (a == 0x3b4 && size == 4 && index_lie) { v = (v & 0xffff) | (index_lie & 0xfff) << 16; index_lie = 0; }
 	return v;
 }
 void host_mmio_write(volatile void *p, int size, u32 v)
@@ -563,6 +568,36 @@ static void test_transmit(void)
 	OK(idle);
 }
 
+/* one wrong bit in the number of a frame, too often for the counter to be put back (ccmp_replay.h): all that comes after it counts as
+ * sent before, and nothing but a new key ends that. rtw_sta_numbers_lost() has to say so, once, and not for a few old frames */
+static bool feed;
+static void *air(void *x);
+static void numbers_go_wrong(u8 *f, u32 pn)
+{
+	static const u8 key[16] = { 7, 7, 1, 2, 3 };
+	unsigned long t; u32 got = rx_got, seconds = 0;
+	feed = true; pthread_create(&t, NULL, air, NULL);	/* its beacons go on */
+	for (int bad = 0; bad <= 9; bad++)
+		for (int k = 0; k < (bad == 9 ? 60 : 5); k++) {
+			bool wrong = bad < 9 && !k; u64 at = ++pn | (wrong ? 1ull << (30 + bad) : 0);
+			put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)at; f[27] = (u8)(at >> 8); f[29] = 0x20; put_unaligned_le32((u32)(at >> 16), f + 30);
+			rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(1000);
+			if (bad == 9 && k == 7) { for (int s = 0; s < 8; s++) rtw_sta_poll(); OK(!rtw_sta_numbers_lost()); }	/* twelve refused: too few */
+		}
+	usleep(5000); got = rx_got - got;
+	for (int s = 0; s < 20; s++) rtw_sta_poll();		/* nothing comes in any more: nothing is lost either */
+	OK(!rtw_sta_numbers_lost());
+	while (seconds < 20 && !rtw_sta_numbers_lost()) {	/* the genuine frames go on, one a second */
+		pn++; put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)pn; f[27] = (u8)(pn >> 8); put_unaligned_le32(pn >> 16, f + 30);
+		rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(2000);
+		rtw_sta_poll(); seconds++;
+	}
+	printf("  wrong bits in packet numbers: %u of 105 frames taken, said to be lost after %u s\n", got, seconds);
+	OK(got < 60); OK(seconds == 4 || seconds == 5);	/* (the frames before count as one second, if they were enough) */ OK(!rtw_sta_numbers_lost());
+	feed = false; usleep(2000);
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0);
+}
+
 static void test_receive(void)
 {
 	u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 };
@@ -597,9 +632,34 @@ static void test_receive(void)
 	if (rx_got != 5020) printf("  frames to us under the group key: %u frames instead of 5020\n", rx_got);
 	OK(rx_got == 5020 && rx_wrong == 0);
 	printf("  %u frames in, %u wrong, the ring was full %u times\n", rx_got, rx_wrong, n.rx_full);
+	numbers_go_wrong(f, i);
 }
 
-static bool feed, silent;
+/* one wrong answer about the card's place in the ring: we go ahead of the card, once round the ring through frames we have had. Under a new
+ * key they'd count as new, with high numbers, and shut out all that comes after them */
+static void old_frames_again(u8 *f)
+{
+	static const u8 key[16] = { 7, 7, 1, 2, 3 };
+	u32 i = 0, had, full = 0;
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0); rtw_os_lock(); had = rx_got; index_lie = 0x1000 | (rxhw + 300) % 512; R(0xb4) |= 1; rtw_os_unlock();
+	for (int k = 0; k < 2000 && index_lie; k++) usleep(100);
+	OK(!index_lie); usleep(20000);
+	if (rx_got != had) printf("  %u old frames taken once more\n", rx_got - had);
+	OK(rx_got == had); rx_next = 0; rx_wrong = 0;
+	for (; i < 1200; i++) {
+		u32 len = 4 + i % 1500;
+		put_unaligned_le16((u16)(i << 4), f + 22); f[26] = (u8)(i + 1); f[27] = (u8)((i + 1) >> 8); f[29] = 0x20; put_unaligned_le32(0, f + 30);
+		put_unaligned_le32(i, f + 42); for (u32 b = 4; b < len; b++) f[42 + b] = (u8)(i * 7 + b);
+		rtw_os_lock(); bool in = card_rx(4u << 20, 0, 0, 4, f, 42 + len + 8 + 4); rtw_os_unlock();
+		if (!in) { if (++full > 20000) break; i--; usleep(100); }
+	}
+	usleep(20000);
+	if (rx_got != had + 1200 || rx_wrong) printf("  after it %u of 1200 new frames, %u wrong\n", rx_got - had, rx_wrong);
+	OK(rx_got == had + 1200 && !rx_wrong);
+	OK(rtw_sta_set_key(1, 0, key, NULL) == 0);
+}
+
+static bool silent;
 static void *air(void *x)					/* a beacon from time to time */
 {
 	while (feed) {
@@ -636,6 +696,33 @@ static void test_scan(bool joined)
 	OK(scan_ends == 1 && scan_error == -ECANCELED);
 }
 
+static void a_second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
+/* Some answers of the card are wrong for 30 s, while it scans and pages are written into it: the ring keeps its length, and
+ * once the answers are right again the driver wants a new start. Not before that, not for one wrong answer, and not for a
+ * register that never tells what was written */
+static void test_wrong_answers(void)
+{
+	struct rtw_sta_scan all = { 0 };
+	u32 seconds = 0, len = R16(RXNUM) & 0xfff, longer = 0;
+	for (int i = 0; i < 20; i++) a_second();
+	OK(!rtw_sta_start_anew());
+	deaf_reg = true; for (int i = 0; i < 20; i++) a_second();
+	deaf_reg = false; for (int i = 0; i < 8; i++) a_second();
+	OK(!rtw_sta_start_anew());
+	host_quiet = 1;
+	lie = 0; lies = 23; for (int i = 0; i < 30; i++) {	/* some of the 32 of every look */
+		if (!(i % 6)) { scan_ends = 0; rtw_sta_scan(&all); }
+		a_second(); longer += (R16(RXNUM) & 0xfff) != len;
+	}
+	OK(!rtw_sta_start_anew());
+	lies = 0;
+	for (; seconds < 60 && !rtw_sta_start_anew(); seconds++) a_second();
+	host_quiet = 0;
+	OK(seconds >= 6 && seconds <= 14); OK(!longer);
+	printf("  wrong answers for 30 s: a new start wanted %u s after them; the ring's length was wrong %u times\n", seconds, longer);
+	rtw_sta_scan_abort(); usleep(20000);
+}
+
 /* the card sends, but its interrupts get lost: the look every second finds that out */
 static void test_interrupts_lost(void)
 {
@@ -654,23 +741,28 @@ static void test_interrupts_lost(void)
 
 static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
 static void second_with_beacon(void) { u32 m = mgmt_seen; for (int i = 0; i < 100000 && mgmt_seen == m; i++) usleep(100); second(); }
-/* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it (the made-up one never
- * does: then we must keep out of it); for all others the station code has to notice */
+/* The access point loses its power and says nothing. A firmware that watches the beacons itself reports it, and gets
+ * more time for it (the made-up one never does, as one that lost its state); for all others the station code has to notice */
+#include "../rtw89/stand.h"
+void rtw88_command_taken(bool taken);
+static void commands_unanswered(void) { for (int i = 0; i < 5; i++) rtw88_command_taken(false); }
+static void commands_answered(void) { rtw88_command_taken(true); }
 static void test_ap_silent(void)
 {
 	struct rtw_sta_scan all = { 0 };
 	unsigned long t; u32 seconds = 0;
 	bool own = S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER;
+	test_stand(commands_unanswered, commands_answered, 9);
 	silent = false; feed = true; pthread_create(&t, NULL, air, NULL);
 	lost = 0;
 	for (int i = 0; i < 20; i++) second_with_beacon();
 	OK(!lost);						/* it is there */
 	silent = true; usleep(20000);
 	for (; !lost && seconds < 60; seconds++) second();
-	OK(own ? !lost : lost == 1 && seconds >= 3 && seconds <= 7);
-	printf("  an access point without power: %s after %u s\n", lost ? "noticed" : own ? "left to the firmware" : "NOT noticed", seconds);
-	for (int i = 0; i < 10; i++) second();
-	OK(own ? !lost : lost >= 2);				/* and said again */
+	OK(lost == 1 && seconds >= (own ? 28 : 3) && seconds <= (own ? 32 : 7));
+	printf("  an access point without power: %s after %u s\n", lost ? "noticed" : "NOT noticed", seconds);
+	for (int i = 0; i < (own ? 35 : 10); i++) second();
+	OK(lost >= 2);				/* and said again */
 	lost = 0; scan_ends = 0;				/* on other channels nobody can hear it */
 	OK(rtw_sta_scan(&all) == 0);
 	for (int i = 0; i < 30 && !scan_ends; i++) { rtw_os_lock(); if (S.scanning) for (int k = 0; k < 2; k++) listen_for_ap(); rtw_os_unlock(); usleep(500); }
@@ -777,7 +869,8 @@ int main(void)
 		OK(r == 0);
 		if (r) break;
 		OK(!(LDO25 & LDO25_ON));			/* the voltage for the fuses goes off at every start */
-		if (round == 0) test_scan(false);
+		if (round == 0) { test_scan(false); test_wrong_answers(); }
+		if (round == 1) OK(!rtw_sta_start_anew());	/* the new start has settled it */
 		if (round >= 2) {
 			static u8 ht[36 + 28 + 24] = { [36] = 45, 26, 0x6f, 0, 0x17, 0xff, [64] = 61, 22 };
 			memcpy(ht, beacon + 36, 36); ht[66] = (u8)b.channel;
@@ -795,7 +888,7 @@ int main(void)
 			bool found = false;				/* the key lies in the card's table */
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
-			if (round == 2) { test_transmit(); test_scan(true); test_receive(); test_interrupts_lost(); test_ap_silent(); test_hang(); }
+			if (round == 2) { test_transmit(); test_scan(true); test_receive(); { u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 }; memcpy(f + 34, "\xaa\xaa\x03\0\0\0\x08\0", 8); old_frames_again(f); } test_interrupts_lost(); test_ap_silent(); test_hang(); }
 			else if (round == 3) test_session();
 			else if (round == 4) test_stuck();
 			else stuck = true;

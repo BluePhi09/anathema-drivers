@@ -1,7 +1,9 @@
 # AnathemaHDA: onboard audio
 
 27 ships no AppleHDA (not in the 25G342, 26B131 or 26C5056a KDKs), so this is our own driver for Intel High
-Definition Audio controllers (PCI class 0403). It sits on 27's x86 `IOAudioFamily`.
+Definition Audio controllers (PCI class 0403). Intel's 700 series on-package chipset
+(8086:51c8 to 51cf) is taken whatever its class is: with its sound processor on it says 0401. That part is shown in host tests
+(`test/laptops.sh pch`) and on a QEMU model only, on no real laptop yet. It sits on 27's x86 `IOAudioFamily`.
 
 - `azalia/`: the codec side, from OpenBSD's `azalia(4)` (two-clause BSD, see `THIRD_PARTY.md`): the widgets, which DAC
   goes with which jack, pin set-up (direction, microphone bias, EAPD), amplifiers, quirks, unsolicited events. Kept as
@@ -11,9 +13,16 @@ Definition Audio controllers (PCI class 0403). It sits on 27's x86 `IOAudioFamil
 What macOS gets:
 
 - **Built-in Output**: stereo, and 5.1 where the board has three line-out jacks; 16 and 24 bits at every rate from 44.1
-  to 192 kHz that the DACs have; volume in the DAC's own steps, mute. It is "Line Out", or "Internal Speakers" where
-  there are only those (a laptop), until headphones are plugged in, then "Headphones", with the others silent; pulling
-  them out switches back. Each has a volume of its own, which starts at -20 dB.
+  to 192 kHz that the DACs have; volume in the DAC's own steps, mute. It is called after what plays: "Internal
+  Speakers", "Line Out", or "Headphones" while some are plugged in, with the others silent; pulling them out switches
+  back. Each has a volume of its own, which starts at -20 dB.
+- **Line Out** on a PC with a speaker inside and a line-out jack. Where the jack has a DAC of its own it is an output of
+  its own, there while something is plugged in, and always if the jack can't tell; macOS makes it the default when it
+  comes and goes back to the speaker when it goes. Where both share one DAC the Built-in
+  Output plays through the jack while something is plugged in, else through the speaker. A jack that has said "plugged
+  in" since the start may be wrong: until it has once said "empty" the speaker is never silenced for it, it plays what
+  the speaker plays until somebody chooses Line Out, and it is not offered as the better output. While it says "empty"
+  it plays what the speaker plays.
 - **Microphone (rear)**, **Microphone (front)**, **Microphone** (a jack at the side), **Line In**: a device for every
   input jack, in the sizes and rates that the ADCs have, as many at a time as there are ADCs (two on the ALC1220). Input
   volume is the ADC's amplifier; microphone jacks have a fixed boost on top (two of the pin's steps, 20 dB on Realtek's).
@@ -47,3 +56,5 @@ hda-alc1220,bus=hda.0,audiodev=a0`), which is silent unless the path is really s
 `test/laptops.sh` runs the driver itself on the codecs of 52 laptops (ALC255, 256, 257, 294; `test/laptops.txt`) and two
 desktops: speakers, headphones in and out, volume, mute, microphones, a sleep. It proves what the driver asks of the
 codec, not that a given laptop is heard; the amplifiers some laptops have beside the codec (I2C, SPI) are not in it.
+`test/laptops.sh lineout` (`test/lineout.h`) has the rules for a speaker beside a line out, on the codec of a Dell OptiPlex
+3040 and on every way its three outputs can reach its two DACs.

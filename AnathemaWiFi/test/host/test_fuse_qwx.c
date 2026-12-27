@@ -44,6 +44,7 @@ int main(void)
 	struct qwx_softc *sc = (struct qwx_softc *)psc;
 	struct qwx_pci_ops ops = { .window_read32 = rd, .window_write32 = wr };
 	psc->sc_regs = calloc(1, ATH11K_PCI_WINDOW_START);
+	psc->sc_mapsize = ATH11K_PCI_WINDOW_START;	/* (outside of it nothing is read or written) */
 	psc->sc_pci_ops = &ops;
 	volatile uint32_t *window = (volatile uint32_t *)(psc->sc_regs + ATH11K_PCI_WINDOW_REG_ADDRESS);
 	for (unsigned i = 0; i < sizeof t / sizeof *t; i++) {

@@ -25,11 +25,16 @@
 
 class AnathemaHDAEngine;
 
-// engines: analog output, S/PDIF, one for every input jack, and one for every screen with sound
+// engines: analog output, S/PDIF, one for every input jack, one for every screen with sound, and a line out that has a
+// converter of its own
 #define ANA_HDA_INPUTS	4
 #define ANA_HDA_SCREENS	4
-enum AnaHDAKind { kAnaHDAOutput, kAnaHDADigital, kAnaHDAInput, kAnaHDAScreen = kAnaHDAInput + ANA_HDA_INPUTS };
-#define ANA_HDA_ENGINES	(kAnaHDAScreen + ANA_HDA_SCREENS)
+enum AnaHDAKind { kAnaHDAOutput, kAnaHDADigital, kAnaHDAInput, kAnaHDAScreen = kAnaHDAInput + ANA_HDA_INPUTS,
+		  kAnaHDALine = kAnaHDAScreen + ANA_HDA_SCREENS };
+#define ANA_HDA_ENGINES	(kAnaHDALine + 1)
+
+// what an analog output can play through, each with a volume of its own
+enum AnaHDAWay { kAnaHDASpeakers, kAnaHDAHeadphones, kAnaHDALineOut, kAnaHDAWays };
 
 class AnathemaHDADevice : public IOAudioDevice {
 	OSDeclareDefaultStructors(AnathemaHDADevice)
@@ -54,8 +59,9 @@ public:
 	void w16(UInt32 o, UInt16 v) { *(volatile UInt16 *)(regs + o) = v; }
 	void w32(UInt32 o, UInt32 v) { *(volatile UInt32 *)(regs + o) = v; }
 
-	void setVolume(SInt32 steps);
-	void setMute(bool m);
+	void setVolume(AnaHDAWay way, SInt32 steps);
+	void setMute(bool line, bool m);
+	bool connectOutputs();		// where split: each converter to the stream of the engine it belongs to
 	void setInput(int index, SInt32 gain, bool mute);
 	nid_t openInput(int index);	// an ADC that now listens to that jack, 0: none is free
 	void closeInput(int index);
@@ -79,6 +85,11 @@ private:
 
 	void setUpPCI();
 	bool resetController();
+	void stopDMA();
+	UInt32 pipes();
+	void streamsToLink();
+	bool ringsAnswer();
+	void checkRings();
 	bool setupRings();
 	bool pollRing(UInt32 *resp, UInt32 from = 0);
 	bool openCodec();
@@ -87,26 +98,36 @@ private:
 	void screensChanged();
 	bool showScreen(int pin, const AnaHDMIScreen &is);
 	void dropScreen(int slot);
+	void dropEngine(int at);
 	static bool hdmiCommand(void *to, UInt32 verb, UInt32 *resp);
 	static void screenTimer(OSObject *owner, IOTimerEventSource *src);
+	static void silentTimer(OSObject *owner, IOTimerEventSource *src);
 	void eapdToVerb();
 	void setUpRouting();
 	void askForJackEvents();
 	bool wakeCodec();
 	bool bringBack(int times);
 	void lookAgain();
+	bool goOn();
 	void rest();
 	void endRest();
 	void quiet();
 	static void againTimer(OSObject *owner, IOTimerEventSource *src);
 	void muteAmp(nid_t nid, bool output, int index, bool mute);
+	void applyVolume();
 	void setOutputPin(nid_t pin, bool on);
 	void applyOutput();
 	bool routeInput(nid_t from, nid_t pin, int depth);
 	bool present(nid_t pin);
 	bool headphonesIn();
-	bool onlySpeakers() const;
+	void lookAtLine();
+	bool canSplit();
+	bool lineShown() const { return engines[kAnaHDALine] != nullptr; }
+	bool lineOwn() const;
+	bool routeLine();
+	bool sounds(AnaHDAWay way) const;
 	void jacksChanged(bool first);
+	void showLine();
 	bool publish(AnaHDAKind kind, int jack);
 	bool setUpInterrupt();
 	void tearDownInterrupt();
@@ -125,6 +146,7 @@ private:
 	IOFilterInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *jackDelay = nullptr;
 	IOTimerEventSource *screenDelay = nullptr;
+	IOTimerEventSource *silentDelay = nullptr;	// a stream that has just started: does it move?
 	IOTimerEventSource *again = nullptr;	// after a stuck interrupt, or for a codec that was lost
 
 	IOLock *cmdLock = nullptr;
@@ -133,6 +155,9 @@ private:
 	volatile UInt32 *corb = nullptr;
 	volatile UInt64 *rirb = nullptr;
 	UInt16 corbEntries = 0, rirbEntries = 0, rirbRead = 0;
+	bool pch = false;	// one of the ids that are matched whatever their class is (kPCH)
+	bool ungated = false;	// its resets need clock saving off, checkRings() found
+	bool gateTold = false;
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
 	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
 	bool waking = false;
@@ -155,12 +180,21 @@ private:
 	codec_t codec;
 	bool codecOpen = false;
 
-	// output: line outs and speakers on one side, headphones on the other
-	nid_t mainPins[8], hpPins[4];
-	int nMain = 0, nHP = 0;
-	bool useHP = false;
+	// output: the pins of each way, and the one that the built-in output plays through now
+	nid_t outPins[kAnaHDAWays][8];
+	int nOut[kAnaHDAWays] = {};
+	AnaHDAWay way = kAnaHDASpeakers;
 	bool muted = false;
-	SInt32 volumes[2] = {};	// line out, headphones: each keeps its own
+	SInt32 volumes[kAnaHDAWays] = {};
+	// a PC with a speaker inside and a line out
+	bool lineIn = false;	// its jack's last answer; true for one that cannot tell and has a device of its own
+	bool lineEmpty = false;	// its jack has said "empty" once: then "plugged in" can be believed
+	bool lineUsed = false;	// somebody has chosen the line out as a device: it plays only its own sound
+	bool split = false;	// the line out has converters of its own, and is a device while something is plugged in
+	uint32_t lineDacs = 0;	// which of the group's
+	bool lineMuted = false;
+	UInt64 lineGone = 0;	// when its device went
+	UInt32 connected[HDA_MAX_CHANNELS] = {};	// what each converter of the group was told
 	uint32_t volCaps = 0;	// amplifier that the volume control moves, 0: none
 
 	// input
@@ -189,6 +223,8 @@ public:
 
 	UInt32 getCurrentSampleFrame() override;
 	IOReturn performAudioEngineStart() override;
+	IOReturn begin();
+	IOReturn refused = kIOReturnSuccess;	// why the last start failed
 	IOReturn performAudioEngineStop() override;
 	IOReturn performFormatChange(IOAudioStream *s, const IOAudioStreamFormat *f, const IOAudioSampleRate *r) override;
 	IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 firstSampleFrame, UInt32 numSampleFrames,
@@ -210,7 +246,8 @@ private:
 	void stopStream();
 	UInt32 sd(UInt32 o) const { return 0x80 + 0x20 * index + o; }
 	bool input() const { return kind == kAnaHDAInput; }
-	bool mine() const { return kind != kAnaHDAScreen || hda->engines[kind + jack] == this; }
+	AnaHDAWay way() const { return kind == kAnaHDALine ? kAnaHDALineOut : hda->way; }
+	bool mine() const { return (kind != kAnaHDAScreen && kind != kAnaHDALine) || hda->engines[kind + jack] == this; }
 
 	static IOReturn volumeChanged(OSObject *target, IOAudioControl *c, SInt32 oldV, SInt32 newV);
 	static IOReturn muteChanged(OSObject *target, IOAudioControl *c, SInt32 oldV, SInt32 newV);
@@ -231,5 +268,6 @@ private:
 	UInt32 bits = 16, channels = 2;
 	UInt32 frameBytes = 4;
 	bool running = false;
+	bool fresh = false;	// started, and not looked at yet by silentTimer()
 	UInt32 wraps = 0, fifoErrors = 0;
 };

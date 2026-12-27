@@ -384,7 +384,7 @@ azalia_codec_init(codec_t *this)
 int
 azalia_resume_codec(codec_t *this)
 {
-	widget_t *w;
+	widget_t *w, was;
 	uint32_t result, config;
 	int i, j, err;
 
@@ -421,7 +421,20 @@ azalia_resume_codec(codec_t *this)
 					azalia_comresp(this, w->nid,
 					    CORB_SET_CONFIGURATION_DEFAULT_1 + j,
 					    (config >> (8 * j)) & 0xff, NULL);
-			azalia_widget_init_pin(w, this);
+			/*
+			 * Anathema: this asks the pin again.  It cannot
+			 * have become another one: after an odd answer
+			 * the old description holds, or a speaker is
+			 * gone until the next restart.
+			 */
+			was = *w;
+			for (j = 0; j < 3; j++) {
+				err = azalia_widget_init_pin(w, this);
+				if (!err && w->d.pin.config == config &&
+				    w->d.pin.cap == was.d.pin.cap)
+					break;
+				*w = was;
+			}
 		}
 		/* Anathema: azalia_codec_init chose a DAC for each jack */
 		if (w->selected >= 0 && w->nconnections > 1)

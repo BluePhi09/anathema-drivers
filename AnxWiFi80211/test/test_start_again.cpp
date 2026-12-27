@@ -32,8 +32,8 @@ struct AnxWiFiController {
 	Iface it, *iface = &it;
 	IOTimerEventSource rt, *restartTimer = &rt, pt, *repostTimer = &pt;
 	int restartFails = 0; AnxShortRuns shortRuns;
-	bool going = false, radioOn = false, scanActive = false, leaving = false, told = false;
-	int phase = kIdle, ups = 0;
+	bool going = false, radioOn = false, scanActive = false, looking = false, leaving = false, told = false;
+	int phase = kIdle, ups = 0; struct { void left() {} } back;
 	uint8_t joinBssid[6] = {};
 	void waitForInterfaceName(IOTimerEventSource *) {}
 	void postDriverAvailable(bool on) { told = on; }
@@ -58,6 +58,8 @@ struct AnxWiFiController {
 	}
 };
 #include "start_again.inc"
+#define LOG(...) ((void)0)
+#include "no_backend.inc"
 
 int main()
 {
@@ -91,6 +93,8 @@ int main()
 		AnxWiFiController c; c.card.answer = kWiFiErrRadioOff; c.power(1); CHECK(!c.rt.at);
 		c.card.answer = 0; c.restartLater(false); c.run(now + 1000); CHECK(c.card.up);
 	}
+	/* the card answers only ones when its driver comes: no back end, and a later try all the same */
+	CHECK(noBackend_AnxWiFiController(nullptr)); CHECK(!noBackend_AnxWiFiController(&bad)); CHECK(noBackend_AnathemaWiFi(nullptr)); CHECK(!noBackend_AnathemaWiFi(&bad));
 	printf("start again: %s\n", bad ? "FAILED" : "ok");
 	return bad != 0;
 }

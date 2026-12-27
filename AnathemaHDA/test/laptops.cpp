@@ -19,6 +19,8 @@ int gpuArg;
 static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vector<uint32_t> *spoken;	// the display codec (screens.h); verbs that went to the analog one
 uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
+static int deaf;	// a pin that doesn't answer what is in it
+static int dead;	// a part of the codec that answers nothing
 static int nonsense; static std::vector<Codec> everyChip;	// one answer in this many is anything at all
 static uint32_t verb(uint32_t v)
 {
@@ -48,9 +50,11 @@ static uint32_t verb(uint32_t v)
 }
 static void answer(uint32_t r, uint32_t from) { UInt16 wp = (dev->r16(HDA_RIRBWP) + 1) % 256; dev->rirb[wp] = (uint64_t)from << 32 | r; dev->w16(HDA_RIRBWP, wp); }
 static void displayTurn(uint32_t v); static void displayLate();
+static bool pchTurn();
 void hostDelay()
 {
 	static bool up;
+	if (pchTurn()) return;
 	if (dev && dev->regs) {
 		bool now = dev->r32(HDA_GCTL) & HDA_GCTL_CRST;
 		if (now && !up) { resets++; corbDone = 0; }
@@ -58,6 +62,12 @@ void hostDelay()
 		if (now && thereAfter) dev->w16(HDA_STATESTS, resets >= thereAfter);
 	}
 	if (!answers) return;
+	if (dev && dev->regs && (dev->r16(HDA_IRS) & HDA_IRS_ICB)) {	// one at a time, without the rings
+		uint32_t v = dev->r32(HDA_IC);
+		if (displayAt || (deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) return;
+		if (answers > 0) answers--;
+		dev->w32(HDA_IR, verb(v)); dev->w16(HDA_IRS, HDA_IRS_IRV); return;
+	}
 	if (!dev || !dev->corb || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
 	while (corbDone != dev->r16(HDA_CORBWP)) {
 		corbDone = (corbDone + 1) % 256;
@@ -66,6 +76,7 @@ void hostDelay()
 		if (displayAt && int(v >> 28) == displayAt) { displayTurn(v); continue; }
 		if (spoken) spoken->push_back(v);
 		if (displayAt) displayLate();
+		if ((deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) continue;
 		answer(verb(v), v >> 28);
 	}
 }
@@ -119,6 +130,14 @@ static void plug(int pin, bool in)
 static IOAudioControl *control(AnathemaHDAEngine *e, int kind) { if (e && e->controls) for (auto *c : *e->controls) if (c->kind == kind) return c; return nullptr; }
 static void turn(IOAudioControl *c, SInt32 v) { SInt32 o = c->v; c->v = v; c->h(c->t, c, o, v); }
 
+// System Settings shows one line for each source on offer: there must be the one in use and no other
+static bool called(AnathemaHDAEngine *e, UInt32 code, const char *name)
+{
+	auto *c = (IOAudioSelectorControl *)control(e, 3);
+	return ok(c && c->v == (SInt32)code && c->offered.size() == 1 && c->offered.begin()->first == c->v && c->offered.begin()->second == name,
+		  "the output is not called %s but %s", name, !c ? "nothing" : c->offered.size() != 1 ? "several things" : c->offered.begin()->second.c_str());
+}
+
 static void (*inBetween)();
 static void nap(uint16_t *statests)	// macOS stops the engines first and starts them again afterwards
 {
@@ -167,9 +186,10 @@ static void machine(uint32_t sub)
 	bool lines = false; for (auto &[nid, w] : chip.n) lines |= (w.w >> 20 & 15) == 4 && w.cfg >> 30 != 1 && (w.cfg >> 20 & 15) == 0;	// a desktop
 	bool alone = speakers.empty() && !lines;
 	check("nothing plugged in", alone, false);
-	if (speakers.size()) { ok(lines || out->sourceCode() == kIOAudioSelectorControlSelectionValueInternalSpeaker, "the output is not called Internal Speakers"); volume("speakers", speakers); }
+	if (speakers.empty() && lines) called(out, kIOAudioSelectorControlSelectionValueLine, "Line Out");
+	if (speakers.size()) { called(out, kIOAudioSelectorControlSelectionValueInternalSpeaker, "Internal Speakers"); volume("speakers", speakers); }
 	for (int p : phones) {
-		plug(p, true); check("headphones in", true, false);
+		plug(p, true); check("headphones in", true, false); called(out, kIOAudioSelectorControlSelectionValueHeadphones, "Headphones");
 		std::vector<int> one{ p }; volume("headphones", one);
 		turn(mute, 1); check("headphones in, muted", true, true); ok(heardAt(p) == kSilent, "muted: headphones %02x are heard", p); turn(mute, 0); check("headphones in, unmuted", true, false);
 		plug(p, false); check("headphones out again", alone, false);
@@ -232,6 +252,8 @@ static void machine(uint32_t sub)
 }
 #include "screens.h"
 #include "faults.h"
+#include "pch.h"
+#include "lineout.h"
 int main(int argc, char **argv)
 {
 	FILE *f = fopen(argv[1], "r"); if (argc > 2) { only = argv[2]; quiet = false; }
@@ -241,7 +263,7 @@ int main(int argc, char **argv)
 		if (sscanf(l, "codec %x", &a) == 1) { now = {}; now.vid = a; }
 		else if (sscanf(l, "node %x %x %x %x %x %x %n", &a, &b, &c, &d, &e, &g, &u) == 6) { Node &w = now.n[a]; w.w = b; w.pin = c; w.ai = d; w.ao = e; w.pcm = g; for (char *q = strtok(l + u, ",\n"); q && *q != '-'; q = strtok(nullptr, ",\n")) w.c.push_back(strtoul(q, nullptr, 16)); }
 		else if (sscanf(l, "machine %x %63s %n", &a, o, &u) == 2) {
-			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && a != 0x102806bb) continue;
+			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && strcmp(only, "pch") && strcmp(only, "lineout") && a != 0x102806bb) continue;
 			chip = now; for (char *q = strtok(l + u, " \n"); q; q = strtok(nullptr, " \n")) if (sscanf(q, "%x=%x", &b, &c) == 2) chip.n[b].cfg = c;
 			if (a == 0x102806bb) desktop = chip;
 			everyChip.push_back(chip);
@@ -252,6 +274,8 @@ int main(int argc, char **argv)
 	}
 	if (!only || !strcmp(only, "screens")) { int before = bad; run++; allScreens(); failed += bad != before; }
 	if (!only || !strcmp(only, "faults")) { int before = bad; run++; allFaults(); failed += bad != before; }
+	if (!only || !strcmp(only, "lineout")) { int before = bad; run++; allLineOuts(); failed += bad != before; }
+	if (!only || !strcmp(only, "pch")) { int before = bad; run++; allPch((std::string(argv[1]).substr(0, std::string(argv[1]).rfind('/')) + "/../Info.plist").c_str()); failed += bad != before; }
 	printf("%d machines, %d with faults, %d faults\n", run, failed, bad);
 	return bad || !run;
 }

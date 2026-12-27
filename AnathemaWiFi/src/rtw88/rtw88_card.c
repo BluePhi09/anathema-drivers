@@ -14,6 +14,28 @@
 /* (their headers can't be read together) */
 extern const struct rtw_chip_info rtw8723d_hw_spec, rtw8821c_hw_spec, rtw8822b_hw_spec, rtw8822c_hw_spec;
 
+/* ---- complaints: so many at once, then one in a while ---- */
+#define SAY_MOST 20
+#define SAY_AGAIN_NS (30 * NSEC_PER_SEC)
+bool rtw88_may_say(void)
+{
+	static u32 said, unsaid; static u64 since;		/* (counts, nothing hangs on them) */
+	u64 now = rtw_os_now_ns(), more = (now - since) / SAY_AGAIN_NS;
+	if (more) {
+		said -= min_t(u64, said, more);
+		since = now;
+	}
+	if (said >= SAY_MOST) {
+		unsaid++;
+		return false;
+	}
+	said++;
+	if (unsaid)
+		rtw_os_log(RTW_LOG_NAME ": %u more complaints were left out\n", unsaid);
+	unsaid = 0;
+	return true;
+}
+
 /* ---- the firmware ----
  * It takes each command out of a mailbox of four and clears its bit, and Realtek's code waits for that. While associated there is one every
  * two seconds at least (the signal strength): a firmware that takes none for this long is dead */

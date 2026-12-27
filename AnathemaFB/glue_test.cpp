@@ -24,7 +24,7 @@ typedef uint64_t IOByteCount;
 enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIOReturnBadArgument = 3, kIOReturnNoMemory = 4 };
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
-enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kANFBNoCursor = 4 };
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
 enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
 #define FB_LOG(...) do { char b[256]; snprintf(b, sizeof b, __VA_ARGS__); } while (0)
 
@@ -106,6 +106,7 @@ struct AnathemaFB : IOFramebuffer {
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	IOTimerEventSource *plugTimer = nullptr;
 	bool plugAsked = true;
+	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
 	bool poweredOff = false;

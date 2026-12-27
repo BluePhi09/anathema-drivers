@@ -41,7 +41,15 @@ void rtw_os_log(const char *f, ...)
 	if (!host_quiet)
 		fputs(host_last, stderr);
 }
-void *rtw_os_alloc(size_t n) { __atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED); return malloc(n); }
+int host_mem_fail; __thread bool host_mem_spare;	/* FAIL: as host_dma_fail, for ordinary memory; SPARE: this thread (the made-up card's) is not meant */
+void *rtw_os_alloc(size_t n)
+{
+	int f = __atomic_load_n(&host_mem_fail, __ATOMIC_RELAXED);
+	if (f && !host_mem_spare && (f < 0 || !__atomic_sub_fetch(&host_mem_fail, 1, __ATOMIC_RELAXED)))
+		return NULL;
+	__atomic_add_fetch(&host_mem, n, __ATOMIC_RELAXED);
+	return malloc(n);
+}
 void rtw_os_free(void *p, size_t n) { __atomic_sub_fetch(&host_mem, n, __ATOMIC_RELAXED); free(p); }
 uint64_t (*host_clock)(void);				/* the test's own clock instead of the real one */
 bool (*host_sleeps)(uint64_t us);			/* a sleep on that clock, without the lock. false: not here, skip the time as usual */
@@ -72,6 +80,7 @@ void rtw_os_sleep_us(uint64_t us)
 }
 /* The driver's own threads: how many there are, and how many wait and haven't been woken since. All of them: nothing goes on by itself */
 static int workers, resting;
+volatile unsigned host_worker_nap;				/* us they get no processor for after each wake-up, as on a busy PC */
 static pthread_cond_t rests = PTHREAD_COND_INITIALIZER;
 int rtw_os_wait(void *chan, uint64_t ns)
 {
@@ -93,6 +102,11 @@ int rtw_os_wait(void *chan, uint64_t ns)
 		r = pthread_cond_timedwait(&cv, &lock, &t);
 	if (is_worker && g == generation)
 		resting--;					/* (rtw_os_wake() has counted the others) */
+	if (is_worker && host_worker_nap) {
+		rtw_os_unlock();
+		usleep(host_worker_nap);
+		rtw_os_lock();
+	}
 	return r;
 }
 void rtw_os_wake(void *chan) { (void)chan; generation++; resting = 0; pthread_cond_broadcast(&cv); }

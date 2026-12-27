@@ -40,8 +40,10 @@ clang++ -std=gnu++17 $CF ../AnxWiFi80211/test/test_beacon.cpp -o "$t/test_beacon
 bash ../AnxWiFi80211/test/test_iface_stop.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_unload.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_restart.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_back.sh "$t" -fsanitize=address,undefined
 MUTANTS=1 bash test/test_eth_restart.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
+bash ../AnxWiFi80211/test/test_offer_again.sh "$t"
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
 # (ath9k and rtw88 are Rtw89Backend.cpp under another name)
@@ -99,6 +101,19 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# the machine stands still for seconds while the link is up: it stays, and an access point that is gone is still noticed
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_stall.cpp $O -o "$t/test_stall"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_stall"
+OBJS=$O INC=$t/rekey bash test/mutants_stall.sh
+# a whole start: the firmware fails at each command of it, and each request for a lock, a thread or an event source is refused once
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_start_mt76.cpp $O -o "$t/test_start_mt76"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_start_mt76"
+OBJS=$O INC=$t/rekey bash test/mutants_start.sh
+# and a "filled" word of the receive rings that never arrives
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_hole.cpp $O -o "$t/test_hole"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_hole"
+OBJS=$O INC=$t/rekey bash test/mutants_hole.sh
+OBJS_MT=$O
 # the same source when macOS has only small pieces of memory left, as with firmware that comes long after the start
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_pieces.cpp $O -o "$t/test_pieces"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_pieces"
@@ -116,6 +131,18 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
 # an access point that loses its answers: asked again before it is given up, in all four makers' drivers
 bash test/join_tries.sh
+# there the machine stands still for seconds in the middle of a wait, and while the watchdog of qwx_xnu.c counts
+mkdir -p "$t/noinc/libkern"; : > "$t/noinc/libkern/libkern.h"
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_stall_qwx.cpp $O -o "$t/test_stall_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_stall_qwx"
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_stall_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_stall_qwx_c"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_stall_qwx_c"
+OBJS=$O INC=$t/rekey NOINC=$t/noinc bash test/mutants_stall_qwx.sh
+# a card that interrupts without end (test/host/storm.h: test_hole, test_lost_qwx, test_storm_rtw)
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" test/host/test_storm_rtw.cpp -o "$t/test_storm_rtw"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_storm_rtw"
+OBJS_MT=$OBJS_MT OBJS_QWX=$O INC=$t/rekey bash test/mutants_storm.sh
 # a slot that lost its power: what is kept and when it is written back
 bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
@@ -125,6 +152,10 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+	case $def in MEDIATEK | QUALCOMM)			# deleted while its thread waits for a silent card; Intel has the same wait to come
+		clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_thread_end.cpp "$@" -o "$t/test_thread_end"
+		ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/test_thread_end" ;;
+	esac
 	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"
@@ -138,6 +169,15 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
 clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_fuse_qwx.c \
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
+# and the places in the rings that the card names, right and wrong ones
+for x in ring mhi; do
+	clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_${x}_qwx.c \
+		-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_${x}_qwx"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_${x}_qwx"
+done
+NOINC=$t/noinc bash test/mutants_ring.sh
+# no memory for the Qualcomm card's rings and buffers: each request refused once (qwx_xnu.c: its packets and its memory)
+NOINC=$t/noinc bash test/nomem_qwx.sh
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
 # the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"
