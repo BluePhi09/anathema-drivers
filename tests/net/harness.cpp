@@ -504,6 +504,7 @@ int main(int argc, char **argv) {
 		if (!up1()) return 1; for (int i = 0; i < 4; i++) { inject(920000 + i); usleep(3000); } go(5, false, false); foreign("while our driver starts"); quiet("started, not enabled"); enable(); foreign("while the interface comes up"); traffic("taken over"); }
 	if (!trace && !want.empty()) for (auto &f : faults) if (on(f.name)) f.run();   // by name only: each may end the program
 	if (on("stop")) { T("stop"); down(); for (int i = 0; i < 4; i++) { inject(930000 + i); usleep(3000); } clockStep(50000000); foreign("after stop()"); T("start again"); if (!up1()) return 1; T("enable again"); enable(); T("run again"); traffic("started again"); drv->disable(nif); down(true); }
+	if (want.empty()) { phase = "taken-out"; takenOut(); }
 	if (chip->vendor == 0x8086) printf("note  settings memory: %u reads, %u write or erase commands\n", nvmReads, nvmWrites);
 	printf("%s: %d checks, %d failed, %u resets, %u interrupts\n", bad ? "FAILED" : "passed", checks, bad, resets, isrs); return bad ? 1 : 0;
 }
