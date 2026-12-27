@@ -383,6 +383,7 @@ public:
 	bool pskToo = false, saeHold = false, saeHeld = false, saeTold = false;
 	int saeReason = 0;
 	SaeFails saeFails;
+	bool authAnswered = false;  /* the last join got past the authentication */
 	int joinOnce(const WiFiJoinParams &p, bool psk);
 	struct anx_sae sae;         /* a join's, wiped when its authentication is over. Control thread */
 	struct { uint16_t len; uint8_t body[ANX_SAE_FRAME_MAX]; } saeIn[4];     /* the access point's: commit and confirm may come at once. evLock */
@@ -3229,7 +3230,7 @@ int IwlBackend::saeAuth()
 	memcpy(hdr + 4, cur.r.bssid, 6);
 	memcpy(hdr + 10, mac, 6);
 	memcpy(hdr + 16, cur.r.bssid, 6);
-	while (nowMs() < deadline && !joinCancelled()) {
+	while (nowMs() < deadline && !joinCancelled()) {       /* also when powerOff() waits for us: seen after 0.7 s at most */
 		const bool first = sae.state == ANX_SAE_COMMITTED;
 		if (first ? commits >= 3 + (int)sae.tokens : confirms >= 3)
 			break;
@@ -3244,8 +3245,6 @@ int IwlBackend::saeAuth()
 		const uint64_t until = nowMs() + (first ? 700 : 400);
 		for (bool send = false; !send && nowMs() < until;) {
 			const uint32_t got = waitEvents(EV_AUTH | EV_DEAUTH | EV_QUIT, (uint32_t)(until - nowMs()) + 1);
-			if (!up)
-				return kWiFiErrNotUp;   /* powerOff() is waiting for us: the machine goes to sleep, or Wi-Fi off */
 			if (got & (EV_DEAUTH | EV_QUIT))
 				return got & EV_QUIT ? kWiFiErrNotUp : confirms ? kWiFiErrAuth : 16;
 			if (!(got & EV_AUTH))
@@ -3462,6 +3461,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		return joinOnce(p, false);
 	const uint64_t t0 = nowMs();
 	int r = 0, first = 0;
+	const SaeFails before = saeFails;
 	bool psk = saeFails.tired(p.ssid, p.ssidLen, t0);
 	saeHeld = saeTold = false;
 	for (int attempt = 0;; attempt++) {
@@ -3478,6 +3478,8 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		}
 		if (!first || saeTold)
 			first = r;
+		if (psk && attempt && !authAnswered)
+			saeFails = before;              /* silent to WPA2 as well: it is gone or starting anew, not bad at WPA3 */
 		if (psk || saeStep == kSaeNone || r == kWiFiErrNotUp || joinCancelled() || fwDead)
 			break;                          /* WPA3 had no part in it */
 		const bool password = saeStep == kSaeTried && r == kWiFiErrAuth;
@@ -3503,6 +3505,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 
 int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
 {
+	authAnswered = false;
 	if (linkState != kLinkDown)
 		doDisconnect(3 /* leaving */, true);
 	const Bss *b = findBss(p);
@@ -3683,6 +3686,7 @@ int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
 		return kWiFiErrTimeout;
 	}
 	LOG("authenticated");
+	authAnswered = true;
 	ok = false;
 	IOLockLock(evLock);
 	answerWanted = 0x10;

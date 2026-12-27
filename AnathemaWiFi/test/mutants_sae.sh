@@ -8,13 +8,13 @@ S=src/wpa/sae.c; W=src/wpa/wpa.c; B=src/iwl/IwlBackend.cpp; E=src/crypto/ec_p256
 one() {         # N FILE WHAT FROM TO
 	t=$d/$1/AnathemaWiFi; mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/$1/"
 	grep -qF -- "$4" "$2" || { echo "'$4' is not in $2" > "$d/$1.bad"; return; }
-	F=$4 T=$5 perl -0777 -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t' "$2" > "$t/$2"
+	F=$4 T=$5 perl -0777 -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); exit 9 if $i < 0; substr($_, $i, length $f) = $t' "$2" > "$t/$2" || { echo "its text is not in $2 any more: $3" > "$d/$1.bad"; return; }
 	case $2 in
 	$S|$E) (cd "$t" && nice -n 39 clang -w -O2 $C -o "$d/$1.x") || { echo "does not compile: $3" > "$d/$1.bad"; return; } ;;
 	*) nice -n 39 clang -w -O1 -g -fsanitize=address,undefined -c "$t/$W" -o "$d/$1.o" &&
 	   nice -n 39 clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_sae_drv.cpp" $(echo $OBJS | tr ' ' '\n' | grep -v '/wpa\.c\.o$') "$d/$1.o" -o "$d/$1.x" || { echo "does not compile: $3" > "$d/$1.bad"; return; } ;;
 	esac
-	ASAN_OPTIONS=detect_leaks=0 timeout 240 "$d/$1.x" > /dev/null 2>&1; r=$?
+	ASAN_OPTIONS=detect_leaks=0 timeout ${LIMIT:-600} "$d/$1.x" > /dev/null 2>&1; r=$?
 	[ $r = 0 ] && echo "NOT caught: $3" > "$d/$1.bad"
 	# a slow computer isn't a test that noticed: only a mutant that waits for ever by design may end this way
 	case $r,$3 in 124,*'without end'*) ;; 124,*) echo "ran out of time, nothing shown: $3" > "$d/$1.bad" ;; esac
@@ -62,6 +62,7 @@ try $B 'refused passwords are not counted' 'password ? 2 : ' 'password ? 0 : '
 try $B 'a refused association is forgotten' 'saeStep == kSaeDone ? SaeFails::kEnough : 3' 'saeStep == kSaeDone ? 0 : 3'
 try $B 'the failures are not remembered' 'bool psk = saeFails.tired(p.ssid, p.ssidLen, t0);' 'bool psk = false;'
 try $B 'a success is not remembered' '				saeFails.good();' '				;'
+try $B 'a router starting anew counts as bad at WPA3' '			saeFails = before; ' '			; '
 try src/wpa/sae_fails.h 'WPA2 for good' ' && now - at < kForget' ''
 try $B 'goes on after being called off' 'r == kWiFiErrNotUp || joinCancelled()' 'false'
 try $B 'WPA3 without protected management frames' '(psk || anx_pmf_negotiate(rsn, rsnLen, pmfCan, 1) < 0)' '(psk)'
@@ -76,7 +77,7 @@ try $B 'where it is not offered' 'if (!anx_sae_offered(' 'if (0 && !anx_sae_offe
 try $B 'our confirm is forgotten' 'if (saeGot && send) {' 'if (0) {'
 try $B 'commits without end' 'commits >= 3 + (int)sae.tokens' 'false'
 try $B 'the exchange stays in memory' '		anxWipe(&sae, sizeof sae);
-		if (r) {' '		if (r) {'
+		if (r && joinCancelled()) {' '		if (r && joinCancelled()) {'
 try $B 'the first frame counts' '		if (saeWanted && sub == 0xb0) {' '		if (saeWanted && sub == 0xb0 && !saeGot) {'
 try $B 'a full queue' 'saeGot < 4 && ' ''
 try $B 'quitting' 'if (got & (EV_DEAUTH | EV_QUIT))' 'if (false)'
@@ -87,9 +88,7 @@ try $B 'the front end hears of a wrong password' 'doDisconnect(r > 0 ? (uint16_t
 try $B 'silence taken for a wrong password' 'return confirms ? kWiFiErrTimeout : 16;' 'return kWiFiErrTimeout;'
 try $B 'a goodbye taken for a wrong password' 'confirms ? kWiFiErrAuth : 16;' 'kWiFiErrAuth;'
 try $B 'the log does not name the tokens' 'sae.status == 76 ?' 'false ?'
-try $B 'the exchange goes on as the machine goes to sleep' '			if (!up)
-				return kWiFiErrNotUp;   /*' '			if (false)
-				return kWiFiErrNotUp;   /*'
+try $B 'the exchange goes on as the machine goes to sleep' 'while (nowMs() < deadline && !joinCancelled()) {' 'while (nowMs() < deadline) {'
 try $B 'the handshake goes on as the machine goes to sleep' '		if (!up) {                              /* powerOff() waits' '		if (false) {                              /* powerOff() waits'
 try $B 'a wrong password is not named' '	if (wrong) {' '	if (false) {'
 wait

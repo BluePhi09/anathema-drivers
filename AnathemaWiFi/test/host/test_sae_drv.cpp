@@ -226,6 +226,10 @@ static void mixed(const FakeCard &c)
 		int r = a.go();
 		T(r == 16 && a.cl.downs == 1 && a.cl.reason == 16 && !a.joined(), "nothing works: %d, reason %d, told %u times", r, a.cl.reason, a.cl.downs);
 		T(nowMs() - a.t0 < 15000, "nothing works: %llu ms", (unsigned long long)(nowMs() - a.t0));
+		/* a router that starts anew was silent, not bad at WPA3: when it is back, WPA3 at once */
+		a.dead = false; a.how = 0; a.sae = 0; a.there = false; a.cl.downs = 0;
+		r = a.go(); WiFiLinkInfo li; a.b->getLinkInfo(&li);
+		T(r == kWiFiOK && li.security == kWiFiSecWPA3SAE, "the router is back: %d, joined with %x", r, li.security);
 		a.clean("nothing works");
 	}
 	{       /* called off in the middle: no second try, and it isn't held against the network */
