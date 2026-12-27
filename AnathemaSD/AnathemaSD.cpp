@@ -20,6 +20,7 @@
 #include "../shared/dma_low.h"
 #include "src/pci_kept.h"
 #include "../shared/pci_again.h"
+#include "../shared/pci_d3.h"
 #include "../shared/pci_quiet.h"
 #include "src/rtsx.h"
 #include "src/sdhc.h"
@@ -96,7 +97,7 @@ public:
     bool run();
     bool interrupted();                                 // primary interrupt: only masks and says whether it was ours
     void wake();
-    void pause(bool sleep);                             // returns with the slot quiet: no power, no transfer; requests wait
+    void pause(bool sleep, bool d3);                    // returns with the slot quiet: no power, no transfer; requests wait
     void resume();
     void end();                                         // the thread is gone when this returns
     void free() override;
@@ -156,7 +157,7 @@ private:
     uint64_t blocks;
     SDRequest *first, *last;                            // under os.lock, like the next two lines
     bool stopping() const { return wantPause || wantEnd; }
-    bool wantPause, forSleep, paused, wantEnd, ended, running, registered;
+    bool wantPause, forSleep, forD3, paused, wantEnd, ended, running, registered;
     bool ejectWanted;
     uint32_t witnessed, takeTime, checkTime, changedAsleep;     // for ioreg: blocks, microseconds before and after sleep, cards written elsewhere
     uint64_t busy, moved;                               // for ioreg: microseconds in transfers, bytes
@@ -241,10 +242,11 @@ void AnathemaSDSlot::wake() {
     IOLockUnlock(os.lock);
 }
 
-void AnathemaSDSlot::pause(bool sleep) {
+void AnathemaSDSlot::pause(bool sleep, bool d3) {
     IOLockLock(os.lock);
     if (running && !wantEnd) {
         forSleep = sleep;
+        forD3 = d3;
         wantPause = true;
         os.hurry = sdNow() + HURRY_REQUEST;
         os.woken = true;
@@ -300,6 +302,7 @@ bool AnathemaSDSlot::serializeProperties(OSSerialize *s) const {
 }
 
 void AnathemaSDSlot::loop() {
+    bool inD3 = false;                                  // unloaded in the middle of a sleep
     IOLockLock(os.lock);
     while (!wantEnd) {
         if (wantPause) {
@@ -319,7 +322,7 @@ void AnathemaSDSlot::loop() {
             IOLockWakeup(os.lock, &paused, false);
             while (wantPause) IOLockSleep(os.lock, &wantPause, THREAD_UNINT);
             paused = false;
-            if (wantEnd) break;
+            if (wantEnd) { inD3 = forD3; break; }
             os.hurry = 0;
             IOLockUnlock(os.lock);
             afterSleep();
@@ -347,7 +350,7 @@ void AnathemaSDSlot::loop() {
         IOLockLock(os.lock);
     }
     IOLockUnlock(os.lock);
-    host->quiet();
+    if (!inD3) host->quiet();                           // in D3 it is quiet already, and no register answers
     online = false;
     for (;;) {
         IOLockLock(os.lock);
@@ -546,7 +549,7 @@ private:
     int slots;
     uint32_t flags;
     const RTSXChip *reader;                             // NULL: a standard controller
-    bool pm, asleep, down;
+    bool pm, asleep, down, sleepsD3;
 };
 OSDefineMetaClassAndStructors(AnathemaSD, IOService)
 
@@ -565,7 +568,7 @@ bool AnathemaSD::start(IOService *provider) {
     if (!pci || !pci->open(this)) { pci = NULL; IOService::stop(provider); return false; }
     pci->retain();
     uint32_t id = pci->configRead32(kIOPCIConfigVendorID);
-    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     pci->setMemoryEnable(true);
     anaPCIQuiet(pci);
 
@@ -656,7 +659,7 @@ void AnathemaSD::interrupt(IOInterruptEventSource *, int) { for (int i = 0; i < 
 void AnathemaSD::pauseAll(bool sleep) {
     if (asleep) return;
     asleep = true;
-    for (int i = 0; i < slots; i++) slot[i]->pause(sleep);
+    for (int i = 0; i < slots; i++) slot[i]->pause(sleep, sleep && sleepsD3);
     if (irq) irq->disable();
     anaPCIQuiet(pci);
 }
@@ -664,7 +667,7 @@ void AnathemaSD::pauseAll(bool sleep) {
 void AnathemaSD::resumeAll() {
     if (!asleep || down) return;
     asleep = false;
-    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     pci->setMemoryEnable(true);
     if (!reader) {
         sd_os cfg = {};

@@ -50,7 +50,9 @@
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
 #include "../shared/irq_storm.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOGatedOutputQueue.h>
@@ -96,6 +98,10 @@ public:
         if (provider == pci && provider->isOpen(this)) provider->close(this);
         return IOEthernetController::didTerminate(provider, options, defer);
     }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
+    }
     void free() override;
 
     bool createWorkLoop() override;
@@ -107,6 +113,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    IOReturn sleepGated(void *stopping, void *, void *, void *);
     void systemWillShutdown(IOOptionBits specifier) override {
         anaNetShutdown(this, workLoop, specifier);
         IOEthernetController::systemWillShutdown(specifier);
@@ -153,6 +160,8 @@ private:
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
     bool up;                 /* the interface is up; enabled: and the chip runs */
+    bool sleepsD3, attached; /* attached: start() is through and stop() has not begun */
+    bool inD3() const { return asleep && sleepsD3; }   /* no register answers */
     bool enabled, promisc, allMulti, asleep;
     AnaCard card;            /* is it there, how long may a call wait for it */
     struct AnaHole hole;
@@ -705,6 +714,7 @@ bool AnathemaIGC::passedBy() {
 }
 
 bool AnathemaIGC::interruptFilter(IOFilterInterruptEventSource *) {
+    if (inD3()) return false;   /* a neighbour on the same line, or a late message */
     if (intrMode == kIntrMSIX) { anaCame(&storm); return true; }   /* our own vector; EIAC already cleared its cause */
     uint32_t icr = IGC_READ_REG(&hw, IGC_ICR);   /* reading clears */
     if (icr == 0 || icr == 0xFFFFFFFF) return anaNotOurs(&card);
@@ -717,6 +727,7 @@ bool AnathemaIGC::interruptFilter(IOFilterInterruptEventSource *) {
 
 /* igc_intr_queue and igc_intr_link, both on the one vector */
 void AnathemaIGC::interrupt(IOInterruptEventSource *, int) {
+    if (inD3()) return;
     uint32_t icr = __sync_fetch_and_and(&pendingIcr, 0);
     if (intrMode == kIntrMSIX) icr |= IGC_READ_REG(&hw, IGC_ICR);
     uint32_t tx = txCons, rxAt = rxNext;
@@ -740,6 +751,7 @@ void AnathemaIGC::interrupt(IOInterruptEventSource *, int) {
 /* once a second: link changes and anything a lost interrupt left behind (igc_watchdog's place) */
 void AnathemaIGC::tick(IOTimerEventSource *src) {
     if (!up) return;
+    if (inD3()) { src->setTimeoutMS(1000); return; }
     src->setTimeoutMS(card.rest ? ANA_POLL_MS : 1000);
     if (card.rest && ++polls % (1000 / ANA_POLL_MS)) {
         txeof();
@@ -837,7 +849,7 @@ bool AnathemaIGC::start(IOService *provider) {
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
-    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     anaPCIQuiet(pci);   /* on again once the chip is reset and has our ring addresses */
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
@@ -922,7 +934,8 @@ bool AnathemaIGC::start(IOService *provider) {
 
     queue = getOutputQueue();
     if (!queue) { LOG("no output queue"); goto fail; }
-    if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
+    attached = true;
+    if (!attachInterface((IONetworkInterface **)&netif, false)) { attached = false; LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
     registerService();
@@ -938,6 +951,8 @@ fail:
 }
 
 void AnathemaIGC::stop(IOService *provider) {
+    if (workLoop)   /* no sleepGated beside or after this */
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaIGC::sleepGated), this, this);
     if (netif) {
         detachInterface(netif, true);
         netif->release();
@@ -1014,6 +1029,17 @@ IOReturn AnathemaIGC::registerWithPolicyMaker(IOService *policyMaker) {
     return policyMaker->registerPowerDriver(this, states, 2);
 }
 
+/* before D3: the chip stopped, also if the family left the interface up; the tick starts it again after waking */
+IOReturn AnathemaIGC::sleepGated(void *stopping, void *, void *, void *) {
+    if (stopping) attached = false;
+    if (!attached || !enabled) return kIOReturnSuccess;
+    anaBegin(&card, 2000);
+    hwStop();
+    enabled = false;
+    card.next = 0;
+    return kIOReturnSuccess;
+}
+
 IOReturn AnathemaIGC::setPowerState(unsigned long state, IOService *) {
     anaPCIBackForget(&back);
     if (state && pci && asleep) {
@@ -1022,6 +1048,8 @@ IOReturn AnathemaIGC::setPowerState(unsigned long state, IOService *) {
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
+    if (!state && !asleep && sleepsD3 && attached)
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaIGC::sleepGated), this);
     asleep = state == 0;
     return IOPMAckImplied;
 }
@@ -1033,7 +1061,7 @@ IOReturn AnathemaIGC::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaIGC::setHardwareAddress(const IOEthernetAddress *addr) {
     memcpy(hw.mac.addr, addr->bytes, ETHER_ADDR_LEN);
-    igc_rar_set(&hw, hw.mac.addr, 0);
+    if (!inD3()) igc_rar_set(&hw, hw.mac.addr, 0);
     return kIOReturnSuccess;
 }
 
@@ -1073,7 +1101,7 @@ IOReturn AnathemaIGC::selectMedium(const IONetworkMedium *medium) {
                                 medium == medium10f ? ADVERTISE_10_FULL :
                                 medium == medium10h ? ADVERTISE_10_HALF : AUTONEG_ADV_DEFAULT;
     setSelectedMedium(medium);
-    if (up) bringUp();
+    if (up && !inD3()) bringUp();
     return kIOReturnSuccess;
 }
 
