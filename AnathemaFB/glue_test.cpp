@@ -119,6 +119,7 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
 	IOFilterInterruptEventSource *irqSource = nullptr;
+	bool hasVblank() { return irqSource != nullptr; }
 	IOTimerEventSource *plugTimer = nullptr;
 	bool plugAsked = true;
 	uint32_t gtStorms = 0;

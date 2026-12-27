@@ -73,7 +73,7 @@ struct FBHW {
 	struct AnaPCIBack *bochsBack;  // its config space as it was while the card ran (shared/pci_back.h), may be missing
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
 	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
-	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
+	uint32_t head;                 // virtio, Intel: the output this framebuffer shows
 };
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
@@ -155,6 +155,8 @@ void virtioFree(FBHW *h);
 FBKind intelKind(uint16_t did);
 bool intelProbe(FBHW *h);          // reads what the firmware left running; false = leave it to IONDRV
 bool intelStart(FBHW *h);          // EDID, mode list, cursor buffer
+uint32_t intelHeads(FBHW *h);      // framebuffers this chip needs, known after the first one's intelStart
+bool intelAttachHead(FBHW *h, FBHW *primary, uint32_t index);      // h uses primary's mappings and state: primary must outlive it
 bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
