@@ -891,6 +891,12 @@ static unsigned otherDisplayBars(IOPCIDevice *card, AddrRange *out, unsigned max
     return n;
 }
 
+bool mk_other_display(IOPCIDevice *card)
+{
+    AddrRange r;
+    return otherDisplayBars(card, &r, 1) != 0;
+}
+
 void mk_boot_screen_rebase(IOPCIDevice *card, uint64_t bar1, uint64_t size)
 {
     mk_screen sc;
