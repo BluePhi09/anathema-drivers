@@ -687,6 +687,13 @@ bool intelPower(FBHW *h, bool on)
 	return false;
 }
 
+bool intelWake(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in && in->setsModes && !idResume(&in->d)) { FB_LOG("intel: the display engine doesn't start after the sleep"); return false; }
+	return intelPower(h, true);
+}
+
 void intelIrqEnable(FBHW *h, bool on)
 {
 	if (!intelInterrupts(h)) return;

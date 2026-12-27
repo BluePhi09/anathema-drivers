@@ -1008,6 +1008,36 @@ static void coldSweeps()
 		}
 }
 
+// a system sleep: the chip comes back as the power-on left it, or reset by whoever hands it to a VM
+static void systemSleep()
+{
+	FBMode list[16];
+	CHECK(idEdidModes(kEdid, 128, list, 16) > 3, "modes");
+	for (int st : {kNever, kReset})
+		for (Kind k : {kDVI, kDP}) {
+			Chip c = nothing(kReset, 2, k == kDP);
+			IDisp d = driver(c);
+			CHECK(idColdStart(&d) && mode(&d, list[0]) && c.shows(), "start\n%s", c.log.c_str());
+			for (int round = 0; round < 3; round++) {
+				idIrqEnable(&d, true, true);
+				idIrqDisable(&d);
+				CHECK(idSetPower(&d, false) && c.dark(), "off\n%s", c.log.c_str());
+				c = nothing((Start)st, 2, k == kDP);
+				CHECK(idResume(&d) && idSetPower(&d, true) && c.shows(), "%s, round %d: dark after the sleep\n%s", kStart[st], round, c.log.c_str());
+				idIrqEnable(&d, true, true);
+				c.vblank();
+				c.plug(1, true);
+				CHECK(idIrq(&d) == (kIDEvVblank | kIDEvHotplug), "interrupts after the sleep");
+				rules(c, "a system sleep");
+			}
+			idIrqDisable(&d);
+			idSetPower(&d, false);
+			c = nothing(kNever, 2, k == kDP);
+			c.stuck = Chip::kWell2;                              // it doesn't come back: an end, and no output switched
+			CHECK(!idResume(&d) && !c.shows(), "a power well that stays off");
+		}
+}
+
 static void interrupts()
 {
 	for (int p = 0; p < 3; p++) {                          // the firmware's picture: a vertical blank, no sockets
@@ -1116,6 +1146,7 @@ int main()
 	leftovers();
 	coldSweeps();
 	interrupts();
+	systemSleep();
 	unarmed();
 	faults();
 	sweeps();

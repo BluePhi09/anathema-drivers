@@ -727,6 +727,15 @@ static bool hswCold(IDisp *d)
 	return true;
 }
 
+// Skylake PRM vol. 12, display initialization sequence: after S3 all of it is due again, also well 2 and the data buffer
+bool idResume(IDisp *d)
+{
+	if (d->gen != kIDGen9 || !d->cold || d->on) return true;
+	if (!gen9Cold(d)) return false;
+	rmw(d, SHOTPLUG, 0, 0x101010);
+	return true;
+}
+
 bool idColdStart(IDisp *d)
 {
 	if (!(d->gen == kIDGen9 ? gen9Cold(d) : hswCold(d))) return false;

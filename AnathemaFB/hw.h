@@ -157,6 +157,7 @@ void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
 bool intelPower(FBHW *h, bool on);
+bool intelWake(FBHW *h);          // intelPower(on) out of a system sleep
 bool intelInterrupts(FBHW *h);    // a vertical blank from the chip; hot plug only with real mode sets
 bool intelSwitches(FBHW *h);      // Gen9 with kANFBGen9Off: only the output's power, at the firmware's timing
 bool intelDark(FBHW *h);          // it was to come on and didn't, and another try makes sense (a DisplayPort monitor that is slow or off)

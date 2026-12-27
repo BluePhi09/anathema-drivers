@@ -195,6 +195,7 @@ bool idSetPower(IDisp *d, bool on)
 	return lightsUp(d);
 }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
+bool idResume(IDisp *) { return true; }
 bool idSetMode(IDisp *d, IDState *) { return lightsUp(d); }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }

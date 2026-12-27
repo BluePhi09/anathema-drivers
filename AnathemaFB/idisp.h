@@ -132,6 +132,7 @@ bool idProbe(IDisp *d);                    // finds the running output, reads it
 bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough, or no monitor was on): turns
                                            // off what is half on, finds a port with a monitor and reads it; no mode is set yet.
                                            // true with sink.edidLen 0: no monitor now. false: the chip can't be used
+bool idResume(IDisp *d);                   // before idSetPower(true) out of a system sleep: clocks and wells may be gone
 uint32_t idPlugged(IDisp *d);              // the sockets with something in them now, as a mask
 bool idFindMonitor(IDisp *d, uint32_t sockets);   // the first of these with a monitor that says what it is: ddi, link and sink are
                                            // its. For a copy of the output while that still runs elsewhere; false: d as before
