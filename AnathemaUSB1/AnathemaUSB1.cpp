@@ -46,6 +46,7 @@ struct Host {
 	IOPCIDevice *ehci; IOMemoryMap *ehciMap; volatile uint32_t *ports; unsigned portCount;
 	HandPort hand[15];
 	uint64_t handAt; unsigned handSearches;
+	unsigned untaken;               // input devices macOS did not take
 
 	void watchPorts();
 	void dropPorts();
@@ -187,10 +188,12 @@ bool hostBack(Host *h)
 	return true;
 }
 
+// tried again every 10 seconds, perhaps for ever
+static void hostNotTaken(Host *h, const HidInfo *i) { if (h->untaken++ < 5) hostLog(h, "macOS did not take %04x:%04x", i->vendor, i->product); }
 void *hostHidNew(Host *h, const HidInfo *i)
 {
 	AnathemaUSB1HID *d = new AnathemaUSB1HID;
-	if (!d) return NULL;
+	if (!d) { hostNotTaken(h, i); return NULL; }
 	d->host = h;
 	d->keeper = h->owner;
 	d->keeper->retain();
@@ -213,7 +216,7 @@ void *hostHidNew(Host *h, const HidInfo *i)
 		}
 	}
 	OSSafeReleaseNULL(p);
-	if (!ok) { hostLog(h, "macOS did not take %04x:%04x", i->vendor, i->product); d->release(); return NULL; }
+	if (!ok) { hostNotTaken(h, i); d->release(); return NULL; }
 	hostLog(h, "%04x:%04x %s", i->vendor, i->product, d->product[0] ? d->product : i->protocol == 1 ? "keyboard" : i->protocol == 2 ? "mouse" : "input device");
 	return d;
 }
@@ -456,7 +459,7 @@ public:
 		PMinit();
 		provider->joinPMtree(this);
 		registerPowerDriver(this, const_cast<IOPMPowerState *>(states), 2);
-		hostLog(&h, "version 1.0.3, %04x:%04x", h.pci->configRead16(kIOPCIConfigVendorID), h.pci->configRead16(kIOPCIConfigDeviceID));
+		hostLog(&h, "version 1.0.4, %04x:%04x", h.pci->configRead16(kIOPCIConfigVendorID), h.pci->configRead16(kIOPCIConfigDeviceID));
 		registerService();
 		return true;
 	}

@@ -38,7 +38,7 @@ bool hostNextOut(Host *, OutReport *);
 #define USB1_POOL 32768                         // bytes, in one piece, below 4 GB, page aligned
 enum { kPipes = 24, kDevs = 16, kHids = 16, kTree = 63, kCtlData = 4096, kPipeData = 64, kMaxReport = 256 };
 enum { kUCtl = kTree, kULast, kULastTD, kUPipe, kUCtlTD = kUPipe + 3 * kPipes, kUnits = kUCtlTD + kCtlData / 8 + 4 };
-enum { kErrTimeout = -1, kErrStall = -2, kErrIO = -3, kErrOdd = -4, kErrGone = -5 };
+enum { kErrTimeout = -1, kErrStall = -2, kErrIO = -3, kErrOdd = -4, kErrGone = -5, kErrNotTaken = -6 };        // NotTaken: macOS had no room for it
 
 struct Unit { volatile uint32_t w[4]; uint32_t pad[4]; };       // a queue head, endpoint or transfer descriptor
 struct Usb1Mem {

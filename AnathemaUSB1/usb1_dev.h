@@ -160,6 +160,7 @@
 		char name[64] = "";
 		if (iname) string(d, iname, name, sizeof(name));
 		int found = 0;
+		bool refused = false;
 		const uint8_t *in = NULL, *hd = NULL;
 		for (unsigned i = 0; i + 2 <= total && c[i] >= 2 && c[i] <= total - i; i += c[i]) {
 			const uint8_t *e = c + i;
@@ -168,10 +169,12 @@
 			else if (e[1] == 5 && in && hd && e[0] >= 7 && (e[2] & 0x80) && (e[3] & 3) == 3) {
 				r = hid(d, in, hd, e, release, name);
 				in = NULL;
+				if (r == kErrNotTaken) { refused = true; continue; }    // its other half may do
 				if (r < 0) return r;
 				found += r;
 			}
 		}
+		if (!found && refused) return kErrNotTaken;             // a moment without memory: port() tries again
 		if (!found) hostLog(h, "%04x:%04x is no keyboard, mouse or hub: left alone", d.vendor, d.product);
 		return found ? 1 : 0;
 	}
@@ -238,7 +241,7 @@
 		if (!again) {
 			HidInfo i = { d.vendor, d.product, release, in[6], in[7], in[2], hd[4], 0x55000000u | (d.path & 0xffffff), name, rd, n };
 			slot->hid = hostHidNew(h, &i);
-			if (!slot->hid) { closePipe(*p); return up ? 0 : kErrGone; }
+			if (!slot->hid) { closePipe(*p); return up ? kErrNotTaken : kErrGone; }
 			slot->path = d.path; slot->vendor = d.vendor; slot->product = d.product; slot->interface = in[2]; slot->sum = sum;
 		}
 		if (!up) return kErrGone;                       // the slot stays parked
