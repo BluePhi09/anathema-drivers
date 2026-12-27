@@ -32,7 +32,8 @@ static size_t my_strlcat(char *d, const char *s, size_t n) { const size_t l = st
 
 static std::atomic<int> objects;
 static std::atomic<int> failAt, asked;                  // the failAt-th thing the driver asks for is not there (0: all are)
-static bool refused() { return ++asked == failAt; }
+static bool failOn;                                     // and nothing after it either: memory stays short
+static bool refused() { const int n = ++asked; return n == failAt || (failOn && failAt && n > failAt); }
 struct OSObject {
     mutable std::atomic<int> refs;
     void *operator new(size_t n) { return calloc(1, n); }      // the kernel's is cleared too
@@ -73,13 +74,33 @@ struct IORegistryEntry : OSObject {
     static IORegistryEntry *getRegistryRoot() { return nullptr; }
     const char *getName(const IORegistryPlane * = nullptr) const { return "PAD0"; }
     bool compareName(OSString *s, OSString ** = nullptr) const { return names.count(s->s); }
+#ifdef TEST_NOMEM                  // a registry that keeps what it is told and can be short of memory
+    std::map<std::string, OSObject *> properties;
+    static std::map<std::string, IORegistryEntry *> paths;
+    static IORegistryEntry *fromPath(const char *path, const IORegistryPlane *) { if (!paths.count(path) || refused()) return nullptr; paths[path]->retain(); return paths[path]; }
+    OSIterator *getChildIterator(const IORegistryPlane *) { if (refused()) return nullptr; auto *i = new OSIterator; i->a = children; return i; }
+    static std::string keyOf(const char *k) { return k; } static std::string keyOf(const OSString *k) { return k->s; }
+    bool put(const std::string &k, OSObject *o) { if (refused()) return false; o->retain(); if (properties.count(k)) properties[k]->release(); properties[k] = o; return true; }
+    template <class K> bool setProperty(K k, OSObject *o) { return put(keyOf(k), o); }
+    template <class K> bool setProperty(K k, const char *v) { auto *o = OSString::withCString(v); const bool ok = o && put(keyOf(k), o); if (o) o->release(); return ok; }
+    template <class K> bool setProperty(K k, bool v) { return setProperty(k, (unsigned long long)v, 1); }
+    template <class K> bool setProperty(K k, unsigned long long v, unsigned bits) { auto *o = OSNumber::withNumber(v, bits); const bool ok = o && put(keyOf(k), o); if (o) o->release(); return ok; }
+    template <class K> OSObject *getProperty(K k) const { auto i = properties.find(keyOf(k)); return i == properties.end() ? nullptr : i->second; }
+    template <class K> OSObject *copyProperty(K k) const { auto *o = getProperty(k); if (o) o->retain(); return o; }
+    template <class K> void removeProperty(K k) { auto i = properties.find(keyOf(k)); if (i != properties.end()) { i->second->release(); properties.erase(i); } }
+    void free() override { for (auto &p : properties) p.second->release(); properties.clear(); OSObject::free(); }
+#else
     OSIterator *getChildIterator(const IORegistryPlane *) { auto *i = new OSIterator; i->a = children; return i; }
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; }
     template <class K, class V> void setProperty(K, V) {}
     template <class K> OSObject *getProperty(K) const { return line ? const_cast<IORegistryEntry *>(this) : nullptr; }
+#endif
     bool line;                  // it has properties: an interrupt
     virtual bool serializeProperties(OSSerialize *) const { return true; }
 };
+#ifdef TEST_NOMEM
+std::map<std::string, IORegistryEntry *> IORegistryEntry::paths;
+#endif
 static std::vector<IORegistryEntry *> planeEntries;     // what is in the ACPI plane
 struct IORegistryIterator : OSObject { size_t at; static IORegistryIterator *iterateOver(const IORegistryPlane *, int) { return refused() ? nullptr : new IORegistryIterator; } IORegistryEntry *getNextObject() { return at < planeEntries.size() ? planeEntries[at++] : nullptr; } };
 static const char *const gIOInterruptSpecifiersKey = "s", *const gIOInterruptControllersKey = "c";
@@ -91,7 +112,12 @@ struct IOService : IORegistryEntry {
     virtual bool init() { return true; }
     virtual bool attach(IOService *p) { if (refused()) return false; under = p; return true; }
     virtual void detach(IOService *) { under = nullptr; }
+#ifdef TEST_NOMEM
+    virtual bool start(IOService *) { return !refused(); }
+    virtual IOService *probe(IOService *, int32_t *) { return this; }
+#else
     virtual bool start(IOService *) { return true; }
+#endif
     virtual void stop(IOService *) {}
     virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
     virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
@@ -177,8 +203,9 @@ static IOLock *IOLockAlloc() { if (refused()) return nullptr; locks++; return ne
 static void IOLockFree(IOLock *l) { locks--; delete l; }
 static void IOLockLock(IOLock *l) { if (beforeLock) beforeLock(); l->m.lock(); }
 static void IOLockUnlock(IOLock *l) { l->m.unlock(); }
-static void *IOMallocData(size_t n) { return refused() ? nullptr : malloc(n); }
-static void IOFreeData(void *p, size_t) { free(p); }
+static std::atomic<int> blocks;                         // memory that was not given back
+static void *IOMallocData(size_t n) { if (refused()) return nullptr; blocks++; return malloc(n); }
+static void IOFreeData(void *p, size_t) { blocks--; free(p); }
 static std::atomic<uint64_t> sleptMs, busyUs;           // how long the driver waited, and how long it kept a processor busy with it
 static void IOSleep(unsigned ms) { sleptMs += ms; clockNs += ms * 1000000ull; } static void IODelay(unsigned us) { busyUs += us; clockNs += us * 1000ull; }
 static bool loud; static std::atomic<unsigned> logLines;
