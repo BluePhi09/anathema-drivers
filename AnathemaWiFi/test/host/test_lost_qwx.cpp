@@ -179,6 +179,10 @@ int main()
 		b.poller = IOTimerEventSource::timerEventSource(o, [](OSObject *o, IOTimerEventSource *) { ((AnxQwxTarget *)o)->be->service(true); });
 		bad += stormTest("qwx", [](int n) { stormFrames = n; }, [] { return stormFrames; }, &pci, b.irq, b.poller, &b.storm);
 	}
+	{       /* no WPA3 and no protected management frames in this driver: macOS must not be told so */
+		WiFiCapabilities c{}; IOPCIDevice pci; FakeClient cl; auto *x = new QwxBackend(&pci, &pci, &cl); x->linkState = kLinkDown; x->getCapabilities(&c);
+		if ((c.securities & kWiFiSecWPA3SAE) || (c.flags & kCapProtectedMgmt)) { bad++; printf("FAIL: WPA3 offered\n"); }
+	}
 	printf(bad ? "%d FAILED\n" : "test_lost_qwx: ok\n", bad);
 	return bad != 0;
 }
