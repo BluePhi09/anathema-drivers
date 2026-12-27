@@ -973,8 +973,7 @@ static void readEdid(FBHW *h)
 			h->edidLen = n >= 256 && h->edid[126] ? 256 : 128;
 			uint32_t serial = 0x414e0000u | h->head;          // "AN" + output
 			memcpy(h->edid + 12, &serial, 4);
-			// macOS starts with the mode of the EDID's first timing, whichever we call the default: QEMU's 75 Hz (see
-			// makeModes) is written down as 60 there too
+			// macOS makes modes of the EDID's own timings too: QEMU's 75 Hz (see makeModes) is written down as 60 there
 			if (saidNothing(v->raw)) {        // (raw: its checksum still holds)
 				uint8_t *d = h->edid + 54;
 				const uint32_t across = (d[2] | (d[4] & 0xf0u) << 4) + (d[3] | (d[4] & 15u) << 8), down = (d[5] | (d[7] & 0xf0u) << 4) + (d[6] | (d[7] & 15u) << 8);
@@ -1003,7 +1002,7 @@ static void createBlob(VGPU *g, VHead *v)
 // The modes of the monitor on this output; false: not one fits into `room` bytes (0: any size, the framebuffer is made after this).
 // The rates are the monitor's, from its EDID: the host says there how often its screen shows a picture, and macOS paces frames by it.
 // One exception: QEMU writes 75 Hz where its window did not say (VNC, no window). That is nobody's rate, and on a 60 Hz host it gives
-// uneven frames, so 60 is the default there and 75 only offered.
+// uneven frames, so 60 is offered instead. Not both: macOS starts with 75 where it finds the two, whatever we call the default.
 static bool makeModes(FBHW *h, uint64_t room)
 {
 	VHead *v = headOf(h);
@@ -1044,7 +1043,7 @@ static bool makeModes(FBHW *h, uint64_t room)
 		h->native.preferred = h->modes[0].preferred = 1;
 		// nothing larger than the default (a VM window shows a bigger mode scaled down; WindowServer picked 3840x2160 when it was offered)
 		for (int i = 0; i < n; i++)
-			if (e[i].t.h <= w && e[i].t.v <= hh) add(e[i].t.h, e[i].t.v, anMilliHz(&e[i].t));
+			if (e[i].t.h <= w && e[i].t.v <= hh && !(unsaid && !i)) add(e[i].t.h, e[i].t.v, anMilliHz(&e[i].t));
 		addStdModes(h, h->native, false, w, hh, room ? room : (uint64_t)virtioStride(w) * hh);
 	}
 	IODelete(e, AnMode, N);

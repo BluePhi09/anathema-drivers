@@ -405,7 +405,7 @@ static bool offers(const FBHW &h, uint32_t w, uint32_t hh, uint32_t hz)
 	return false;
 }
 
-// the rates are the monitor's; 75 Hz from a QEMU whose window said nothing is not
+// the rates are the monitor's; 75 Hz from a QEMU whose window said nothing is nobody's and not offered
 static void rates()
 {
 	const struct { int hz; bool other; uint32_t first; } t[] = {{75, false, 60}, {144, false, 144}, {60, false, 60}, {75, true, 75}, {30, false, 30}};
@@ -416,7 +416,7 @@ static void rates()
 		CHECK(beginServed(h) && virtioStart(&h), "start");
 		CHECK((h.modes[0].refreshMilliHz() + 500) / 1000 == x.first && h.native.preferred, "%d Hz said: %u mHz first", x.hz, h.modes[0].refreshMilliHz());
 		{ AnMode m[1]; AnEdidInfo i; CHECK(edidValid(h.edid) && anEdidModes(h.edid, h.edidLen, m, 1, &i) == 1 && (anMilliHz(&m[0].t) + 500) / 1000 == x.first, "%d Hz: the EDID macOS reads says %u (valid %d)", x.hz, anMilliHz(&m[0].t), edidValid(h.edid)); }
-		CHECK(offers(h, 1920, 1080, 60) && offers(h, 1920, 1080, (uint32_t)x.hz) && offers(h, 1280, 800, 60), "60 and %d", x.hz);
+		CHECK(offers(h, 1920, 1080, 60) && offers(h, 1920, 1080, (uint32_t)x.hz) == (x.first == (uint32_t)x.hz) && offers(h, 1280, 800, 60), "60 and %d", x.hz);
 		for (uint32_t i = 0; i < h.modeCount; i++) for (uint32_t k = 0; k < i; k++)
 			CHECK(h.modes[i].srcW != h.modes[k].srcW || h.modes[i].srcH != h.modes[k].srcH || h.modes[i].refreshMilliHz() != h.modes[k].refreshMilliHz(), "twice");
 		end(h);
