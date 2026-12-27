@@ -26,6 +26,7 @@
 #include "class/cl2080.h"
 #include "class/cl0040.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
+#include "ctrl/ctrl0073/ctrl0073dp.h"
 #include "ctrl/ctrl0080/ctrl0080unix.h"
 
 /* ---- RM API ops, traced ----------------------------------------------------------------------------------------- */
@@ -197,6 +198,31 @@ static int refuse_op(nvidia_kernel_rmapi_ops_t *o)
     return 1;
 }
 
+/* DisplayPort: what the monitor says its end of the cable can do, and each attempt to train the link. The fastest one that succeeds is what the modes must
+ * fit through, and nothing else tells: the kernel API hasn't got it. Link speeds are in units of 0.27 Gbit/s a lane. */
+static void say_link(const nvidia_kernel_rmapi_ops_t *o, NvU32 st)
+{
+    static volatile int failed;
+    const void *p = o->op == NV04_CONTROL ? NvP64_VALUE(o->params.control.params) : NULL;
+    if (!p) return;
+    if (o->params.control.cmd == NV0073_CTRL_CMD_DP_CTRL && o->params.control.paramsSize == sizeof(NV0073_CTRL_DP_CTRL_PARAMS)) {
+        const NV0073_CTRL_DP_CTRL_PARAMS *c = p;
+        const NvU32 mbit = (c->data >> 8 & 0xff) * 270;
+        mk_log("display: DisplayPort link: %u lanes at %u.%02u Gbit/s (command 0x%x, data 0x%x) -> status 0x%x, error 0x%x", c->data & 0x1f, mbit / 1000,
+               mbit % 1000 / 10, c->cmd, c->data, st, c->err);
+    } else if (o->params.control.cmd == NV0073_CTRL_CMD_DP_AUXCH_CTRL && o->params.control.paramsSize == sizeof(NV0073_CTRL_DP_AUXCH_CTRL_PARAMS)) {
+        const NV0073_CTRL_DP_AUXCH_CTRL_PARAMS *a = p;
+        const int native = (a->cmd & 8) != 0, reads = (a->cmd & 3) == NV0073_CTRL_DP_AUXCH_CMD_REQ_TYPE_READ;
+        /* 0x0000 and 0x2200: the receiver's capabilities, the second one with the speeds from 8.1 Gbit/s on */
+        if (!st && native && reads && (a->addr == 0 || a->addr == 0x2200) && a->size >= 3)
+            mk_log("display: DisplayPort monitor (0x%x): version 0x%x, up to %u lanes at %u.%02u Gbit/s", a->addr, a->data[0], a->data[2] & 0x1f,
+                   a->data[1] * 270 / 1000, a->data[1] * 270 % 1000 / 10);
+        else if (st && __atomic_add_fetch(&failed, 1, __ATOMIC_ACQ_REL) <= 16)
+            mk_log("display: DisplayPort %s %s at 0x%x, %u bytes -> status 0x%x, reply 0x%x", native ? "register" : "i2c", reads ? "read" : "write", a->addr,
+                   a->size, st, a->replyType);
+    }
+}
+
 /* The modesetting core's RM calls (and ours). The line goes out before the call, so in the synchronous window the
  * record names the call the machine was in; a second line says that it came back. */
 void nvc_rmapi_op(void *ops)
@@ -224,6 +250,7 @@ void nvc_rmapi_op(void *ops)
                         (unsigned long long)((mk_now_ns() - t0) / 1000), mk_stack_low());
     else mk_trace_all("rm %s 0x%x -> 0x%x", op_name(o->op), what, st);
     if (n) step_ended(n, what);
+    say_link(o, st);
     if (st) mk_trace_error("rm %s 0x%x -> status 0x%x", op_name(o->op), what, st);
     else if (o->op == NV04_MAP_MEMORY)
         mk_trace("rm map 0x%x +0x%llx -> %p (phys 0x%llx)", o->params.mapMemory.hMemory,

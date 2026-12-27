@@ -227,9 +227,18 @@ static const char *ioctl_name(NvU32 cmd)
     }
 }
 
+/* The kernel API says whether a mode is good, not why it isn't; the call under it would. While this is set, the text goes there. Under plug_take(). */
+static char *mode_said;
+
 NvBool nvkms_ioctl_from_kapi(struct nvkms_per_open *p, NvU32 cmd, void *params, const size_t size)
 {
     NvBool r;
+    if (cmd == NVKMS_IOCTL_VALIDATE_MODE_INDEX && mode_said && size == sizeof(struct NvKmsValidateModeIndexParams)) {
+        struct NvKmsValidateModeIndexRequest *q = &((struct NvKmsValidateModeIndexParams *)params)->request;
+        mode_said[0] = 0;
+        q->pInfoString = nvKmsPointerToNvU64(mode_said);
+        q->infoStringSize = NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH;
+    }
     /* before the call, so that the synchronous record names the call the machine was in (numbers: nvkms-api.h) */
     if (cmd == NVKMS_IOCTL_GET_NEXT_EVENT) mk_trace("nvkms: next event");
     else mk_trace_all("nvkms ioctl %u (%s)", cmd, ioctl_name(cmd));
@@ -1218,6 +1227,18 @@ freed:
 
 /* ---- the modes macOS may choose (src/kext/fb.cpp) ---- */
 
+/* Every mode the modesetting core names, also those macOS is not offered, and why not. */
+static void say_named(NvU32 i, const nvc_timing *t, int valid, int preferred, int offered)
+{
+    char why[160];
+    const char *w = "";
+    if (!valid) w = mode_said && modes_why(why, sizeof(why), mode_said) ? why : "no reason given";
+    else if (!modes_usable(t)) w = "interlaced or doubled lines";
+    else if (!offered) w = "too small, or no room for it";
+    mk_log("display: monitor mode %u: %ux%u, %u.%03u Hz, %u kHz%s: %s%s", i, t->h, t->v, t->mhz / 1000, t->mhz % 1000, t->pclk_hz / 1000,
+           preferred ? ", preferred" : "", !valid ? "refused: " : *w ? "left out: " : "good", w);
+}
+
 int nvc_display_modes(nvc_modelist *l, const nvc_display *d)
 {
     struct NvKmsKapiDisplayMode mode;
@@ -1254,16 +1275,21 @@ int nvc_display_modes(nvc_modelist *l, const nvc_display *d)
         const int scaled = d->shown.h != surf_w || d->shown.v != surf_h;
         /* what is lit is in the list whatever NVKMS says: it may be the standard mode of a monitor that lists nothing */
         modes_add(l, surf_w, surf_h, &d->shown, 0, d->shown.mhz);
+        mode_said = mk_alloc(NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH);     /* no memory: the reasons are missing, nothing else */
         for (i = 0; !dark; i++) {
             NvBool valid = NV_FALSE, preferred = NV_FALSE;
             nvc_timing t;
+            int offered;
             if (kapi.getDisplayMode(kdev, kdisplay, i, &mode, &valid, &preferred) <= 0) break;
             t = timing_of(&mode.timings);
+            offered = valid && size_offered(&t) && plug_pitch(t.h, t.v, surf_align, surf_cap);
+            say_named(i, &t, valid, preferred, offered);
             if (!valid) continue;
             /* scaled: macOS goes on with a size the monitor hasn't, at any rate of what is lit; the monitor's own sizes are there beside it */
             if (scaled && t.h == d->shown.h && t.v == d->shown.v) modes_add(l, surf_w, surf_h, &t, 0, d->shown.mhz);
-            if (size_offered(&t) && plug_pitch(t.h, t.v, surf_align, surf_cap)) modes_add(l, t.h, t.v, &t, preferred, d->shown.mhz);
+            if (offered) modes_add(l, t.h, t.v, &t, preferred, d->shown.mhz);
         }
+        if (mode_said) { char *b = mode_said; mode_said = NULL; mk_free(b, NVKMS_MODE_VALIDATION_MAX_INFO_STRING_LENGTH); }
         modes_number(l);
         for (i = 0; i < l->n; i++) l->m[i].pitch = plug_pitch(l->m[i].w, l->m[i].h, surf_align, surf_cap);
     }

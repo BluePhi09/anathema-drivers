@@ -71,6 +71,11 @@ int main(void)
     modes_tell(&o, 1920, 1080, &t);
     IS(o.h_active, 1920); IS(o.h_total - o.h_active, 160); IS(o.v_total - o.v_active, 45); IS(o.h_sync_start, 1968);
     k = (uint32_t)((uint64_t)o.pclk_khz * 1000000 / ((uint64_t)o.h_total * o.v_total)); IS(k >= 59930 && k <= 59940, 1);
+    /* the reason, out of all the core says */
+    { char w[24];
+      IS(modes_why(w, sizeof(w), "2560 x 1440 @ 100 Hz\n  HRes : 1\nMode is rejected: Too fast.\nMore\n"), 1); IS(strcmp(w, "Too fast"), 0);
+      IS(modes_why(w, sizeof(w), "Mode is rejected: 0123456789012345678901234567890"), 1); IS(strlen(w), 23);
+      IS(modes_why(w, sizeof(w), "Mode is rejecte"), 0); IS(modes_why(w, sizeof(w), "Mode is rejected: "), 0); IS(modes_why(w, sizeof(w), ""), 0); IS(w[0], 0); }
     printf(bad ? "modescheck: %d FAILED\n" : "modescheck: ok\n", bad);
     return bad != 0;
 }

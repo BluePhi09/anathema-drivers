@@ -66,6 +66,7 @@ static int f_mode(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, NvU32 n, struct
     m->timings.hTotal = sock[i].w + 160; m->timings.vTotal = sock[i].h + 40;
     m->timings.pixelClockHz = m->timings.hTotal * m->timings.vTotal * 60;
     *v = *p = 1;
+    { struct NvKmsValidateModeIndexParams q = { 0 }; struct nvkms_per_open o = { 0 }; q.request.modeIndex = n; nvkms_ioctl_from_kapi(&o, NVKMS_IOCTL_VALIDATE_MODE_INDEX, &q, sizeof(q)); }
     if (n) {
         const NvU32 mhz = sock[i].more[n - 1];
         *p = 0;
@@ -229,7 +230,10 @@ int main(int argc, char **argv)
     const nvc_listed *m;
     static const NvU32 rates[] = { 59940, 144000, 1, 200000, 59945, 120000, 2 };
     for (i = 0; i < 7; i++) sock[1].more[i] = rates[i];
+    core_says = "1920 x 1080 @ 200 Hz\n  Pixel Clock      : 1.00 MHz\nMode is rejected: DP Bandwidth check failed.\n"; look_for = "200.000 Hz, 465920 kHz: refused: DP Bandwidth check failed"; found = 0;
     IS(nvc_display_modes(&l, &d), 5);                                   /* no interlaced one, none the core calls bad, 59.945 is 59.94 */
+    IS(found, 1); look_for = "monitor mode "; found = 0; IS(nvc_display_modes(&l, &d), 5); IS(found, 8);        /* each mode it names has a line, with its reason */
+    core_says = NULL; look_for = "refused: no reason given"; found = 0; IS(nvc_display_modes(&l, &d), 5); IS(found, 1); look_for = NULL; IS((void *)mode_said == NULL, 1);
     IS(l.m[0].t.mhz, 60000); IS(l.m[0].id, 2); IS(l.m[0].preferred, 1); IS(l.m[1].t.mhz, 144000); IS(l.m[2].t.mhz, 120000); IS(l.m[3].preferred, 0); IS(l.m[4].w, 800); IS(l.m[4].pitch, 3328); IS(l.m[0].pitch, 7680);
     /* a change with a flip under way: the head changes only when it is reported or given up, and the next ones are not taken for it */
     m = modes_find(&l, l.m[1].id); n = sets; i = (int)d.serial;

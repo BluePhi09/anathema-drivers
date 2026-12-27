@@ -46,6 +46,23 @@ static inline int modes_usable(const nvc_timing *t)
            !(t->flags & (MODE_INTERLACED | MODE_DOUBLESCAN));
 }
 
+/* Why the modesetting core refuses a mode: out of its many lines about it, the one that says so. 0: it gives no reason. */
+static inline int modes_why(char *out, uint32_t size, const char *said)
+{
+    static const char mark[] = "Mode is rejected: ";
+    uint32_t i, n = 0;
+    out[0] = 0;
+    for (; *said; said++) {
+        for (i = 0; mark[i] && said[i] == mark[i]; i++) { }
+        if (mark[i]) continue;
+        for (said += i; said[n] && said[n] != '\n' && n + 1 < size; n++) out[n] = said[n];
+        while (n && (out[n - 1] == '.' || out[n - 1] == ' ')) n--;
+        out[n] = 0;
+        return n != 0;
+    }
+    return 0;
+}
+
 static inline void modes_clear(nvc_modelist *l, uint32_t serial) { l->n = l->lit_w = l->lit_h = 0; l->serial = serial; }
 
 /* a before b: the one that is lit now, the monitor's own choice, then the larger ones, then the faster ones */
