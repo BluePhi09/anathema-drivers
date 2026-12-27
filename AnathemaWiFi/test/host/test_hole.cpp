@@ -138,6 +138,57 @@ int main()
 		    [] { RxRing &r = on->b->rx[0]; return (int)(on->reg(r.reg + 12) != r.tail || on->reg(MT_WFDMA0_HOST_INT_STA) >> 31); },
 		    c.b->pci, c.b->irq, c.b->poller, &c.b->storm);
 	}
+	/* A message that got lost. The card sends one when the first cause appears among those it may report, and none for a
+	 * further one while any is still set: the driver has to clear the cause without having been called. (The top bit is
+	 * ours: a register written by the driver no longer has it) */
+	enum { kRx, kOther, kDeaf };
+	for (int what : { kRx, kOther, kDeaf })
+		for (int q = 0; q < 3; q++) {
+			const char *name = what == kRx ? "lost interrupt" : what == kOther ? "lost interrupt, nothing in the rings" : "enable that never arrived";
+			static const uint32_t bits[] = { MT_INT_RX_DONE(MT7921_RXQ_MCU_WM), MT_INT_RX_DONE(MT7921_RXQ_DATA), MT_INT_RX_DONE(MT7921_RXQ_MCU_WM2) };
+			Card c;
+			auto *o = OSTypeAlloc(AnxMt76Target); o->initTarget(c.b);
+			c.b->irq = IOInterruptEventSource::interruptEventSource(o, [](OSObject *, IOInterruptEventSource *, int) {});
+			uint32_t &sta = c.reg(MT_WFDMA0_HOST_INT_STA), &ena = c.reg(MT_WFDMA0_HOST_INT_ENA);
+			c.b->irqMask = ena = bits[0] | bits[1] | bits[2] | MT_INT_TX_DONE_BAND0;
+			unsigned came = 0;
+			auto cause = [&](uint32_t bit, bool lost) {
+				if (sta >> 31) { sta |= bit; return; }
+				sta = 1u << 31 | bit;
+				if (!(ena & bit) || lost) return;
+				came++;
+				c.b->interrupt();
+			};
+			auto run = [&](unsigned ms) { for (; ms; ms--) { kitNs += 1000000; if (c.t.due <= kitNs) c.b->pollTick(&c.t); } };
+			c.t.setTimeoutMS(100);
+			for (int i = 0; i < 5; i++) { c.put(q, ok); cause(bits[q], false); }
+			T(came == 5, "%u of 5 interrupts before the fault", came);
+			if (what == kDeaf) ena = 0;
+			if (what != kOther) c.put(q, ok);
+			cause(what == kOther ? MT_INT_TX_DONE_BAND0 : bits[q], true);
+			run(200);
+			came = 0;
+			for (int i = 0; i < 200; i++) { c.put(q, ok); cause(bits[q], false); run(10); }
+			T(came == 200, "%u of the next 200 frames had an interrupt", came);
+			T(!c.b->irqDead, "given up for good");
+			/* every third one lost: no frame may wait for the slow look each time, but the fast one must end */
+			if (what != kRx) continue;
+			unsigned waited = 0;
+			for (int i = 0; i < 300; i++) {
+				c.put(q, ok); cause(bits[q], i % 3 == 0);
+				for (; !c.heard() && waited < 100000; waited++) run(1);
+				run(2);
+			}
+			T(waited < 1000, "300 frames, 100 interrupts lost: %u ms of waiting", waited);
+			for (int i = 0; i < 25; i++) { c.put(q, ok); cause(bits[q], true); run(5); }
+			T(!c.b->irqDead, "given up after 0.1 s of late interrupts");
+			for (int i = 0; i < 300; i++) { c.put(q, ok); cause(bits[q], true); run(5); }
+			T(c.b->irqDead, "a dead interrupt went unnoticed");
+			cause(bits[q], false); run(5);
+			T(!c.b->irqDead, "an interrupt came and was not noticed");
+			run(3000);
+			T(c.t.due - kitNs > 5000000ull, "still looking every 5 ms 3 s later");
+		}
 	printf("test_hole: %d checks, %d bad\n", checks, bad);
 	return bad != 0;
 }
