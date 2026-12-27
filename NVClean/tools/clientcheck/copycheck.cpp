@@ -102,7 +102,7 @@ int main()
     CHECK(!card_copy_long(&c, &away, who, sizeof(who)) && !*who);
     awayMs = 500;
     CHECK(once(&c, 1, 0, &ms) && ms >= 490 && card_copy_long(&c, &away, who, sizeof(who)) >= 490000000ull && away >= 490000000ull);
-    CHECK(once(&c, 1, 0, &ms) && ms < 200 && !card_copy_long(&c, &away, who, sizeof(who)));                 // and the next one is by the card again
+    CHECK(once(&c, 1, 0, &ms) && ms < 200 && !card_copy_long(&c, &away, who, sizeof(who)) && !away);                 // and the next one is by the card again
     CHECK(!once(&c, 0, 50, &ms) && ms < 1000 && card_copy_dead(&c));       // a lost channel: at once
     make(&silent);
     CHECK(!once(&silent, 0, 0, &ms) && ms >= 2900 && ms < 6000 && card_copy_dead(&silent));      // a card that never answers: not for ever

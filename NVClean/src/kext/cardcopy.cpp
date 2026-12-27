@@ -282,7 +282,7 @@ uint64_t card_copy_long(CardCopy *c, uint64_t *awayNs, char *who, size_t n)
 {
     IOLockLock(c->lock);
     const uint64_t ns = c->longNs;
-    *awayNs = c->awayNs;
+    *awayNs = ns ? c->awayNs : 0;
     strlcpy(who, ns ? c->who : "", n);
     c->longNs = 0;
     IOLockUnlock(c->lock);
