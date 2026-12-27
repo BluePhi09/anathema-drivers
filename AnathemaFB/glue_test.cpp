@@ -122,6 +122,8 @@ struct AnathemaFB : IOFramebuffer {
 	uint64_t darkAt = 0, swapAt = 0;
 	bool only = false;
 	bool onlyScreen() { return only; }
+	bool locked = true;
+	bool sessionLocked() { return locked; }
 	uint32_t pullLeft();
 	void monitorBack();
 	uint32_t swapLeft();
@@ -312,6 +314,10 @@ static void testPlugTold()
 	fb.darkAt = fb.ms;
 	look(4, 2999);
 	CHECK(l.calls == calls1 && !fb.noMonitor());
+	fb.locked = false;                                         // a slow lock: macOS keeps the screen until it's there
+	look(4, 60000);
+	CHECK(l.calls == calls1 && !fb.noMonitor() && t.ms == 1000);
+	fb.locked = true;
 	look(4, 1);
 	CHECK(l.calls == calls1 + 1 && fb.noMonitor());
 	fb.darkAt = 0;                                             // lit by a key: it stays told
@@ -333,6 +339,36 @@ static void testPlugTold()
 	CHECK(l.calls == calls1 + 3 && fb.noMonitor() && t.ms == 1);
 	look(5, 1);
 	CHECK(l.calls == calls1 + 4 && !fb.noMonitor());
+	// back between the dark and the lock: macOS hears of no pull; lit or locked it does
+	for (int i = 0; i < 3; i++) {
+		empty = true;
+		fb.darkAt = i < 2 ? fb.ms : 0;
+		fb.locked = i == 1;
+		look(1, 0);
+		fb.ms += 4000;
+		if (i == 1) fb.darkAt = fb.ms;
+		empty = false;
+		look(3, 0);
+		CHECK(!!fb.swapAt == (i > 0) && fb.noMonitor() == (i > 0));
+		look(5, 1500);
+		CHECK(!fb.swapAt && !fb.noMonitor());
+	}
+	// pulled again while macOS thinks it gone: it has its display back at once, for the lock
+	fb.darkAt = 0;
+	fb.locked = false;
+	empty = true;
+	look(1, 0);
+	empty = false;
+	look(3, 5000);
+	CHECK(fb.swapAt && fb.noMonitor());
+	empty = true;
+	calls1 = l.calls;
+	look(1, 100);
+	CHECK(l.calls == calls1 + 1 && !fb.swapAt && !fb.noMonitor());
+	empty = false;
+	look(3, 1000);
+	fb.locked = true;
+	calls1 = l.calls - 4;
 	// another screen, or dark already: as before
 	fb.only = false;
 	empty = true;

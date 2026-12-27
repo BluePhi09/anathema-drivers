@@ -199,6 +199,7 @@ public:
 	void monitorBack();
 	uint32_t swapLeft();
 	bool onlyScreen();
+	bool sessionLocked();
 	bool noMonitor();
 	bool hasDDCConnect(IOIndex index) override { return hw.edidLen != 0; }
 	IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
@@ -463,22 +464,40 @@ bool AnathemaFB::onlyScreen()
 	return !other;
 }
 
+// Is no desktop open on this computer's screen? Sessions as WindowServer tells the kernel; if it told nothing: not known, no
+bool AnathemaFB::sessionLocked()
+{
+	IORegistryEntry *root = IORegistryEntry::getRegistryRoot();
+	OSObject *o = root ? root->copyProperty("IOConsoleUsers") : nullptr;
+	OSArray *users = OSDynamicCast(OSArray, o);
+	bool locked = users != nullptr;
+	for (unsigned i = 0; users && i < users->getCount(); i++) {
+		OSDictionary *u = OSDynamicCast(OSDictionary, users->getObject(i));
+		if (!u || (u->getObject("kCGSSessionOnConsoleKey") == kOSBooleanTrue && u->getObject("kCGSessionLoginDoneKey") == kOSBooleanTrue
+		           && u->getObject("CGSSessionScreenIsLocked") != kOSBooleanTrue)) locked = false;
+	}
+	OSSafeReleaseNULL(o);
+	return locked;
+}
+
 // How long macOS still has to believe in a pulled monitor, ms (asked again then). When its last display goes, loginwindow no
 // longer locks for a screen that turns dark, also not for a lid shut later: whoever put the monitor back had the open desktop.
-// So the last one goes only when the screen has been dark, and with that locked, for some seconds
+// So the last one goes only when the screen has been dark for some seconds and the session is locked: right after a login on a
+// busy PC the lock came more than three seconds after the dark
 uint32_t AnathemaFB::pullLeft()
 {
 	const uint64_t kLockFirst = 4000, kLocked = 3000, now = uptimeMS();
 	if (!goneAt) return 0;
 	if (now - goneAt < kLockFirst) return (uint32_t)(kLockFirst - (now - goneAt));
-	if (darkAt && now - darkAt >= kLocked) return 0;
+	if (darkAt && now - darkAt >= kLocked && sessionLocked()) return 0;
 	return onlyScreen() ? 1000 : 0;
 }
 
-// A monitor is in the socket again, or another one. If macOS believed in the old one all the time it hears of the pull first
+// A monitor is in the socket again, or another one. If macOS believed in the old one all the time it hears of the pull first,
+// but not between the dark and the lock: that lock would never come
 void AnathemaFB::monitorBack()
 {
-	if (goneAt && uptimeMS() - goneAt >= 4000) swapAt = uptimeMS();
+	if (goneAt && uptimeMS() - goneAt >= 4000 && (!darkAt || sessionLocked())) swapAt = uptimeMS();
 	goneAt = 0;
 	irqClient[1].call();                                       // macOS asks getAttributeForConnection whether one is there
 }
@@ -583,7 +602,7 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	fb->plugAsked = false;
 	if (r == 1) fb->goneAt = fb->uptimeMS();
-	if (fb->swapAt && !fb->swapLeft()) {
+	if (fb->swapAt && (r == 1 || !fb->swapLeft())) {           // pulled again meanwhile: macOS needs its display for the lock
 		fb->swapAt = 0;
 		fb->irqClient[1].call();
 	}
