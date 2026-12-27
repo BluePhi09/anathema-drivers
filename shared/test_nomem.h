@@ -15,6 +15,7 @@ static int everyPlace(const char *what, const std::function<void(bool)> &round) 
     for (int all = 0; all < 2; all++) for (place = 0;; place++) {
         const int o = objects, l = locks, b = blocks;
         asked = 0; failAt = place; failOn = all; logLines = 0; lastLog[0] = 0;
+        if (loud) printf("-- %s, place %d%s\n", what, place, all ? " and all later" : "");
         round(place > 0);
         const bool past = place && asked < place;
         failAt = 0;
