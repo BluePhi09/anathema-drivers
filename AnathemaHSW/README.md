@@ -30,8 +30,8 @@ Every client has its own page directory, scratch page and register image. One cl
 4. restore the new client's registers, let the chip store which directory it uses, and compare: nothing of the client runs before that is right.
 
 ## Known gaps
-- An odd answer of a register decides nothing: it counts when it comes twice in a row, and none is written back. An engine that doesn't come back from a reset is asked again for 5 s while
-  everybody's work waits; only then it is given up. Before (2026-12-26, real chip): 18 odd reads in 6 s, the engine given up, WindowServer without its device, the desktop stood still. `hgt_test`, "odd reads".
+- An odd answer of a register decides nothing: it counts when it comes twice in a row, and none is written back. An engine that doesn't come back from a reset is asked again for 20 s while
+  everybody's work waits (5 s while the PC starts, goes to sleep or wakes); only then it is given up. WindowServer must come back well before macOS's own watch ends it. Before (2026-12-26, real chip): 18 odd reads in 6 s, the engine given up, WindowServer without its device, the desktop stood still. `hgt_test`, "odd reads".
 - Once in 14 million changes of client the chip named the new directory with bit 0 set (2026-12-23, cause unknown). Nothing runs then: the engine is reset and the client tries once more.
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`); else the worker looks every millisecond, and every 0.1 ms while jobs wait for the engine.
@@ -73,7 +73,8 @@ program's dispatches are split in up to 64 for the next half minute, and there i
 
 ## Jobs that don't end
 Looked at in `hgtPump`. Stopped is a job, or a part of a long one, that runs for 3 s, counted from when somebody else began to wait or from when something last went on the ring: that holds for a job and for all that the program
-has on the ring together, four jobs at most, since what is there can't be taken back. When nobody waits a job has 10 s. When its program is gone: 50 ms if others wait, else 0.2 s.
+has on the ring together, four jobs at most, since what is there can't be taken back. When nobody waits a job has 10 s. A program that has exited or was killed keeps the same 3 s for the part that runs, 3 s from
+then on when nobody waits: one long dispatch can't be interrupted, and ending it takes a reset of the engine (until 0.1.4 that came after 50 or 200 ms, at every exit with such work).
 The engine is reset, that client's connection is dead, nobody else had work on the ring.
 
 **Nobody is refused.** Instead each user has an account of the time that others lost to its programs' jobs that were stopped, or that nobody could expect: longer than 100 ms and longer than twice what
