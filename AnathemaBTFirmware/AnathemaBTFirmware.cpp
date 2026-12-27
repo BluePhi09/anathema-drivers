@@ -334,8 +334,10 @@ bool AnathemaBTFirmware::take(IOUSBHostDevice *d)
 	OSIterator *it = nullptr;
 	evtBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kBuf, PAGE_SIZE);
 	ioBuf = IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, kIODirectionInOut, kIo, PAGE_SIZE);
-	if (!evtBuf || !ioBuf)
+	if (!evtBuf || !ioBuf) {
+		LOG("no memory for the transfers");
 		return false;
+	}
 	d->retain();
 	dev = d;
 	if (!d->open(this)) {
@@ -422,9 +424,19 @@ void AnathemaBTFirmware::showAs()
 	uint32_t to = btid_shown(ids);
 	if (to == ids || anxOff("btid"))
 		return;
-	dev->setProperty("AnathemaBTOwnId", ids, 32);
-	dev->setProperty("idVendor", to >> 16, 16);
-	dev->setProperty("idProduct", to & 0xffff, 16);
+	/* both or neither: half of it would be a controller nobody makes. A new value for a name the node has takes no memory */
+	OSNumber *v = OSNumber::withNumber(to >> 16, 16), *p = OSNumber::withNumber(to & 0xffff, 16);
+	bool ok = v && p && dev->setProperty("AnathemaBTOwnId", ids, 32);
+	if (ok) {
+		dev->setProperty("idVendor", v);
+		dev->setProperty("idProduct", p);
+	}
+	OSSafeReleaseNULL(v);
+	OSSafeReleaseNULL(p);
+	if (!ok) {
+		LOG("%04x:%04x keeps its own number: no memory", ids >> 16, ids & 0xffff);
+		return;
+	}
 	LOG("%04x:%04x is shown to macOS as %04x:%04x", ids >> 16, ids & 0xffff, to >> 16, to & 0xffff);
 }
 
@@ -538,8 +550,8 @@ void AnathemaBTFirmware::nameAs()
 	dev->retain();
 	for (unsigned i = 0; i < 2; i++)
 		if (OSObject *own = dev->copyProperty(kNames[i])) {
-			dev->setProperty(kOwn[i], own);
-			dev->setProperty(kNames[i], BTNAME_SHOWN);
+			if (dev->setProperty(kOwn[i], own))             /* else it could not be put back */
+				dev->setProperty(kNames[i], BTNAME_SHOWN);
 			own->release();
 		}
 	LOG("test machine without the service's stored values: named \"%s\" until it has written them", BTNAME_SHOWN);
@@ -654,15 +666,27 @@ bool AnathemaBTFirmware::start(IOService *provider)
 	if (kernel_thread_start(worker, this, &t) != KERN_SUCCESS) {
 		addWorker(-1);
 		release();
-		letGo();
+		LOG("no thread to load it with, given back");
+		giveBack();
 		super::stop(provider);
 		return false;
 	}
 	thread_deallocate(t);
 	/* last: the thread that waits for the files holds this object until stop(), which a start() that failed doesn't get */
-	if (!anx_fw_need(names, count))
-		anxFwAwait(this, "AnathemaBTFirmware");
-	return true;
+	if (anx_fw_need(names, count) || anxFwAwait(this, "AnathemaBTFirmware"))
+		return true;
+	/* no memory for that thread: nobody would ever bring the files. Unless they have just come for another adapter */
+	IOLockLock(lock);
+	bool busy = loading;
+	if (!busy)
+		gone = true;
+	IOLockUnlock(lock);
+	if (busy)
+		return true;
+	LOG("nobody to wait for its firmware, given back");
+	giveBack();
+	super::stop(provider);
+	return false;
 }
 
 void AnathemaBTFirmware::worker(void *me, wait_result_t)
