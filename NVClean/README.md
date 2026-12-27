@@ -153,7 +153,11 @@ On Turing only with `nvc_accel=1`. When it does not work out, the driver goes ba
 
 - the card or its display did not start, or the firmware files or the Metal layer are missing;
 - the card did not do a small job (a 64 KB fill, 3 s) that WindowServer gives it before its first picture;
-- no picture came within 45 s after WindowServer opened the display pipe (it is then ended, and macOS starts another);
+- no picture came within 45 s after WindowServer opened the display pipe, a job of its is out, and the card has finished nobody's job for longer than one may take: the card is stuck
+  (WindowServer is then ended, and macOS starts another);
+- no picture came although no job is stuck: the PC is slow. It gets twice the time that macOS took to WindowServer's first open, 45 s at least and 300 s at most.
+  Then the desktop comes without the card in this start, but **nothing is counted**, however often it happens. A card that shows nothing and has no job out is not told
+  from a slow PC, so it costs that wait at every start. The log says which it was, with WindowServer's jobs (submitted, finished, how long the card has stood still with one) and the system's load;
 - WindowServer ended twice, each time within 90 s.
 - NVIDIA's RM ended WindowServer's work on the card: WindowServer is started again, the second time in one start without the card.
 
