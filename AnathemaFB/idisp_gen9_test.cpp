@@ -60,6 +60,7 @@ struct Chip {
 	uint32_t others = 0;                   // power wells somebody else asks for
 	uint32_t plugged = 0, ddc = 0, edidAt = 0;                 // sockets with a monitor, its DDC pins
 	double mailAt = 0;
+	int mailLater = 0, mails = 0;          // so many answers are "not yet"
 	enum { kNone, kWell1, kWell2, kWellIO, kFuses, kDisplayPll, kPortPll, kBuffer, kMailBusy, kMailNo, kStucks } stuck = kNone;
 
 	uint32_t T() const { return (uint32_t)p * 0x1000; }
@@ -109,7 +110,8 @@ struct Chip {
 				if (v != 0x80000007 || hi[0x13812C]) say("mailbox: %08x", v);
 				mailAt = us;
 				mailTold = hi[0x138128] == 3;
-				hi[0x138128] = stuck != kMailNo;
+				mails++;
+				hi[0x138128] = stuck != kMailNo && mailLater-- <= 0;
 			} else if (a == 0xC5104) edidAt = 0;
 			else if (a != 0x138128 && a != 0x13812C && a != 0xC4030 && a != 0xC5100) say("a register nobody may write: %05x = %08x", a, v);
 			return true;
@@ -853,6 +855,76 @@ static void cold()
 	}
 }
 
+// What somebody else left behind on every pipe is gone after a cold start, and a mode sets all that a mode needs
+static void leftovers()
+{
+	FBMode list[16];
+	CHECK(idEdidModes(kEdid, 128, list, 16) > 3, "modes");
+	static const uint32_t pipe[] = {0x70080, 0x70084, 0x60200, 0x60400, 0x70180, 0x70280, 0x7019C}, one[] = {0x43208, 0x650C0, 0x46014};
+	for (Kind k : {kHDMI, kDP}) {
+		Chip c = nothing(kReset, 2, k == kDP);
+		for (uint32_t a : pipe) for (uint32_t p = 0; p < 3; p++) c.at(a + 0x1000 * p) = 0x1234;
+		for (uint32_t a : one) c.at(a) = a == 0x46014 ? kOn : 0x1234;
+		for (uint32_t p = 0; p < 3; p++) for (uint32_t i = 0; i < (p < 2 ? 2u : 1u); i++) for (uint32_t a : {0x68180u, 0x68170u, 0x68174u}) c.at(a + 0x100 * i + 0x800 * p) = 0x1234;
+		c.at(0x45404) |= 1u << 3 | 1u << 2;            // the well of ports A and E, asked for by the firmware in our place
+		c.at(0x46408) = 0;
+		c.at(0x420C4) = 1u << 19;                      // port C's training override
+		for (uint32_t i = 0; i < 20; i++) c.at(0x64E00 + 0xC0 + 4 * i) = 0;
+		IDisp d = driver(c);
+		memset(&d.g9, 0xA5, sizeof d.g9);
+		CHECK(idColdStart(&d), "start\n%s", c.log.c_str());
+		for (uint32_t a : pipe) for (uint32_t p = 0; p < 3; p++) CHECK(!c.at(a + 0x1000 * p), "%05x still %08x", a + 0x1000 * p, c.at(a + 0x1000 * p));
+		for (uint32_t a : one) CHECK(!c.at(a), "%05x still %08x", a, c.at(a));
+		for (uint32_t p = 0; p < 3; p++) for (uint32_t i = 0; i < (p < 2 ? 2u : 1u); i++) for (uint32_t a : {0x68180u, 0x68170u, 0x68174u})
+			CHECK(!c.at(a + 0x100 * i + 0x800 * p), "scaler %05x", a + 0x100 * i + 0x800 * p);
+		CHECK(c.at(0x46408) & 1u << 4, "reset handshake");
+		CHECK(c.at(0x45404) & 1u << 3, "the firmware's well given back");
+		d.sink.hdmi = k == kHDMI;
+		CHECK(mode(&d, list[0]) && c.shows(), "mode\n%s", c.log.c_str());
+		CHECK(k == kDP || !(c.at(0x420C4) & 1u << 19), "training override");
+		CHECK(c.at(0x70240) == (kOn | 2u << 14 | 160) && c.at(0x7027C) == 859u << 16, "buffer share %08x %08x", c.at(0x70240), c.at(0x7027C));
+		CHECK(c.at(0x6C00C) >> 14 & 7, "I_boost of port C: %08x", c.at(0x6C00C));
+		if (k == kHDMI) CHECK(c.at(0x60200) == (kOn | 1u << 12) || c.at(0x60200), "infoframe off");
+		if (k == kHDMI) CHECK((c.at(0x60220) & 0xffffff) == 0x0d0282 && c.at(0x60224), "infoframe %08x %08x", c.at(0x60220), c.at(0x60224));
+		if (k == kDP) {
+			static const uint32_t dp[9][2] = {{0x2016, 0xA0}, {0x5012, 0x9B}, {0x7011, 0x88}, {0x80009010, 0xC0}, {0x2016, 0x9B}, {0x5012, 0x88}, {0x80007011, 0xC0}, {0x2016, 0xDF}, {0x80005012, 0xC0}};
+			for (uint32_t i = 0; i < 9; i++) CHECK(c.at(0x64EC0 + 8 * i) == dp[i][0] && c.at(0x64EC4 + 8 * i) == dp[i][1], "voltage step %u", i);
+			CHECK(c.at(0x60410) & 1, "MSA %08x", c.at(0x60410));
+			CHECK(c.at(0x64240) == (kOn | 1u << 18 | 3u << 8), "link %08x", c.at(0x64240));
+			// the same socket gets an HDMI monitor: nothing of the link stays
+			c.dp = false; c.ddc = 4;
+			IDisp f = d;
+			CHECK(idFindMonitor(&f, idPlugged(&d)) && f.link == kIDDVI, "another monitor");
+			CHECK(idSetPower(&d, false), "off");
+			idTake(&d, &f);
+			CHECK(mode(&d, list[0]) && c.shows() && !(c.at(0x64240) & kOn), "from the link to HDMI %08x\n%s", c.at(0x64240), c.log.c_str());
+		}
+		rules(c, "leftovers");
+		IDState s;
+		CHECK(idCompute(&d, list[0], IDSurface{0x8040000, 5760}, &s) && !idCompute(&d, list[0], IDSurface{0x8001000, 5760}, &s), "a picture at 4 KB");
+	}
+	{	// the power controller says "not yet" a few times
+		Chip c = nothing(kNever, 2, false);
+		c.mailLater = 5;
+		IDisp d = driver(c);
+		CHECK(idColdStart(&d) && c.mails == 7 && d.cdclkKHz == 337500, "%d letters\n%s", c.mails, c.log.c_str());
+		rules(c, "letters");
+	}
+	{	// a display clock that runs at a rate no Skylake has
+		Chip c = nothing(kReset, 2, false);
+		c.at(0x46000) = 3;
+		IDisp d = driver(c);
+		CHECK(!idColdStart(&d) && c.lines == 1, "rate\n%s", c.log.c_str());
+	}
+	{	// no power for the chip itself
+		Chip c = nothing(kNever, 2, false);
+		c.at(0x42000) = 0;
+		IDisp d = driver(c);
+		uint32_t w = c.writes;
+		CHECK(!idColdStart(&d) && c.writes <= w + 1, "group 0: %u writes", c.writes - w);
+	}
+}
+
 // One fault at each single access of a cold start and its first mode
 static void coldSweeps()
 {
@@ -910,6 +982,7 @@ int main()
 	good();
 	real();
 	cold();
+	leftovers();
 	coldSweeps();
 	unarmed();
 	faults();
