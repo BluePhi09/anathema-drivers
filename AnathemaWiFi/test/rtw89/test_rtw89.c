@@ -508,8 +508,13 @@ static void session(u16 ssn, u16 size)
 	u16 p = (u16)(3 | size << 6); unsigned before = nframes;
 	u8 a[9] = { 3, 0, 7, (u8)p, (u8)(p >> 8), 0, 0, (u8)(ssn << 4), (u8)(ssn >> 4) };
 	rx(air(0x00d0, me, ap, ap, 9, a, 9, 0, 5180));
-	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
-	OK(nframes == before + 1 && frame[before % 64].d[25] == 1 && !frame[before % 64].d[27] && !(frame[before % 64].d[29] & 1));	/* yes, but no A-MSDUs */
+	const u8 *d = NULL;						/* (our own request for a session may go out before or after the answer) */
+	for (int i = 0; i < 100000 && !d; i++) {
+		usleep(100); rtw_os_lock();
+		for (unsigned k = before; k < nframes; k++) if (frame[k % 64].d[24] == 3 && frame[k % 64].d[25] == 1) d = frame[k % 64].d;
+		rtw_os_unlock();
+	}
+	OK(d && nframes - before <= 2 && !d[27] && !(d[29] & 1));	/* yes, but no A-MSDUs */
 	OK(S.rx_ba[0].r.on && S.rx_ba[0].r.head == ssn && S.rx_ba[0].r.size == size);
 }
 static void bare(u16 ssn)						/* a block ack request, which anybody can send */
