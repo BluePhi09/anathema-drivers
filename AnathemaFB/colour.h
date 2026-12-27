@@ -37,6 +37,11 @@ struct FBColour {
 		}
 		return true;
 	}
+	bool black() const              // whatever is drawn, nothing of it is seen
+	{
+		for (uint32_t c = 0; c < 3; c++) for (uint32_t i = 0; i < 256; i++) if (lut[c][i]) return false;
+		return true;
+	}
 	void row(uint32_t *to, const uint32_t *from, size_t n) const
 	{
 		for (size_t i = 0; i < n; i++) {

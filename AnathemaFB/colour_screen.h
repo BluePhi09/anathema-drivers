@@ -51,10 +51,13 @@ class AnathemaFBColourScreen : public OSObject
 	friend struct Screen;            // colour_screen_test.cpp
 	IOWorkLoop *loop;
 	IOTimerEventSource *timer;
-	IOLock *lock;                   // next, nextAt, fresh: setTable comes from another thread
+	IOLock *lock;                   // next, nextAt, fresh, stood, woke, left: setTable comes from another thread
 	FBColour next, use;
+	FBColour stood;                 // the last table that stood for a while and was not black: what a wake goes back to
 	uint64_t nextAt;
 	bool fresh, awake;
+	bool woke;                      // no table has come since the wake
+	bool left;                      // the display went to sleep with the black table, and no table has come since
 	FBColourPolicy policy;
 	FBRefreshPace pace;
 	uint32_t band, due;             // where the next pass begins; bands it writes in any case
@@ -96,5 +99,6 @@ public:
 	IODeviceMemory *vram(IODeviceMemory *whole);     // for getVRAMRange, after aperture()
 	IOReturn setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data);
 	void setAwake(bool yes);        // no: the card's memory is not to be touched; yes: everything is drawn anew
+	void setLit(bool yes);          // only the display sleeps or wakes, the card stays on
 	void stop();                    // macOS's mappings point to the card again, the timer is gone
 };

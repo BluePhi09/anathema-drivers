@@ -974,6 +974,7 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 			FB_LOG("intel: display %s%s", value >= 2 ? "on" : "asleep", ok ? "" : ", but at the firmware's mode");
 		}
 	}
+	if (attribute == kIOPowerAttribute && value && !poweredOff && colours) colours->setLit(value >= 2);
 	bool off = value == 0;
 	if (attribute != kIOPowerAttribute || off == poweredOff) return IOFramebuffer::setAttribute(attribute, value);
 	if (off) {

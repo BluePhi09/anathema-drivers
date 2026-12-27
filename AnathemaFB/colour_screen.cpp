@@ -93,6 +93,7 @@ AnathemaFBColourScreen *AnathemaFBColourScreen::make(IOService *owner, const cha
 	s->awake = true;
 	s->next.identity();
 	s->use.identity();
+	s->stood.identity();
 	s->lock = IOLockAlloc();
 	s->loop = IOWorkLoop::workLoop();
 	s->timer = IOTimerEventSource::timerEventSource(s, tick);
@@ -121,7 +122,15 @@ uint64_t AnathemaFBColourScreen::age()
 IOReturn AnathemaFBColourScreen::setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data)
 {
 	IOLockLock(lock);                            // no memory is asked for: a table that ends an inversion must always get in
-	const bool ok = next.set(channels, count, width, data), changes = next.active;
+	if (age() >= FBColourPolicy::kStandUS && !next.black()) stood = next;
+	const bool ok = next.set(channels, count, width, data);
+	// macOS makes the screen black before it sleeps, and after a wake the kernel gives the last table again, that black one. The
+	// program's table that ends it comes about a second later, but not always: in 22 of 50 wakes of a VM the
+	// screen's table was still black after 12 s, whether we carry tables out or not. So this black is not taken: the last table that stood counts.
+	const bool again = ok && woke && next.black() && current_task() == kernel_task;
+	if (again) next = stood;
+	if (ok) woke = left = false;
+	const bool changes = next.active;
 	if (ok) { nextAt = mach_absolute_time(); fresh = true; }
 	const bool say = logged < 6 || (ok && changes != said) || (!ok && logged < 40);
 	if (say) { logged++; said = changes; }
@@ -407,6 +416,7 @@ IOReturn AnathemaFBColourScreen::wakeOnLoop(OSObject *me, void *on, void *, void
 	if (!s->awake) return kIOReturnSuccess;
 	IOLockLock(s->lock);
 	s->fresh = true;                             // the card may have forgotten its picture
+	s->woke = true;
 	IOLockUnlock(s->lock);
 	s->timer->setTimeoutUS(1);
 	return kIOReturnSuccess;
@@ -422,4 +432,17 @@ IOReturn AnathemaFBColourScreen::stopOnLoop(OSObject *me, void *, void *, void *
 }
 
 void AnathemaFBColourScreen::setAwake(bool yes) { loop->runAction(wakeOnLoop, this, yes ? this : nullptr); }
+
+// When only the display sleeps the kernel repeats nothing at the wake: the black table from before just stays, and the program's
+// next one can be missing here too (2 of 110 wakes). A black table that comes while the display is asleep is meant.
+void AnathemaFBColourScreen::setLit(bool yes)
+{
+	IOLockLock(lock);
+	const bool back = yes && left;
+	if (back) { next = stood; nextAt = mach_absolute_time(); fresh = true; }
+	left = !yes && next.black();
+	IOLockUnlock(lock);
+	if (back) timer->setTimeoutUS(1);
+}
+
 void AnathemaFBColourScreen::stop() { loop->runAction(stopOnLoop, this); }

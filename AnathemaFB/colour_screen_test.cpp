@@ -35,6 +35,9 @@ struct Screen {
 	bool still() { return !c->timer->at; }
 	uint32_t card(uint32_t x, uint32_t y) { return ((uint32_t *)(vram->data() + y * S))[x] & 0xffffff; }
 	void table(bool invert) { uint16_t t[768]; for (int i = 0; i < 768; i++) t[i] = (uint16_t)(invert ? 65535 - i % 256 * 257 : i % 256 * 257); c->setTable(3, 256, 16, t); }
+	// the fade before sleep ends in a table that is black all over; the kernel gives the last one again after every wake
+	void fade(uint32_t part = 0, int by = 1) { uint16_t t[768]; for (int i = 0; i < 768; i++) t[i] = (uint16_t)(i % 256 * part); kit::task = by; c->setTable(3, 256, 16, t); kit::task = kernel_task; }
+	void nap() { c->setAwake(false); run(3000); memset(vram->data(), 0x55, vram->size()); c->setAwake(true); }
 	~Screen() { if (c) c->stop(); OSSafeReleaseNULL(ws); OSSafeReleaseNULL(cursor); OSSafeReleaseNULL(ap); OSSafeReleaseNULL(c); owner->release(); }
 };
 
@@ -71,6 +74,54 @@ int main()
 		s.table(true);
 	}
 	CHECK(!kit::live);
+	{   // the first table of all is the black one, and one that stood only for a moment after it
+		kit::now = 1; Screen s; s.draw(s.ws, 2, 2, 0x102030);
+		s.fade(); s.run(1000); s.nap(); s.fade(0, kernel_task); s.run(1000); CHECK(s.card(2, 2) == 0x102030);
+		s.fade(); s.run(1000); s.table(false); s.run(100); s.fade(); s.run(1000); s.nap(); s.fade(0, kernel_task); s.run(1000); CHECK(s.card(2, 2) == 0x102030);
+	}
+	for (int tint = 0; tint < 2; tint++) {   // black before sleep, and no program sends a table after the wake: the picture is there
+		Screen s; s.draw(s.ws, 2, 2, 0x102030);
+		const uint32_t good = tint ? 0xefdfcf : 0x102030;
+		if (tint) { s.table(true); s.run(1000); CHECK(s.card(2, 2) == good); }
+		for (int night = 0; night < 3; night++) {
+			for (uint32_t k = 250; k; k -= 50) { s.fade(k); s.run(20); }            // a fade in steps: none of them is what a wake goes back to
+			s.fade(); s.run(1000); CHECK(s.card(2, 2) == 0);                       // the fade itself is shown
+			s.nap(); s.fade(0, kernel_task); s.run(1000);
+			CHECK(s.card(2, 2) == good && s.owner->shown == (tint == 1));
+			s.draw(s.ws, 3, 2, 0x010101); s.run(100); CHECK(s.card(3, 2) == (tint ? 0xfefefeu : 0x010101u));
+		}
+		if (tint) { s.nap(); s.run(1000); CHECK(s.card(2, 2) == good); }        // a wake without a fade, nor the kernel's repeat
+	}
+	for (int tint = 0; tint < 2; tint++) {   // only the display sleeps: the kernel repeats nothing
+		Screen s; const uint32_t good = tint ? 0xefdfcf : 0x102030;
+		s.draw(s.ws, 2, 2, 0x102030); s.table(tint); s.run(1000);
+		for (int night = 0; night < 3; night++) {
+			s.fade(); s.run(1000); s.c->setLit(false); s.run(5000); CHECK(s.card(2, 2) == 0);
+			s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == good);
+		}
+		s.c->setLit(false); s.run(1000); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == good);           // no black table before
+		s.fade(); s.run(1000); s.c->setLit(true); s.run(1000); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == 0);   // on already: black is meant
+		s.table(tint); s.run(1000); s.fade(); s.run(1000); s.c->setLit(false); s.c->setLit(false); s.run(1000); CHECK(s.card(2, 2) == 0); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == good);   // said twice
+		s.fade(200); s.run(1000); s.table(tint); s.run(20); s.c->setLit(false); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == good);   // a table from just before
+		s.table(tint); s.run(1000); s.c->setLit(false); s.fade(); s.run(1000); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == 0);   // came during the sleep
+		s.table(tint); s.run(1000); s.fade(); s.run(1000); s.c->setLit(false); s.table(!tint); s.run(1000); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == (tint ? 0x102030 : 0xefdfcf));
+		s.table(tint); s.run(1000); s.fade(); s.run(1000); s.c->setLit(false); s.nap(); s.fade(0, kernel_task); s.run(1000); s.c->setLit(true); s.run(1000); CHECK(s.card(2, 2) == good);   // the PC slept as well
+	}
+	{   // what a program sets counts, also after a wake: black, a fade that goes on, other colours; and the kernel's repeat of any other table
+		Screen s; s.draw(s.ws, 2, 2, 0x102030);
+		s.fade(); s.run(1000); s.nap(); s.fade(0, kernel_task); s.run(500);
+		s.fade(); s.run(1000); CHECK(s.card(2, 2) == 0);                       // black by a program
+		s.nap(); s.fade(); s.run(1000); CHECK(s.card(2, 2) == 0);              // the same before the kernel's repeat
+		s.fade(0, kernel_task); s.run(1000); CHECK(s.card(2, 2) == 0);         // a later black by the kernel (a table it held back for the screen's next picture)
+		s.fade(257); s.run(1000); CHECK(s.card(2, 2) == 0x102030);
+		s.fade(200); s.run(1000); s.fade(100); s.run(20); s.nap(); s.fade(100, kernel_task); s.run(20);      // asleep in the middle of a fade
+		CHECK(s.card(2, 2) == 0x060c13);
+		s.fade(50); s.run(20); CHECK(s.card(2, 2) == 0x030609); s.fade(); s.run(20); CHECK(s.card(2, 2) == 0);
+		s.table(true); s.run(1000); s.nap(); s.table(true); s.run(1000); CHECK(s.card(2, 2) == 0xefdfcf);
+		s.nap(); s.c->setTable(3, 1, 16, nullptr); s.run(20); CHECK(s.card(2, 2) == 0xefdfcf);             // a refused table changes nothing
+		s.fade(); s.run(1000); s.nap(); s.c->setTable(3, 1, 16, nullptr); s.fade(0, kernel_task); s.run(1000); CHECK(s.card(2, 2) == 0xefdfcf);
+		s.fade(); s.run(1000); s.nap(); s.c->stop(); CHECK(s.card(2, 2) == 0x102030 && !s.owner->shown);   // let go right after the wake
+	}
 	IOMemoryDescriptor *plain;
 	{   // the driver lets go after a table was in use, macOS still draws: its mapping is faulted in again (the pages were taken away)
 		Screen s; s.table(true); s.run(1000); s.table(false); s.run(1000);
