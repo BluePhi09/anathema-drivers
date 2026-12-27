@@ -4879,6 +4879,10 @@ static void rtw89_core_txq_work(struct work_struct *w)
 	bool reinvoke = false;
 	u8 ac;
 
+	/* the core has stopped: its transmitter is off, and nobody would cancel the reinvoke any more */
+	if (!test_bit(RTW89_FLAG_RUNNING, rtwdev->flags))
+		return;
+
 	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++)
 		rtw89_core_txq_schedule(rtwdev, ac, &reinvoke);
 
@@ -7052,6 +7056,8 @@ EXPORT_SYMBOL(rtw89_core_init);
 void rtw89_core_deinit(struct rtw89_dev *rtwdev)
 {
 	rtw89_ser_deinit(rtwdev);
+	/* rtw89_core_stop() cancels only some of the works, and nothing at all when the core had stopped before */
+	rtw_works_forget(rtwdev, sizeof(*rtwdev));
 	rtw89_unload_firmware(rtwdev);
 	__rtw89_fw_free_all_early_h2c(rtwdev);
 

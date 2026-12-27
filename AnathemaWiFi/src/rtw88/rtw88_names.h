@@ -84,6 +84,7 @@
 #define rtw_wiphy_held r88_rtw_wiphy_held
 #define rtw_work_cancel r88_rtw_work_cancel
 #define rtw_work_flush r88_rtw_work_flush
+#define rtw_works_forget r88_rtw_works_forget
 #define rtw_work_init r88_rtw_work_init
 #define rtw_work_queue r88_rtw_work_queue
 #define rtw_xnu_attach r88_rtw_xnu_attach
