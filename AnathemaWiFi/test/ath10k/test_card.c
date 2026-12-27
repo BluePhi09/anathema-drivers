@@ -36,9 +36,23 @@ static u8 beacon[24 + 12 + 36] = { 0x80, 0, 0, 0, 0xff, 0xff, 0xff, 0xff, 0xff, 
 
 /* the card's own life, and the interrupt thread, as in rtw89_xnu.cpp */
 static volatile u32 card_turns, irq_turns, second; static bool starved;
+extern uint64_t (*host_clock)(void); struct timespec { long tv_sec, tv_nsec; }; int clock_gettime(int, struct timespec *);
+static uint64_t turn_ns; static u32 asked;
+static uint64_t turn_clock(void)
+{	/* a loop that looks at the clock and nothing else (bmi_wait) lets nobody have a turn: there the asking itself takes the time */
+	return __atomic_add_fetch(&turn_ns, __atomic_add_fetch(&asked, 1, __ATOMIC_RELAXED) > 1000 ? 10000 : 0, __ATOMIC_RELAXED);
+}
+static void turn_over(void)
+{
+	static uint64_t was; static u32 irq; struct timespec t; uint64_t now;
+	if (irq == irq_turns) return;
+	clock_gettime(1, &t); now = (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec;
+	if (was) __atomic_add_fetch(&turn_ns, min(now - was, (uint64_t)150000), __ATOMIC_RELAXED);
+	was = now; irq = irq_turns; __atomic_store_n(&asked, 0, __ATOMIC_RELAXED);
+}
 static void *card_main(void *x)
 {
-	for (;;) { rtw_os_lock(); card_step(); rtw_os_unlock(); __sync_fetch_and_add(&card_turns, 1); usleep(10); }
+	for (;;) { turn_over(); rtw_os_lock(); card_step(); rtw_os_unlock(); __sync_fetch_and_add(&card_turns, 1); usleep(10); }
 	return x;
 }
 static void *irq_thread_main(void *x)
@@ -58,6 +72,13 @@ static void *irq_thread_main(void *x)
 		usleep(20);
 	}
 	return x;
+}
+/* The card and the interrupt thread do their part in turns, and on a busy PC a turn may take a hundred times as long. So the tests' pauses count
+ * turns, and a turn is never more than 0.15 ms on the driver's clock: what the card needs 40 turns for does not come after the driver gave up */
+static void nap(u32 us)
+{
+	u32 c = card_turns, q = irq_turns, n = us / 100 + 1;
+	do usleep(us < 100 ? us : 100); while (card_turns - c < n || irq_turns - q < n);
 }
 
 static volatile u32 scan_ends; static int scan_error;
@@ -107,9 +128,8 @@ static void seconds(int n, bool look)
 {
 	host_worker_nap = starved ? 20000 : 0;		/* not elsewhere: this card's scans are over in less, and the driver calls a scan that ended before it looked a failed one */
 	for (int i = 0; i < n && !died; i++) {
-		rtw_os_lock(); rtw_os_delay_us(1000000); second++; u32 c = card_turns, q = irq_turns; rtw_os_unlock();
-		usleep(3000); host_settle();
-		for (int k = 0; k < 100000 && !died && (card_turns - c < 3 || irq_turns - q < 3); k++) usleep(100);
+		rtw_os_lock(); rtw_os_delay_us(1000000); second++; rtw_os_unlock();
+		nap(3000); host_settle();
 		if (look) { rtw_sta_poll(); host_settle(); }
 	}
 	host_worker_nap = 0;
@@ -128,13 +148,13 @@ static void test_scan(void)
 	struct rtw_sta_scan all = { 0 };
 	mgmt_seen = mgmt_channels = 0; card_beacon_freq = 5180;
 	OK(scan_begins(&all) == 0);
-	for (int i = 0; i < 100000 && !scan_ends; i++) usleep(100);
+	for (int i = 0; i < 100000 && !scan_ends; i++) nap(100);
 	OK(scan_ends == 1 && scan_error == 0); OK(mgmt_seen > 0 && mgmt_channels);
 	printf("  a scan: %u beacons passed on, %u of the firmware's scans\n", mgmt_seen, card_n.scans);
 	scan_ends = 0;						/* called off in the middle */
 	OK(scan_begins(&all) == 0);
-	usleep(500); rtw_sta_scan_abort();
-	for (int i = 0; i < 40000 && !scan_ends; i++) usleep(50);
+	nap(500); rtw_sta_scan_abort();
+	for (int i = 0; i < 40000 && !scan_ends; i++) nap(50);
 	OK(scan_ends == 1 && scan_error == -ECANCELED);
 }
 static void test_join(void)
@@ -144,11 +164,11 @@ static void test_join(void)
 	int r;
 	memcpy(b.bssid, ap, 6);
 	u32 heard = mgmt_seen;
-	for (int i = 0; i < 2000 && mgmt_seen == heard; i++) { rtw_os_lock(); if (i % 100 == 0) card_beacon_now(5180); rtw_os_unlock(); usleep(100); }
+	for (int i = 0; i < 2000 && mgmt_seen == heard; i++) { rtw_os_lock(); if (i % 100 == 0) card_beacon_now(5180); rtw_os_unlock(); nap(100); }
 	OK((r = rtw_sta_join(&b)) == 0); if (r) printf("  join: %d, last word %s\n", r, host_last);
 	u32 from = card_nsent; u8 auth[6] = { 0, 0, 1, 0, 0, 0 };
 	OK(rtw_sta_tx_mgmt(0xb0, auth, 6) == 0);
-	for (int i = 0; i < 20000 && card_nsent == from; i++) usleep(100);
+	for (int i = 0; i < 20000 && card_nsent == from; i++) nap(100);
 	const struct card_sent *s = &card_sent[from % SENT];
 	OK(card_nsent == from + 1 && s->mgmt && s->len >= 30 && s->d[0] == 0xb0 && !memcmp(s->d + 4, ap, 6) && !memcmp(s->d + 10, card_mac, 6) && !memcmp(s->d + 24, auth, 6));
 	OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0);
@@ -166,7 +186,7 @@ static void test_transmit(u32 count)
 			put_unaligned_le32(i, eth + 40);
 			for (u32 k = 44; k < len; k++) eth[k] = (u8)(i + k);
 			int r = rtw_sta_tx(eth, len);
-			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) usleep(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d (stopped %d, hold %d, keyless %d, changing %d, may send %d, %u of %u in the card)\n", i, card_nsent, r, S.stopped, !!S.hold, S.keyless, !!S.changing, tx_allowed(), S.in_flight, S.meter.limit); return; }
+			if (r == 0) { i++; busy = 0; } else if (r == -EBUSY && busy++ < 40000) nap(50); else { OK(!"stuck"); printf("  after %u frames, %u on the air: %d (stopped %d, hold %d, keyless %d, changing %d, may send %d, %u of %u in the card)\n", i, card_nsent, r, S.stopped, !!S.hold, S.keyless, !!S.changing, tx_allowed(), S.in_flight, S.meter.limit); return; }
 		}
 		rtw_os_lock();
 		for (; from != card_nsent; from++) {
@@ -182,7 +202,7 @@ static void test_transmit(u32 count)
 		}
 		left = S.queued + S.in_flight;
 		rtw_os_unlock();
-		if (i == count) { usleep(2000); waited++; }
+		if (i == count) { nap(2000); waited++; }
 	}
 	OK(next == count && !left);
 	printf("  %u data frames out in order, %u ms after the last one was given\n", next, waited * 2);
@@ -203,13 +223,13 @@ static u64 pn;
 static int give(struct card_rx *r, int parts)
 {
 	int x = -1;
-	for (int i = 0; i < 2000 && x; i++) { rtw_os_lock(); x = card_receive(r, parts); rtw_os_unlock(); if (x) usleep(100); }
+	for (int i = 0; i < 2000 && x; i++) { rtw_os_lock(); x = card_receive(r, parts); rtw_os_unlock(); if (x) nap(100); }
 	return x;
 }
 static bool quiet(u32 want)					/* waits for WANT frames, then whether more come */
 {
-	for (int i = 0; i < 5000 && rx_got < want; i++) usleep(100);
-	usleep(want ? 3000 : 20000);
+	for (int i = 0; i < 5000 && rx_got < want; i++) nap(100);
+	nap(want ? 3000 : 20000);
 	return rx_got == want;
 }
 static struct card_rx one(const u8 *body, u32 len)
@@ -233,9 +253,9 @@ static void test_receive(u32 count)
 			if (card_receive(&r, 1)) { seq = s; pn--; full++; break; }
 			i++;
 		}
-		rtw_os_unlock(); usleep(100);
+		rtw_os_unlock(); nap(100);
 	}
-	for (int k = 0; k < 50000 && rx_got < count; k++) usleep(100);
+	for (int k = 0; k < 50000 && rx_got < count; k++) nap(100);
 	OK(rx_got == count && !rx_wrong && full);
 	printf("  %u frames in, %u wrong; the card had no room %u times, %u buffers at most; the station dropped %u, replayed %u\n", rx_got, rx_wrong, full, card_n.rx_buffers, (u32)S.st.rx_dropped, (u32)S.st.rx_replayed);
 	rx_check = false;
@@ -301,7 +321,7 @@ static void test_key_number(void)
 			rtw_os_lock(); ieee80211_rx_napi(S.hw, NULL, s, NULL); rtw_os_unlock();
 		}
 		u32 now = refused;
-		for (int i = 0; i < 50000 && now == refused; i++) { usleep(100); now = way < 3 ? ath10k_mac_counts()->refused : (u32)S.st.rx_dropped; }
+		for (int i = 0; i < 50000 && now == refused; i++) { nap(100); now = way < 3 ? ath10k_mac_counts()->refused : (u32)S.st.rx_dropped; }
 		OK(quiet(0)); OK(SAME());
 		if (now == refused) printf("  key number %u, way %d: not refused where it should be\n", k, way);
 		OK(now > refused);
@@ -353,7 +373,7 @@ static void test_odd(void)
 	OK(card_odd(S.hw->priv) == odd + 2); OK(!card_waiting(S.hw->priv));
 	host_awaits = "names more sent frames"; host_heard = 0; odd = card_odd(S.hw->priv);
 	memset(e, 0xff, sizeof e); e[0] = card_msg.tx_done; e[1] = 0; e[2] = 255; e[3] = 0xff; rtw_os_lock(); card_htt(e, 8); rtw_os_unlock();
-	for (int i = 0; i < 5000 && card_odd(S.hw->priv) == odd; i++) usleep(100);
+	for (int i = 0; i < 5000 && card_odd(S.hw->priv) == odd; i++) nap(100);
 	OK(card_odd(S.hw->priv) == odd + 1); NEXT();
 	/* statistics of what was sent: of more sendings than there is room for, and shorter than they are; then right ones, and a log of another kind */
 	static u8 l[4 + 12 + 136 + 50]; card_counts_sendings(S.hw->priv);
@@ -381,13 +401,13 @@ static void test_vanished(void)
 {
 	lost = 0; seconds(12, true); OK(lost == 0);
 	rtw_os_lock(); card_ap_gone(); rtw_os_unlock();
-	for (int i = 0; i < 20000 && !lost; i++) usleep(100);
+	for (int i = 0; i < 20000 && !lost; i++) nap(100);
 	OK(lost == 1); seconds(5, true); OK(lost == 2); seconds(6, true); OK(lost == 2 && !died);
 	lost = 0;
 	rtw_os_lock(); card_ap_gone(); rtw_os_unlock();
-	for (int i = 0; i < 20000 && !lost; i++) usleep(100);
+	for (int i = 0; i < 20000 && !lost; i++) nap(100);
 	u32 heard = mgmt_seen; rtw_os_lock(); card_beacon_now(5180); rtw_os_unlock();
-	for (int i = 0; i < 20000 && mgmt_seen == heard; i++) usleep(100);
+	for (int i = 0; i < 20000 && mgmt_seen == heard; i++) nap(100);
 	OK(mgmt_seen != heard); seconds(6, true); OK(lost == 1);
 }
 static const u8 small[60] = { 2, 0, 0, 0, 0, 9, 0, 3, 0x7f, 0x12, 0x34, 0x56, 8, 0, 0x45 };
@@ -397,7 +417,7 @@ static void test_dies(int how)
 	if (how == 0) { u32 e = card_n.echo; seconds(30, true); OK(!died && card_n.echo - e >= 4); }	/* it answers all the time */
 	if (how == 3) { card_sw.hung = true; for (int i = 0; i < 20; i++) rtw_sta_tx(small, 60); return; }	/* stopped before anybody noticed */
 	host_quiet = 1;
-	if (how == 0) { rtw_os_lock(); card_crash(); rtw_os_unlock(); for (int i = 0; i < 20000 && !died; i++) usleep(100); }
+	if (how == 0) { rtw_os_lock(); card_crash(); rtw_os_unlock(); for (int i = 0; i < 20000 && !died; i++) nap(100); }
 	else if (how == 1) { card_sw.hung = true; for (int i = 0; i < 60 && !died; i++) seconds(1, true); }
 	else { card_sw.stuck = true; for (int i = 0; i < 60 && !died; i++) { rtw_sta_tx(small, 60); seconds(1, true); } }
 	host_quiet = 0;
@@ -417,11 +437,11 @@ static void test_rekey(void)
 		for (int i = 0; i < 100; i++) rtw_sta_tx(small, 60);
 		OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_set_key(0, k & 1 ? 1 : 2, gtk, rsc) == 0);
 		OK(!memcmp(card_key[0], key, 16));
-		pn = 0; usleep(2000); in = rx_got;
+		pn = 0; nap(2000); in = rx_got;
 		rtw_os_lock(); for (int i = 0; i < 50; i++) { struct card_rx r = one(body, 100); card_receive(&r, 1); } rtw_os_unlock();
-		for (int i = 0; i < 20000 && rx_got - in < 50; i++) usleep(100);
+		for (int i = 0; i < 20000 && rx_got - in < 50; i++) nap(100);
 		if (rx_got - in < 50) late++;
-		for (int i = 0; i < 20000 && (wire = card_nsent - from) < 100; i++) usleep(100);
+		for (int i = 0; i < 20000 && (wire = card_nsent - from) < 100; i++) nap(100);
 		OK(wire == 100);
 	}
 	OK(!late); if (late) printf("  after %u of 20 changes frames did not come in\n", late);
@@ -465,7 +485,7 @@ static void test_nonsense(void)
 		if (rtw_sta_start(NULL) == 0) {
 			if (k % 3 == 2) { int was = bad; if (k % 2) test_join(); unjoined += bad != was; bad = was; card_sw.odd = 4 << k % 5; }
 			rtw_sta_scan((void *)&all);
-			for (int i = 0; i < 400 && !died; i++) { rtw_sta_tx(small, 60); card_beacon_now(2412); if (i % 40 == 0) seconds(1, true); usleep(100); }
+			for (int i = 0; i < 400 && !died; i++) { rtw_sta_tx(small, 60); card_beacon_now(2412); if (i % 40 == 0) seconds(1, true); nap(100); }
 			given += !!died;
 		} else refused++;
 		rtw_sta_stop(); rtw_os_bus_master(NULL, false); rtw_sta_remove(); gone(__LINE__);
@@ -481,7 +501,7 @@ static int try_join(void)
 	struct rtw_sta_bss b = { .channel = 36, .beacon_int = 100, .capability = 0x11, .ies = beacon + 36, .ies_len = 36 };
 	static const u8 key[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 }, rsc[6] = { 0 }; u8 auth[6] = { 0, 0, 1, 0, 0, 0 }; int r;
 	memcpy(b.bssid, ap, 6); u32 heard = mgmt_seen;
-	for (int i = 0; i < 2000 && mgmt_seen == heard; i++) { rtw_os_lock(); if (i % 100 == 0) card_beacon_now(5180); rtw_os_unlock(); usleep(100); }
+	for (int i = 0; i < 2000 && mgmt_seen == heard; i++) { rtw_os_lock(); if (i % 100 == 0) card_beacon_now(5180); rtw_os_unlock(); nap(100); }
 	(r = rtw_sta_join(&b)) || (r = rtw_sta_tx_mgmt(0xb0, auth, 6)) || (r = rtw_sta_authenticated()) || (r = rtw_sta_associated(1, beacon + 36, 36)) ||
 	    (r = rtw_sta_set_key(1, 0, key, NULL)) || (r = rtw_sta_set_key(0, 1, gtk, rsc)) || (r = rtw_sta_authorize());
 	return r;
@@ -492,7 +512,7 @@ static bool link_up(void)
 	static const u8 body[100] = { 0xaa, 0xaa, 3, 0, 0, 0, 8 };
 	for (int k = 0; k < 50; k++) {
 		rtw_os_lock(); r = one(body, 100); card_receive(&r, 1); rtw_os_unlock(); rtw_sta_tx(small, 60);
-		for (int i = 0; i < 100 && (rx_got == from || card_nsent == sent); i++) usleep(100);
+		for (int i = 0; i < 100 && (rx_got == from || card_nsent == sent); i++) nap(100);
 		if (rx_got != from && card_nsent != sent) return true;
 		seconds(1, true);
 	}
@@ -530,6 +550,40 @@ static void test_nomem(void)
 	}
 	host_quiet = 0;
 }
+/* The engines say they have sent more than they were given. While frames wait in the card too: none of those may be taken for sent. (The lie
+ * must be one: "5 more than I sent" is believable when 5 wait, and the driver then clears what the card has yet to read) */
+static void test_ahead(void)
+{
+	static const u8 body[100] = { 0xaa, 0xaa, 3, 0, 0, 0, 8 }; u32 from, in;
+	from = card_nsent; card_sw.ahead = 5; for (int i = 0; i < 40; i++) { rtw_sta_tx(small, 60); nap(500); } seconds(1, true);
+	for (int i = 0; i < 20000 && card_nsent - from < 40; i++) nap(100);
+	OK(card_nsent - from == 40);			/* (one left over would be taken for a wrong one below) */
+	from = card_nsent; in = rx_got; card_sw.lag = true;
+	for (int i = 0; i < 20; i++) rtw_sta_tx(small, 60);
+	for (int i = 0; i < 3; i++) { struct card_rx r = one(body, 100); OK(give(&r, 1) == 0); nap(500); }	/* the driver looks at the sent ones whenever something comes in */
+	for (int i = 0; i < 20000 && rx_got - in < 3; i++) nap(100);
+	OK(rx_got - in == 3 && card_nsent == from);
+	card_sw.lag = false; for (int i = 0; i < 20000 && card_nsent - from < 20; i++) nap(100);
+	OK(card_nsent - from == 20);
+	seconds(1, true); card_sw.ahead = 0; seconds(1, true); test_transmit(1500); OK(!died);
+}
+/* No memory for a receive buffer: the driver tries again 50 ms later, and just then the card is being reset, which takes that long. The rings
+ * look empty in there; filled a second time, what was in them never comes back */
+static void test_refill(void)
+{
+	int k = 1, refused = 0;
+	host_on_sleep = host_settle;			/* while the driver sleeps, what is due runs: else this shows one time in four */
+	for (; k < 1000; k++) {
+		card_power_on(); card_sw.long_reset = true; host_dma_fail = k; host_quiet = 1;
+		int r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
+		bool past = host_dma_fail != 0; host_dma_fail = 0; host_quiet = 0;
+		if (r == 0) rtw_sta_remove(); else refused++;
+		gone(__LINE__);
+		if (past) break;
+	}
+	host_on_sleep = NULL;
+	OK(k > 10 && k < 1000 && refused < k - 5); printf("  one of %d requests refused, long resets: %d times not recognised\n", k - 1, refused);
+}
 /* the firmware asks for memory, as some do: what it can mean is given, anything else is refused before macOS is asked */
 static void test_wants(void)
 {
@@ -553,6 +607,7 @@ static void one_case(const char *c)
 #define IS(x) (!strcmp(c, x))
 	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
 	if (IS("nomem")) { test_nomem(); return; }
+	if (IS("refill")) { test_refill(); return; }
 	if (IS("wants")) { test_wants(); return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
@@ -576,7 +631,7 @@ static void one_case(const char *c)
 	} else if (r) { OK(!"probe"); return; }
 	else if (IS("variant") || IS("cut")) { OK(host_heard > 0); if (!start_and_join()) end(); }
 	else if (IS("slow")) { if (!start_and_join()) { test_transmit(300); test_receive(1000); test_rekey(); end(); } }
-	else if (IS("ahead")) { if (!start_and_join()) { card_sw.ahead = 5; for (int i = 0; i < 40; i++) { rtw_sta_tx(small, 60); usleep(500); } seconds(1, true); card_sw.ahead = 0; seconds(1, true); test_transmit(1500); OK(!died); end(); } }
+	else if (IS("ahead")) { if (!start_and_join()) { test_ahead(); end(); } }
 	else if (IS("base")) { OK((r = rtw_sta_start(NULL)) == 0); test_scan(); test_join(); test_transmit(1500); test_receive(1500); test_refused(); test_vanished();
 		u32 before = rtw_skb_outstanding(); end(); printf("  the stop: %u packets before, %u when the bus went, %u after\n", before, held, rtw_skb_outstanding());
 		OK(before > 1100 && held + 100 > before);		/* the card's receive buffers were still there when it lost the bus */
@@ -618,7 +673,7 @@ static void one_case(const char *c)
 	} else if (IS("loop")) {
 		if (!start_and_join()) {			/* it crashes, and then will not start for a while */
 			host_quiet = 1; card_sw.crash_loop = true; rtw_os_lock(); card_crash(); rtw_os_unlock();
-			for (int i = 0; i < 20000 && !died; i++) usleep(100);
+			for (int i = 0; i < 20000 && !died; i++) nap(100);
 			OK(died == 1); end();
 			for (int k = 0; k < 3; k++) { died = 0; r = rtw_sta_start(NULL); OK(r < 0); if (!r) end(); }
 			host_quiet = 0; card_sw.crash_loop = false; if (!start_and_join()) end();
@@ -640,6 +695,7 @@ int main(void)
 	host_on_master = on_master;
 	rtw_lnx_start(); host_threads();
 	starved = getenv("STARVED") != NULL;	/* a busy PC: while seconds go by, no processor for 20 ms: the interrupt thread in each of them, the driver's threads after each wake-up */
+	if (!starved) host_clock = turn_clock;	/* (there the driver is to see the lost time) */
 	pthread_create(&t, NULL, card_main, NULL); pthread_create(&t, NULL, irq_thread_main, NULL);
 	if (getenv("CASE")) {
 		one_case(getenv("CASE"));

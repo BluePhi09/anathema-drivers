@@ -43,6 +43,9 @@ try 'a silent firmware is not asked' hung src/ath10k/ath10k_card.c '			ath10k_wm
 try 'a lost interrupt stays lost' mute src/ath10k/ath10k_card.c '			napi_schedule(&ar->napi);' '			;'
 try 'commands into a card that is down' crash $K/htc.c ' || htc->ar->state == ATH10K_STATE_RESTARTING' ''
 try 'the bus stays on when it stops' base $K/pci.c '	ath10k_pci_bus(ar, false);	/* ANX: before its memory goes */' ''
+try 'the rings are filled again while the card is reset' refill $K/pci.c '	ath10k_pci_rx_retry_sync(ar);
+
+	/* Most likely' '	/* Most likely'
 try 'the bus on before the rings are in' base $K/pci.c '	ath10k_pci_retry_off(ar_pci->pdev);
 	ret = ath10k_pci_force_wake(ar);' '	ath10k_pci_bus(ar, true);
 	ret = ath10k_pci_force_wake(ar);'
