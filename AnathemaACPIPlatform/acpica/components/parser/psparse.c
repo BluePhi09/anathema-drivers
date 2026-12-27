@@ -105,6 +105,18 @@ AcpiPsPeekOpcode (
 }
 
 
+/* Anathema: who frees the package element that Op built */
+
+static void
+AcpiPsMoveObject (
+    ACPI_PARSE_OBJECT       *To,
+    ACPI_PARSE_OBJECT       *From)
+{
+    To->Common.Flags |= From->Common.Flags & ACPI_PARSEOP_OWNS_OBJECT;
+    From->Common.Flags &= ~ACPI_PARSEOP_OWNS_OBJECT;
+}
+
+
 /*******************************************************************************
  *
  * FUNCTION:    AcpiPsCompleteThisOp
@@ -249,6 +261,7 @@ AcpiPsCompleteThisOp (
                 ReplacementOp->Common.Parent = Op->Common.Parent;
                 ReplacementOp->Common.Value.Arg = NULL;
                 ReplacementOp->Common.Node = Op->Common.Node;
+                AcpiPsMoveObject (ReplacementOp, Op); /* Anathema */
                 Op->Common.Parent->Common.Value.Arg = ReplacementOp;
                 ReplacementOp->Common.Next = Op->Common.Next;
             }
@@ -272,6 +285,7 @@ AcpiPsCompleteThisOp (
                     ReplacementOp->Common.Parent = Op->Common.Parent;
                     ReplacementOp->Common.Value.Arg = NULL;
                     ReplacementOp->Common.Node = Op->Common.Node;
+                    AcpiPsMoveObject (ReplacementOp, Op); /* Anathema */
                     Prev->Common.Next = ReplacementOp;
                     ReplacementOp->Common.Next = Op->Common.Next;
                     Next = NULL;
@@ -443,6 +457,8 @@ AcpiPsParseAml (
     ACPI_STATUS             Status;
     ACPI_THREAD_STATE       *Thread;
     ACPI_THREAD_STATE       *PrevWalkList = AcpiGbl_CurrentWalkList;
+    ACPI_PARSE_OBJECT       *Op;
+    ACPI_OPERAND_OBJECT     *ObjDesc;
     ACPI_WALK_STATE         *PreviousWalkState;
 
 
@@ -470,6 +486,7 @@ AcpiPsParseAml (
             AcpiDsTerminateControlMethod (WalkState->MethodDesc, WalkState);
         }
 
+        AcpiDsClearImplicitReturn (WalkState);  /* Anathema: it leaked */
         AcpiDsDeleteWalkState (WalkState);
         return_ACPI_STATUS (AE_NO_MEMORY);
     }
@@ -586,6 +603,33 @@ AcpiPsParseAml (
             }
         }
 
+        /*
+         * Anathema: delete the ops that are still open. They leaked when a
+         * called method failed, or when there was no memory to close an op.
+         */
+        if (ACPI_FAILURE (Status))
+        {
+            do
+            {
+                AcpiPsPopScope (&(WalkState->ParserState), &Op,
+                    &WalkState->ArgTypes, &WalkState->ArgCount);
+                if (Op)
+                {
+                    WalkState->OpInfo =
+                        AcpiPsGetOpcodeInfo (Op->Common.AmlOpcode);
+                    (void) AcpiPsCompleteThisOp (WalkState, Op);
+                }
+            } while (Op);
+
+            /* The same for results that no op took */
+
+            while (WalkState->ResultCount &&
+                ACPI_SUCCESS (AcpiDsResultPop (&ObjDesc, WalkState)))
+            {
+                AcpiUtRemoveReference (ObjDesc);
+            }
+        }
+
         /* We are done with this walk, move on to the parent if any */
 
         WalkState = AcpiDsPopWalkState (Thread);
@@ -639,16 +683,24 @@ AcpiPsParseAml (
                     {
                         PreviousWalkState->ImplicitReturnObj =
                             AcpiUtCreateIntegerObject ((UINT64) 0);
-                        if (!PreviousWalkState->ImplicitReturnObj)
-                        {
-                            return_ACPI_STATUS (AE_NO_MEMORY);
-                        }
                     }
 
                     /* Restart the calling control method */
 
-                    Status = AcpiDsRestartControlMethod (WalkState,
-                        PreviousWalkState->ImplicitReturnObj);
+                    if (AcpiGbl_EnableInterpreterSlack &&
+                        !PreviousWalkState->ImplicitReturnObj)
+                    {
+                        /*
+                         * Anathema: end the callers too. Returning here
+                         * left them, and their mutexes, behind.
+                         */
+                        Status = AE_NO_MEMORY;
+                    }
+                    else
+                    {
+                        Status = AcpiDsRestartControlMethod (WalkState,
+                            PreviousWalkState->ImplicitReturnObj);
+                    }
                 }
                 else
                 {

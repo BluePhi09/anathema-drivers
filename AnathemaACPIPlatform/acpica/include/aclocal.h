@@ -1101,6 +1101,7 @@ typedef struct acpi_parse_state
 #define ACPI_PARSEOP_BYTELIST               0x08
 #define ACPI_PARSEOP_IN_STACK               0x10
 #define ACPI_PARSEOP_TARGET                 0x20
+#define ACPI_PARSEOP_OWNS_OBJECT            0x40 /* Anathema: Node is a package element nobody else has yet */
 #define ACPI_PARSEOP_IN_CACHE               0x80
 
 /* Parse object DisasmFlags */

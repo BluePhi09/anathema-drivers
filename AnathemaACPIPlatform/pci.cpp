@@ -16,6 +16,8 @@ void kprintf(const char *, ...);
 static volatile uint8_t *gEcam;
 static unsigned gEcamStart, gEcamEnd;
 static IOSimpleLock *gConfigLock;
+// Before anything asks for a configuration register: false without memory for the lock.
+bool anacpiPCIReady(void) { return gConfigLock || (gConfigLock = IOSimpleLockAlloc()); }
 
 static inline void out32(uint16_t p, uint32_t v) { __asm__ volatile("outl %0, %1" :: "a"(v), "Nd"(p)); }
 static inline uint32_t in32(uint16_t p) { uint32_t v; __asm__ volatile("inl %1, %0" : "=a"(v) : "Nd"(p)); return v; }
@@ -45,7 +47,6 @@ uint32_t anacpiConfigRead(unsigned bus, unsigned dev, unsigned fn, unsigned reg,
     volatile uint8_t *p = ecamAddress(bus, dev, fn, reg);
     if (p) return width == 8 ? *p : width == 16 ? *(volatile uint16_t *)p : *(volatile uint32_t *)p;
     if (reg >= 0x100) return 0xffffffffu >> (32 - width);
-    if (!gConfigLock) gConfigLock = IOSimpleLockAlloc();
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(gConfigLock);
     out32(0xcf8, 0x80000000u | bus << 16 | dev << 11 | fn << 8 | (reg & 0xfc));
     uint32_t v = width == 8 ? in8(0xcfc + (reg & 3)) : width == 16 ? in16(0xcfc + (reg & 2)) : in32(0xcfc);
@@ -60,7 +61,6 @@ void anacpiConfigWrite(unsigned bus, unsigned dev, unsigned fn, unsigned reg, ui
         return;
     }
     if (reg >= 0x100) return;
-    if (!gConfigLock) gConfigLock = IOSimpleLockAlloc();
     IOInterruptState s = IOSimpleLockLockDisableInterrupt(gConfigLock);
     out32(0xcf8, 0x80000000u | bus << 16 | dev << 11 | fn << 8 | (reg & 0xfc));
     if (width == 8) out8(0xcfc + (reg & 3), value); else if (width == 16) out16(0xcfc + (reg & 2), value); else out32(0xcfc, value);

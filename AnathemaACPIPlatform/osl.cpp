@@ -56,13 +56,19 @@ ACPI_STATUS AcpiOsPredefinedOverride(const ACPI_PREDEFINED_NAMES *, ACPI_STRING 
 ACPI_STATUS AcpiOsTableOverride(ACPI_TABLE_HEADER *, ACPI_TABLE_HEADER **t) { *t = NULL; return AE_OK; }
 ACPI_STATUS AcpiOsPhysicalTableOverride(ACPI_TABLE_HEADER *, ACPI_PHYSICAL_ADDRESS *a, UINT32 *l) { *a = 0; *l = 0; return AE_OK; }
 
+// ACPICA often goes on without what it wanted the memory for, and says nothing.
+static void shortOf(ACPI_SIZE size) {
+    static volatile SInt32 told;
+    if (OSIncrementAtomic(&told) < 8) IOLog("AnathemaACPI: no memory for ACPICA (%u bytes)\n", (unsigned)size);
+}
+
 void *AcpiOsMapMemory(ACPI_PHYSICAL_ADDRESS pa, ACPI_SIZE len) {
     IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(anacpiFirmwareMemory(pa, len), len,
                                                                     kIODirectionOutIn | kIOMemoryMapperNone, NULL);
-    if (!md) return NULL;
+    if (!md) { shortOf(len); return NULL; }
     IOMemoryMap *map = md->map();
     Mapping *m = IONew(Mapping, 1);
-    if (!map || !m) { OSSafeReleaseNULL(map); md->release(); if (m) IODelete(m, Mapping, 1); return NULL; }
+    if (!map || !m) { OSSafeReleaseNULL(map); md->release(); if (m) IODelete(m, Mapping, 1); shortOf(len); return NULL; }
     m->va = (void *)map->getVirtualAddress(); m->len = len; m->md = md; m->map = map;
     IOLockLock(gMapLock); m->next = gMaps; gMaps = m; IOLockUnlock(gMapLock);
     return m->va;
@@ -85,7 +91,7 @@ ACPI_STATUS AcpiOsGetPhysicalAddress(void *, ACPI_PHYSICAL_ADDRESS *) { return A
 void *AcpiOsAllocate(ACPI_SIZE size) {
     size_t total = size + 16;
     uint64_t *p = (uint64_t *)IOMallocData(total);
-    if (!p) return NULL;
+    if (!p) { shortOf(size); return NULL; }
     p[0] = total;
     return p + 2;
 }

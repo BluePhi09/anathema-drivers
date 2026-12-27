@@ -70,7 +70,8 @@ static void markWakeGPE(ACPI_HANDLE handle) {
 // For each nub as it is made. It is attached to its namespace node, so that a notification finds its way back.
 void AnathemaPlatform::prepareEvents(void *handle, IOACPIPlatformDevice *nub) {
     if (!wanted()) return;
-    AcpiAttachData((ACPI_HANDLE)handle, nubData, nub);
+    ACPI_STATUS s = AcpiAttachData((ACPI_HANDLE)handle, nubData, nub);
+    if (ACPI_FAILURE(s)) IOLog("AnathemaACPI: %s gets no ACPI events: %s\n", nub->getName(), AcpiFormatException(s));
     markWakeGPE((ACPI_HANDLE)handle);
 }
 
@@ -91,7 +92,7 @@ void AnathemaPlatform::startEvents() {
     uint32_t spec[2] = { gsi, flags };
     OSData *d = OSData::withBytes(spec, sizeof(spec));
     const OSObject *one = d, *name = ioapicName;
-    OSArray *specifiers = OSArray::withObjects(&one, 1), *controllers = OSArray::withObjects(&name, 1);
+    OSArray *specifiers = d ? OSArray::withObjects(&one, 1) : NULL, *controllers = OSArray::withObjects(&name, 1);
     IOWorkLoop *loop = IOWorkLoop::workLoop();
     IOInterruptEventSource *sci = NULL;
     if (nub && nub->init() && specifiers && controllers) {
@@ -103,12 +104,21 @@ void AnathemaPlatform::startEvents() {
     OSSafeReleaseNULL(d); OSSafeReleaseNULL(specifiers); OSSafeReleaseNULL(controllers);
     if (!loop || !sci || loop->addEventSource(sci) != kIOReturnSuccess) {
         IOLog("AnathemaACPI: the SCI (GSI %u) did not register\n", (unsigned)gsi);
+        OSSafeReleaseNULL(sci); OSSafeReleaseNULL(loop);
+        if (nub) { nub->detach(this); nub->release(); }
+        return;
+    }
+    ACPI_STATUS s = AcpiInstallNotifyHandler(ACPI_ROOT_OBJECT, ACPI_ALL_NOTIFY, notified, NULL);
+    if (ACPI_FAILURE(s)) {                                  // the drivers go on asking, as without events
+        IOLog("AnathemaACPI: no ACPI events: %s\n", AcpiFormatException(s));
+        loop->removeEventSource(sci);
+        sci->release(); loop->release(); nub->detach(this); nub->release();
         return;
     }
     sci->enable();
-    AcpiInstallNotifyHandler(ACPI_ROOT_OBJECT, ACPI_ALL_NOTIFY, notified, NULL);
-    ACPI_STATUS s = AcpiUpdateAllGpes();
-    setProperty("AnathemaACPIEvents", true);             // drivers that find it need not poll
+    s = AcpiUpdateAllGpes();
+    if (!setProperty("AnathemaACPIEvents", true))        // drivers that find it need not poll
+        IOLog("AnathemaACPI: no memory to say that there are ACPI events, the drivers go on asking\n");
     IOLog("AnathemaACPI: events on GSI %u (%s, active %s): %s\n", (unsigned)gsi, flags & 1 ? "level" : "edge",
           flags & 2 ? "low" : "high", AcpiFormatException(s));
 }

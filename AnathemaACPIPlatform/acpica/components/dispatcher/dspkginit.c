@@ -70,6 +70,7 @@ AcpiDsBuildInternalPackageObj (
     ACPI_PARSE_OBJECT       *Arg;
     ACPI_PARSE_OBJECT       *Parent;
     ACPI_OPERAND_OBJECT     *ObjDesc = NULL;
+    BOOLEAN                 Created = FALSE;
     ACPI_STATUS             Status = AE_OK;
     BOOLEAN                 ModuleLevelCode = FALSE;
     UINT16                  ReferenceCount;
@@ -90,8 +91,9 @@ AcpiDsBuildInternalPackageObj (
     /* Find the parent of a possibly nested package */
 
     Parent = Op->Common.Parent;
-    while ((Parent->Common.AmlOpcode == AML_PACKAGE_OP) ||
-           (Parent->Common.AmlOpcode == AML_VARIABLE_PACKAGE_OP))
+    while (Parent && /* Anathema: none in a method another one called */
+          ((Parent->Common.AmlOpcode == AML_PACKAGE_OP) ||
+           (Parent->Common.AmlOpcode == AML_VARIABLE_PACKAGE_OP)))
     {
         Parent = Parent->Common.Parent;
     }
@@ -104,6 +106,7 @@ AcpiDsBuildInternalPackageObj (
     ObjDesc = *ObjDescPtr;
     if (!ObjDesc)
     {
+        Created = TRUE;
         ObjDesc = AcpiUtCreateInternalObject (ACPI_TYPE_PACKAGE);
         *ObjDescPtr = ObjDesc;
         if (!ObjDesc)
@@ -111,7 +114,7 @@ AcpiDsBuildInternalPackageObj (
             return_ACPI_STATUS (AE_NO_MEMORY);
         }
 
-        ObjDesc->Package.Node = Parent->Common.Node;
+        ObjDesc->Package.Node = Parent ? Parent->Common.Node : NULL;
     }
 
     if (ObjDesc->Package.Flags & AOPOBJ_DATA_VALID) /* Just in case */
@@ -132,7 +135,15 @@ AcpiDsBuildInternalPackageObj (
 
         if (!ObjDesc->Package.Elements)
         {
-            AcpiUtDeleteObjectDesc (ObjDesc);
+            /*
+             * Anathema: only what was created above. A Named package object
+             * belongs to its node, which would go on using the freed memory.
+             */
+            if (Created)
+            {
+                AcpiUtDeleteObjectDesc (ObjDesc);
+                *ObjDescPtr = NULL;
+            }
             return_ACPI_STATUS (AE_NO_MEMORY);
         }
 
@@ -212,6 +223,8 @@ AcpiDsBuildInternalPackageObj (
 
                 ObjDesc->Package.Elements[i] =
                     ACPI_CAST_PTR (ACPI_OPERAND_OBJECT, Arg->Common.Node);
+                Arg->Common.Flags &= ~ACPI_PARSEOP_OWNS_OBJECT;
+                Status = AE_OK;
             }
         }
         else
@@ -221,6 +234,15 @@ AcpiDsBuildInternalPackageObj (
             if (Status == AE_NOT_FOUND)
             {
                 ACPI_ERROR ((AE_INFO, "%-48s", "****DS namepath not found"));
+            }
+
+            /*
+             * Anathema: without memory an element stayed empty and the
+             * package was good, or was left behind if it was the last one.
+             */
+            if (Status == AE_NO_MEMORY)
+            {
+                break;
             }
 
             if (!ModuleLevelCode)
@@ -256,6 +278,20 @@ AcpiDsBuildInternalPackageObj (
         Arg = Arg->Common.Next;
     }
 
+    if (ACPI_FAILURE (Status) && (Created || Status == AE_NO_MEMORY))
+    {
+        /*
+         * Anathema: the caller gets no object with an error. The elements
+         * that were not taken over yet go with their parse ops.
+         */
+        if (Created)
+        {
+            AcpiUtRemoveReference (ObjDesc);
+            *ObjDescPtr = NULL;
+        }
+        return_ACPI_STATUS (Status);
+    }
+
     /* Check for match between NumElements and actual length of PackageList */
 
     if (Arg)
@@ -283,6 +319,7 @@ AcpiDsBuildInternalPackageObj (
                 AcpiUtRemoveReference (
                     ACPI_CAST_PTR (ACPI_OPERAND_OBJECT, Arg->Common.Node));
                 Arg->Common.Node = NULL;
+                Arg->Common.Flags &= ~ACPI_PARSEOP_OWNS_OBJECT;
             }
 
             /* Find out how many elements there really are */
@@ -319,6 +356,10 @@ AcpiDsBuildInternalPackageObj (
     }
 
     Op->Common.Node = ACPI_CAST_PTR (ACPI_NAMESPACE_NODE, ObjDesc);
+    if (Created && Op->Common.Parent && Parent != Op->Common.Parent)
+    {
+        Op->Common.Flags |= ACPI_PARSEOP_OWNS_OBJECT;
+    }
     return_ACPI_STATUS (Status);
 }
 

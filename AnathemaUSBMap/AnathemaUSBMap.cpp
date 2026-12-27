@@ -43,8 +43,11 @@ IOService *AnathemaUSBMap::probe(IOService *provider, SInt32 *score) {
     if (!root) {
         return nullptr;
     }
+    // without the map Apple's driver makes its own choice of 15 ports: a lost one has to be in the log
     OSIterator *it = root->getChildIterator(gIODTPlane);
-    if (it) {
+    if (!it) {
+        IOLog("AnathemaUSBMap: no memory, the loader's port map is not used\n");
+    } else {
         while (IORegistryEntry *ctl = OSDynamicCast(IORegistryEntry, it->getNextObject())) {
             UInt32 loc;
             if (!readU32(ctl, "pci-location", &loc) || loc != want) {
@@ -58,8 +61,10 @@ IOService *AnathemaUSBMap::probe(IOService *provider, SInt32 *score) {
                 }
                 pi->release();
             }
-            if (ports) {
-                pci->setProperty("IOPCIDeviceDeviceTreeEntry", ctl);
+            if (!pi || (ports && !pci->setProperty("IOPCIDeviceDeviceTreeEntry", ctl))) {
+                IOLog("AnathemaUSBMap: %02x:%02x.%x: no memory, the loader's port map is not used\n",
+                      want >> 16, want >> 8 & 0xff, want & 0xff);
+            } else if (ports) {
                 pci->setProperty("anathema-usb-map-ports", ports, 32);
                 IOLog("AnathemaUSBMap: %02x:%02x.%x: %u root ports from the loader's map\n",
                       want >> 16, want >> 8 & 0xff, want & 0xff, ports);

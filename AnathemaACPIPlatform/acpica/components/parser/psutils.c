@@ -186,6 +186,17 @@ AcpiPsFreeOp (
 
 
     ASL_CV_CLEAR_OP_COMMENTS(Op);
+
+    /*
+     * Anathema: a package within a package that failed before it took this
+     * element over. It was left behind.
+     */
+    if ((Op->Common.Flags & ACPI_PARSEOP_OWNS_OBJECT) && Op->Common.Node)
+    {
+        AcpiUtRemoveReference (
+            ACPI_CAST_PTR (ACPI_OPERAND_OBJECT, Op->Common.Node));
+    }
+
     if (Op->Common.AmlOpcode == AML_INT_RETURN_VALUE_OP)
     {
         ACPI_DEBUG_PRINT ((ACPI_DB_ALLOCATIONS,

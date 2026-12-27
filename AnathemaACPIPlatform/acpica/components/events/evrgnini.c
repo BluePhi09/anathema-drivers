@@ -613,6 +613,15 @@ AcpiEvInitializeRegion (
         return_ACPI_STATUS (AE_BAD_PARAMETER);
     }
 
+    /*
+     * Anathema: a region without a valid name in the AML resolves to the root,
+     * whose object is not a region and has no Region.Node.
+     */
+    if (RegionObj->Common.Type != ACPI_TYPE_REGION)
+    {
+        return_ACPI_STATUS (AE_AML_OPERAND_TYPE);
+    }
+
     if (RegionObj->Common.Flags & AOPOBJ_OBJECT_INITIALIZED)
     {
         return_ACPI_STATUS (AE_OK);

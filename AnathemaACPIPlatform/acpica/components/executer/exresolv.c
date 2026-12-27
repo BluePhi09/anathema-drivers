@@ -332,6 +332,13 @@ AcpiExResolveMultiple (
     ACPI_FUNCTION_TRACE (AcpiExResolveMultiple);
 
 
+    /* Anathema: AML that ends before the operand leaves none */
+
+    if (!Operand)
+    {
+        return_ACPI_STATUS (AE_AML_NO_OPERAND);
+    }
+
     /* Operand can be either a namespace node or an operand descriptor */
 
     switch (ACPI_GET_DESCRIPTOR_TYPE (ObjDesc))

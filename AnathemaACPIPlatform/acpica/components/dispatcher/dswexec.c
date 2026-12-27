@@ -614,6 +614,27 @@ AcpiDsExecEndOp (
 
         case AML_TYPE_CREATE_OBJECT:
 
+            /*
+             * Anathema: a Buffer or Package that is a statement of its own has
+             * no parent in a method that another one called.
+             */
+            if (!Op->Common.Parent)
+            {
+                Status = AcpiDsEvalDataObjectOperands (WalkState, Op, NULL);
+                if (WalkState->ResultObj)
+                {
+                    Status = AcpiDsResultPush (WalkState->ResultObj, WalkState);
+                    if (ACPI_FAILURE (Status))
+                    {
+                        /* Anathema: it leaked */
+
+                        AcpiUtRemoveReference (WalkState->ResultObj);
+                        WalkState->ResultObj = NULL;
+                    }
+                }
+                break;
+            }
+
             ACPI_DEBUG_PRINT ((ACPI_DB_EXEC,
                 "Executing CreateObject (Buffer/Package) Op=%p Child=%p ParentOpcode=%4.4X\n",
                 Op, Op->Named.Value.Arg, Op->Common.Parent->Common.AmlOpcode));
@@ -657,6 +678,13 @@ AcpiDsExecEndOp (
             if (WalkState->ResultObj)
             {
                 Status = AcpiDsResultPush (WalkState->ResultObj, WalkState);
+                if (ACPI_FAILURE (Status))
+                {
+                    /* Anathema: it leaked */
+
+                    AcpiUtRemoveReference (WalkState->ResultObj);
+                    WalkState->ResultObj = NULL;
+                }
             }
             break;
 
