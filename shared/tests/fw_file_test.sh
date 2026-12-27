@@ -17,9 +17,14 @@ file not freed|s/IOFreeAligned\(const_cast[^\n]*\n/;\n/
 file freed, still offered|s/(IOFreeAligned\(const_cast[^\n]*\n)\t\t\tgData\[i\] = nullptr;/$1/
 property stays|s/w\.nub->removeProperty\([^\n]*kMissing\);/;/
 tries stay counted|s/(\t\t)(w\.nub->removeProperty\(w\.ms)/$1if (!w.ms) $2/
-not matched again after the pause|s/(isInactive\(\) && !stopped\(\)\)\n\t\t\t)w\.nub->registerService\(\);/$1;/
-matched again though unloaded|s/isInactive\(\) && !stopped\(\)\)\n/isInactive())\n/
-matched again though the card went|s/if \(!w\.nub->isInactive\(\) && !stopped\(\)\)\n/if (!stopped())\n/
+not matched again after the pause|s/(w\.first\(\);\n\t\t\t)w\.nub->registerService\(\);/$1;/
+matched again though unloaded|s/isInactive\(\) && !stopped\(\)\) \{\n/isInactive()) {\n/
+matched again though the card went|s/if \(!w\.nub->isInactive\(\) && !stopped\(\)\) \{\n/if (!stopped()) {\n/
+first step left out|s/\t\t\t\tw\.first\(\);/\t\t\t\t;/
+first step after the match|s/(\t\t\tif \(w\.first\)\n\t\t\t\tw\.first\(\);\n)(\t\t\tw\.nub->registerService\(\);\n)/$2$1/
+idle without looking|s/bool idle = !gWaiters;/bool idle = true;/
+idle waits for ever|s/while \(gWaiters && IOLockSleepDeadline\(gLock, &gWaiters, until, THREAD_UNINT\) != THREAD_TIMED_OUT\)/while (gWaiters \&\& (IOLockSleep(gLock, \&gWaiters, THREAD_UNINT), 1))/
+stop stays on after a refusal|s/(bool idle = !gWaiters;\n)\tgStop = false;\n/$1/
 no pause|s/\t\tnap\(w\.nub, w\.ms\);\n//
 card not given back|s/\tw\.nub->release\(\);\n//
 stop stays on|s/\t\tgStop = false;\n//

@@ -12,6 +12,7 @@
 #include <mach/mach_time.h>
 #include "AnxWiFiController.h"
 #include "anx_sleep_open.h"
+#include "anx_offer_again.h"
 #include "AnxStaInterface.h"
 #include "../../shared/fw_file.h"
 #include "../../shared/start_again.h"
@@ -43,6 +44,7 @@ bool AnxWiFiBus::start(IOService *provider)
 		return false;
 	}
 	ALOG("bus: work queue %p, thread %p", wq, wq->getThread());
+	anxKeepPersonalities(OSKextGetCurrentIdentifier());
 	registerService();
 	return true;
 }
@@ -50,6 +52,7 @@ bool AnxWiFiBus::start(IOService *provider)
 void AnxWiFiBus::stop(IOService *provider)
 {
 	anxFwGone(this);                        /* a thread waiting for our firmware holds us: the kext could not be unloaded */
+	anxOfferAgain(provider);
 	IOService::stop(provider);
 }
 
@@ -309,6 +312,7 @@ bool AnxWiFiController::start(IOService *provider)
 	}
 	if (!be) {
 		ALOG("no backend");
+		startAgain = !useMock;          /* a card that answers only ones has not even a chip number */
 		goto fail;
 	}
 	{
