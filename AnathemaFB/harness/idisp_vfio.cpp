@@ -14,6 +14,8 @@
 //   idisp_vfio frozen 0000:00:02.0            the watchdog: a mode whose frame counter seems to stand still (reads of it are
 //                                             faked, the clock runs: a pipe without a clock can hang the whole machine),
 //                                             with and without a mode to go back to
+//   idisp_vfio clock 0000:00:02.0 [TIMES]     Gen9: takes the display's own clock down and lets idisp start it from off, at every rate
+//                                             the chip's fuse allows, each time with the monitor's first mode
 //   idisp_vfio arm 0000:00:02.0               Gen9: would idisp turn this output off? Prints every register it looked at; only reads
 //   idisp_vfio off 0000:00:02.0 [SECONDS] [TIMES]  Gen9: the firmware's picture off for so long and on again, then every register
 //                                             against what it was. NO driver may be bound, also not vfio-pci (it resets the chip):
@@ -443,6 +445,67 @@ static int frozenMode(int cont)
 	return bad;
 }
 
+// Gen9: the display's own clock taken down in the order of Intel's Skylake PRM, vol. 12, "Un-initialize Sequence":
+// well 2 and the ports', the data buffer, the PLL, well 1. Every register is printed, whatever the chip answers
+static bool clockDown()
+{
+	auto until = [](uint32_t r, uint32_t mask, uint32_t want) {
+		for (int t = 0; t < 100; t++) { if ((ioRd(nullptr, r) & mask) == want) return true; usleep(100); }
+		return false;
+	};
+	idAllOff(&d);
+	if (!allOff()) { puts("clock: something still runs, left as it is"); return false; }
+	const uint32_t WELLS = 0x45404, DBUF = 0x45008, PLL = 0x46010;
+	ioWr(nullptr, WELLS, ioRd(nullptr, WELLS) & ~(1u << 31 | 1u << 9 | 1u << 7 | 1u << 5 | 1u << 3));
+	usleep(100);
+	ioWr(nullptr, DBUF, ioRd(nullptr, DBUF) & ~(1u << 31));
+	bool buf = until(DBUF, 1u << 30, 0);
+	ioWr(nullptr, PLL, ioRd(nullptr, PLL) & ~(1u << 31));
+	bool pll = until(PLL, 1u << 30, 0);
+	printf("clock: down: PLL %08x, buffer %08x, wells %08x\n", ioRd(nullptr, PLL), ioRd(nullptr, DBUF), ioRd(nullptr, WELLS));
+	ioWr(nullptr, WELLS, ioRd(nullptr, WELLS) & ~(1u << 29 | 1u << 1));
+	usleep(1000);
+	return buf && pll;
+}
+
+// Gen9: idisp starts the display clock from off, at each rate the chip's fuse allows, and sets the monitor's first mode with it
+static int clockTest(int cont, int times)
+{
+	if (gen != kIDGen9) { puts("clock: Gen9 only"); return 2; }
+	printf("clock: as the reset left it: PLL %08x, rate %08x, wells %08x, fuse %08x\n", ioRd(nullptr, 0x46010), ioRd(nullptr, 0x46000), ioRd(nullptr, 0x45404),
+	       ioRd(nullptr, 0x51000));
+	if (!screen(cont)) return 1;
+	FBMode m[FB_MAX_MODES];
+	if (!idEdidModes(d.sink.edid, d.sink.edidLen, m, FB_MAX_MODES)) return 1;
+	const uint32_t stride = (m[0].hActive * 4 + 63) & ~63u, first = d.cdclkKHz, top[4] = {675000, 540000, 450000, 337500};
+	draw(1, m[0], stride);
+	int bad = 0, n = 0;
+	for (int i = 0; i < times && !stop; i++)
+		for (uint32_t want : {0u, 540000u, 450000u, 337500u}) {        // 0: as after a start, nothing seen before
+			const uint32_t most = top[ioRd(nullptr, 0x51000) >> 23 & 3], due = want && want <= most ? want : most;
+			if (stop) break;
+			n++;
+			before("@S clock down\n");
+			if (!clockDown()) { puts("clock: NOT DOWN"); return 1; }
+			d.cdclkSeen = want;
+			before("@S clock up, %u asked\n", want);
+			IDState s;
+			bool up = idColdStart(&d), set = up && idCompute(&d, m[0], IDSurface{GGTT, stride}, &s) && idSetMode(&d, &s);
+			uint32_t hz = 0;
+			bool run = set && idRunning(&d, &hz);
+			uint32_t pll = ioRd(nullptr, 0x46010), cd = ioRd(nullptr, 0x46000), sum = run ? crc() : 0;
+			int regs = set ? readBack(s) : -1;
+			bool under = run && underrun(), ok = run && sum && !regs && !under && pll >> 30 == 3 && d.cdclkKHz == due && ((cd & 0x7ff) + 2) * 500 == due;
+			printf("clock: asked %u, due %u: %s: PLL %08x, rate %08x (%u kHz), %ux%u at %u mHz, checksum %08x, %d registers different, underrun %d\n", want, due,
+			       ok ? "OK" : "BAD", pll, cd, d.cdclkKHz, m[0].hActive, m[0].vActive, hz, sum, regs, under);
+			bad += !ok;
+		}
+	before("@S all off\n");
+	idAllOff(&d);
+	printf("clock: %d starts from off, %d bad, the firmware's rate was %u kHz, all off at the end %d\n", n, bad, first, allOff());
+	return bad || !n || stop;
+}
+
 static double uptime()
 {
 	timespec t;
@@ -482,14 +545,14 @@ int main(int c, char **v)
 {
 	if (c > 1 && !strcmp(v[1], "trace")) { trace = true; c--; v++; }
 	bool read = c > 2 && !strcmp(v[1], "read"), set = c > 2 && !strcmp(v[1], "set"), ice = c > 2 && !strcmp(v[1], "frozen"),
-	     cur = c > 4 && !strcmp(v[1], "cursor");
+	     cur = c > 4 && !strcmp(v[1], "cursor"), clk = c > 2 && !strcmp(v[1], "clock");
 	if (c > 2 && (!strcmp(v[1], "arm") || !strcmp(v[1], "off"))) {
 		setvbuf(stdout, nullptr, _IOLBF, 0);
 		for (int s : {SIGINT, SIGTERM, SIGHUP}) signal(s, onSignal);      // the picture comes back first
 		int sec = c > 3 ? atoi(v[3]) : 3, times = c > 4 ? atoi(v[4]) : 1;
 		return gen9Mode(std::string("/sys/bus/pci/devices/") + v[2], v[1][0] == 'o', sec, times);
 	}
-	if (!read && !set && !ice && !cur) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen BDF [crc=FILE] [show=S] [WxH@HZ]...\n       idisp_vfio [trace] arm|off BDF [SECONDS] [TIMES]\n"); return 2; }
+	if (!read && !set && !ice && !cur && !clk) { fprintf(stderr, "usage: idisp_vfio [trace] read|set|frozen|clock BDF [crc=FILE] [show=S] [WxH@HZ]...\n       idisp_vfio [trace] arm|off BDF [SECONDS] [TIMES]\n"); return 2; }
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	std::string sys = std::string("/sys/bus/pci/devices/") + v[2];
 	if (read) return readMode(sys);
@@ -502,7 +565,7 @@ int main(int c, char **v)
 	unsigned id = 0;
 	if (FILE *f = fopen((sys + "/device").c_str(), "r")) { if (fscanf(f, "%x", &id) != 1) id = 0; fclose(f); }
 	gen = id >> 8 == 0x19 || id >> 8 == 0x59 || id >> 8 == 0x3e || id >> 8 == 0x9b ? kIDGen9 : kIDHaswell;
-	int rc = cur ? cursorTest(cont, atoi(v[3]), atoi(v[4]), c > 6 ? atoi(v[5]) : 300, c > 6 ? atoi(v[6]) : 300) : ice ? frozenMode(cont) : setModes(cont, c - 3, v + 3);
+	int rc = cur ? cursorTest(cont, atoi(v[3]), atoi(v[4]), c > 6 ? atoi(v[5]) : 300, c > 6 ? atoi(v[6]) : 300) : ice ? frozenMode(cont) : clk ? clockTest(cont, c > 3 ? atoi(v[3]) : 1) : setModes(cont, c - 3, v + 3);
 	before("@S exit\n");
 	return rc;
 }
