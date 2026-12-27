@@ -143,14 +143,14 @@ void bochsSleep(FBHW *h)
 }
 
 // macOS sets no mode after a wake, and hears nothing of a card that lost its registers and came back: without this the screen
-// stayed dark until somebody chose another mode. Four reads when all is well.
+// stayed dark until somebody chose another mode. Four reads when all is well, and nothing in config space: a card that is gone
+// stays IOPCIFamily's business.
 void bochsLook(FBHW *h)
 {
 	IOLockLock(h->bochsLock);
 	const FBMode &m = h->modes[h->curMode];
 	const uint16_t id = h->bochsUp ? dr(h, ID) : 0;
-	if (h->bochsUp && (id < 0xB0C0 || id > 0xB0CF)) h->pci->setMemoryEnable(true);         // for the next look
-	else if (h->bochsUp && ((dr(h, ENABLE) & (EN_ON | EN_LFB)) != (EN_ON | EN_LFB) || dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH)) {
+	if (id >= 0xB0C0 && id <= 0xB0CF && ((dr(h, ENABLE) & (EN_ON | EN_LFB)) != (EN_ON | EN_LFB) || dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH)) {
 		const bool ok = program(h, m, h->stride / 4, EN_NOCLEAR);
 		if (h->bochsLost < 8 && ++h->bochsLost) FB_LOG("bochs: the card had lost its mode, %ux%u %s", m.srcW, m.srcH, ok ? "set again" : "refused");
 	}
