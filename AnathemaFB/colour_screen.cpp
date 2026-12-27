@@ -133,8 +133,13 @@ void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
 		if (s->on()) { s->policy.on = true; s->policy.failed = 0; }
 		else s->policy.failed++;
 		break;
-	case FBColourPolicy::kOff: s->policy.on = !s->off(true); break;
-	case FBColourPolicy::kLook: changed = s->look(all); break;
+	case FBColourPolicy::kOff:                   // only once every row went out plain, and never to a card that does not answer
+		changed = s->look(all, kPassUS);
+		if (s->cut || s->due || t0 < s->backAt) break;
+		if (s->answers()) s->policy.on = !s->off(true);
+		if (s->policy.on) clock_interval_to_deadline(1, kSecondScale, &s->backAt);     // the copying goes on meanwhile
+		break;
+	case FBColourPolicy::kLook: changed = s->look(all, kPassUS); break;
 	case FBColourPolicy::kNothing: break;
 	}
 	uint32_t us = s->policy.waitUS(s->use.active, age);
@@ -142,8 +147,21 @@ void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 		us = s->pace.sleepUS(changed, ns / 1000);
+		if (ns > 100000000) us = (uint32_t)(ns < 1000000000 ? ns / 250 : 4000000);     // a card this slow: a fifth of a processor
 	}
 	if (us) t->setTimeoutUS(us);
+}
+
+// Does the card keep what is written to it? A dead link reads as ones and drops writes. Nobody else writes through `screen`.
+bool AnathemaFBColourScreen::answers()
+{
+	volatile uint32_t *a = (volatile uint32_t *)screen->getVirtualAddress();
+	const uint32_t was = *a, v = was ^ 1u << 24;
+	*a = v;
+	OSSynchronizeIO();
+	const bool ok = *a == v;
+	*a = was;
+	return ok;
 }
 
 // xnu logs an exchange that failed inside and reports success, so look: does a byte the screen does not show come back?
@@ -210,7 +228,7 @@ bool AnathemaFBColourScreen::on()
 	}
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
-	look(true);
+	look(true, kPassUS);                         // on a slow card the rest follows with the timer
 	owner->setProperty("AnathemaFBColourTable", true);
 	CS_LOG("table in use, %ux%u, drawing stood still for %llu us", w, h, (unsigned long long)(ns / 1000));
 	return true;
@@ -219,7 +237,6 @@ bool AnathemaFBColourScreen::on()
 // false: the memory stays exchanged, and what macOS draws keeps going through the table that changes nothing
 bool AnathemaFBColourScreen::off(bool show)
 {
-	if (show) look(true);                                  // the table changes nothing now: the screen is macOS's picture again
 	// Never for aper->plain: for a physical range xnu builds a new descriptor and faults it in during the exchange. That fails,
 	// and freeing the descriptor then waits for the request this very thread holds: macOS stands still. The card's memory object
 	// is behind the RAM's own mapping now, so a descriptor over that address gives back the very object the RAM was exchanged
@@ -252,19 +269,35 @@ void AnathemaFBColourScreen::drop()
 }
 
 // Brings what macOS drew since the last look to the screen. all: every pixel (another table, or the card forgot).
-bool AnathemaFBColourScreen::look(bool all)
+// A card that answers slowly (its link failing, say) must not take a processor, nor hold up a mode change for seconds: after
+// limitUS the pass ends (cut), and the next one goes on below it.
+bool AnathemaFBColourScreen::look(bool all, uint32_t limitUS)
 {
 	const uint8_t *from = (const uint8_t *)aper->mine->getVirtualAddress();
 	uint8_t *to = (uint8_t *)screen->getVirtualAddress();
-	SvgaRect r[64];
-	uint32_t n = svgaChanged(from, stride, sent, w, h, r, 64);
-	if (all) { r[0] = { 0, 0, w, h }; n = 1; }
-	for (uint32_t i = 0; i < n; i++)
-		for (uint32_t y = r[i].y; y < r[i].y + r[i].h; y++) {
-			use.row(line, sent + (size_t)y * w + r[i].x, r[i].w);
-			memcpy(to + (size_t)y * stride + (size_t)r[i].x * 4, line, (size_t)r[i].w * 4);
+	const uint32_t bands = (h + kBand - 1) / kBand;
+	const uint64_t t0 = mach_absolute_time();
+	bool changed = false;
+	if (all) due = bands;                        // so many bands are written even if macOS drew nothing in them
+	if (band >= bands) band = 0;
+	cut = false;
+	for (uint32_t n = 0; n < bands; n++) {
+		const uint32_t y0 = band * kBand, rows = h - y0 < kBand ? h - y0 : kBand;
+		SvgaRect r;
+		bool hit = svgaChanged(from + (size_t)y0 * stride, stride, sent + (size_t)y0 * w, w, rows, &r, 1) != 0;
+		if (due) { due--; r = { 0, 0, w, rows }; hit = true; }
+		for (uint32_t y = r.y; hit && y < r.y + r.h; y++) {
+			use.row(line, sent + (size_t)(y0 + y) * w + r.x, r.w);
+			memcpy(to + (size_t)(y0 + y) * stride + (size_t)r.x * 4, line, (size_t)r.w * 4);
 		}
-	return n != 0;
+		changed |= hit;
+		band = band + 1 < bands ? band + 1 : 0;
+		if (!hit) continue;
+		uint64_t ns = 0;
+		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+		if (ns / 1000 >= limitUS && n + 1 < bands) { cut = true; break; }
+	}
+	return changed;
 }
 
 struct ColourMode { uint64_t bytes; uint32_t w, h, stride; };
@@ -367,7 +400,7 @@ IOReturn AnathemaFBColourScreen::stopOnLoop(OSObject *me, void *, void *, void *
 {
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
 	s->timer->cancelTimeout();
-	if (s->policy.on) { s->use.identity(); s->off(true); s->policy.on = false; s->drop(); }
+	if (s->policy.on) { s->use.identity(); s->look(true, kLastUS); s->off(true); s->policy.on = false; s->drop(); }
 	OSSafeReleaseNULL(s->aper);
 	return kIOReturnSuccess;
 }

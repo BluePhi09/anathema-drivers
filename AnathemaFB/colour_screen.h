@@ -57,6 +57,9 @@ class AnathemaFBColourScreen : public OSObject
 	bool fresh, awake;
 	FBColourPolicy policy;
 	FBRefreshPace pace;
+	uint32_t band, due;             // where the next pass begins; bands it writes in any case
+	uint64_t backAt;                // no way back is tried before this time
+	bool cut;                       // the last pass ran out of time
 	const char *who;
 	uint32_t logged;
 	bool said;                      // the last logged table changed something
@@ -80,7 +83,9 @@ class AnathemaFBColourScreen : public OSObject
 	void shape(uint32_t w, uint32_t h, uint32_t stride);
 	bool exchange(IOMemoryDescriptor *with, bool readBack);
 	bool onCard();                  // our mapping leads to the card's memory
-	bool look(bool all);
+	bool answers();
+	static const uint32_t kBand = 4, kPassUS = 60000, kLastUS = 500000;
+	bool look(bool all, uint32_t limitUS);
 	uint64_t age();
 public:
 	static bool wanted();           // ancolour=0: no

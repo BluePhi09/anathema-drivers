@@ -18,7 +18,7 @@ enum { kernel_task = 0, kIODirectionNone = 0, kIODirectionInOut = 3, kIOMemoryTy
 #define OSTypeAlloc(T) (kit::may() ? new T() : nullptr)
 #define OSSafeReleaseNULL(p) do { if (p) { (p)->release(); (p) = nullptr; } } while (0)
 namespace kit {
-extern uint64_t now; extern int failAt, live; extern bool keep; extern int refuse; extern unsigned lines; extern int task; extern int bootArg; extern void (*drawing)();   // drawing: somebody draws just before the block
+extern void (*sync)(); extern uint64_t now, slow; extern int failAt, live; extern bool keep; extern int refuse; extern unsigned lines; extern int task; extern int bootArg; extern void (*drawing)();   // drawing: somebody draws just before the block
 [[noreturn]] void broke(const char *what);
 inline bool may() { if (failAt < 0) return false; if (failAt > 0 && !--failAt) { if (keep) failAt = -1; return false; } return true; }
 }
@@ -29,7 +29,9 @@ static inline void kitFree(void *p) { kit::live--; free(p); }
 #define IOMallocAligned(n, a) kitAlloc(n)
 #define IOFreeAligned(p, n) kitFree(p)
 #define IOLog(...) (kit::lines++, getenv("V") ? (void)printf(__VA_ARGS__) : (void)0)
-static inline uint64_t mach_absolute_time() { return kit::now += 100; }
+static inline uint64_t mach_absolute_time() { return kit::now += 100 + kit::slow; }
+enum { kSecondScale = 1000000000 };
+static inline void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64_t *at) { *at = kit::now + (uint64_t)n * scale; }
 static inline void absolutetime_to_nanoseconds(uint64_t a, uint64_t *ns) { *ns = a; }
 struct IOLock { bool held; };
 static inline IOLock *IOLockAlloc() { IOLock *l = IONew(IOLock, 1); if (l) l->held = false; return l; }
@@ -158,4 +160,4 @@ struct IOWorkLoop : OSObject {
 	IOReturn addEventSource(IOTimerEventSource *) { return kit::may() ? 0 : kIOReturnNoMemory; } void removeEventSource(IOTimerEventSource *) {}
 	IOReturn runAction(Act f, OSObject *o, void *a = nullptr, void *b = nullptr, void *c = nullptr, void *d = nullptr) { return f(o, a, b, c, d); }
 };
-#define OSSynchronizeIO() __sync_synchronize()
+#define OSSynchronizeIO() (kit::sync ? kit::sync() : __sync_synchronize())
