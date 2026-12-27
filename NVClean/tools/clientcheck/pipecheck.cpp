@@ -49,6 +49,8 @@ struct CardCopy { int asked; };
 CardCopy *card_copy_create(uint32_t, uint32_t, uint32_t) { return (CardCopy *)kern_alloc(sizeof(CardCopy)); }
 void card_copy_destroy(CardCopy *c) { if (c) kern_free(c, sizeof(*c)); }
 bool card_copy_dead(const CardCopy *c) { return !c; }
+uint64_t card_copy_long(CardCopy *, uint64_t *awayNs, char *who, size_t n) { *awayNs = 0; if (n) *who = 0; return 0; }
+void nvc_link_now(uint32_t *gen, uint32_t *lanes) { *gen = 3; *lanes = 16; }
 static uint8_t *cardTo;                 // set: it does copy, into this surface and the one behind it
 static uint64_t cardSecond;
 static int flips, pictureOver, shownSecond;
@@ -70,7 +72,8 @@ extern "C" {
 static uint64_t realNs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 uint64_t mk_now_ns(void) { return realNs() * speed; }
 uint64_t mk_boot_arg(const char *n, uint64_t def) { return !strcmp(n, "nvc_pipecopy") ? 1 : def; }
-void mk_log(const char *, ...) {}
+static std::atomic<int> saidGivenUp, saidLate;
+void mk_log(const char *f, ...) { if (strstr(f, "given up (number")) saidGivenUp++; if (strstr(f, "came late")) saidLate++; }
 void mk_console(const char *, ...) {}
 struct go { mk_thread_fn *fn; void *arg; };
 static void *run(void *p) { go g = *(go *)p; free(p); g.fn(g.arg); return nullptr; }
@@ -319,6 +322,10 @@ int main()
         copying = 0; copyMs = 2000; speed = 50;
         CHECK(scan_show(p, &f) == kIOReturnSuccess);
         while (!copying) usleep(100);
+        // asked about again and again, it is given up after half a second and that is said once
+        const int before = saidGivenUp;
+        for (int i = 0; i < 100; i++) { scan_done(p, f.seq); usleep(500); }
+        CHECK(scan_done(p, f.seq) && saidGivenUp == before + 1 && p->late.givenUp == 1);
         const uint64_t t0 = realNs();
         scan_destroy(p);
         const uint64_t took = realNs() - t0;
@@ -327,6 +334,7 @@ int main()
         copyMs = 0; speed = 1;
         if (took <= 1500000000ull) {
             CHECK(p->ended && md->getRetainCount() == 1);
+            CHECK(saidLate >= 1 && p->late.shown == 1 && p->late.worstNs >= kScanGiveUpNs);      // and once it came, how late
             scan_destroy(p);                                // only here: what was left behind, or the leak check complains
         }
         md->release();

@@ -34,6 +34,16 @@ int main()
     q.put(15, 1000, &d, &ds);
     CHECK(!q.done(6, 1000 + kScanGiveUpNs - 1, &late) && q.done(6, 1000 + kScanGiveUpNs, &late) && late);
 
+    // late frames: asked about ten times is one, and the log gets the first ones each, later one a minute
+    ScanLate l = {};
+    int news = 0, said = 0;
+    for (int i = 0; i < 10; i++) news += l.giveUp(7);
+    CHECK(news == 1 && l.givenUp == 1 && l.giveUp(9) && !l.giveUp(8) && l.givenUp == 2);
+    CHECK(!l.show(kScanGiveUpNs - 1) && l.show(kScanGiveUpNs) && l.show(3 * kScanGiveUpNs) && l.show(kScanGiveUpNs) && l.shown == 3 && l.worstNs == 3 * kScanGiveUpNs);
+    l = {};
+    for (uint64_t s = 1; s <= 1200; s++) if (l.giveUp(s)) said += l.say(s * 500000000ULL);
+    CHECK(l.givenUp == 1200 && said >= 200 && said <= 210);
+
     // never past the end of the surface's memory
     CHECK(scan_rows(4, 3, 16, 48) == 3 && scan_rows(4, 3, 16, 47) == 2 && scan_rows(4, 3, 16, 15) == 0);
     CHECK(scan_rows(4, 3, 20, 56) == 3 && scan_rows(4, 3, 20, 55) == 2);

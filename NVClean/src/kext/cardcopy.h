@@ -24,6 +24,10 @@ bool card_twin_stale(CardCopy *c, uint32_t sid);
 // *twin: it came from the surface's twin.
 // to: where in the lit memory the picture goes (0, or nvc_display_second).
 bool card_copy(CardCopy *c, uint32_t sid, IOMemoryDescriptor *md, uint64_t off, uint32_t stride, uint64_t to, bool *twin);
+// Why the last card_copy that took kCopyLongNs or more did: the longest time this thread itself did not run meanwhile (the processor was busy
+// elsewhere, or the whole VM stood still), and whose work was out on the card (nvc_card_busy). Returns how long it took, once; 0: none was long.
+static const uint64_t kCopyLongNs = 300000000ULL;
+uint64_t card_copy_long(CardCopy *c, uint64_t *awayNs, char *who, size_t n);
 uint64_t card_copy_limit_ns(void);          // how long card_copy may take; whoever waits for its thread waits longer
 bool card_copy_dead(const CardCopy *c);     // it failed once: never again in this run
 #endif

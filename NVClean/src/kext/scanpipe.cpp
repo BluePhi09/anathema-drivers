@@ -44,7 +44,10 @@ struct ScanPipe {
     // mapNs: the part of the copy that maps the surface's pages. restNs: from a finished frame to the next one handed over,
     // i.e. WindowServer's own work, its drawing on the card and the wait for the vertical blank
     uint64_t mapNs, restNs, rests, finishedAt;
-    uint64_t refused, late;
+    uint64_t refused;
+    ScanLate late;
+    const char *doing;                  // what the copy thread is at, since when; for the log
+    uint64_t doingAt;
     CardCopy *card;                                     // the copy thread's; nvc_pipecopy
     uint64_t shownAll;
     bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
@@ -173,6 +176,12 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f, uint64_t to)
     return true;
 }
 
+static void doing(ScanPipe *p, const char *what)
+{
+    __atomic_store_n(&p->doingAt, mk_now_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&p->doing, what, __ATOMIC_RELAXED);
+}
+
 static void say(ScanPipe *p, uint64_t now)              // under the lock
 {
     if (!p->copied || now - p->saidAt < kSayNs) return;
@@ -227,6 +236,7 @@ static void worker(void *ctx)
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
         const uint64_t t0 = mk_now_ns();
+        doing(p, "waiting for its drawing");
         const bool wait = c.fence.n != 0, before = p->begun;
         bool gaveUp = false;
         if (wait && sfr_wait(&c.fence, kFenceWaitNs) != kIOReturnSuccess) {
@@ -234,6 +244,7 @@ static void worker(void *ctx)
             gaveUp = true;
         }
         const uint64_t t1 = mk_now_ns();
+        doing(p, "copying it");
         if (!p->cardAsked) {
             p->cardAsked = true;
             if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
@@ -275,10 +286,17 @@ static void worker(void *ctx)
         const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
         const uint64_t t2 = mk_now_ns();
         const bool hold = card && !p->begun && p->held;
+        uint64_t awayNs = 0;
+        char who[96] = "";
+        const uint64_t longNs = p->card ? card_copy_long(p->card, &awayNs, who, sizeof(who)) : 0;
+        doing(p, "between two frames");
         if (ok && !hold && !p->begun) p->begun = true;
         drop(&c);
         IOLockLock(p->lock);
-        const uint64_t seq = p->q.finish();
+        const uint64_t seq = p->q.finish(), cameAt = p->q.copyAt;
+        const bool late = p->late.show(t2 - cameAt), sayLate = late && p->late.say(t2);
+        const ScanLate lates = p->late;
+        const uint64_t dropped = p->dropped;
         p->finishedAt = t2;
         static bool first, bad;
         const bool sayFirst = ok && !hold && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
@@ -304,6 +322,16 @@ static void worker(void *ctx)
         if (p->begun && !before && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
         if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
         if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
+        if (sayLate) {
+            uint32_t gen, lanes;
+            nvc_link_now(&gen, &lanes);
+            mk_log("display pipe: frame %llu came late, after %llu ms: %llu ms until the thread took it, %llu for its drawing, %llu for the flip before, %llu for the rest; "
+                   "%s copy of %llu ms (its thread away for %llu at most; on the card: %s); link gen %u x%u",
+                   seq, (t2 - cameAt) / 1000000, (t0 - cameAt) / 1000000, (t1 - t0) / 1000000, blanked / 1000000, (t2 - t1 - blanked) / 1000000,
+                   card ? "the card's" : "no", longNs / 1000000, awayNs / 1000000, longNs ? who : "not asked", gen, lanes);
+            mk_log("display pipe: since the start %llu frames late, the worst %llu ms, %llu given up before they were shown; %llu replaced by a newer one since the last summary",
+                   lates.shown, lates.worstNs / 1000000, lates.givenUp, dropped);
+        }
         if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
         tell(p, seq);
         IOLockLock(p->lock);
@@ -440,9 +468,13 @@ bool scan_done(ScanPipe *p, uint64_t seq)
     bool late;
     IOLockLock(p->lock);
     const bool done = p->q.done(seq, mk_now_ns(), &late);
-    const bool first = late && !p->late++;
+    const uint64_t now = mk_now_ns();
+    const bool say = late && p->late.giveUp(seq) && p->late.say(now), waiting = p->q.waiting, copying = p->q.copying && seq == p->q.copySeq;
+    const uint64_t n = p->late.givenUp, at = __atomic_load_n(&p->doingAt, __ATOMIC_RELAXED);
+    const char *what = __atomic_load_n(&p->doing, __ATOMIC_RELAXED);
     IOLockUnlock(p->lock);
-    if (first) mk_log("display pipe: frame %llu not shown after %llu ms: given up", seq, kScanGiveUpNs / 1000000);
+    if (say) mk_log("display pipe: frame %llu not shown after %llu ms: given up (number %llu); the thread is at %s, %s for %llu ms, %s", seq, kScanGiveUpNs / 1000000, n,
+                    copying ? "this one" : "an older one", what ? what : "nothing yet", at && now > at ? (now - at) / 1000000 : 0, waiting ? "a frame waits behind it" : "none waits");
     return done;
 }
 

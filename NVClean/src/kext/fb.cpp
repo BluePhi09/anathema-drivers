@@ -52,6 +52,16 @@ static bool desktopCard;                 // offerPipe, for the whole start
 int mk_desktop_offered(void) { return desktopOffered; }
 bool nvc_desktop_card(void) { return desktopCard; }
 static IOPCIDevice *desktopPci;         // retained for good: a connection may ask at any time
+void nvc_link_now(uint32_t *gen, uint32_t *lanes)
+{
+    *gen = *lanes = 0;
+    IOByteCount at = 0;
+    if (!desktopPci || !desktopPci->extendedFindPCICapability(kIOPCICapabilityIDPCIExpress, &at) || !at) return;
+    const uint16_t s = desktopPci->configRead16((IOByteCount)at + 0x12);      // Link Status
+    if (s == 0xffff) return;                                    // it doesn't answer
+    *gen = s & 15;
+    *lanes = s >> 4 & 63;
+}
 extern "C" int nvc_fw_needs_files(int family);
 extern "C" int nvc_fw_preload(int family);
 extern "C" int nvc_desktop_by_default(int family);
