@@ -6,13 +6,15 @@
 
 namespace kit { uint64_t now = 1; int failAt, live, refuse; bool keep; unsigned lines; void (*drawing)(); void broke(const char *w) { printf("BROKE: %s\n", w); exit(1); } }
 std::set<IOMemoryMap *> IOMemoryMap::all;
+std::vector<Mem> IODeviceMemory::cards;
 #define CHECK(x) do { if (!(x)) { printf("line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 
 struct Screen {
 	static const uint32_t W = 64, H = 16, S = 80 * 4;
 	IOService *owner = new IOService; AnathemaFBColourScreen *c; Mem vram; IODeviceMemory *ap = nullptr; IOMemoryMap *ws = nullptr, *cursor = nullptr;
-	IODeviceMemory *range(uint32_t h = H) { auto *d = new IODeviceMemory; d->_length = S * h; d->vram = vram; d->obj = std::make_shared<Obj>(Obj{vram, true}); return d; }
-	Screen(uint32_t h = H) : c(AnathemaFBColourScreen::make(owner, "test")), vram(std::make_shared<std::vector<uint8_t>>(S * h)) { if (c) map(h); }
+	IODeviceMemory *range(uint32_t h = H) { auto *d = new IODeviceMemory; d->_length = S * h; d->vram = vram; d->obj = std::make_shared<Obj>(Obj{vram, true, false, part ? 16u << 20 : S * h}); IODeviceMemory::cards = { vram }; return d; }
+	bool part = false;      // macOS's range is a part of a longer descriptor, as Apple's boot driver gives it
+	Screen(uint32_t h = H, bool part = false) : c(AnathemaFBColourScreen::make(owner, "test")), vram(std::make_shared<std::vector<uint8_t>>(S * h)), part(part) { if (c) map(h); }
 	void map(uint32_t h = H) { IODeviceMemory *old = ap; ap = c->aperture(range(h), W, h, S); if (old) old->release(); open(ws, 1); open(cursor, kernel_task); }
 	void open(IOMemoryMap *&m, int task) { OSSafeReleaseNULL(m); m = ap->createMappingInTask(task, 0, 0); if (m) m->touch(); }
 	void run(uint32_t ms) { const uint64_t end = kit::now + ms * 1000000ull; while (c->timer->at && c->timer->at <= end) { if (kit::now < c->timer->at) kit::now = c->timer->at; c->timer->at = 0; c->timer->fn(c, c->timer); } if (kit::now < end) kit::now = end; }
@@ -58,6 +60,7 @@ int main()
 	CHECK(!kit::live);
 	{ Screen s(8); s.table(true); s.run(1000); s.vram->resize(Screen::S * 16); s.map(16); s.draw(s.ws, 2, 12, 0x010203); s.run(1000); CHECK(s.card(2, 12) == 0xfefdfc); }
 	CHECK(!kit::live);
+	{ Screen s(Screen::H, true); s.draw(s.ws, 3, 3, 0x102030); s.table(true); s.run(1000); CHECK(s.owner->shown && s.card(3, 3) == 0xefdfcf); s.table(false); s.run(1000); CHECK(!s.owner->shown && s.card(3, 3) == 0x102030); }
 	{   // drawn at the last moment before the memory is exchanged, both ways
 		Screen s; drawn = &s;
 		kit::drawing = [] { drawn->draw(drawn->ws, 1, 1, drawn->owner->shown ? 0x445566 : 0x102030); };

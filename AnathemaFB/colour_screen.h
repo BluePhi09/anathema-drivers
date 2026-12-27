@@ -56,6 +56,7 @@ class AnathemaFBColourScreen : public OSObject
 	FBRefreshPace pace;
 	const char *who;
 	uint32_t logged;
+	bool said;                      // the last logged table changed something
 	IOService *owner;
 
 	AnathemaFBAperture *aper;       // the present one

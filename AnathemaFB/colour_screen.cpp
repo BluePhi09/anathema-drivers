@@ -4,6 +4,11 @@
 #include <libkern/c++/OSMetaClass.h>
 #include <libkern/OSAtomic.h>
 
+#ifdef COLOUR_TRACE
+#define CS_STEP(x) IOLog("colours step: %s\n", x)
+#else
+#define CS_STEP(x) do { } while (0)
+#endif
 #define CS_LOG(fmt, ...) IOLog("%s: colours: " fmt "\n", who, ##__VA_ARGS__)
 
 OSDefineMetaClassAndStructors(AnathemaFBAperture, IOMemoryDescriptor)
@@ -16,14 +21,18 @@ AnathemaFBAperture *AnathemaFBAperture::make(IOMemoryDescriptor *range)
 	if (!a->init()) { a->release(); return nullptr; }
 	a->_flags = kIOMemoryTypePhysical64 | kIODirectionInOut | kIOMemoryMapperNone;
 	a->_length = range->getLength();
-	range->retain();
-	a->plain = range;
+	// a range of its own: Apple's boot driver hands out a part of the whole video memory's descriptor, whose memory object is as
+	// long as that, and xnu exchanges only two objects of the same length
+	IOByteCount n = 0;
+	const addr64_t at = range->getPhysicalSegment(0, &n, kIOMemoryMapperNone);
+	if (at && n >= a->_length && !(at & PAGE_MASK)) a->plain = IODeviceMemory::withRange((IOPhysicalAddress)at, (IOPhysicalLength)a->_length);
+	if (!a->plain) { a->release(); return nullptr; }
 	// not kIOMapUnique: that would be a memory object of its own, and the exchange would miss macOS's mappings
 	a->lock = IOLockAlloc();
-	if (a->lock) a->mine = range->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
+	if (a->lock) a->mine = a->plain->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapWriteCombineCache);
 	if (!a->mine) { a->release(); return nullptr; }
-	range->retain();
-	a->gave[a->gaves++] = range;
+	a->plain->retain();
+	a->gave[a->gaves++] = a->plain;
 	return a;
 }
 
@@ -95,11 +104,13 @@ IOReturn AnathemaFBColourScreen::setTable(uint32_t channels, uint32_t count, uin
 	IOLockLock(lock);                            // no memory is asked for: a table that ends an inversion must always get in
 	const bool ok = next.set(channels, count, width, data), changes = next.active;
 	if (ok) { nextAt = mach_absolute_time(); fresh = true; }
-	const bool say = logged < 6 || (!ok && logged < 40);
-	if (say) logged++;
+	const bool say = logged < 6 || (ok && changes != said) || (!ok && logged < 40);
+	if (say) { logged++; said = changes; }
+	const uint32_t low = next.lut[0][0] | next.lut[1][0] | next.lut[2][0], high = next.lut[0][255] | next.lut[1][255] | next.lut[2][255];
 	IOLockUnlock(lock);
 	if (ok) timer->setTimeoutUS(1);
-	if (say) CS_LOG("table %u x %u of %u bits: %s", channels, count, width, !ok ? "refused" : changes ? "changes the picture" : "changes nothing");
+	if (say) CS_LOG("table %u x %u of %u bits: %s, black to %06x, white to %06x", channels, count, width,
+	                !ok ? "refused" : changes ? "changes the picture" : "changes nothing", low, high);
 	return ok ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
@@ -156,9 +167,12 @@ bool AnathemaFBColourScreen::onCard()
 bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 {
 	IOLockLock(aper->lock);
+	CS_STEP("flag");
 	aper->block(true);
+	CS_STEP("block");
 	aper->mine->redirect((IOMemoryDescriptor *)nullptr, 0, 0ULL);
 	aper->block(true);
+	CS_STEP("blocked");
 	if (readBack) {
 		const uint8_t *from = (const uint8_t *)screen->getVirtualAddress();
 		uint8_t *to = (uint8_t *)ram->getBytesNoCopy();      // the RAM until the exchange, the card's memory after it
@@ -167,12 +181,17 @@ bool AnathemaFBColourScreen::exchange(IOMemoryDescriptor *with, bool readBack)
 			memcpy(to + (size_t)y * stride, sent + (size_t)y * w, (size_t)w * 4);
 		}
 	}
+	CS_STEP("exchange");
 	aper->mine->retain();
 	const IOReturn rc = aper->mine->redirect(with, 0, 0ULL);
 	if (rc == kIOReturnSuccess) aper->mine->release();    // else xnu's makeMapping has let go of it once
+	CS_STEP("exchanged");
 	aper->block(false);
+	CS_STEP("open");
 	IOLockUnlock(aper->lock);
+	CS_STEP("look");
 	const bool done = onCard() == (with == aper->plain);
+	CS_STEP(done ? "done" : "not done");
 	if (!done) CS_LOG("the memory was not exchanged: 0x%x", rc);
 	return done;
 }
@@ -186,7 +205,7 @@ bool AnathemaFBColourScreen::on()
 	line = (uint32_t *)IOMallocAligned((size_t)w * 4, 64);
 	screen = aper->plain->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapUnique | kIOMapWriteCombineCache);
 	const uint64_t t0 = mach_absolute_time();
-	if (!ram || !sent || !line || !screen || !exchange(ram, true)) {
+	if (!ram || !sent || !line || !screen || !onCard() || !exchange(ram, true)) {
 		CS_LOG("no table: memory %d, copy %d, screen %d", ram != nullptr, sent != nullptr, screen != nullptr);
 		drop();
 		return false;

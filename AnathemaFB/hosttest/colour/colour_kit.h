@@ -45,8 +45,10 @@ struct OSObject {
 };
 struct IOService : OSObject { bool shown = false; void setProperty(const char *, bool v) { shown = v; } };
 
+enum { PAGE_MASK = 15 };                    // the test vector is not page aligned; malloc gives 16
+typedef uint64_t IOPhysicalAddress, IOPhysicalLength;
 typedef std::shared_ptr<std::vector<uint8_t>> Mem;
-struct Obj { Mem mem; bool card, blocked = false; };           // a VM object: an exchange swaps what is in two of them
+struct Obj { Mem mem; bool card, blocked = false; uint64_t size = 0; };      // a VM object: an exchange swaps what is in two of them, if they are equally long
 typedef std::shared_ptr<Obj> ObjRef;
 struct IOMemoryMap;
 struct IOMemoryDescriptor : OSObject {
@@ -63,13 +65,22 @@ struct IOMemoryDescriptor : OSObject {
 	IOReturn redirect(void *safe, bool yes);
 	void writeBytes(IOByteCount, const void *, IOByteCount) { kit::broke("writeBytes of memory that is not wired: xnu panics"); }
 };
-struct IODeviceMemory : IOMemoryDescriptor { Mem vram; Mem phys() override { return vram; } };
+struct IODeviceMemory : IOMemoryDescriptor {
+	Mem vram; Mem phys() override { return vram; }
+	static std::vector<Mem> cards;             // so that a physical address finds its memory
+	static IODeviceMemory *withRange(addr64_t at, uint64_t n)
+	{
+		if (!kit::may()) return nullptr;
+		for (Mem &m : cards) if ((addr64_t)m->data() == at) { auto *d = new IODeviceMemory; d->_length = n; d->vram = m; d->obj = std::make_shared<Obj>(Obj{m, true, false, n}); return d; }
+		kit::broke("no card at this address"); return nullptr;
+	}
+};
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	void *getBytesNoCopy() { return obj->mem->data(); }
 	static IOBufferMemoryDescriptor *inTaskWithOptions(task_t, IOOptionBits, size_t n, size_t)
 	{
 		if (!kit::may()) return nullptr;
-		auto *b = new IOBufferMemoryDescriptor; b->_length = n; b->obj = std::make_shared<Obj>(Obj{std::make_shared<std::vector<uint8_t>>(n), false}); return b;
+		auto *b = new IOBufferMemoryDescriptor; b->_length = n; b->obj = std::make_shared<Obj>(Obj{std::make_shared<std::vector<uint8_t>>(n), false, false, n}); return b;
 	}
 };
 struct IOMemoryMap : OSObject {
@@ -86,11 +97,11 @@ struct IOMemoryMap : OSObject {
 		obj->blocked = holds = false;
 		if (kit::refuse == 2) { release(); return kIOReturnError; }        // doMap failed: makeMapping lets go of the mapping
 		if (to->phys()) {                                                // a card's memory: xnu makes a descriptor of its own
-			auto *d = new IOMemoryDescriptor; d->_length = to->_length; d->obj = std::make_shared<Obj>(Obj{to->phys(), true}); to = d;
+			auto *d = new IOMemoryDescriptor; d->_length = to->_length; d->obj = std::make_shared<Obj>(Obj{to->phys(), true, false, to->_length}); to = d;
 		} else to->retain();
 		for (IOMemoryMap *m : all) if (m != this && m->inTable && m->obj == obj && obj->card) kit::broke("a mapping still goes to the card");
 		std::swap(of->obj, to->obj);                                        // the descriptors swap their entries in any case
-		if (kit::refuse != 1) { std::swap(obj->mem, of->obj->mem); std::swap(obj->card, of->obj->card); }   // the objects their contents
+		if (kit::refuse != 1 && obj->size == of->obj->size) { std::swap(obj->mem, of->obj->mem); std::swap(obj->card, of->obj->card); }   // the objects their contents
 		for (IOMemoryMap *m : all) if (m->obj == obj) m->inTable = false;
 		of->maps.erase(this); of->release(); of = to; of->maps.insert(this);
 		return 0;
@@ -101,7 +112,7 @@ inline IOMemoryMap *IOMemoryDescriptor::makeMapping(IOMemoryDescriptor *, task_t
 {
 	if (!kit::may()) return nullptr;
 	auto *m = new IOMemoryMap; m->of = this; retain(); m->task = t;
-	if (o & kIOMapUnique) m->obj = std::make_shared<Obj>(Obj{phys() ? phys() : obj->mem, true}); else { m->obj = obj; maps.insert(m); }
+	if (o & kIOMapUnique) m->obj = std::make_shared<Obj>(Obj{phys() ? phys() : obj->mem, true, false, _length}); else { m->obj = obj; maps.insert(m); }
 	return m;
 }
 inline IOReturn IOMemoryDescriptor::redirect(void *, bool yes)
