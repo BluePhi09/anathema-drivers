@@ -646,6 +646,7 @@ bool idi::gen9Power(IDisp *d, bool want)
 // SDE_INTERRUPT and SHOTPLUG_CTL (ports B to D as on Haswell)
 namespace {
 const uint32_t MASTER = 0x44200, MASTER_PCH = 1u << 23, VBLANK_EV = 1;
+const uint32_t UNDERRUN = 1u << 31;        // only a pulse: IIR keeps it if IMR lets it through. No interrupt of its own: read with the next vblank
 inline uint32_t masterPipe(const IDisp *d) { return 1u << (16 + d->pipe); }
 inline uint32_t pipeIrq(const IDisp *d, uint32_t reg) { return 0x44400 + 0x10 * (uint32_t)d->pipe + reg; }
 enum { IMR = 4, IIR = 8, IER = 12 };
@@ -654,7 +655,7 @@ void sources(IDisp *d)
 {
 	const uint32_t want = d->irqBits & VBLANK_EV;
 	wr(d, pipeIrq(d, IER), 0);
-	wr(d, pipeIrq(d, IMR), ~want);
+	wr(d, pipeIrq(d, IMR), ~(want ? want | UNDERRUN : 0));
 	for (int i = 0; i < 2; i++) { wr(d, pipeIrq(d, IIR), ~0u); (void)rd(d, pipeIrq(d, IIR)); }
 	wr(d, pipeIrq(d, IER), want);
 }
@@ -683,8 +684,9 @@ bool idi::gen9IrqCheck(IDisp *d)
 	const bool sockets = idPlug(d) != nullptr;         // else those registers are the firmware's
 	// SDEIMR keeps only the bits the chip has (HD 530: 03020000 after ff1fffff): ours alone count, SDEIER stops the others
 	if (m == ~0u) return false;                        // no chip answers: next time
-	if (m >> 31 && !(m & (masterPipe(d) | MASTER_PCH)) && rd(d, pipeIrq(d, IMR)) == ~want && rd(d, pipeIrq(d, IER)) == want &&
-	    (!sockets || (!(rd(d, SDEIMR) & hpd) && rd(d, SDEIER) == hpd))) return false;
+	const uint32_t saw[6] = {m, rd(d, pipeIrq(d, IMR)), rd(d, pipeIrq(d, IER)), rd(d, pipeIrq(d, IIR)), sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd};
+	if (m >> 31 && !(m & (masterPipe(d) | MASTER_PCH)) && saw[1] == ~(want ? want | UNDERRUN : 0) && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd) return false;
+	for (int i = 0; i < 6; i++) d->irqSaw[i] = saw[i];
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
 	sources(d);
@@ -710,6 +712,7 @@ uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 		const uint32_t is = rd(d, pipeIrq(d, IIR));
 		wr(d, pipeIrq(d, IIR), is);
 		if (is != ~0u && is & d->irqBits & VBLANK_EV) ev |= kIDEvVblank;
+		if (is != ~0u && is & UNDERRUN) d->dry++;
 	}
 	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = 0; }
 	if (!gone && m & (masterPipe(d) | MASTER_PCH) && ++d->irqCount > 5000) {

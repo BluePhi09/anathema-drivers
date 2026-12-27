@@ -91,6 +91,8 @@ struct IDisp {
 	uint32_t irqBits;                 // enabled interrupt bits: DEIMR
 	uint32_t irqHpd;                  // the sockets whose hot plug interrupt is on, as a mask (IDPlug)
 	uint32_t plugSeen;                // sockets with an event nobody has looked at yet
+	uint32_t dry;                  // Gen9: frames in which the FIFO ran empty, counted while vblanks are told
+	uint32_t irqSaw[6];            // what idIrqCheck() found wrong: master, mask, enable, event of the pipe; mask, enable of the sockets
 	uint64_t irqSince;             // a cause that doesn't clear: events since then (ms), too many a second turn the interrupt off
 	uint32_t irqCount, irqAll;     // the display's, and all of them
 	bool irqOff;
