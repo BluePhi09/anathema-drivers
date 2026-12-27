@@ -45,6 +45,7 @@ void gen9IrqOn(IDisp *d, bool vblank, bool hotplug);       // these four: idIrqE
 void gen9IrqOff(IDisp *d);
 bool gen9IrqCheck(IDisp *d);
 uint32_t gen9Irq(IDisp *d, uint64_t ms);
+bool gen9Back(IDisp *d);
 bool gen9Power(IDisp *d, bool on);
 bool gen9Cold(IDisp *d);                           // clocks and power for a start from nothing, everything else off
 bool gen9AllOff(IDisp *d);

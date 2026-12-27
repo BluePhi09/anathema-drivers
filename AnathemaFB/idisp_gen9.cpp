@@ -240,6 +240,14 @@ bool down(IDisp *d)
 	if (isDP(d)) put(d, TP, v[TP] & ~ON);
 	flush(d, BUF);
 	if (!wait(d, at(d, BUF), BUF_IDLE, BUF_IDLE, 10000)) LOG(d, "gen9: port %c doesn't go idle", 'A' + d->ddi);
+	// a write may have been lost and its answer wrong: the clock goes only from what really is off (asked twice: one odd answer is none)
+	for (int i = 0;; i++) {
+		const uint32_t conf = get(d, CONF), func = get(d, FUNC), buf = get(d, BUF);
+		if (!(conf & (ON | CONF_RUNS)) && !(func & ON) && !(buf & ON)) break;
+		if (!i) continue;
+		if (!gone(d)) LOG(d, "gen9: pipe %08x, transcoder %08x, port %08x still on: their clock stays", conf, func, buf);
+		return true;
+	}
 	put(d, CTRL2, v[CTRL2] | clockOff(d));
 	flush(d, CTRL2);
 	return true;
@@ -325,8 +333,10 @@ bool off(IDisp *d)
 {
 	if (d->g9.offFails >= 2 || gone(d)) return false;
 	const char *why;
-	if (!save(d)) return false;
-	if ((why = wrong(d))) { LOG(d, "gen9: %s: the output stays on", why); return false; }
+	const IDGen9Out was = d->g9;                                  // a bad read mustn't be what gen9Back() turns the picture on with
+	bool good = save(d);
+	if (good && (why = wrong(d))) { LOG(d, "gen9: %s: the output stays on", why); good = false; }
+	if (!good) { d->g9 = was; return false; }
 	if (!warm(d)) return false;
 	if (down(d)) {
 		d->on = false;
@@ -609,6 +619,20 @@ bool idi::gen9ClockOn(const IDisp *d)
 	if (d->ddi < 0) return false;
 	uint32_t lc = rd(d, at(d, LCPLL1)), c2 = rd(d, at(d, CTRL2));
 	return lc != ~0u && (lc & LOCKED) == LOCKED && !(c2 & clockOff(d)) && rd(d, DPLL_STATUS) & 1u << (8 * pllOf(d, c2));
+}
+
+// Someone wants a picture from a chip that had stopped answering (one asleep, D3, reads as ones too): does it answer again? What
+// it was doing then nobody knows, so a picture that doesn't run is first taken down in order
+bool idi::gen9Back(IDisp *d)
+{
+	uint32_t v;
+	if (!steady(d, at(d, LCPLL1), &v) || (v & LOCKED) != LOCKED || !steady(d, at(d, WELLS), &v)) return false;
+	d->dead = false;
+	LOG(d, "gen9: the chip answers again");
+	if (!d->g9.armed || (v & wellBits(d)) != wellBits(d)) { d->on = false; return true; }
+	d->on = idRunning(d, nullptr) && lit(d);
+	if (!d->on && !down(d)) LOG(d, "gen9: pipe %c doesn't stop", 'A' + d->pipe);
+	return !d->dead;
 }
 
 bool idi::gen9Power(IDisp *d, bool want)

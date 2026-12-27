@@ -1020,7 +1020,7 @@ bool idRestoreFirmware(IDisp *d)
 
 bool idSetPower(IDisp *d, bool on)
 {
-	if (d->dead) return false;
+	if (d->dead && !(on && d->gen == kIDGen9 && gen9Back(d))) return false;
 	if (d->gen != kIDHaswell && !idCanSetModes(d)) return !d->g9.armed || gen9Power(d, on);
 	if (!idCanSetModes(d) || on == d->on) return true;
 	if (!on && d->gen == kIDGen9) return gen9Power(d, false);

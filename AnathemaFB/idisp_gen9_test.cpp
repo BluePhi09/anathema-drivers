@@ -44,7 +44,8 @@ struct Chip {
 	int lines = 0;
 	uint32_t reads = 0, writes = 0;
 	// faults
-	uint32_t goneAt = 0, zeroAt = 0;       // from this access on: ones, zeros
+	uint32_t goneAt = 0, zeroAt = 0;       // from this access on: ones, zeros,
+	uint32_t backAt = ~0u;                 // up to this one
 	uint32_t oddRead = 0, oddKind = 0;     // the n-th read alone answers wrongly
 	uint32_t lostWrite = 0;                // the n-th write alone does nothing
 	bool neverStops = false, neverIdle = false, deaf = false, silent = false, frozen = false;
@@ -247,8 +248,8 @@ struct Chip {
 	{
 		reads++;
 		us += 1;
-		if (goneAt && reads + writes >= goneAt) return ~0u;
-		if (zeroAt && reads + writes >= zeroAt) return 0;
+		if (goneAt && reads + writes >= goneAt && reads + writes < backAt) return ~0u;
+		if (zeroAt && reads + writes >= zeroAt && reads + writes < backAt) return 0;
 		uint32_t v = a >= 0xB0000 ? hi[a] : at(a);
 		if (cold) v = coldRd(a, v);
 		if (a == 0x44200) v = (v & kOn) | waits();
@@ -264,8 +265,8 @@ struct Chip {
 	{
 		writes++;
 		us += 1;
-		if (goneAt && reads + writes >= goneAt) { writesGone++; return; }
-		if (zeroAt && reads + writes >= zeroAt) return;
+		if (goneAt && reads + writes >= goneAt && reads + writes < backAt) { writesGone++; return; }
+		if (zeroAt && reads + writes >= zeroAt && reads + writes < backAt) return;
 		if (lostWrite == writes) return;
 		const bool far = a >= 0xB0000;
 		uint32_t was = far ? hi[a] : at(a), t = T(), buf = at(0x64000 + D()), conf = at(0x70008 + t), func = at(0x60400 + t);
@@ -676,7 +677,8 @@ static void sweeps()
 				if (zero) continue;
 				CHECK(n > R + W - 5 || d.dead, "ones from %u: not noticed", n);
 				uint32_t all = c.reads + c.writes;
-				CHECK(!d.dead || (!idSetPower(&d, false) && !idSetPower(&d, true) && all == c.reads + c.writes), "ones: still touched");
+				const uint32_t wrote = c.writes;
+				CHECK(!d.dead || (!idSetPower(&d, false) && all == c.reads + c.writes && !idSetPower(&d, true) && d.dead && c.writes == wrote && c.reads + c.writes < all + 9), "ones: still touched");
 			}
 		// one wrong answer
 		for (uint32_t kind = 0; kind < 4; kind++)
@@ -957,6 +959,31 @@ static void leftovers()
 }
 
 // One fault at each single access of a cold start and its first mode
+// The chip silent for so many accesses (ones, as one asleep, or zeros; writes lost), then as before: whatever it interrupted, the
+// next time someone wants a picture there is one, and no clock goes from a port that is seen to be on
+static void windows()
+{
+	for (Kind k : {kHDMI, kDP})
+		for (int zero = 0; zero < 2; zero++)
+			for (uint32_t len : {2, 5, 30, 1000}) {
+				int gaveUp = 0;
+				for (uint32_t n = 1; n <= 360; n += kStep) {
+					Chip c = chip(0, 1, k);
+					IDisp d = open(c);
+					idGen9Arm(&d);
+					const uint32_t from = c.reads + c.writes + n;
+					(zero ? c.zeroAt : c.goneAt) = from;
+					c.backAt = from + len;
+					for (int i = 0; i < 4; i++) idSetPower(&d, i & 1);
+					while (c.reads + c.writes < c.backAt) c.rd(0x70008);
+					gaveUp += d.dead;
+					CHECK(idSetPower(&d, true) && d.on && !d.dead && c.shows(), "%s from %u, %u long: no picture\n%s", zero ? "zeros" : "ones", n, len, c.log.c_str());
+					CHECK(idSetPower(&d, false) && c.dark() && idSetPower(&d, true) && c.shows(), "%s from %u, %u long: next time\n%s", zero ? "zeros" : "ones", n, len, c.log.c_str());
+				}
+				CHECK(zero ? !gaveUp : len < 1000 || gaveUp, "%d given up", gaveUp);
+			}
+}
+
 static void coldSweeps()
 {
 	FBMode list[16];
@@ -1150,5 +1177,6 @@ int main()
 	unarmed();
 	faults();
 	sweeps();
+	windows();
 	puts("idisp_gen9: ok (simulated chip)");
 }
