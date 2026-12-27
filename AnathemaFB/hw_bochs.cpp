@@ -72,6 +72,9 @@ bool bochsStart(FBHW *h)
 	}
 	addStdModes(h, h->native, false, 4096, 2160, h->surfMax);
 	h->curMode = 0;
+	h->bochsLock = IOLockAlloc();
+	if (!h->bochsLock) return false;
+	h->bochsUp = true;
 	FB_LOG("bochs: EDID %u bytes, %u modes", h->edidLen, h->modeCount);
 	return true;
 }
@@ -110,12 +113,52 @@ static bool setMode(FBHW *h, uint32_t idx, uint16_t flags)
 	return true;
 }
 
-bool bochsSetMode(FBHW *h, uint32_t idx) { return setMode(h, idx, 0); }
+bool bochsSetMode(FBHW *h, uint32_t idx)
+{
+	IOLockLock(h->bochsLock);
+	const bool ok = setMode(h, idx, 0);
+	IOLockUnlock(h->bochsLock);
+	return ok;
+}
 
 // after S3: the registers are gone and nothing has run the firmware's display driver. The picture is still in VRAM, which
 // QEMU keeps; the kernel's console would not draw it again.
 bool bochsWake(FBHW *h)
 {
+	IOLockLock(h->bochsLock);
 	h->pci->setMemoryEnable(true);
-	return setMode(h, h->curMode, EN_NOCLEAR);
+	const FBMode &m = h->modes[h->curMode];
+	const bool ok = program(h, m, h->stride / 4, EN_NOCLEAR);      // the row length macOS draws with, the firmware's too
+	if (!ok) FB_LOG("bochs: mode %ux%u refused after the sleep, looked at again every %u s", m.srcW, m.srcH, kBochsLookMs / 1000);
+	h->bochsUp = true;
+	IOLockUnlock(h->bochsLock);
+	return ok;
+}
+
+void bochsSleep(FBHW *h)
+{
+	IOLockLock(h->bochsLock);
+	h->bochsUp = false;
+	IOLockUnlock(h->bochsLock);
+}
+
+// macOS sets no mode after a wake, and hears nothing of a card that lost its registers and came back: without this the screen
+// stayed dark until somebody chose another mode. Four reads when all is well.
+void bochsLook(FBHW *h)
+{
+	IOLockLock(h->bochsLock);
+	const FBMode &m = h->modes[h->curMode];
+	const uint16_t id = h->bochsUp ? dr(h, ID) : 0;
+	if (h->bochsUp && (id < 0xB0C0 || id > 0xB0CF)) h->pci->setMemoryEnable(true);         // for the next look
+	else if (h->bochsUp && ((dr(h, ENABLE) & (EN_ON | EN_LFB)) != (EN_ON | EN_LFB) || dr(h, XRES) != m.srcW || dr(h, YRES) != m.srcH)) {
+		const bool ok = program(h, m, h->stride / 4, EN_NOCLEAR);
+		if (h->bochsLost < 8 && ++h->bochsLost) FB_LOG("bochs: the card had lost its mode, %ux%u %s", m.srcW, m.srcH, ok ? "set again" : "refused");
+	}
+	IOLockUnlock(h->bochsLock);
+}
+
+void bochsStop(FBHW *h)
+{
+	if (h->bochsLock) IOLockFree(h->bochsLock);
+	h->bochsLock = nullptr;
 }

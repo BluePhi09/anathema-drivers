@@ -296,9 +296,10 @@ bool AnathemaFB::start(IOService *provider)
 		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
 		if (hw.intel) intelStop(&hw);
 		if (hw.kind == kFBSvga) svgaStop(&hw);
+		if (hw.kind == kFBBochs) bochsStop(&hw);
 		return false;
 	}
-	if (hw.kind == kFBVirtio || hw.kind == kFBSvga) {
+	if (hw.kind == kFBVirtio || hw.kind == kFBSvga || hw.kind == kFBBochs) {
 		refreshLoop = IOWorkLoop::workLoop();
 		refreshTimer = IOTimerEventSource::timerEventSource(this, refresh);
 		if (refreshLoop && refreshTimer && refreshLoop->addEventSource(refreshTimer) == kIOReturnSuccess)
@@ -330,6 +331,11 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		FB_LOG("virtio: output %u: cursor image %u: %ux%u, hot spot %u,%u: %s", fb->hw.head, l.frame, l.w, l.h, l.hx,
 		       l.hy, l.ok ? "cursor plane" : "refused (plane hidden)");
 		fb->curLogDone++;
+	}
+	if (fb->hw.kind == kFBBochs) {
+		bochsLook(&fb->hw);
+		t->setTimeoutMS(kBochsLookMs);
+		return;
 	}
 	const uint64_t t0 = fb->lookAt ? fb->lookAt : mach_absolute_time();   // when it was due, so the timer's lateness does not add up
 	bool sent = false;
@@ -370,7 +376,8 @@ void AnathemaFB::stop(IOService *provider)
 	}
 	if (hw.kind == kFBVirtio) virtioStop(&hw);
 	else if (hw.kind == kFBSvga) svgaStop(&hw);
-	else if (hw.kind != kFBBochs) intelStop(&hw);
+	else if (hw.kind == kFBBochs) bochsStop(&hw);
+	else intelStop(&hw);
 	IOFramebuffer::stop(provider);
 }
 
@@ -799,6 +806,7 @@ void AnathemaFB::hardwareSleep()
 	if (poweredOff) return;
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
+	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	if (hw.intel) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
 	poweredOff = true;
 	FB_LOG("sleep: output %u off", hw.head);

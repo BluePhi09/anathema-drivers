@@ -284,6 +284,28 @@ static void testBochs()
 		CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41);
 		CHECK(vga::bochsSetMode(&h, 2) && cleared == 1 && h.curMode == 2 && h.stride == 4096 && r[XRES] == 1024);
 		CHECK(vga::bochsWake(&h) && cleared == 1);
+
+		// after a sleep the row length stays the one macOS draws with, also in the firmware's mode
+		bochs(&h, 1280, 800, virt);
+		CHECK(vga::bochsProbe(&h) && vga::bochsStart(&h));
+		regs[0x500 / 4 + vga::ENABLE / 2] = 0;
+		vga::bochsSleep(&h);
+		vga::bochsLook(&h);
+		CHECK(!r[XRES] || !(r[vga::ENABLE] & 1));           // nothing is touched while it sleeps
+		CHECK(vga::bochsWake(&h) && r[VIRT_W] == virt && h.stride == virt * 4 && (r[vga::ENABLE] & 0x41) == 0x41);
+		// a card without power at the wake, and one that lost its registers while running: the next look brings the picture back
+		for (bool asleep : {true, false}) {
+			cleared = 0;
+			if (asleep) vga::bochsSleep(&h);
+			regs.assign(0x1000 / 4, 0xffffffff);
+			if (asleep) vga::bochsWake(&h);
+			vga::bochsLook(&h);
+			CHECK(h.curMode == 0 && h.stride == virt * 4);
+			regs.assign(0x1000 / 4, 0);
+			((uint16_t *)r)[ID] = 0xB0C5; ((uint16_t *)r)[VMEM64K] = 256;
+			vga::bochsLook(&h);
+			CHECK(r[XRES] == 1280 && r[YRES] == 800 && r[VIRT_W] == virt && (r[vga::ENABLE] & 0x41) == 0x41 && !cleared);
+		}
 	}
 }
 
