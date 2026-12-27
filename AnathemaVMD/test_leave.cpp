@@ -43,6 +43,7 @@ struct Platform : IOService {
 };
 static Platform *platform() { static Platform *p = new Platform; return p; }
 struct Mapped : IOMemoryMap { size_t getLength() override { return 2 << 20; } };
+#define IODeviceMemory WindowOfVMD	// test_iokit.h has a smaller one
 struct IODeviceMemory : OSObject { size_t getLength() { return 32 << 20; } uint64_t getPhysicalAddress() { return 0xe0000000; } };
 typedef Platform IOPlatformExpert; enum { kPCIPMCSPowerStateMask = 3, kPCIPMCSPowerStateD3 = 3, kIOPCIConfigShadowPermanent = 1 };
 struct IOPCIDevice : IOService {
