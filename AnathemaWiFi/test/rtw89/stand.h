@@ -11,8 +11,9 @@ static void *stands(void *a)
 	if (stand_answers) { usleep(100000); rtw_os_lock(); complete(&stand_answer); rtw_os_unlock(); }
 	return a;
 }
-/* SILENCE: four commands go out and none is answered yet; ANSWER: they are */
-static void test_stand(void (*silence)(void), void (*answer)(void))
+/* SILENCE: commands go out and none is answered yet; ANSWER: they are. AFTER: so many seconds of silence are enough, also for a firmware that
+ * once seemed to take nine (the stand) */
+static void test_stand(void (*silence)(void), void (*answer)(void), int after)
 {
 	unsigned long t; void *r; u64 t0, took;
 	for (int k = 0; k < 2; k++) {				/* the answer comes after the stand; it doesn't come at all */
@@ -33,7 +34,7 @@ static void test_stand(void (*silence)(void), void (*answer)(void))
 	OK(rtw_firmware_silent(S.hw)); OK(!silent_twice());	/* by the clock it is; a healthy card is not given up for the stand */
 	answer(); usleep(600000); OK(!silent_twice());
 	silence(); OK(!silent_twice());
-	for (int i = 0; i < 90; i++) usleep(100000);
+	for (int i = 0; i < 10 * after; i++) usleep(100000);
 	OK(!silent_twice()); usleep(600000); OK(silent_twice());	/* one that is silent indeed is still found */
 	answer(); OK(!silent_twice());
 	LEAVE();

@@ -752,7 +752,7 @@ static void test_ap_silent(void)
 	struct rtw_sta_scan all = { 0 };
 	unsigned long t; u32 seconds = 0;
 	bool own = S.vif->driver_flags & IEEE80211_VIF_BEACON_FILTER;
-	test_stand(commands_unanswered, commands_answered);
+	test_stand(commands_unanswered, commands_answered, 9);
 	silent = false; feed = true; pthread_create(&t, NULL, air, NULL);
 	lost = 0;
 	for (int i = 0; i < 20; i++) second_with_beacon();
