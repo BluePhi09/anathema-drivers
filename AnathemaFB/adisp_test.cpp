@@ -1,5 +1,6 @@
 // Host test of adisp.cpp on a made-up DCN 2.1: the numbers are spelled out here, so a wrong constant can't agree with itself.
 #include "adisp.h"
+#include "apanel.h"
 #include <stdio.h>
 #include <string.h>
 
@@ -54,8 +55,66 @@ static void lit(int pipe)          // 1920x1080, 2200x1125, as a firmware leaves
 	d.base = 0x34c0;
 }
 
+// the display pipe's frames: apanel.h
+static const uint64_t VRAM = 0xf400000000ULL, OFF = 0x1000000, ROOM = 0x7f0000, NEED = 7680 * 1080, WIN = 256u << 20;
+static uint64_t ns() { return c.us * 1000; }
+static uint64_t inUse() { return (uint64_t)c.hubp(0x622) << 32 | c.hubp(0x621); }
+static void panelUp(APanel *p) { lit(1); CHECK(adTakeOver(&d) == kADOk); p->d = d; apInit(p, VRAM); CHECK(apScreens(p, OFF, ROOM, NEED, WIN) && p->n == 3); }
+static void panel()
+{
+	APanel p;
+	uint32_t at = 0;
+	bool busy;
+	panelUp(&p);
+	CHECK(p.home == 0x100000 && c.writes == 0);
+	for (int i = 1; i <= 50; i++) {                             // never into what is on the screen or on its way to it
+		CHECK(apTarget(&p, &at) && at != p.home && VRAM + at != inUse());
+		const uint64_t q = apShow(&p, at, ns(), &busy);
+		CHECK(q == (uint64_t)i && !busy && apDone(&p, q, ns()) == kAPWait);
+		uint32_t next = 0;
+		CHECK(apTarget(&p, &next) && next != at && VRAM + next != inUse());
+		CHECK(apShow(&p, next, ns(), &busy) == 0 && busy);          // one at a time
+		dly(&c, 17000);
+		CHECK(apDone(&p, q, ns()) == kAPDone && p.shown == q && inUse() == VRAM + at);
+	}
+	apHome(&p); dly(&c, 17000);
+	CHECK(inUse() == VRAM + p.home && p.front == -1);
+	const int w = c.writes;
+	apHome(&p);
+	CHECK(c.writes == w);
+
+	// a flip that never comes through: said once, the old picture stays, and the next frames go where the chip looks
+	panelUp(&p);
+	CHECK(apTarget(&p, &at)); uint64_t q = apShow(&p, at, ns(), &busy); dly(&c, 17000); CHECK(apDone(&p, q, ns()) == kAPDone);
+	const uint32_t seen = at;
+	c.deaf = true;
+	CHECK(apTarget(&p, &at)); q = apShow(&p, at, ns(), &busy);
+	dly(&c, 99000); CHECK(apDone(&p, q, ns()) == kAPWait);
+	dly(&c, 2000); CHECK(apDone(&p, q, ns()) == kAPStuck && p.stuck && apDone(&p, q, ns()) == kAPDone);
+	CHECK(apTarget(&p, &at) && at == seen && apShow(&p, at, ns(), &busy) == 0 && !busy);
+	c.deaf = false; dly(&c, 17000);                             // the way home came through late
+	CHECK(inUse() == VRAM + p.home && apTarget(&p, &at) && at == p.home);
+
+	// the card is gone in the middle of a flip: nobody waits, nothing is drawn or written
+	panelUp(&p);
+	CHECK(apTarget(&p, &at)); q = apShow(&p, at, ns(), &busy);
+	c.gone = true;
+	const int g = c.writes;
+	CHECK(apDone(&p, q, ns()) == kAPDone && !apTarget(&p, &at) && apShow(&p, at, ns(), &busy) == 0 && !busy);
+	apHome(&p);
+	CHECK(c.writes == g);
+
+	// screens that can't be: over the firmware's, past the window, too small, crooked; without any, frames go to the firmware's
+	const uint64_t no[][3] = {{0x100000, ROOM, WIN}, {0x8e8000, ROOM, WIN}, {OFF, ROOM, OFF + 3 * ROOM - 1}, {OFF, NEED - 0x1000, WIN}, {OFF + 1, ROOM, WIN}, {~0xfffull, ROOM, WIN}, {OFF, ~0xfffull, WIN}};
+	for (auto &n : no) {
+		lit(0); CHECK(adTakeOver(&d) == kADOk); p.d = d; apInit(&p, VRAM);
+		CHECK(!apScreens(&p, n[0], n[1], NEED, n[2]) && p.n == 0 && apTarget(&p, &at) && at == p.home && apShow(&p, at, ns(), &busy) == 0 && !busy);
+	}
+}
+
 int main()
 {
+	panel();
 	ADState s;
 	uint32_t rg, b, rg2;
 	for (int p = 0; p < 4; p++) {

@@ -7,6 +7,7 @@
 #pragma once
 #include <stdint.h>
 #include "../shared/intel_desk.h"
+#include "../shared/radeon_desk.h"
 
 enum FBProbeWay {
 	kFBWayDefault,   // virtio-gpu or intelDeskDefault, no anfb: taken
@@ -20,9 +21,15 @@ static inline bool fbIsVirtioGPU(uint16_t vendor, uint16_t device) { return vend
 // VMware's SVGA II: only in VMs (VMware, QEMU -vga vmware, VirtualBox's VMSVGA), so taken as virtio-gpu is
 static inline bool fbIsSvga(uint16_t vendor, uint16_t device) { return vendor == 0x15ad && device == 0x0405; }
 
+// Every installation writes anfb=5 (anathema-core, kc.rs), whatever the display: on the chip that is ours by default it says nothing about
+// what the user wants, and taken as given it left the firmware's timing and no cursor there
+static const uint32_t kFBArgInstalled = 5, kFBIntelDesk = 1 | 32;      // 33: kANFBEnable, kANFBModes (hw.h)
+
 // hasArg: boot-arg anfb was given; flags: its value (0 when not given)
 static inline FBProbeWay fbProbeWay(uint16_t vendor, uint16_t device, bool hasArg, uint32_t flags)
 {
+	// an AMD panel is taken only when somebody asks for it: every installation has the 5
+	if (radeonPanelChip(vendor, device) && flags == kFBArgInstalled) return kFBWayOptIn;
 	if (hasArg && (flags & 1)) return kFBWayArg;
 	if (!fbIsVirtioGPU(vendor, device) && !fbIsSvga(vendor, device) && !(vendor == 0x8086 && intelDeskDefault(device))) return kFBWayOptIn;
 	return hasArg ? kFBWayOff : kFBWayDefault;
@@ -30,9 +37,6 @@ static inline FBProbeWay fbProbeWay(uint16_t vendor, uint16_t device, bool hasAr
 
 static inline bool fbProbeTakes(FBProbeWay w) { return w == kFBWayDefault || w == kFBWayArg; }
 
-// Every installation writes anfb=5 (anathema-core, kc.rs), whatever the display: on the chip that is ours by default it says nothing about
-// what the user wants, and taken as given it left the firmware's timing and no cursor there
-static const uint32_t kFBArgInstalled = 5, kFBIntelDesk = 1 | 32;      // 33: kANFBEnable, kANFBModes (hw.h)
 // the flags the framebuffer works with, for a device that is taken
 static inline uint32_t fbFlagsOf(FBProbeWay way, uint16_t vendor, uint16_t device, uint32_t flags)
 {

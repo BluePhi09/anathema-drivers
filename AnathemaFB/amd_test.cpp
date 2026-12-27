@@ -1,0 +1,184 @@
+// Host test of hw_amd.cpp itself: a DCN pipe and the card's memory in plain memory, and as much of IOKit as it touches.
+#include <stdarg.h>
+#include <stddef.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <string>
+#include <vector>
+#pragma GCC diagnostic ignored "-Wunused-function"
+#pragma GCC diagnostic ignored "-Wformat"
+#ifdef __clang__
+#pragma clang diagnostic ignored "-Wmismatched-tags"
+#endif
+static int bad;
+#define CHECK(x) do { if (!(x)) { printf("amd_test.cpp:%d: %s\n", __LINE__, #x); bad++; } } while (0)
+
+typedef int IOReturn;
+typedef uint64_t IOPhysicalAddress;
+typedef int task_t;
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress5 = 0x24, kIOMapWriteCombineCache = 2, kIODirectionOut = 2, kIODirectionInOut = 3 };
+static const task_t TASK_NULL = 0;
+static const uint64_t page_size = 4096;
+static std::string logged;
+static void IOLog(const char *f, ...) { char b[400]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); logged += b; }
+#define IONewZero(T, n) ((T *)calloc(n, sizeof(T)))
+#define IODelete(p, T, n) free(p)
+#define IOMalloc(n) malloc(n)
+#define IOFree(p, n) free(p)
+#define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
+#define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
+struct IOLock { bool held; };
+static IOLock *IOLockAlloc() { return (IOLock *)calloc(1, sizeof(IOLock)); }
+static void IOLockFree(IOLock *l) { free(l); }
+static void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
+static void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
+
+// the chip: what hw_amd.cpp reads and writes is this memory, so frames pass whenever time does
+static const uint32_t REGS = 0x80000, WIN = 64u << 20, HOME = 0x100000, OFF = 0x1000000, ROOM = 0x7f0000, W = 1920, H = 1080;
+static const uint64_t VRAM = 0xf400000000ULL;
+static uint32_t regs[REGS / 4];
+static std::vector<uint8_t> mem;
+static uint64_t ns, frameAt;
+static bool frozen, deaf, gone;
+static uint32_t &R(uint32_t o) { return regs[0x34c0 + o]; }
+static void pass(uint64_t us)
+{
+	for (ns += us * 1000; ns - frameAt >= 16667000; frameAt += 16667000) {
+		if (gone || frozen) continue;
+		R(0x1b4c) = (R(0x1b4c) + 1) & 0xffffff;
+		if (!deaf) { R(0x621) = R(0x60a); R(0x622) = R(0x60b); }
+	}
+	// no access is trapped here: "pending" is what isn't on the screen yet
+	if (!gone) R(0x61b) = (R(0x61b) & ~0x100u) | (R(0x621) != R(0x60a) || R(0x622) != R(0x60b) ? 0x100 : 0);
+}
+static void IODelay(unsigned us) { pass(us); }
+static void IOSleep(unsigned m) { pass(m * 1000); }
+static uint64_t mach_absolute_time() { pass(1); return ns; }
+static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *o) { *o = t; }
+
+struct OSObject { int refs = 1; virtual ~OSObject() {} void retain() { refs++; } void release() { if (!--refs) delete this; } };
+struct OSData : OSObject { std::vector<uint8_t> b; unsigned getLength() { return (unsigned)b.size(); } const void *getBytesNoCopy() { return b.data(); } };
+#define OSDynamicCast(T, x) dynamic_cast<T *>(x)
+static int maps;
+struct IOMemoryMap : OSObject { void *p; uint64_t n; IOMemoryMap(void *a, uint64_t l) : p(a), n(l) { maps++; } ~IOMemoryMap() { maps--; } uint64_t getVirtualAddress() { return (uint64_t)p; } uint64_t getLength() { return n; } };
+struct IOMemoryDescriptor : OSObject {
+	uint8_t *p = nullptr; uint64_t n = 0; int wired = 0;
+	int prepare(int) { wired++; return 0; }
+	void complete(int) { wired--; }
+	uint64_t getLength() { return n; }
+	uint64_t readBytes(uint64_t at, void *to, uint64_t c) { if (at + c > n) return 0; memcpy(to, p + at, c); return c; }
+	IOMemoryMap *map(int) { return new IOMemoryMap(p, n); }
+	static IOMemoryDescriptor *withAddressRange(uint64_t at, uint64_t len, int, task_t) { CHECK(at >= 0xe0000000 && at - 0xe0000000 + len <= WIN); auto d = new IOMemoryDescriptor; d->p = mem.data() + (at - 0xe0000000); d->n = len; return d; }
+};
+struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
+	std::vector<uint8_t> v;
+	static IOBufferMemoryDescriptor *withOptions(int, uint64_t len, uint64_t) { auto d = new IOBufferMemoryDescriptor; d->v.resize(len); d->p = d->v.data(); d->n = len; return d; }
+};
+struct IODeviceMemory { uint64_t getPhysicalAddress() { return 0xe0000000; } uint64_t getLength() { return WIN; } };
+struct IOPCIDevice {
+	IODeviceMemory m; OSData *screens = nullptr;
+	IODeviceMemory *getDeviceMemoryWithRegister(int r) { CHECK(r == 0x10); return &m; }
+	IOMemoryMap *mapDeviceMemoryWithRegister(int r) { CHECK(r == 0x24); return new IOMemoryMap(regs, sizeof regs); }
+	OSObject *getProperty(const char *k) { CHECK(!strcmp(k, "AnathemaRadeonScreens")); return screens; }
+};
+class IOService;
+#include "hw_amd.cpp"
+
+static IOPCIDevice pci;
+static FBHW h;
+static uint32_t shot(uint32_t x, uint32_t y) { uint32_t v; memcpy(&v, mem.data() + (((uint64_t)R(0x622) << 32 | R(0x621)) - VRAM) + y * 7680 + x * 4, 4); return v & 0xffffff; }
+static bool screenIs(uint32_t c) { for (uint32_t y = 0; y < H; y += 7) for (uint32_t x = 0; x < W; x += 13) if (shot(x, y) != ((c + x * 3 + y * 5) & 0xffffff)) return false; return true; }
+static IOBufferMemoryDescriptor *surf;
+static AnaScanoutFrame frame(uint32_t c)
+{
+	for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) ((uint32_t *)surf->p)[y * W + x] = 0xff000000 | ((c + x * 3 + y * 5) & 0xffffff);
+	AnaScanoutFrame f = {};
+	f.w = W; f.h = H; f.stride = W * 4; f.format = 'BGRA'; f.md = surf;
+	return f;
+}
+static void up(bool give)
+{
+	memset(regs, 0, sizeof regs);
+	mem.assign(WIN, 0);
+	frozen = deaf = gone = false;
+	logged.clear();
+	for (int i = 1; i < 4; i++) R(0x5f3 + 0xdc * i) = 1;
+	R(0x5e5) = 8; R(0x5ea) = H << 16 | W; R(0x607) = W - 1; R(0x60a) = R(0x621) = HOME; R(0x60b) = R(0x622) = 0xf4;
+	R(0x1b41) = 1; R(0x1b2a) = 2199; R(0x1b2f) = 1124; R(0x1b2b) = 192 << 16 | 2112; R(0x1b36) = 41 << 16 | 1121; R(0x1b2c) = 44 << 16; R(0x1b37) = 5 << 16;
+	R(0x493) = 0xf400; R(0x494) = 0xf41f;
+	h = {}; h.pci = &pci; h.kind = kFBAmd;
+	RadeonScreens s = {OFF, ROOM, 3, kRadeonScreensVersion};
+	if (!pci.screens) pci.screens = new OSData;
+	pci.screens->b.assign((uint8_t *)&s, (uint8_t *)(&s + 1));
+	if (!give) { pci.screens->release(); pci.screens = nullptr; }
+}
+static void down() { amdStop(&h); amdFree(&h); OSSafeReleaseNULL(h.mmioMap); CHECK(maps == 0 && surf->wired == 0); }
+
+int main()
+{
+	surf = IOBufferMemoryDescriptor::withOptions(0, W * 4 * H, 4096);
+	AnaScanoutFrame f;
+
+	up(true);                                                   // the desktop, 60 frames, each read back from what the chip shows
+	CHECK(amdProbe(&h) && amdStart(&h) && h.surfOffset == HOME && h.stride == 7680 && h.modeCount == 1 && amdFlipMemory(&h));
+	for (uint32_t i = 1; i <= 60; i++) {
+		f = frame(i * 7919);
+		CHECK(amdFlipShow(&h, &f) == 0 && f.seq == i);
+		while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+		CHECK(screenIs(i * 7919));
+	}
+	for (uint32_t i = 61; i <= 70; i++) { f = frame(i); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == i); }       // nobody asks between them
+	pass(20000); CHECK(screenIs(70));
+	amdFlipHome(&h); pass(20000); CHECK(R(0x621) == HOME);
+	down(); pass(20000); CHECK(R(0x621) == HOME);
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // a flip that never comes: the frame is on the screen all the same
+	f = frame(1); CHECK(amdFlipShow(&h, &f) == 0); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+	deaf = true;
+	f = frame(2); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 2);
+	int ms = 0; while (!amdFlipDone(&h, f.seq) && ms < 1000) { IOSleep(1); ms++; }
+	CHECK(ms >= 90 && ms <= 110 && screenIs(2) && logged.find("never came") != std::string::npos);
+	for (uint32_t i = 3; i < 8; i++) { f = frame(i); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 0 && screenIs(i)); }
+	deaf = false; pass(20000);
+	f = frame(9); CHECK(amdFlipShow(&h, &f) == 0 && screenIs(9) && R(0x621) == HOME);
+	down();
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // the card gone with a flip on its way
+	f = frame(1); CHECK(amdFlipShow(&h, &f) == 0);
+	gone = true; memset(regs, 0xff, sizeof regs);
+	const uint64_t t0 = ns;
+	CHECK(amdFlipDone(&h, f.seq));
+	for (int i = 0; i < 5; i++) { f = frame(i); CHECK(amdFlipShow(&h, &f) == 0 && amdFlipDone(&h, f.seq)); }
+	amdFlipHome(&h); amdSleep(&h); CHECK(!amdWake(&h) && ns - t0 < 5000000);
+	for (uint32_t r : regs) if (r != 0xffffffff) { CHECK(!"written to a card that is gone"); break; }
+	down();
+
+	up(false); CHECK(amdProbe(&h) && amdStart(&h));             // no screens given: the picture stays where it is, the family is told no
+	f = frame(1); CHECK(amdFlipShow(&h, &f) == kIOReturnUnsupported && !amdFlipMemory(&h) && R(0x60a) == HOME);
+	amdSleep(&h); CHECK(amdWake(&h));                           // sleep: the same picture lit again, or another
+	amdSleep(&h); R(0x5f3) = 1; CHECK(!amdWake(&h)); R(0x5f3) = 0;
+	R(0x60a) = R(0x621) = HOME + 0x10000; CHECK(!amdWake(&h));
+	down();
+	up(true); CHECK(amdProbe(&h) && amdStart(&h)); f = frame(1); CHECK(amdFlipShow(&h, &f) == 0); while (!amdFlipDone(&h, f.seq)) IOSleep(1);
+	amdSleep(&h); CHECK(R(0x60a) == HOME);
+	down();
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // after a wake that brought nothing: no flips into the dark
+	amdSleep(&h); R(0x5f3) = 1; CHECK(!amdWake(&h)); f = frame(1); CHECK(amdFlipShow(&h, &f) == kIOReturnUnsupported && R(0x60a) == HOME);
+	down();
+
+	for (int k = 0; k < 3; k++) {                               // another build's idea of the screens, or room that isn't there
+		up(true); RadeonScreens w = {OFF, ROOM, 3, kRadeonScreensVersion};
+		if (k == 0) w.n = 2; else if (k == 1) w.version++; else w.off = WIN - ROOM;
+		memcpy(pci.screens->b.data(), &w, sizeof w);
+		CHECK(amdProbe(&h) && amdStart(&h)); f = frame(1); CHECK(amdFlipShow(&h, &f) == kIOReturnUnsupported && !amdFlipMemory(&h) && R(0x60a) == HOME); down();
+	}
+	up(true); R(0x493) = 0xf401; CHECK(!amdProbe(&h) && R(0x60a) == HOME); down();          // the picture is not in the card's memory
+	up(true); R(0x60b) = R(0x622) = 0xf3; CHECK(!amdProbe(&h)); down();
+	up(true); R(0x60b) = R(0x622) = 0xf5; CHECK(!amdProbe(&h)); down();
+	up(true); R(0x5f3) = 1; CHECK(!amdProbe(&h)); down();                                   // dark panel
+	up(true); memset(regs, 0xff, sizeof regs); gone = true; CHECK(!amdProbe(&h)); down();
+	printf(bad ? "amd: FAILED\n" : "amd: ok\n");
+	return bad != 0;
+}
