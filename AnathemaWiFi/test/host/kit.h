@@ -56,11 +56,20 @@ static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
 static inline void kitMayBlock(const char *what) { KIT_CHECK(!kitSpin, "%s with a spin lock held", what); }
 static inline void IOSleep(unsigned ms) { kitMayBlock("IOSleep"); kitNs += ms * 1000000ull; if (kitOnSleep) kitOnSleep(); }
 static inline void IODelay(unsigned us) { kitNs += us * 1000ull; }
+#if defined(__has_feature)
+#if __has_feature(memory_sanitizer)
+#include <sanitizer/msan_interface.h>
+#define kitNeverWritten(p, n) __msan_poison(p, n)
+#endif
+#endif
+#ifndef kitNeverWritten
+#define kitNeverWritten(p, n) ((void)0)
+#endif
 static inline void *IOMalloc(size_t n)
 {
 	kitMayBlock("IOMalloc");
 	if (kitRefused()) return nullptr;
-	size_t *p = (size_t *)malloc(n + 16); p[0] = n; memset(p + 2, 0xa5, n); kitMallocLive++; return p + 2;
+	size_t *p = (size_t *)malloc(n + 16); p[0] = n; memset(p + 2, 0xa5, n); kitNeverWritten(p + 2, n); kitMallocLive++; return p + 2;
 }
 static inline void IOFree(void *v, size_t n)
 {
@@ -151,7 +160,13 @@ struct sleepWakeNote { unsigned long returnValue; };
 
 inline void *kernel_task = nullptr;
 struct IOBufferMemoryDescriptor;
-inline std::map<uint64_t, IOBufferMemoryDescriptor *> kitDmaAt;         /* by the address the card uses */
+/* nodes from calloc: libstdc++ fills them in code that MSan does not see */
+template <class T> struct KitZeroed {
+	typedef T value_type; KitZeroed() {} template <class U> KitZeroed(const KitZeroed<U> &) {}
+	T *allocate(size_t n) { return (T *)calloc(n, sizeof(T)); } void deallocate(T *p, size_t) { ::free(p); }
+	template <class U> bool operator==(const KitZeroed<U> &) const { return true; }
+};
+inline std::map<uint64_t, IOBufferMemoryDescriptor *, std::less<uint64_t>, KitZeroed<std::pair<const uint64_t, IOBufferMemoryDescriptor *>>> kitDmaAt;         /* by the address the card uses */
 struct IOBufferMemoryDescriptor : OSObject {
 	uint8_t *va = nullptr; uint64_t pa = 0; size_t len = 0;
 	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t mask)
