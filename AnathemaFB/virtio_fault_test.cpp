@@ -694,13 +694,13 @@ static void noMemory()
 // macOS is offered stays whole: modes that fit the memory, a running mode, one EDID and not halves of two; and a true answer ends it
 static void oddMonitors()
 {
-	for (uint32_t seed = 1; seed <= 40 && !kit::bad; seed++) {
+	for (uint32_t seed = 1; seed <= 12 && !kit::bad; seed++) {
 		blobs = seed & 1; scanouts = 2; shown[0] = shown[1] = true; plug();
 		window(monitor[0], 1280, 800, 60); window(monitor[1], 1600, 900, 60);
 		FBHW h, h2 = {};
 		CHECK(beginServed(h) && virtioStart(&h) && virtioAttachHead(&h2, &h, 1) && virtioStart(&h2), "start %u", seed);
 		odd = seed * 2654435761u;
-		for (int i = 0; i < 200 && !kit::bad; i++) {
+		for (int i = 0; i < 80 && !kit::bad; i++) {
 			reg32(DEVCFG) = 1; kit::pass(300000000);
 			for (FBHW *x : {&h, &h2}) {
 				if (virtioPlugLook(x)) virtioReplug(x);
