@@ -24,6 +24,7 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <IOKit/IOMessage.h>
+#include <IOKit/IOPlatformExpert.h>
 /* RootDomain.h uses these three, and 27's public headers define them nowhere */
 typedef uint64_t IOPMDriverAssertionType;
 typedef uint32_t IOPMDriverAssertionLevel;
@@ -533,10 +534,54 @@ static DmaMem *newDma(size_t size, size_t align)
  * the chip code asks for in pieces of more than 64 KiB is cut from it (about 20 MiB: the firmware's image and the room for its
  * crash dump, its own memory, the large rings). When the firmware comes from files on the disk the card starts minutes later,
  * and by then not even its image could be had in one piece (seen with 3 GB of memory).
+ * It outlives this kext: an unload by hand would lose it, and minutes after the start there is no second one. The platform
+ * object of macOS holds its IODMACommand (which holds the memory; the registry shows neither addresses nor contents of one),
+ * and the next load takes it from there. Not when the card stays and didn't confirm
+ * that it is off the bus: that piece may be written to. A card that macOS is taking out of its slot never confirms (its
+ * configuration space reads as ones from then on), but the next card there comes after a reset, and only a card uses this memory.
  */
 static DmaMem *reserve;
+static const char kReserveKey[] = "AnathemaWiFi card memory";
 static struct { uint32_t at, len; } reserveUsed[64];       /* sorted by place */
 static uint32_t reserveN;
+
+static void leaveReserve(bool forNext)
+{
+	IOService *p = IOService::getPlatform();
+	if (!reserve || !p)
+		return;
+	if (forNext)
+		p->setProperty(kReserveKey, reserve->cmd);
+	else
+		p->removeProperty(kReserveKey);
+}
+
+/* what an earlier load of this kext left */
+static DmaMem *leftReserve()
+{
+	IOService *p = IOService::getPlatform();
+	OSObject *o = p ? p->copyProperty(kReserveKey) : nullptr;
+	IODMACommand *cmd = OSDynamicCast(IODMACommand, o);
+	IOBufferMemoryDescriptor *md = cmd ? OSDynamicCast(IOBufferMemoryDescriptor, cmd->getIOMemoryDescriptor()) : nullptr;
+	IODMACommand::Segment64 seg = {};
+	UInt64 off = 0;
+	UInt32 n = 1;
+	DmaMem *d = nullptr;
+	if (md && cmd->gen64IOVMSegments(&off, &seg, &n) == kIOReturnSuccess && n == 1 && seg.fLength >= md->getLength() &&
+	    !(seg.fIOVMAddr & ((8u << 20) - 1)) && (d = (DmaMem *)IOMalloc(sizeof *d))) {
+		bzero(d, sizeof *d);
+		md->retain();
+		d->md = md;
+		d->cmd = cmd;                   /* with the count copyProperty() took */
+		d->size = (size_t)md->getLength();
+		d->align = 8u << 20;
+		d->pa = seg.fIOVMAddr;
+		LOG("the card's memory of the last load is used again");
+		return d;
+	}
+	OSSafeReleaseNULL(o);
+	return nullptr;
+}
 
 static void takeReserve()
 {
@@ -547,11 +592,16 @@ static void takeReserve()
 	}
 	if (reserve || !poolLock)
 		return;
+	if ((reserve = leftReserve()))
+		return;
 	/* (aligned to 8 MiB: the firmware wants its memory aligned to its size) */
 	for (uint32_t mb = 32; mb >= 16 && !reserve; mb -= 8)
 		reserve = newDma((size_t)mb << 20, 8u << 20);
+	leaveReserve(true);
 	if (reserve)
 		LOG("%u MB of memory set aside for the card", (unsigned)(reserve->size >> 20));
+	else
+		LOG("no 16 MB in one piece are left for the card: it is started with what there is; if that fails, restart macOS with the card in place");
 }
 
 static DmaMem *cutReserve(size_t size, size_t align)
@@ -966,6 +1016,7 @@ QwxBackend::~QwxBackend()
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	const bool off = anaPCIOff(pci), loose = !off && (ran || leftLoose);
 	leftLoose = loose;
+	leaveReserve(!loose || pci->isInactive());
 	OSSafeReleaseNULL(wl);
 	if (card) {
 		lock();

@@ -17,6 +17,7 @@
 #include <strings.h>
 #include <sys/types.h>
 #include <map>
+#include <string>
 
 typedef uint8_t UInt8; typedef uint16_t UInt16; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef int32_t SInt32;
 typedef int IOReturn; typedef UInt32 IOOptionBits; typedef unsigned long vm_size_t; typedef int kern_return_t; typedef int wait_result_t;
@@ -133,7 +134,15 @@ struct OSObject {
 #define OSDynamicCast(T, x) (dynamic_cast<T *>(x))
 #define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
 
-struct IOService : OSObject {};
+/* (the platform object: properties that outlive a driver) */
+struct IOService : OSObject {
+	std::map<std::string, OSObject *> props;
+	bool inactive = false; bool isInactive() const { return inactive; }
+	static IOService *getPlatform() { static IOService *p = new IOService; return p; }
+	void removeProperty(const char *k) { auto i = props.find(k); if (i != props.end()) { i->second->release(); props.erase(i); } }
+	bool setProperty(const char *k, OSObject *o) { o->retain(); removeProperty(k); props[k] = o; return true; }
+	OSObject *copyProperty(const char *k) { auto i = props.find(k); if (i == props.end()) return nullptr; i->second->retain(); return i->second; }
+};
 struct IONotifier : OSObject { void remove() { release(); } };
 typedef IOReturn (*IOServiceInterestHandler)(void *, void *, UInt32, IOService *, void *, vm_size_t);
 inline IOServiceInterestHandler kitSleepWake = nullptr; inline void *kitSleepWakeOf = nullptr;
@@ -145,10 +154,11 @@ struct IOBufferMemoryDescriptor;
 inline std::map<uint64_t, IOBufferMemoryDescriptor *> kitDmaAt;         /* by the address the card uses */
 struct IOBufferMemoryDescriptor : OSObject {
 	uint8_t *va = nullptr; uint64_t pa = 0; size_t len = 0;
-	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t)
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(void *, IOOptionBits, uint64_t n, uint64_t mask)
 	{
 		static uint64_t next = 0x10000000;
 		if (++kitDmaCalls == kitDmaFail || n > kitDmaMax) return nullptr;
+		if (uint64_t a = mask & (0 - mask); a > 4096) next = (next + a - 1) & ~(a - 1);
 		auto *m = new IOBufferMemoryDescriptor;
 		m->va = (uint8_t *)aligned_alloc(4096, (n + 4095) & ~4095ull); m->len = n; m->pa = next; next += (n + 8191) & ~4095ull;
 		if (kitDmaPageHigh && n <= 4096) m->pa += 1ull << 32;
@@ -181,6 +191,7 @@ struct IODMACommand : OSObject {
 		return new IODMACommand;
 	}
 	IOReturn setMemoryDescriptor(IOBufferMemoryDescriptor *m) { md = m; m->retain(); return 0; }
+	IOBufferMemoryDescriptor *getIOMemoryDescriptor() const { return md; }
 	IOReturn clearMemoryDescriptor() { OSSafeReleaseNULL(md); return 0; }
 	IOReturn gen64IOVMSegments(UInt64 *off, Segment64 *s, UInt32 *n)
 	{

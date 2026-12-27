@@ -139,6 +139,9 @@ clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-s
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_stall_qwx_c"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_stall_qwx_c"
 OBJS=$O INC=$t/rekey NOINC=$t/noinc bash test/mutants_stall_qwx.sh
+# its memory outlives the kext
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_reserve_qwx.cpp $O -o "$t/test_reserve_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_reserve_qwx"
 # a card that interrupts without end (test/host/storm.h: test_hole, test_lost_qwx, test_storm_rtw)
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" test/host/test_storm_rtw.cpp -o "$t/test_storm_rtw"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_storm_rtw"
