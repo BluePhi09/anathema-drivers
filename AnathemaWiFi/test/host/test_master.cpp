@@ -22,10 +22,10 @@ const struct anx_fw_pin anx_fw_pins[1] = {}; int anx_fw_pin_index(const char *) 
 #include "test_lost_qwx.cpp"
 #undef main
 extern "C" {
-int qwx_card_scan(qwx_softc *, const uint8_t *, uint8_t, const uint8_t *, int, int) { return 1; } void qwx_card_reg_update(qwx_softc *) {}
+int (*cardScan)(); int qwx_card_scan(qwx_softc *, const uint8_t *, uint8_t, const uint8_t *, int, int) { return cardScan ? cardScan() : 1; } void qwx_card_reg_update(qwx_softc *) {}
 int qwx_card_switch(qwx_softc *, uint8_t) { return 1; } int qwx_card_bss(qwx_softc *, const qwx_bss_params *) { return 1; } void qwx_card_dead(qwx_softc *) {}
 int qwx_card_auth(qwx_softc *, const qwx_join *) { return 1; } int qwx_card_assoc(qwx_softc *) { return 1; } int qwx_card_run(qwx_softc *, uint16_t) { return 1; }
-int qwx_card_channel_ok(qwx_softc *, uint8_t) { return 0; }
+int qwx_card_channel_ok(qwx_softc *, uint8_t) { return cardScan != nullptr; }
 }
 #else
 #define PAGE_SIZE 4096
@@ -38,7 +38,7 @@ static void IOLogv(const char *, va_list) {}
 extern "C" {
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 int rtw_lnx_interrupt(int) { return 0; } void rtw_lnx_worker(int) {} void rtw_lnx_start(void) {} void rtw_lnx_stop(void) {}
-unsigned rtw_lnx_reserve(void) { return 0; } void rtw_skb_free_all(void) {} const struct rtw89_fw_image rtw89_fw_images[1] = {};
+unsigned rtw_lnx_reserve(void) { return 0; } extern "C" void rtw_os_dma_free(void *); static void *mem; void rtw_skb_free_all(void) { if (mem) rtw_os_dma_free(mem); mem = nullptr; } const struct rtw89_fw_image rtw89_fw_images[1] = {};
 }
 #endif
 
@@ -46,6 +46,48 @@ unsigned rtw_lnx_reserve(void) { return 0; } void rtw_skb_free_all(void) {} cons
 #include "power_gone.h"
 
 static IOPCIDevice *pci;
+#if defined(REALTEK)
+/* The driver goes while the card interrupts without end: afterwards the card can send nothing, by message or wire, whatever it
+ * answers meanwhile; polling is over, also when the timer runs at that moment; and the next start has its interrupt */
+static void quietAfter(const char *name, bool storm, UInt16 (*answers)(int, UInt16), bool fromStart = false, bool runs = true, bool deaf = false)
+{
+	enum { kMsi = 0x50 };
+	memset(pci->cfg, 0, sizeof pci->cfg);
+	pci->cfg[0x34] = 0x40; pci->cfg[0x40] = 1; pci->cfg[0x41] = kMsi; pci->cfg[kMsi] = 5;
+	pci->configWrite16(kMsi + 2, 0x80);
+	pci->configWrite16(kIOPCIConfigCommand, 2);
+	auto was = kitOnMsi;
+	kitOnMsi = [] { pci->cfg[kMsi + 2] |= 1; pci->cfg[kIOPCIConfigCommand + 1] |= 4; };
+	/* (what macOS 27.3 leaves behind: read from the card's configuration space after an unload) */
+	kitOnRemove = [](IOEventSource *s) { if (s == card.irq) { pci->cfg[kMsi + 2] &= ~1; pci->cfg[kIOPCIConfigCommand + 1] &= ~4; } };
+	if (fromStart) kitCfg = answers;
+	KIT_CHECK(rtw_xnu_attach(pci, [](void *) {}, nullptr), "%s: no card", name);
+	kitOnMsi = was;
+	KIT_CHECK(pci->cfg[kMsi + 2] & 1, "%s: no messages while the driver runs", name);
+	uint64_t bus; int live = kitDmaLive;
+	KIT_CHECK(rtw_os_dma_alloc(4096, &bus, &mem) && kitDmaLive == live + 1, "%s: no memory", name);
+	if (runs) rtw_xnu_run(true);
+	rtw_os_bus_master(nullptr, true);
+	if (storm) {
+		onIrq(nullptr, nullptr, 10000);
+		KIT_CHECK(card.storm.end && !(pci->cfg[kMsi + 2] & 1), "%s: the storm goes on", name);
+	}
+	kitCfg = answers;
+	rtw_xnu_run(false);
+	onTimer(nullptr, nullptr);              /* (it was past its look at POLLING when that came, and set itself once more) */
+	KIT_CHECK(!card.poller->due, "%s: polling goes on when the driver goes", name);
+	kitCfgDeaf = deaf;
+	card.threads = 0; rtw_xnu_detach();
+	kitCfgDeaf = false;
+	/* only a card that says it is off the bus gives its memory back: another one may still write to it */
+	bool keeps = answers && runs;
+	KIT_CHECK(kitDmaLive == live + keeps, "%s: its memory was %s", name, keeps ? "given away" : "lost");
+	kitCfg = nullptr; kitOnRemove = nullptr;
+	uint16_t c = pci->configRead16(kIOPCIConfigCommand);
+	if (deaf) return;                        /* (nothing can be done about its bus mastering) */
+	KIT_CHECK((c & 0x404) == 0x400, "%s: command %#x when the driver is gone: %s", name, c, c & 4 ? "transfers and messages" : "its wire");
+}
+#endif
 static int ons, offs, msis;
 static bool stopped;                    /* the card was reset (Realtek: its transfers stopped) and got nothing since */
 static uint32_t reg(uint32_t a) { uint32_t v; memcpy(&v, kitRegs + a, 4); return v; }
@@ -138,7 +180,10 @@ template <class B> static void downsDuring(B *b)
 }
 #endif
 
-int main()
+#ifndef MASTER_MAIN
+#define MASTER_MAIN main                /* (test_thread_end.cpp has its own) */
+#endif
+int MASTER_MAIN()
 {
 	kitQuiet = true;
 	kitOnMsi = [] { msis++; NEED(stopped, "the interrupt is registered with the card not stopped"); };
@@ -261,6 +306,19 @@ int main()
 	rtw_xnu_run(true); rtw_os_bus_master(nullptr, true);
 	card.threads = 0; rtw_xnu_detach();
 	OFF("when the driver goes");
+	auto ones = [](int, UInt16) -> UInt16 { return 0xffff; };
+	auto zero = [](int, UInt16) -> UInt16 { return 0; };
+	auto odd = [](int, UInt16) -> UInt16 { static uint32_t x = 1; x = x * 1103515245 + 12345; return (UInt16)(x >> 16); };
+	for (int storm = 0; storm < 2; storm++) {
+		quietAfter("a card that answers", storm, nullptr);
+		quietAfter("a card that is gone", storm, ones);
+		quietAfter("a card that answers zeros", storm, zero);
+		for (int i = 0; i < 20; i++) quietAfter("a card that answers nonsense", storm, odd);
+	}
+	quietAfter("nonsense from the start", false, odd, true);
+	quietAfter("gone from the start", false, ones, true);
+	quietAfter("gone and never started", false, ones, true, false);
+	quietAfter("a card that takes no orders", false, ones, false, true, true);
 #endif
 	printf("test_master: ok (%d times on, %d times off)\n", ons, offs);
 	return 0;
