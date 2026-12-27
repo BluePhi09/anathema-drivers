@@ -86,7 +86,10 @@ static bool intelSocketsChanged(FBHW *) { return changed; }
 static uint32_t intelLookAgain(FBHW *) { return lookIn; }
 static bool intelCursorImage(FBHW *, const uint32_t *p) { memcpy(plane, p, sizeof plane); shown++; return true; }
 
+static int painted;
 struct IOFramebuffer : IOService {
+	volatile unsigned char *fFrameBuffer = nullptr;
+	void close() { if (fFrameBuffer) painted++; }        // it paints the screen black
 	bool startsUp = true;
 	bool start(IOService *) { return startsUp; }
 	bool convertCursorImage(void *, IOHardwareCursorDescriptor *d, IOHardwareCursorInfo *i)
@@ -114,6 +117,11 @@ struct AnathemaFB : IOFramebuffer {
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	void setProperty(const char *, unsigned long long, int = 0) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
+	uint64_t deskAt = 1;
+	void *deskTask = this;
+	bool there = true;
+	bool cardAnswers() { return there; }
+	void close();
 	bool start(IOService *provider);
 	IOReturn setCursorImage(void *cursorImage);
 	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *);
@@ -234,8 +242,26 @@ static void testEdidBlock()
 	CHECK(fb.getDDCBlock(0, 0x2000000, 0, 0, d, &n) == kIOReturnBadArgument);       // * 128 is 0 in 32 bits
 }
 
+// closing the screen: a card that is gone gets no black picture, and the pointer is there again afterwards
+static void testClose()
+{
+	static unsigned char vram[4];
+	AnathemaFB fb;
+	fb.fFrameBuffer = vram;
+	painted = 0;
+	fb.close();
+	CHECK(painted == 1 && fb.fFrameBuffer == vram);
+	fb.there = false;
+	fb.close();
+	CHECK(painted == 1 && fb.fFrameBuffer == vram && !fb.deskAt && !fb.deskTask);
+	fb.fFrameBuffer = nullptr;
+	fb.close();
+	CHECK(painted == 1 && !fb.fFrameBuffer);
+}
+
 int main()
 {
+	testClose();
 	testCursor();
 	testClient();
 	testStartRefused();
