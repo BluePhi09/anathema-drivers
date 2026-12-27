@@ -36,6 +36,8 @@ static uint32_t served, scanouts = 1;
 static EB monitor[2];                  // blocks 0: the device has no EDID
 static bool shown[2] = {true, false};  // which outputs the host shows
 static uint32_t loseType;              // commands of this type are never answered
+static uint32_t odd;                   // not 0: the seed of random answers about the monitors
+static uint32_t rnd() { odd ^= odd << 13; odd ^= odd >> 17; odd ^= odd << 5; return odd; }
 
 static void fault(int sig, siginfo_t *si, void *c)
 {
@@ -81,11 +83,22 @@ static void serve()
 			auto *i = (RespDisplayInfo *)rs;
 			i->h.type = OK_DISPLAY_INFO;
 			for (int k = 0; k < 2; k++) if (shown[k]) { i->pm[k].enabled = 1; i->pm[k].r.w = 1280; i->pm[k].r.h = 800; }
+			if (odd) for (int k = 0; k < 16; k++) { i->pm[k].enabled = rnd() % 3 ? rnd() : 0; i->pm[k].r.w = rnd(); i->pm[k].r.h = rnd(); }
 			if (reg32(DEVCFG + 4) & 1) { reg32(DEVCFG) = 0; reg32(DEVCFG + 4) = 0; }       // events_clear
 		} else if (rq->type == GET_EDID) {
 			const EB &m = monitor[((ReqEdid *)rq)->scanout & 1];
 			if (!m.blocks) rs->type = ERR_UNSPEC;
 			else { rs->type = OK_EDID; ((RespEdid *)rs)->size = 128u * m.blocks; memcpy(((RespEdid *)rs)->edid, m.b, 128u * m.blocks); }
+			if (odd && m.blocks) {
+				RespEdid *a = (RespEdid *)rs;
+				const uint32_t how = rnd() % 6;
+				if (how == 0) a->size = rnd();                                                    // a length beyond the answer
+				if (how == 1) for (auto &x : a->edid) x = (uint8_t)rnd();                         // noise
+				if (how == 2) a->edid[8 + rnd() % 10] ^= (uint8_t)(1 + rnd() % 255);               // wrong sum
+				if (how == 3) { for (int k = 0; k < 6; k++) a->edid[8 + rnd() % 118] = (uint8_t)rnd(); ebSum(a->edid); }   // odd values, right sum
+				if (how == 4) { a->edid[126] = 255; ebSum(a->edid); }                             // more blocks than there are
+				if (how == 5) rs->type = rnd();
+			}
 		}
 		else if (rq->type == SET_SCANOUT_BLOB && refuseBlob) rs->type = ERR_UNSPEC;
 		volatile uint16_t *ui = usedIdx(g);
@@ -677,13 +690,53 @@ static void noMemory()
 	end(h);
 }
 
+// case 6 with two outputs: random answers about which monitors there are and what they are, over and over (a storm of plug events). What
+// macOS is offered stays whole: modes that fit the memory, a running mode, one EDID and not halves of two; and a true answer ends it
+static void oddMonitors()
+{
+	for (uint32_t seed = 1; seed <= 40 && !kit::bad; seed++) {
+		blobs = seed & 1; scanouts = 2; shown[0] = shown[1] = true; plug();
+		window(monitor[0], 1280, 800, 60); window(monitor[1], 1600, 900, 60);
+		FBHW h, h2 = {};
+		CHECK(beginServed(h) && virtioStart(&h) && virtioAttachHead(&h2, &h, 1) && virtioStart(&h2), "start %u", seed);
+		odd = seed * 2654435761u;
+		for (int i = 0; i < 200 && !kit::bad; i++) {
+			reg32(DEVCFG) = 1; kit::pass(300000000);
+			for (FBHW *x : {&h, &h2}) {
+				if (virtioPlugLook(x)) virtioReplug(x);
+				virtioRefresh(x, nullptr);
+				const VHead *v = headOf(x);
+				CHECK(x->modeCount && x->modeCount <= FB_MAX_MODES && x->curMode < x->modeCount, "seed %u.%d: mode %u of %u", seed, i, x->curMode, x->modeCount);
+				for (uint32_t k = 0; k < x->modeCount; k++)
+					CHECK(x->modes[k].srcW && x->modes[k].srcH && (uint64_t)virtioStride(x->modes[k].srcW) * x->modes[k].srcH <= v->fbLen, "seed %u.%d: mode %u is %ux%u", seed, i, k, x->modes[k].srcW, x->modes[k].srcH);
+				CHECK(x->edidLen && edidValid(x->edid) && v->rawLen <= sizeof v->raw && !memcmp(x->edid + 8, v->raw + 8, 4), "seed %u.%d: output %u's EDID is of two monitors", seed, i, v->index);
+			}
+			CHECK(!(virtioNoMonitor(&h) && virtioNoMonitor(&h2)), "seed %u.%d: no screen left", seed, i);
+		}
+		odd = 0; reg32(DEVCFG) = 1; kit::pass(300000000);
+		for (FBHW *x : {&h, &h2}) if (virtioPlugLook(x)) virtioReplug(x);
+		CHECK(!virtioNoMonitor(&h) && !virtioNoMonitor(&h2) && h2.modes[0].srcW == 1600, "seed %u: a true answer, first mode %u", seed, h2.modes[0].srcW);
+		virtioStop(&h2); virtioFree(&h2); end(h);
+	}
+	// a number of outputs nobody has
+	for (uint32_t n : {0u, 17u, 0x80000000u, ~0u}) {
+		scanouts = n; plug();
+		FBHW h, x = {};
+		if (!beginServed(h)) continue;
+		CHECK(virtioStart(&h), "%u outputs: start", n);
+		CHECK(!virtioAttachHead(&x, &h, 16) && !virtioAttachHead(&x, &h, ~0u), "%u outputs: one that can't be", n);
+		end(h);
+	}
+	blobs = false; scanouts = 1; shown[0] = true; shown[1] = false; monitor[0].blocks = monitor[1].blocks = 0;
+}
+
 int main(int argc, char **argv)
 {
 	const char *only = argc > 1 ? argv[1] : "";
 	struct { const char *n; std::function<void()> f; } t[] = {
 		{"works", [] { works(false); works(true); }}, {"gone", goneAfterWake}, {"doorbell", oddDoorbell}, {"region", oddRegion}, {"unfinished", unfinishedWork},
 		{"failedstart", failedStart}, {"silent", [] { silent(false); silent(true); }}, {"lostone", lostOne}, {"flip", flipOutlivesOutput},
-		{"rates", rates}, {"monitors", monitors}, {"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"lostawake", [] { lostAwake(1, true); lostAwake(5, false); lostAwake(40, false); lostAwake(5, false, 0); }}, {"nomem", noMemory}};
+		{"rates", rates}, {"monitors", monitors}, {"oddmonitors", oddMonitors}, {"asleep", asleep}, {"keeps", [] { keeps(true); keeps(false); }}, {"latewake", lateAfterWake}, {"lostawake", [] { lostAwake(1, true); lostAwake(5, false); lostAwake(40, false); lostAwake(5, false, 0); }}, {"nomem", noMemory}};
 	setvbuf(stdout, nullptr, _IOLBF, 0);
 	for (auto &x : t) {
 		if (*only && strcmp(only, x.n)) continue;

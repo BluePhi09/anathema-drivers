@@ -1103,15 +1103,21 @@ int virtioReplug(FBHW *h)
 		return kVPlugOut;
 	}
 	const uint32_t hadLen = h->edidLen;
-	uint8_t *old = IONew(uint8_t, sizeof h->edid);                 // (nothing may be lost when the host doesn't answer)
+	struct Kept { uint8_t edid[sizeof h->edid], raw[sizeof v->raw]; uint32_t rawLen; };
+	Kept *old = IONew(Kept, 1);                 // (nothing may be lost when the host doesn't answer, or answers nonsense)
 	if (!old) return kVPlugSame;
-	memcpy(old, h->edid, sizeof h->edid);
+	memcpy(old->edid, h->edid, sizeof h->edid);
+	memcpy(old->raw, v->raw, sizeof v->raw);
+	old->rawLen = v->rawLen;
 	readEdid(h);
 	const bool same = !v->away && (!h->edidLen || !memcmp(was, v->raw + 8, sizeof was));
 	// the same monitor still there: its window was resized. The mode is macOS's choice, the host shows it scaled
 	const bool made = !same && h->edidLen && makeModes(h, v->fbLen);
-	if (!made) { memcpy(h->edid, old, sizeof h->edid); h->edidLen = hadLen; }
-	IODelete(old, uint8_t, sizeof h->edid);
+	if (!made) {                                // all of it: macOS asks for the EDID in blocks, and they are of one monitor
+		memcpy(h->edid, old->edid, sizeof h->edid); h->edidLen = hadLen;
+		memcpy(v->raw, old->raw, sizeof v->raw); v->rawLen = old->rawLen;
+	}
+	IODelete(old, Kept, 1);
 	if (same) return kVPlugSame;
 	v->away = false;
 	if (made) {
