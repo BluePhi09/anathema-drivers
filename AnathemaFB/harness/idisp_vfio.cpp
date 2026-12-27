@@ -268,12 +268,12 @@ static int readBack(const IDState &s)
 }
 
 // the pipe, the port and the PLLs are really off
-static bool allOff()
+static bool allOff(bool resting = false)           // resting: idSetPower(false). Gen9 then keeps its PLL locked and only takes the port's clock away
 {
 	bool off = true;
 	for (uint32_t t = 0; t < 3; t++) off = off && !(ioRd(nullptr, 0x70008 + t * 0x1000) >> 30) && !(ioRd(nullptr, 0x60400 + t * 0x1000) >> 31);
 	for (uint32_t p = 1; p <= 3; p++) off = off && !(ioRd(nullptr, 0x64000 + p * 0x100) >> 31);
-	if (d.gen == kIDGen9) return off && !(ioRd(nullptr, 0x46014) >> 31);
+	if (d.gen == kIDGen9) return off && (resting ? ioRd(nullptr, 0x6C05C) >> (15 + d.ddi) & 1 : !(ioRd(nullptr, 0x46014) >> 31));
 	return off && !(ioRd(nullptr, 0x46040) >> 31) && !(ioRd(nullptr, 0x46060) >> 31);
 }
 
@@ -378,7 +378,7 @@ static int setModes(int cont, int n, char **want)
 		idIrqDisable(&d);
 		bool under = d.underrun || underrun();
 		idSetPower(&d, false);
-		bool off = allOff();
+		bool off = allOff(true);
 		usleep(700000);
 		bool on = idSetPower(&d, true) && idRunning(&d, nullptr);
 		int regs2 = readBack(s);
