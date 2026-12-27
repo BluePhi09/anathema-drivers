@@ -1,7 +1,9 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
 #include "anacpi.h"
+#include "identity.h"
 #include "irq.h"
 #include "vectors.h"
+#include <IOKit/IOKitKeys.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
@@ -172,7 +174,23 @@ void AnathemaPlatform::startCPUs() {
 
 extern "C" void anathema_sse_start(void);        // ssealign/trap.c
 
+// The serial number, only when the loader was given a generated identity: the kernel publishes the platform's
+// serial from IOPlatformSerialNumber (IOPlatformExpert::publishPlatformUUIDAndSerial), and the x86 base class has no
+// parser for the device tree's "serial-number", so it is set here, before NVRAM registration publishes it.
+static void publishSerial(IOService *dev) {
+    OSData *d = OSDynamicCast(OSData, dev->getProperty("serial-number"));
+    char serial[33];
+    if (!d || dev->getProperty(kIOPlatformSerialNumberKey)) return;
+    if (!anTextFromData((const uint8_t *)d->getBytesNoCopy(), d->getLength(), serial)) {
+        IOLog("AnathemaACPI: the device tree's serial-number is malformed; no serial\n");
+        return;
+    }
+    if (OSString *s = OSString::withCString(serial)) { dev->setProperty(kIOPlatformSerialNumberKey, s); s->release(); }
+    IOLog("AnathemaACPI: generated identity: serial number published\n");
+}
+
 bool AnathemaPlatform::start(IOService *provider) {
+    publishSerial(provider);
     ioapicName = OSSymbol::withCString("io-apic");
     vectorsLock = IOLockAlloc();
     vectorsBeyond = kAnVectors;
@@ -206,7 +224,15 @@ const char *AnathemaPlatform::excludeList(void) { return "()"; }
 // have to be here: IODTPlatformExpert takes the machine name from the device tree's "model" and the model name from its
 // "compatible", and ours is "ACPI" (this driver matches on it).
 bool AnathemaPlatform::getMachineName(char *name, int max) { strlcpy(name, "x86_64", max); return true; }
-bool AnathemaPlatform::getModelName(char *name, int max) { strlcpy(name, "Anathema1,1", max); return true; }
+// The device tree's "model" is Anathema1,1, or the model of a generated identity (\anathema\xmacid).
+bool AnathemaPlatform::getModelName(char *name, int max) {
+    IOService *dev = getProvider();
+    OSData *m = dev ? OSDynamicCast(OSData, dev->getProperty("model")) : NULL;
+    char model[33];
+    if (!m || !anTextFromData((const uint8_t *)m->getBytesNoCopy(), m->getLength(), model)) strlcpy(model, "Anathema1,1", sizeof(model));
+    strlcpy(name, model, max);
+    return true;
+}
 
 // ---- the drive macOS starts from ----
 
@@ -252,9 +278,21 @@ static bool isStartDrive(IOPCIDevice *device) {
     return same && !device && !(behindVMD && plugged);     // the last one was on the root bus
 }
 
+// The PC's own network ports: IONetworkInterface takes IOBuiltin from "built-in" on the controller's provider, and only
+// a built-in port can be the primary interface, as on an Intel Mac.
+static void markBuiltinNetwork(IOPCIDevice *device) {
+    if (device->getProperty("built-in")) return;
+    uint32_t code = device->configRead32(kIOPCIConfigRevisionID) >> 8;
+    if (!anBuiltinNetwork(code, device->getProperty(kIOPCITunnelledKey) != NULL)) return;
+    uint8_t one = 1;
+    if (OSData *d = OSData::withBytes(&one, 1)) { device->setProperty("built-in", d); d->release(); }
+    kprintf("AnathemaACPI: %s (class %06x) is a built-in network port\n", device->getName(), code);
+}
+
 // the kernel asks for every service just before it looks for a driver
 bool AnathemaPlatform::platformAdjustService(IOService *service) {
     IOPCIDevice *device = OSDynamicCast(IOPCIDevice, service);
+    if (device) markBuiltinNetwork(device);
     if (device && device->configRead32(kIOPCIConfigRevisionID) >> 8 == 0x010802 && isStartDrive(device)) {
         uint8_t one = 1;
         if (OSData *d = OSData::withBytes(&one, 1)) { device->setProperty("built-in", d); d->release(); }
