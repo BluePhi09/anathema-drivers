@@ -28,7 +28,10 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(addprefix -I$(C)/,
   -O2 -g0 -ffile-prefix-map=$(NV)=nv -emit-llvm
 
 SHADERS := turing ampere hopper blackwell gb20x
-BCS := $(patsubst %,$(OUT)/bc/%.bc,$(SRCS) $(SRCS_CXX)) $(OUT)/bc/nvid.c.bc
+# the three files that touch the display channels' registers, through src/nvos/card.c; in a folder of their own, as in nvrm.mk
+PIO := src/nvkms-dma.c src/nvkms-evo3.c src/nvkms-evo4.c
+$(if $(filter-out $(SRCS),$(PIO)),$(error not in NVIDIA's list of sources: $(filter-out $(SRCS),$(PIO))))
+BCS := $(patsubst %,$(OUT)/bc/%.bc,$(filter-out $(PIO),$(SRCS)) $(SRCS_CXX)) $(patsubst %,$(OUT)/front/%.bc,$(PIO)) $(OUT)/bc/nvid.c.bc
 all: $(OUT)/nv-modeset-kernel.o $(OUT)/shaders.o $(OUT)/kapi_mem.o
 # ours, with the core's headers; an object of its own, so the core stays as it was
 $(OUT)/kapi_mem.o: $(HERE)/../src/rm/kapi_mem.c
@@ -37,6 +40,9 @@ $(OUT)/kapi_mem.o: $(HERE)/../src/rm/kapi_mem.c
 $(OUT)/bc/%.c.bc: $(SRC)/%.c
 	@mkdir -p $(dir $@)
 	@cd $(SRC) && $(CLANG) $(CFLAGS) -std=gnu11 -c $< -o $@ 2>$@.err || { cat $@.err; false; }
+$(OUT)/front/%.c.bc: $(SRC)/%.c $(HERE)/nvkms.mk $(HERE)/../src/rm/kms_pio.h $(HERE)/../src/rm/card_rm.h
+	@mkdir -p $(dir $@)
+	@cd $(SRC) && $(CLANG) $(CFLAGS) -include $(HERE)/../src/rm/kms_pio.h -std=gnu11 -c $< -o $@ 2>$@.err || { cat $@.err; false; }
 $(OUT)/bc/%.cpp.bc: $(SRC)/%.cpp
 	@mkdir -p $(dir $@)
 	@cd $(SRC) && $(CLANG)++ $(CFLAGS) -std=gnu++11 -fno-operator-names -fno-rtti -fno-exceptions -fcheck-new -c $< -o $@ 2>$@.err || { cat $@.err; false; }

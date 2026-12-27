@@ -161,6 +161,14 @@ On Turing only with `nvc_accel=1`. When it does not work out, the driver goes ba
 - WindowServer ended twice, each time within 90 s.
 - NVIDIA's RM ended WindowServer's work on the card: WindowServer is started again, the second time in one start without the card.
 
+**A register read without an answer** (a PCIe completion time-out, about once in 6 to 7 hours of work on an RTX 3070, cause unknown) reads as all ones. NVIDIA's code gives the card up when the card's ID, asked
+twice at that same moment, reads so as well. NVClean takes the card for *in doubt* first (`src/nvos/doubt.h`, `card.c`): it asks for the ID for up to a second, every other access to the card's registers waits
+meanwhile, job submissions too, and the lost read is repeated, so its all ones never become data. Not repeated are registers that a read changes (`tools/doubtports.sh` finds them in NVIDIA's headers). Afterwards
+RM looks for interrupts, and the card's own processor has to answer a call. Given up, for the rest of the start: no answer for a second, 30 lost reads or 3 s without an answer within a minute, or no answer from that processor.
+The log has a line for each lost read (`card: ...`) and the figures after 2 and 10 minutes and every hour.
+Not covered: the processor's reads of video memory through BAR1 and BAR2, except the "done" number of RM's own copy channel and copies of page table entries. Programs have no such reads (video memory is never mapped for them; fences, channel state and GSP's queues lie in
+system memory); macOS' own look at the screen's surface can get a white spot.
+
 **A card that stops answering** under the desktop ("fallen off the bus", Xid 79, or three looks at it a second apart without an answer) can't be brought back in the same start, nor can another picture be
 shown on it. The driver restarts the PC: in order through launchd, and with a reset after 45 s if that hangs. The next start draws without the card, the one after tries it again. Lost before the login
 screen, or twice within a day: off until the user presses "Try again" in the companion app, over updates of the driver, too.

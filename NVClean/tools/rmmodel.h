@@ -75,6 +75,9 @@ int model_turing;                       /* 2: Ampere, which differs from Turing 
 #define PARTNER NV2080_ENGINE_TYPE_COPY2     /* not COPY0: a fallback shows */
 static NvU32 strayReg;
 static NvU32 doorbellReg, boot0Reg = 0x1b6000a1;
+int model_card_gone;    /* card.c gave it up */
+int nvc_card_here(void) { return !model_card_gone; }
+NvU32 nvc_card_id(void) { return boot0Reg; }
 int model_dumps;       /* stuck channels reported to the end */
 int model_ops, model_fail_op, model_interrupts, model_hang, model_bad_copy, model_bad_program, model_old_data;
 int model_lenient, model_ignored;       /* gpumodel.h */
