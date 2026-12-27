@@ -190,7 +190,7 @@ registers(struct amdgpu_device *adev, struct amdgpu_ip_block *gfx)
 	WREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET, v & ~bits);
 	RREG32_SOC15(GC, 0, mmGRBM_SOFT_RESET);
 	udelay(50);
-	/* a request of the ring's own reset that could not be carried out. That it outlives this reset is a guess, so its value is logged */
+	/* a request of the ring's own reset that could not be carried out. It outlives this reset (0x4 on a real Cezanne, 2026-12-27), and the next program's work hung */
 	v = RREG32_SOC15(GC, 0, mmCP_VMID_RESET);
 	if (v != 0) {
 		printf("AnathemaRadeon: CP_VMID_RESET still asks for %#x, taken back\n", v);

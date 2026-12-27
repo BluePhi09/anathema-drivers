@@ -471,7 +471,7 @@ pm4(struct cez *c, struct ring *r, int op, const uint32_t *p, uint32_t n, int vm
 		r->ib[r->depth++] = (struct ib){ u64(p[0], p[1]), p[2] & 0xfffff, 0, (int)i };
 		if (vmid == 0)
 			c->st.ibs[i]++;
-		/* a guess, not seen: a request left over from before the block's reset stops the next program that gets this VMID */
+		/* a request left over from before the block's reset: seen on a real 5900HS (2026-12-27), the next programs' work got stuck until it was taken back */
 		if (r->type == R_GFX && (c->r[GC_CP_VMID_RESET] >> i & 1))
 			r->hung = 2, r->hung_vmid = (int)i;
 		return (DONE);
