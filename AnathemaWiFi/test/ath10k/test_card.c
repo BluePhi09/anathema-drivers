@@ -9,7 +9,7 @@
 #include "../../src/ath10k/ath10k_sta.c"
 #include "../rtw89/os_host.h"
 #include "card.h"
-int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned); int strcmp(const char *, const char *);
+int printf(const char *, ...); void exit(int) __attribute__((noreturn)); char *getenv(const char *); int usleep(unsigned); int system(const char *); int getpid(void); int strcmp(const char *, const char *);
 int pthread_create(unsigned long *, const void *, void *(*)(void *), void *); int pthread_join(unsigned long, void **);
 char *strstr(const char *, const char *); void abort(void) __attribute__((noreturn)); void setlinebuf(void *); extern void *stdout;
 struct mac_count { u32 refused, torn, amsdu, rx_sessions; };
@@ -608,6 +608,17 @@ static void one_case(const char *c)
 			printf("  without interrupts: %u of 40 frames sent, reports taken in %d, died %u\n", card_nsent - from, rtw_skb_outstanding(), died);
 			OK(!died && card_nsent - from == 40);
 			end(); card_sw.mute = false; if (!start_and_join()) end();
+		}
+	} else if (IS("stand")) {
+		if (!start_and_join()) {			/* the whole PC stands still (a paused VM) for eight seconds, in the middle of frames and of keys: it all goes on, and an access point that is gone is still noticed */
+			for (int k = 0; k < 3; k++) {
+				char c[80]; snprintf(c, sizeof c, "(sleep 0.%d; kill -STOP %d; sleep 8; kill -CONT %d) &", 2 + 3 * k, getpid(), getpid());
+				t0 = rtw_os_now_ns(); OK(system(c) == 0);
+				if (k < 2) { while (ms_of(t0) < 9000 && !died) { rtw_sta_tx(small, 60); usleep(300); } }
+				else for (int i = 0; ms_of(t0) < 9000 && !died; i++) { u8 key[16] = { 6, i }; OK(rtw_sta_set_key(0, 1 + i % 2, key, NULL) >= 0); }
+				seconds(3, true); printf("  stand %d: %u ms, died %u\n", k, ms_of(t0), died); OK(!died);
+			}
+			test_transmit(300); test_receive(1000); OK(!died); test_vanished(); end();
 		}
 	} else if (IS("again")) {
 		if (!start_and_join()) {			/* it crashes again before anybody has joined: nothing may point at the station of the first time */
