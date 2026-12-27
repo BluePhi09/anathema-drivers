@@ -328,8 +328,10 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 			    (unsigned long long)screens.room, (unsigned long long)screens.off);
 			break;
 		}
+	/* amdgpu counts this from its own idea of where VRAM starts, and leaves it out when that isn't the same: in a virtual
+	 * machine that is BAR 0, not the carve-out (gmc_v9_0_mc_init and gmc_v11_0's) */
 	if (plan.reserve_end != 0)
-		xkpi_fbguard_set_efifb(in.aper_base, plan.reserve_end, gw, gh, grow);
+		xkpi_fbguard_set_efifb(amdgpu_passthrough(adev) ? in.bar0_base : in.aper_base, plan.reserve_end, gw, gh, grow);
 	ready = 1;
 	return (1);
 }

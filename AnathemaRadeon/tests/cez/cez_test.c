@@ -11,6 +11,9 @@
 
 int xkpi_main(void *dev, const char *mode);
 int xkpi_gpu_is_lost(void);
+int xkpi_init(int verbose);
+int xkpi_desk_state(uint64_t *off, uint64_t *room);
+extern unsigned int cpu_feature2;
 
 static void put(const char *s) { fputs(s, stdout); }
 
@@ -33,6 +36,7 @@ int
 main(int argc, char **argv)
 {
 	int r, bad = 0;
+	uint64_t off, room;
 
 	setvbuf(stdout, NULL, _IOLBF, 0);
 	if (argc < 2)
@@ -41,6 +45,10 @@ main(int argc, char **argv)
 	cez_host_start();
 	if (getenv("CEZ_BREAK") != NULL)	/* what the chip shall not do (cez.h), from the start on */
 		cez_break(cez_host_chip(), (unsigned)atoi(getenv("CEZ_BREAK")));
+	if (getenv("CEZ_VM") != NULL) {		/* the chip passed through: amdgpu then reaches VRAM by BAR 0 */
+		xkpi_init(0);
+		cpu_feature2 |= 1u << 31;
+	}
 	r = xkpi_main(cez_host_pci(), argv[1]);
 	printf("xkpi_main: %d\n", r);
 	if (strcmp(argv[1], "discovery") == 0) {	/* it has to stop by itself, and only look */
@@ -50,8 +58,12 @@ main(int argc, char **argv)
 		}
 		r = 0;
 	}
+	if (strcmp(argv[1], "sdma") == 0 && r == 0 && !(xkpi_desk_state(&off, &room) & 1)) {
+		printf("the panel's screens are not set aside\n");
+		bad = 1;
+	}
 	if (argc > 2)
-		bad = cez_test(argv[2]);
+		bad += cez_test(argv[2]);
 	report();
 	bad += cez_host_errors() != 0;
 	if (cez_host_software() != xkpi_gpu_is_lost()) {	/* software drawing exactly when the card is lost, and said once */
