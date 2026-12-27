@@ -1234,6 +1234,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 		d->pid = deskPid;
 		d->frames = intelFlipFrames(&hw);
 		d->pipe = intelFlipAsked(&hw, false);
+		d->dark = intelNoMonitor(&hw);
 		return kIOReturnSuccess;
 	}
 	if (name->isEqualTo(kIntelDeskMark)) {

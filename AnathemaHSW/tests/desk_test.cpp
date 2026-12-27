@@ -50,5 +50,14 @@ int main()
 	r = {};
 	{ Start s(r); s.open(false); s.run(59, false); assert(r.state == kAccelTrying); s.run(300, false); assert(!s.off && r.state == kAccelEnded); }     // draws in software
 	{ Start s(r); assert(s.use && !r.bad); s.open(true); s.run(1, true); s.close(); s.t += S; s.open(true); s.run(1, true); assert(r.state == kAccelTrying); }  // a new WindowServer is a try again
+	r = {};
+	for (int i = 0; i < 4; i++) {                                                                                   // the monitor is off, and the PC is switched off at its button: no verdict
+		Start s(r); assert(s.use && !r.bad); s.now.dark = 1; s.open(true); s.run(i * 200 + 1, false); assert(!s.off && r.state == kAccelEnded);
+	}
+	{ Start s(r); s.now.dark = 1; s.open(true); s.run(900, false); s.now.dark = 0; s.run(170, false); assert(!s.off && r.state == kAccelTrying);      // on after 15 minutes: the time counts from there
+	  s.run(15, false); assert(s.off && !r.bad); }
+	{ Start s(r); s.now.dark = 1; s.open(true); s.run(900, false); s.now.dark = 0; s.run(100, false); s.run(200, true); s.close(); assert(r.state == kAccelGood); }
+	r = {};
+	{ Start s(r); s.open(true); s.run(10, false); s.now.dark = 1; s.run(400, false); assert(!s.off && r.state == kAccelEnded); }      // pulled before the first picture
 	puts("desk: ok");
 }

@@ -13,7 +13,7 @@ static inline bool intelDeskDefault(uint16_t device) { return device == 0x0412; 
 #define kIntelDeskLate "AnathemaIntelLate"
 static const uint32_t kIntelDeskWaitMs = 30000;
 // callPlatformFunction(kIntelDeskAsk, false, &IntelDesk, ...) on AnathemaFB
-#define kIntelDeskAsk "AnathemaIntelDesk"
+#define kIntelDeskAsk "AnathemaIntelDesk2"
 // (kIntelDeskMark, false, task, uint32_t *surface, uint64_t *number, start or null): that task's command buffer `number` starts drawing
 // into the surface, or has ended (AnaBusyMarks.h). Only WindowServer's count
 #define kIntelDeskMark "AnathemaIntelMark"
@@ -22,4 +22,5 @@ struct IntelDesk {
 	uint64_t frames;        // of the display pipe, shown since the start
 	uint32_t pipe;          // the display pipe was asked for since then
 	int pid;
+	uint32_t dark;          // no monitor is there: WindowServer draws nothing then
 };

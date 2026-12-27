@@ -147,7 +147,7 @@ static void watch(void *)
 		if (s == kDeskPlain) mk_log("desktop: WindowServer draws in software (the shared cache or com.apple.CoreDisplay.plist)");
 		if (s == kDeskGood) mk_log("desktop: good");
 		if (s == kDeskStuck || s == kDeskTooSlow) {
-			accel_no_picture_log(s == kDeskStuck ? kAccelStuck : kAccelTooSlow, t - d.seen, accelPictureLimitNs(d.firstOpen, kDeskFirstPictureNs), d.firstOpen, jobs);
+			accel_no_picture_log(s == kDeskStuck ? kAccelStuck : kAccelTooSlow, t - d.from, accelPictureLimitNs(d.firstOpen, kDeskFirstPictureNs), d.firstOpen, jobs);
 			if (s == kDeskStuck) failed("no picture came from the chip");
 			else failed("no picture came in time, the PC is slow", true);
 			proc_t p = proc_find(now.pid);
