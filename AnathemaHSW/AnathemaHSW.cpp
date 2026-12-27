@@ -186,9 +186,8 @@ bool AnathemaHSW::startOn(IOService *provider)
 	lock = gLock ? gLock : IOLockAlloc();             // never freed: a program may still hold a connection
 	gLock = lock;
 	gWake = &ending;
-	h = (Hgt *)IOMalloc(sizeof(Hgt));
+	h = (Hgt *)IOMallocZero(sizeof(Hgt));             // halt() reads it, also when something else is missing
 	if (!aperture || !bar || bar->getLength() < 0x400000 || !lock || !h) { HLOG("BARs or memory missing"); halt(); IOService::stop(provider); return false; }
-	bzero((void *)h, sizeof(Hgt));
 	mmio = (volatile uint8_t *)bar->getVirtualAddress();
 	pci->setBusMasterEnable(true);
 	desktop = hswClientLevel() >= HSW_CLIENT_DESKTOP;
