@@ -267,12 +267,12 @@ bool AnathemaFBColourScreen::look(bool all)
 	return n != 0;
 }
 
-struct ColourMode { uint32_t w, h, stride; };
+struct ColourMode { uint64_t bytes; uint32_t w, h, stride; };
 
-IODeviceMemory *AnathemaFBColourScreen::aperture(IODeviceMemory *range, uint32_t width, uint32_t height, uint32_t rowBytes)
+IODeviceMemory *AnathemaFBColourScreen::aperture(IODeviceMemory *range, uint64_t bytes, uint32_t width, uint32_t height, uint32_t rowBytes)
 {
 	if (!range) return nullptr;
-	ColourMode m = { width, height, rowBytes };
+	ColourMode m = { bytes, width, height, rowBytes };
 	AnathemaFBAperture *a = nullptr;
 	loop->runAction(setOnLoop, this, range, &m, &a);
 	if (!a) return range;
@@ -293,13 +293,6 @@ IODeviceMemory *AnathemaFBColourScreen::vram(IODeviceMemory *whole)
 	return (IODeviceMemory *)(IOMemoryDescriptor *)a;
 }
 
-// Apple's boot driver makes its aperture 128 bytes longer than the picture, and so longer than the video memory it reports.
-IOByteCount AnathemaFBColourScreen::picture(IOMemoryDescriptor *range)
-{
-	const uint64_t bytes = (uint64_t)stride * h;
-	return bytes < range->getLength() ? bytes : range->getLength();
-}
-
 IOReturn AnathemaFBColourScreen::vramOnLoop(OSObject *me, void *whole, void *out, void *, void *)
 {
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
@@ -310,26 +303,52 @@ IOReturn AnathemaFBColourScreen::vramOnLoop(OSObject *me, void *whole, void *out
 	return kIOReturnSuccess;
 }
 
-// Asked again for the mode we have: the same object, macOS's mappings of it are still in use. A new mode: macOS maps the
-// new range, and the old mappings keep the memory they have until macOS lets go of them.
+// WindowServer maps the video memory once, before the first mode change, and draws every later mode through that mapping: the
+// object must outlive the modes, and be as long as the longest of them. A new mode only changes where the picture lies in it.
 IOReturn AnathemaFBColourScreen::setOnLoop(OSObject *me, void *range, void *mode, void *out, void *)
 {
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
 	const ColourMode *m = (const ColourMode *)mode;
 	IOMemoryDescriptor *d = (IOMemoryDescriptor *)range;
-	if (!s->aper || s->w != m->w || s->h != m->h || s->stride != m->stride || s->aper->plain->getLength() != s->picture(d) ||
-	    s->aper->getPhysicalSegment(0, nullptr) != d->getPhysicalSegment(0, nullptr)) {
-		if (s->policy.on) s->off(false);         // the old mode's picture has no place on the screen any more
+	const IOByteCount bytes = m->bytes < d->getLength() ? m->bytes : d->getLength();
+	const bool fits = m->w && m->h && m->stride >= m->w * 4 && (uint64_t)m->stride * m->h <= bytes;
+	if (!s->aper || !fits || s->aper->plain->getLength() != bytes || s->aper->getPhysicalSegment(0, nullptr) != d->getPhysicalSegment(0, nullptr)) {
+		if (s->policy.on) s->off(false);         // other memory: the old picture has no place on the screen any more
 		s->drop();
 		s->policy.on = false;
 		s->policy.failed = 0;
 		OSSafeReleaseNULL(s->aper);
 		s->w = m->w; s->h = m->h; s->stride = m->stride;
-		if (m->w && m->h && m->stride >= m->w * 4) s->aper = AnathemaFBAperture::make(d, s->picture(d));
+		if (fits) s->aper = AnathemaFBAperture::make(d, bytes);
 		if (s->aper) s->timer->setTimeoutUS(FBColourPolicy::kStandUS);
+	} else if (s->w != m->w || s->h != m->h || s->stride != m->stride) {
+		s->shape(m->w, m->h, m->stride);
 	}
 	if (s->aper) { s->aper->retain(); *(AnathemaFBAperture **)out = s->aper; }
 	return kIOReturnSuccess;
+}
+
+// The new mode's picture in the same memory. With a table in use the memory stays exchanged, the copies get the new size.
+void AnathemaFBColourScreen::shape(uint32_t nw, uint32_t nh, uint32_t ns)
+{
+	if (policy.on) {
+		uint32_t *a = (uint32_t *)IOMallocAligned((size_t)nw * nh * 4, 64), *b = (uint32_t *)IOMallocAligned((size_t)nw * 4, 64);
+		if (a && b) {
+			IOFreeAligned(sent, (size_t)w * h * 4);
+			IOFreeAligned(line, (size_t)w * 4);
+			sent = a; line = b;
+		} else {
+			if (a) IOFreeAligned(a, (size_t)nw * nh * 4);
+			if (b) IOFreeAligned(b, (size_t)nw * 4);
+			if (!off(false)) return;         // neither works: the old shape stays, a wrong picture inside the same memory
+			policy.on = false;
+		}
+	}
+	w = nw; h = nh; stride = ns;
+	IOLockLock(lock);
+	fresh = true;
+	IOLockUnlock(lock);
+	timer->setTimeoutUS(1);
 }
 
 IOReturn AnathemaFBColourScreen::wakeOnLoop(OSObject *me, void *on, void *, void *, void *)

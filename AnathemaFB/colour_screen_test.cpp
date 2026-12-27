@@ -15,8 +15,10 @@ struct Screen {
 	IODeviceMemory *range(uint32_t h = H) { auto *d = new IODeviceMemory; d->_length = S * h; d->vram = vram; d->obj = std::make_shared<Obj>(Obj{vram, true, false, part ? 16u << 20 : S * h, d->pager}); IODeviceMemory::cards = { vram }; return d; }
 	bool part = false;      // as Apple's boot driver: a part of a longer descriptor, 128 bytes longer than the picture; its video memory is the picture
 	uint32_t rows = H;
-	Screen(uint32_t h = H, bool part = false) : c(AnathemaFBColourScreen::make(owner, "test")), vram(std::make_shared<std::vector<uint8_t>>(S * h)), part(part) { if (c) map(h); }
-	void map(uint32_t h = H) { IODeviceMemory *old = ap; rows = h; auto *d = range(h); if (part) d->_length += 128; ap = c->aperture(d, W, h, S); if (old) old->release(); open(ws, 1); open(cursor, kernel_task); }
+	Screen(uint32_t h = H, bool part = false) : c(AnathemaFBColourScreen::make(owner, "test")), vram(std::make_shared<std::vector<uint8_t>>(S * (part ? h : 4 * H))), part(part) { if (c) map(h); }
+	void map(uint32_t h = H) { mode(h); open(ws, 1); }
+	// a new mode: the kernel maps the aperture anew, WindowServer keeps the mapping it has
+	void mode(uint32_t h) { IODeviceMemory *old = ap; rows = h; auto *d = range(part ? h : 4 * H); if (part) d->_length += 128; ap = c->aperture(d, part ? S * h : S * 4 * H, W, h, S); if (old) old->release(); open(cursor, kernel_task); }
 	// macOS: the cursor through the aperture, WindowServer through the whole video memory
 	IODeviceMemory *video() { auto *d = range(part ? rows : H * 4); d->phase = phase; return c->vram(d); }
 	addr64_t phase = 0;     // the picture does not lie at the start of the video memory
@@ -71,7 +73,16 @@ int main()
 		s.draw(s.ws, 1, 1, 0x112233); CHECK(s.card(1, 1) == 0x112233);
 	}
 	plain->release(); CHECK(!kit::live);                   // left behind on purpose, and nothing else
-	{ Screen s(8); s.table(true); s.run(1000); s.vram->resize(Screen::S * 16); s.map(16); s.draw(s.ws, 2, 12, 0x010203); s.run(1000); CHECK(s.card(2, 12) == 0xfefdfc); }
+	{ Screen s(8); s.table(true); s.run(1000); s.mode(16); s.draw(s.ws, 2, 12, 0x010203); s.run(1000); CHECK(s.card(2, 12) == 0xfefdfc);
+		s.mode(60); s.draw(s.ws, 3, 59, 0x010203); s.run(1000); CHECK(s.card(3, 59) == 0xfefdfc); s.mode(8); s.table(false); s.run(1000); s.draw(s.ws, 2, 5, 0x778899); s.run(1000); CHECK(s.card(2, 5) == 0x778899); }
+	{   // the driver has other memory now: the old one goes back to what macOS mapped it for
+		Screen s; s.table(true); s.run(1000); auto *d = s.range(2 * Screen::H); IODeviceMemory *n = s.c->aperture(d, Screen::S * 2 * Screen::H, Screen::W, Screen::H, Screen::S);
+		CHECK(n != s.ap); s.draw(s.ws, 6, 6, 0x0a0b0c); CHECK(s.card(6, 6) == 0x0a0b0c); n->release();
+	}
+	{ Screen s(8); s.mode(60); s.draw(s.ws, 3, 59, 0x010203); CHECK(s.card(3, 59) == 0x010203); s.table(true); s.run(1000); CHECK(s.card(3, 59) == 0xfefdfc); }     // a larger mode without a table
+	for (int n = 1; n <= 3; n++) {      // no memory for the new size: macOS's picture without the table, not a black screen
+		Screen s(8); s.table(true); s.run(1000); kit::failAt = n; kit::keep = false; s.mode(16); kit::failAt = 0; s.draw(s.ws, 2, 12, 0x010203); s.run(3000); CHECK(s.card(2, 12) == 0x010203 || s.card(2, 12) == 0xfefdfc);
+	}
 	CHECK(!kit::live);
 	{ Screen s(Screen::H, true); s.draw(s.ws, 3, 3, 0x102030); s.table(true); s.run(1000); CHECK(s.owner->shown && s.card(3, 3) == 0xefdfcf); s.table(false); s.run(1000); CHECK(!s.owner->shown && s.card(3, 3) == 0x102030); }
 	{   // drawn at the last moment before the memory is exchanged, both ways
@@ -83,7 +94,7 @@ int main()
 	}
 	{   // the kernel asks for the size of the video memory; a picture elsewhere in it: the range as it is
 		Screen s; IODeviceMemory *d = s.video(); CHECK(d->_length == Screen::S * Screen::H * 4); d->release();
-		kit::task = 1; d = s.video(); CHECK(d->_length == Screen::S * Screen::H); d->release();
+		kit::task = 1; d = s.video(); CHECK(d == s.ap); d->release();
 		s.phase = 4096; d = s.video(); CHECK(d->_length == Screen::S * Screen::H * 4); d->release(); kit::task = kernel_task;
 	}
 	{

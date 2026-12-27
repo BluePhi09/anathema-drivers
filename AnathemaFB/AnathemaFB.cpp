@@ -664,8 +664,8 @@ IODeviceMemory *AnathemaFB::getApertureRange(IOPixelAperture aperture)
 {
 	if (aperture != kIOFBSystemAperture) return nullptr;
 	const FBMode &m = hw.modes[hw.curMode];
-	IODeviceMemory *range = vramRange((uint64_t)hw.stride * m.srcH);
-	return colours ? colours->aperture(range, m.srcW, m.srcH, hw.stride) : range;
+	IODeviceMemory *range = vramRange(colours ? hw.surfMax : (uint64_t)hw.stride * m.srcH);
+	return colours ? colours->aperture(range, hw.surfMax, m.srcW, m.srcH, hw.stride) : range;
 }
 
 IOReturn AnathemaFB::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data)

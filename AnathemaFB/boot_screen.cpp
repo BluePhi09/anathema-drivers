@@ -80,7 +80,8 @@ IODeviceMemory *AnathemaBootScreen::getApertureRange(IOPixelAperture aperture)
 	    getPixelInformation(mode, depth, aperture, &p) != kIOReturnSuccess || p.bitsPerPixel != 32 || p.bitsPerComponent != 8 ||
 	    (uint64_t)p.bytesPerRow * p.activeHeight > range->getLength())
 		return range;
-	return colours->aperture(range, p.activeWidth, p.activeHeight, p.bytesPerRow);
+	// not the whole range: Apple's is 128 bytes longer than the picture, and so longer than the video memory it reports
+	return colours->aperture(range, (uint64_t)p.bytesPerRow * p.activeHeight, p.activeWidth, p.activeHeight, p.bytesPerRow);
 }
 
 IOReturn AnathemaBootScreen::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data)

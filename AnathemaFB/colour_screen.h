@@ -77,17 +77,17 @@ class AnathemaFBColourScreen : public OSObject
 	bool on();
 	bool off(bool show);            // show: bring what was drawn last to the screen
 	void drop();
+	void shape(uint32_t w, uint32_t h, uint32_t stride);
 	bool exchange(IOMemoryDescriptor *with, bool readBack);
 	bool onCard();                  // our mapping leads to the card's memory
 	bool look(bool all);
 	uint64_t age();
-	IOByteCount picture(IOMemoryDescriptor *range);     // as much of it as the present mode shows
 public:
 	static bool wanted();           // ancolour=0: no
 	static AnathemaFBColourScreen *make(IOService *owner, const char *who);      // null too when not wanted
 	void free() override;
 	// The range macOS is to map, for a mode of 32-bit pixels. Takes the reference on `range`, returns one.
-	IODeviceMemory *aperture(IODeviceMemory *range, uint32_t width, uint32_t height, uint32_t rowBytes);
+	IODeviceMemory *aperture(IODeviceMemory *range, uint64_t bytes, uint32_t width, uint32_t height, uint32_t rowBytes);
 	IODeviceMemory *vram(IODeviceMemory *whole);     // for getVRAMRange, after aperture()
 	IOReturn setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data);
 	void setAwake(bool yes);        // no: the card's memory is not to be touched; yes: everything is drawn anew
