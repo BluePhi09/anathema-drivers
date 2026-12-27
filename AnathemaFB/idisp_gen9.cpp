@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: MIT
-// idisp: the running output of a Gen9 chip (Skylake .. Comet Lake) off and on again, for a display that sleeps.
+// idisp for Gen9 chips (Skylake .. Comet Lake): the running output off and on again, for a display that sleeps, and an output
+// started from nothing (gen9Cold, gen9Mode at the end).
 //
 // The order of the steps and the register bits follow Linux's i915 (intel_ddi.c, intel_dpll_mgr.c, intel_audio.c, skl_scaler.c,
 // skl_universal_plane.c, skl_watermark.c, intel_display_regs.h, intel_audio_regs.h, skl_*_regs.h: MIT, Copyright (c) 2006-2024
@@ -10,8 +11,10 @@
 // the clocks and wells, whose values are in the list already. No register is written from what was read a moment before: one
 // odd answer must not stay in the chip.
 //
-// NOT TESTED ON HARDWARE (simulated in idisp_gen9_test.cpp). Reached only after idGen9Arm().
+// Ran on a real chip (HD 530, 8086:1912 rev 6, one DVI monitor on port C, harness/idisp_vfio): off and on of the firmware's picture.
+// Everything else, DisplayPort above all, is simulated in idisp_gen9_test.cpp.
 #include "idisp_int.h"
+#include "idisp_gen9.h"
 using namespace idi;
 
 namespace {
@@ -344,7 +347,7 @@ bool on(IDisp *d)
 	for (int i = 0; i < 2; i++) {
 		if (gone(d)) return false;
 		Up u = upAgain(d);
-		if (u == kUp) {
+		if (u == kUp && !gone(d)) {                           // ones look like a frame counter that moves
 			d->on = true;
 			d->g9.silent = false;
 			d->g9.onFails = 0;
@@ -364,7 +367,241 @@ bool on(IDisp *d)
 	return false;
 }
 
+
+// ---- from nothing: no picture of the firmware to copy, after a reset for example
+const uint32_t RESET_WARN = 0x46408, FUSES = 0x42000, IO_BOOST = 0x6C00C;
+const uint32_t MAIL = 0x138124, MAIL_LO = 0x138128, MAIL_HI = 0x13812C, MAIL_CDCLK = ON | 7;
+const uint32_t PLL = 1;                                           // DPLL1 (LCPLL2) makes the port's clock, DPLL0 the display's own
+
+// for a word whose other bits must stay: what two reads in a row agree on
+bool steady(const IDisp *d, uint32_t reg, uint32_t *v)
+{
+	for (int i = 0; i < 4; i++) {
+		*v = rd(d, reg);
+		if (*v == rd(d, reg) && *v != ~0u) return true;
+	}
+	return false;
+}
+
+bool well(IDisp *d, uint32_t *asked, uint32_t requests)           // a request's state is the bit below it
+{
+	*asked |= requests;
+	put(d, WELLS, *asked);
+	if (wait(d, at(d, WELLS), requests >> 1, requests >> 1, 1000)) return true;
+	LOG(d, "gen9: power well doesn't come on (asked %08x, is %08x)", *asked, get(d, WELLS));
+	return false;
+}
+
+bool fuses(IDisp *d, uint32_t group)                              // is the power of this group handed out?
+{
+	const uint32_t bit = 1u << (27 - group);
+	if (wait(d, FUSES, bit, bit, 1000)) return true;
+	LOG(d, "gen9: no power for group %u (fuses %08x)", group, rd(d, FUSES));
+	return false;
+}
+
+// the power controller has to know before the display clock changes, and what it is afterwards
+bool clockMail(IDisp *d, uint32_t value, uint32_t wanted)
+{
+	for (int i = 0; i < 30; i++) {
+		if (!wait(d, MAIL, ON, 0, 1000)) return false;
+		wr(d, MAIL_LO, value);
+		wr(d, MAIL_HI, 0);
+		wr(d, MAIL, MAIL_CDCLK);
+		if (!wait(d, MAIL, ON, 0, 1000)) return false;
+		if (!wanted || rd(d, MAIL_LO) & wanted) return true;
+		usleep_(d, 100);
+	}
+	return false;
+}
+
+// The display clock. One that runs stays as it is: what the firmware chose fits this chip
+bool displayClock(IDisp *d)
+{
+	uint32_t lc;
+	if (!steady(d, at(d, LCPLL1), &lc)) return false;
+	if ((lc & LOCKED) != LOCKED) {
+		uint32_t c1;
+		if (lc & ON) { LOG(d, "gen9: the display clock's PLL has no lock (%08x)", lc); return false; }
+		if (!steady(d, at(d, CTRL1), &c1) || !clockMail(d, 3, 1)) { LOG(d, "gen9: the display clock may not be started"); return false; }
+		put(d, CDCLK, 2u << 26 | 0x2A1);                          // 337.5 MHz, the lowest
+		put(d, CTRL1, (c1 & ~0x3fu) | 2u << 1 | 1);               // DPLL0 at 810 MHz
+		if ((get(d, CDCLK) & 0xc0007ff) != (2u << 26 | 0x2A1) || (get(d, CTRL1) & 0x3f) != (2u << 1 | 1)) {     // else it runs at nobody knows what
+			LOG(d, "gen9: the display clock doesn't take its rate (%08x)", get(d, CDCLK));
+			return false;
+		}
+		put(d, LCPLL1, ON);
+		if (!wait(d, at(d, LCPLL1), LOCKED, LOCKED, 5000)) { LOG(d, "gen9: the display clock's PLL doesn't lock"); return false; }
+		if (!clockMail(d, 0, 0)) LOG(d, "gen9: the power controller doesn't take the display clock");
+	}
+	uint32_t cd;
+	if (!steady(d, at(d, CDCLK), &cd)) return false;
+	uint32_t kHz = ((cd & 0x7ff) + 2) * 500;
+	if (kHz < 300000 || kHz > 675000) { LOG(d, "gen9: display clock %08x?", cd); return false; }
+	d->cdclkKHz = kHz;
+	return true;
+}
+
 } // namespace
+
+// Every pipe, ports B to D and their PLLs, whoever set them. false: a pipe doesn't stop, its port and clock are left on
+bool idi::gen9AllOff(IDisp *d)
+{
+	uint32_t conf[3], ctrl2;
+	bool any = false;
+	put(d, FBC, 0);
+	put(d, AUDIO, 0);
+	for (uint32_t p = 0; p < 3; p++) {
+		const uint32_t o = p * 0x1000;
+		if (!steady(d, 0x70008 + o, &conf[p])) return false;
+		any = any || conf[p] & (ON | CONF_RUNS);
+		wr(d, 0x70080 + o, 0);
+		wr(d, 0x70084 + o, 0);
+		for (uint32_t i = 0; i < kPlanes; i++) { wr(d, 0x70180 + o + 0x100 * i, 0); wr(d, 0x7019C + o + 0x100 * i, 0); }
+	}
+	if (any) usleep_(d, 45000);
+	for (uint32_t p = 0; p < 3; p++) {
+		const uint32_t o = p * 0x1000;
+		if (conf[p] & (ON | CONF_RUNS)) {
+			wr(d, 0x70008 + o, conf[p] & ~(ON | CONF_RUNS));
+			for (int i = 0; i < 2; i++)
+				if (!wait(d, 0x70008 + o, CONF_RUNS, 0, 100000)) { LOG(d, "gen9: pipe %c doesn't stop", 'A' + (int)p); return false; }
+		}
+		wr(d, 0x60400 + o, 0);
+		wr(d, 0x60200 + o, 0);
+		for (uint32_t i = 0; i < (p < 2 ? 2u : 1u); i++)
+			for (uint32_t k = kScCtl; k <= kScSize; k++) wr(d, kScale[k] + 0x100 * i + 0x800 * p, 0);
+		wr(d, 0x46140 + 4 * p, 0);
+	}
+	for (uint32_t p = 1; p <= 3; p++) {
+		const uint32_t b = 0x64000 + 0x100 * p;
+		uint32_t v;
+		if (!steady(d, b, &v)) return false;
+		if (!(v & ON)) continue;
+		wr(d, b, v & ~(ON | BUF_IDLE));
+		wr(d, b + 0x40, 0);
+		if (!wait(d, b, BUF_IDLE, BUF_IDLE, 10000)) LOG(d, "gen9: port %c doesn't go idle", 'A' + (int)p);
+	}
+	if (!steady(d, at(d, CTRL2), &ctrl2)) return false;
+	put(d, CTRL2, ctrl2 | 7u << 16);
+	flush(d, CTRL2);
+	put(d, LCPLL2, 0);
+	d->on = false;
+	return true;
+}
+
+// Skylake's "sequence to initialize the display": reset handshake, power wells, display clock, data buffer. Then all off
+bool idi::gen9Cold(IDisp *d)
+{
+	uint32_t v, asked;
+	d->g9 = IDGen9Out{};
+	d->cdclkKHz = 0;
+	if (!steady(d, RESET_WARN, &v)) { LOG(d, "gen9: no answer from the chip"); return false; }
+	if (!(v & 1u << 4)) wr(d, RESET_WARN, v | 1u << 4);
+	if (!fuses(d, 0)) return false;
+	if (!steady(d, at(d, WELLS), &v)) return false;
+	asked = v & 0xAAAAAAAA;
+	if (!well(d, &asked, 1u << 29 | 1u << 1) || !fuses(d, 1)) return false;
+	if (!displayClock(d)) return false;
+	// well 2, and the ports' own: the AUX channels and the registers of pipes B and C live there
+	if (!well(d, &asked, 1u << 31) || !fuses(d, 2) || !well(d, &asked, 1u << 5 | 1u << 7 | 1u << 9)) return false;
+	static const uint32_t panels[] = {0x64000, 0x64400, 0x6F400, 0x7F008};
+	for (uint32_t a : panels) {
+		if (!steady(d, a, &v)) return false;
+		if (v & ON) { LOG(d, "gen9: a laptop panel or port E is half on: left alone"); return false; }
+	}
+	if (!gen9AllOff(d) || !steady(d, at(d, DBUF), &v)) return false;
+	put(d, DBUF, v | ON);
+	if (!wait(d, at(d, DBUF), 3u << 30, 3u << 30, 1000)) { LOG(d, "gen9: the data buffer doesn't come on"); return false; }
+	if (!steady(d, at(d, VGA), &v)) return false;
+	if (!(v & ON)) put(d, VGA, v | ON);
+	LOG(d, "gen9: ready to start from nothing: display clock %u kHz, wells %08x", d->cdclkKHz, get(d, WELLS));
+	return true;
+}
+
+// The Gen9 part of idCompute(), which has done timing, port, infoframe and the DisplayPort link
+bool idi::gen9Compute(const IDisp *d, const IDSurface &surf, IDState *s)
+{
+	// levels as in the PRM's buffer table for S and H chips. Entries 3, 6 and 8 take the I_boost of IO_BOOST
+	static const uint32_t dp[9][2] = {{0x2016, 0xA0}, {0x5012, 0x9B}, {0x7011, 0x88}, {0x80009010, 0xC0}, {0x2016, 0x9B}, {0x5012, 0x88},
+		{0x80007011, 0xC0}, {0x2016, 0xDF}, {0x80005012, 0xC0}};
+	if (surf.ggtt & 0x3ffff) return false;                        // a linear plane wants 256 KB
+	if (isDP(d)) {
+		for (int i = 0; i < 9; i++) { s->trans[2 * i] = dp[i][0]; s->trans[2 * i + 1] = dp[i][1]; }
+		s->pll = s->clkSel = 0;
+	} else {
+		IDGen9Pll pll;
+		if (!idGen9Wrpll(s->pclkKHz, &pll)) return false;
+		s->pll = pll.cfgcr1;
+		s->clkSel = pll.cfgcr2;
+		// the board's own voltage step, if the firmware has put one there
+		if (!s->trans[18]) { s->trans[18] = kIDGen9HDMI[8][0]; s->trans[19] = kIDGen9HDMI[8][1]; }
+	}
+	s->pfCtl = s->pfCtl ? ON : 0;                                 // scaler 1, bound to the pipe
+	s->planeCtl = ON | 1u << 26 | 1u << 13;                       // XRGB8888, linear, no gamma table
+	s->planeStride = surf.stride / 64;
+	s->planeSurf = surf.ggtt;
+	s->linetime = smaller(up((uint64_t)((s->htotal >> 16) + 1) * 8000, s->pclkKHz), 0x1ff);
+	return true;
+}
+
+// The output, off or on, at this mode. false: it is off (or, with d->on, doesn't go off)
+bool idi::gen9Mode(IDisp *d, const IDState *s)
+{
+	uint32_t *v = d->g9.v, c1, c2, boost, chicken;
+	if (d->dead || (d->on && !off(d) && !gen9Cold(d))) return false;
+	d->link = (int)(s->funcCtl >> 24 & 7);
+	put(d, LCPLL2, 0);
+	if (!wait(d, DPLL_STATUS, 1u << (8 * PLL), 0, 5000) || !steady(d, at(d, CTRL1), &c1) || !steady(d, at(d, CTRL2), &c2) ||
+	    !steady(d, IO_BOOST, &boost) || !steady(d, at(d, CHICKEN), &chicken)) {
+		if (!gone(d)) LOG(d, "gen9: the port's PLL isn't free");
+		return false;
+	}
+	const uint32_t rate = s->rateKHz == 540000 ? 0 : s->rateKHz == 270000 ? 1 : 2, field = isDP(d) ? rate << 1 | 1 : 1u << 5 | 1;
+	c1 = (c1 & ~(0x3fu << (6 * PLL))) | field << (6 * PLL);
+	put(d, CTRL1, c1);
+	flush(d, CTRL1);
+	if (!isDP(d)) {
+		put(d, CFG1_1, s->pll);
+		put(d, CFG2_1, s->clkSel);
+		flush(d, CFG2_1);
+	}
+	put(d, LCPLL2, ON);
+	if (!wait(d, DPLL_STATUS, 1u << (8 * PLL), 1u << (8 * PLL), 5000)) { LOG(d, "gen9: the port's PLL doesn't lock"); return false; }
+	const uint32_t step = 8 + 3 * (uint32_t)d->ddi;
+	if (!(boost >> step & 7)) wr(d, IO_BOOST, (boost & ~(0x1fu << 23)) | 1u << step);
+
+	for (uint32_t i = 0; i < kRegs; i++) v[i] = 0;
+	v[CTRL1] = c1;
+	v[CTRL2] = (c2 & ~(clockOff(d) | 3u << (3 * d->ddi + 1))) | (PLL << 1 | 1u) << (3 * d->ddi);
+	v[CHICKEN] = chicken & ~CH_OVERRIDE;
+	v[FUNC] = s->funcCtl | ON;
+	v[CONF] = ON;
+	v[HTOTAL] = s->htotal; v[HBLANK] = s->hblank; v[HSYNC] = s->hsync;
+	v[VTOTAL] = s->vtotal; v[VBLANK] = s->vblank; v[VSYNC] = s->vsync;
+	v[DATA_M] = s->dataM; v[DATA_N] = s->dataN; v[LINK_M] = s->linkM; v[LINK_N] = s->linkN;
+	v[MSA] = s->msa;
+	v[DIP] = s->dipCtl;
+	for (uint32_t i = 0; i < 8; i++) v[AVI + i] = s->avi[i];
+	v[PIPESRC] = s->pipesrc;
+	v[LINETIME] = s->linetime;
+	v[CLKSEL] = (uint32_t)(d->ddi + 1) << 29;
+	v[BUF] = s->bufCtl | ON;
+	if (isDP(d)) v[TP] = ON | (s->enhanced ? 1u << 18 : 0) | 3u << 8;
+	for (uint32_t i = 0; i < 20; i++) v[TRANS + i] = s->trans[i];
+	v[SCALER1 + kScCtl] = s->pfCtl;
+	v[SCALER1 + kScSize] = s->pfSize;
+	// One plane, so nearly the whole data buffer (896 blocks) is its own, less the cursor's. It asks for more at 160 blocks: that is
+	// 82 KB, 69 us of the fastest mode, longer than any wait for memory. No deeper levels, so memory never goes to rest for it
+	v[PLANE + 0] = s->planeStride;
+	v[PLANE + 2] = (s->pipesrc & 0x1fff) << 16 | s->pipesrc >> 16;
+	v[PLANE + 8] = ON | 2u << 14 | 160;
+	v[PLANE + 18] = 859u << 16;
+	v[PLANE + kPlaneCtl] = s->planeCtl;
+	v[PLANE + kPlaneSurf] = s->planeSurf;
+	d->g9.armed = true;
+	return on(d);
+}
 
 // LCPLL1 is the display clock's own PLL: without it nothing here may be touched
 bool idi::gen9ClockOn(const IDisp *d)

@@ -147,7 +147,7 @@ static bool powerFails;
 bool idSetPower(IDisp *d, bool on)
 {
 	powers++;
-	if (on == d->on || (d->gen == kIDGen9 && !d->g9.armed)) return true;
+	if (on == d->on || (d->gen == kIDGen9 && !d->g9.armed && !d->cold)) return true;
 	if (d->g9.armed) return !powerFails && ((d->on = on), true);
 	if (!on) { d->on = false; return true; }
 	return lightsUp(d);
@@ -477,6 +477,33 @@ static void testGen9Off()
 	}
 }
 
+// Gen9 with nothing on screen (handed to a VM): started from nothing with the same flag, without it left alone
+static void testGen9Cold()
+{
+	pipeAtStart = false;
+	for (uint32_t flag : {0u, (uint32_t)kANFBGen9Off, (uint32_t)kANFBModes})
+		for (bool monitor : {true, false}) {
+			FBHW h;
+			firmware(&h, 1920, 1080, 1920 * 4 / 64);
+			h.kind = kFBIntelGen9;
+			h.deviceID = 0x1912;
+			h.flags = kANFBEnable | flag;
+			sockets(monitor ? 2 : 0, monitor, 0, 0);
+			offered[0] = mode(1440, 900);
+			offeredN = 1;
+			armed = powers = sets = 0;
+			CHECK(intelProbe(&h) == !!flag);
+			if (!flag) { intelFree(&h); continue; }
+			CHECK(intelStart(&h) && intelSetsModes(&h) && !armed && I(&h)->d.cold);
+			CHECK(monitor == I(&h)->d.on && sets == monitor);
+			if (monitor) CHECK(intelPower(&h, false) && !I(&h)->d.on && intelPower(&h, true) && I(&h)->d.on);
+			intelStop(&h);
+			intelFree(&h);
+		}
+	pipeAtStart = true;
+	sockets(2, 1, 0, 0);
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -490,6 +517,7 @@ int main(int argc, char **argv)
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
 	if (!only || only == 7) testGen9Off();
+	if (!only || only == 12) testGen9Cold();
 	if (!only || only == 11) { testSilentHome(true); testSilentHome(false); }
 	printf("hw: ok\n");
 }

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Host test of idisp_gen9.cpp: a Skylake output off and on again, against a SIMULATED chip. No Gen9 chip was recorded for it: the
-// start values are made by hand from Intel's Skylake PRM (volumes 2c, 12), which also gives the rules of order the chip here checks.
+// Host test of idisp_gen9.cpp against a SIMULATED chip: an output off and on again, and started from nothing. The rules of order come
+// from Intel's Skylake PRM (volumes 2c, 12), the start values from it by hand (chip()) or from a real HD 530 (realChip(), afterReset()).
 // ./test.sh, or c++ -std=gnu++17 -Wall -Wextra -Werror idisp_gen9_test.cpp idisp.cpp idisp_edid.cpp idisp_gen9.cpp -o /tmp/t && /tmp/t
 #include "idisp.h"
+#include "idisp_gen9.h"
 #include <map>
 #include <stdarg.h>
 #include <stdio.h>
@@ -14,6 +15,16 @@
 #define CHECK(c, ...) do { if (!(c)) { printf("FAILED %s:%d: %s: ", __FILE__, __LINE__, #c); printf(__VA_ARGS__); puts(""); exit(1); } } while (0)
 
 static const uint32_t kOn = 1u << 31;
+static const uint8_t kEdid[128] = {        // of idisp_test.cpp: a Dell E198WFP, 1440x900, DVI
+	0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x10, 0xac, 0x06, 0xf0, 0x00, 0x00, 0x00, 0x00,
+	0x07, 0x12, 0x01, 0x03, 0x80, 0x29, 0x1a, 0x78, 0xee, 0xc1, 0x25, 0xa3, 0x56, 0x4b, 0x99, 0x27,
+	0x11, 0x50, 0x54, 0xbf, 0xef, 0x80, 0x95, 0x00, 0x71, 0x4f, 0x81, 0x80, 0x95, 0x0f, 0x01, 0x01,
+	0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x9a, 0x29, 0xa0, 0xd0, 0x51, 0x84, 0x22, 0x30, 0x50, 0x98,
+	0x36, 0x00, 0x98, 0xff, 0x10, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0xfd, 0x00, 0x38, 0x4b, 0x1e,
+	0x53, 0x0e, 0x00, 0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xff, 0x00, 0x30,
+	0x0a, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x20, 0x00, 0x00, 0x00, 0xfc,
+	0x00, 0x44, 0x45, 0x4c, 0x4c, 0x20, 0x45, 0x31, 0x39, 0x38, 0x57, 0x46, 0x50, 0x0a, 0x00, 0x87,
+};
 typedef std::map<uint32_t, uint32_t> Regs;
 
 // pipe, port (1 B .. 3 D), DisplayPort or not. The numbers are spelled out on purpose: the driver's own names would agree with themselves
@@ -43,6 +54,13 @@ struct Chip {
 	bool pipeRuns = true, planeShown = true, chickenPulse = false;
 	double planeOffAt = 0, bufOnAt = 0, bufOffAt = -1;
 	uint32_t surfLive = 0;
+	// started from nothing: every register written is looked at, and clocks, wells and monitor answer by themselves
+	bool cold = false, mailTold = false;
+	std::map<uint32_t, uint32_t> hi;       // beyond the register file: mailbox, hot plug, DDC
+	uint32_t others = 0;                   // power wells somebody else asks for
+	uint32_t plugged = 0, ddc = 0, edidAt = 0;                 // sockets with a monitor, its DDC pins
+	double mailAt = 0;
+	enum { kNone, kWell1, kWell2, kWellIO, kFuses, kDisplayPll, kPortPll, kBuffer, kMailBusy, kMailNo, kStucks } stuck = kNone;
 
 	uint32_t T() const { return (uint32_t)p * 0x1000; }
 	uint32_t D() const { return (uint32_t)port * 0x100; }
@@ -57,11 +75,115 @@ struct Chip {
 		bad.push_back(b);
 	}
 	bool clock() { return !(at(0x6C05C) & 1u << (15 + port)) && at(0x6C060) >> (8 * (at(0x6C05C) >> (3 * port + 1) & 3)) & 1 && at(0x46010) >> 30 == 3; }
+	// MHz from what stands in the port's PLL or the DisplayPort link, 0: no sense
+	double pixelMHz()
+	{
+		uint32_t f = at(0x6C058) >> 6 & 0x3f, a = at(0x6C040), b = at(0x6C044);
+		if (!(f & 1)) return 0;
+		if (dp) {
+			static const double rate[8] = {540, 270, 162, 0, 0, 0, 0, 0};
+			return f & 1u << 5 || !at(0x60044) ? 0 : rate[f >> 1 & 7] * at(0x60040) / at(0x60044);
+		}
+		static const int P[8] = {1, 2, 3, 0, 7, 0, 0, 0}, K[4] = {5, 2, 3, 1};
+		if (!(f & 1u << 5) || !(a & kOn) || !P[b >> 2 & 7]) return 0;
+		int q = b & 1u << 7 ? (int)(b >> 8 & 0xff) : 1;
+		double dco = 24.0 * (a & 0x1ff) + 24.0 * (a >> 9 & 0x7fff) / 32768, mid = (b & 3) == 0 ? 9600 : (b & 3) == 1 ? 9000 : 8400;
+		return q < 1 || dco > mid * 1.0101 || dco < mid * 0.9399 ? 0 : dco / (P[b >> 2 & 7] * q * K[b >> 5 & 3]) / 5;
+	}
+	double frameUs() { double m = cold ? pixelMHz() : 0; return !cold ? 16667 : m ? ((at(0x60000) >> 16) + 1.0) * ((at(0x6000C) >> 16) + 1.0) / m : 1e12; }
+	uint32_t coldRd(uint32_t a, uint32_t v)
+	{
+		if (a == 0x138124) return stuck == kMailBusy || us - mailAt < 20 ? v : v & ~kOn;
+		if (a == 0xC4000) { v = 0; for (int i = 1; i < 4; i++) if (plugged & 1u << i && hi[0xC4030] & 0x10u << (8 * (i - 1))) v |= 1u << (20 + i); }
+		if (a == 0xC5108) return hi[0xC5100] && hi[0xC5100] == ddc && (hi[0xC5104] >> 1 & 0x7f) == 0x50 ? 1u << 11 : 1u << 10;
+		if (a == 0xC510C) { memcpy(&v, kEdid + edidAt % 128, 4); edidAt += 4; }
+		return v;
+	}
+	// true: dealt with
+	bool coldWr(uint32_t a, uint32_t v, uint32_t was)
+	{
+		const uint32_t wells = at(0x45404), lc = at(0x46010);
+		const bool one = wells & 1u << 28, two = wells & 1u << 30, second = at(0x46014) & kOn;
+		if (a >= 0xB0000) {
+			if (a == 0x138124) {
+				if (v != 0x80000007 || hi[0x13812C]) say("mailbox: %08x", v);
+				mailAt = us;
+				mailTold = hi[0x138128] == 3;
+				hi[0x138128] = stuck != kMailNo;
+			} else if (a == 0xC5104) edidAt = 0;
+			else if (a != 0x138128 && a != 0x13812C && a != 0xC4030 && a != 0xC5100) say("a register nobody may write: %05x = %08x", a, v);
+			return true;
+		}
+		if (a >= 0x60000 && (!one || ((a & 0xF000) != 0 && a >= 0x60000 && a < 0x64000 && !two))) say("%05x written without its power well", a);
+		switch (a) {
+		case 0x46408: if (v != (was | 1u << 4)) say("reset handshake %08x -> %08x", was, v); return true;
+		case 0x45404: {
+			const uint32_t ask = (v & 0xAAAAAAAA) | others;
+			if (was & 0xAAAAAAAA & ~v) say("a power well given back");
+			if (v & kOn && !(was & 1u << 28)) say("well 2 before well 1");
+			uint32_t is = ask >> 1;
+			if (stuck == kWell1) is &= ~(1u << 28);
+			if (stuck == kWell2) is &= ~(1u << 30);
+			if (stuck == kWellIO) is &= ~(1u << 6);
+			at(a) = (v & 0xAAAAAAAA) | is;
+			if (stuck != kFuses) at(0x42000) |= (is >> 28 & 1) << 26 | (is >> 30 & 1) << 25;
+			return true;
+		}
+		case 0x46000:
+			if (lc & kOn || !mailTold) say("display clock changed while it runs, or untold");
+			if (v != (2u << 26 | 0x2A1)) say("display clock %08x", v);
+			return true;
+		case 0x46010:
+			if (!(v & kOn)) say("the display clock turned off");
+			if (!one || !(at(0x6C058) & 1) || (at(0x46000) & 0x7ff) != 0x2A1) say("display clock's PLL on too early");
+			at(a) = v | (stuck != kDisplayPll ? 1u << 30 : 0);
+			if (stuck != kDisplayPll) at(0x6C060) |= 1;
+			return true;
+		case 0x46014: {
+			if (pipeRuns) say("the port's PLL switched under the pipe");
+			if (!(v & kOn) && !(at(0x6C05C) & 1u << (15 + port)) && at(0x64000 + D()) & kOn) say("the PLL off under the port");
+			bool good = v & kOn && lc >> 30 == 3 && at(0x6C058) & 1u << 6 && stuck != kPortPll && (dp || at(0x6C040) & kOn);
+			at(0x6C060) = (at(0x6C060) & ~0x100u) | (good ? 0x100u : 0);
+			return true;
+		}
+		case 0x6C058:
+			if ((v ^ was) & 0x3f && lc & kOn) say("DPLL_CTRL1: the display clock's PLL changed while it runs");
+			if ((v ^ was) & 0xfc0 && second) say("DPLL_CTRL1: a running PLL changed");
+			if ((v ^ was) & ~0xfffu) say("DPLL_CTRL1: another PLL's bits changed");
+			return true;
+		case 0x6C040: case 0x6C044: if (second) say("a running PLL's dividers changed"); return true;
+		case 0x6C05C:
+			if ((v ^ was) & ~(0xfff | 7u << 16)) say("DPLL_CTRL2 %08x -> %08x: bits nobody knows", was, v);
+			for (int i = 1; i < 4; i++)
+				if (v & 1u << (15 + i) && at(0x64000 + 0x100 * (uint32_t)i) & kOn) say("port %c's clock off under it", 'A' + i);
+			if (v & 1u << (15 + port) && pipeRuns) say("the port's clock off under the pipe");
+			return true;
+		case 0x45008:
+			if (v != (was | kOn) || lc >> 30 != 3) say("data buffer %08x -> %08x", was, v);
+			if (stuck != kBuffer) at(a) |= 1u << 30;
+			return true;
+		case 0x41000: if (v != (was | kOn) || !two) say("VGA plane %08x -> %08x", was, v); return true;
+		case 0x6C00C: if ((v ^ was) & 0xf00000ff || v & 0x1fu << 23 || (v ^ was) & 0x7fff00 & ~(7u << (8 + 3 * port))) say("I_boost %08x -> %08x", was, v); return true;
+		}
+		// the other outputs are only turned off
+		if ((a >= 0x61000 && a < 0x64000) || (a >= 0x71000 && a < 0x73400) || (a >= 0x68960 && a < 0x69300) || a == 0x46144 || a == 0x46148) {
+			if (v) say("another pipe's register %05x = %08x", a, v);
+			return true;
+		}
+		if (a >= 0x64100 && a < 0x64400 && (a & 0xF00) != D()) {
+			uint32_t o = a & 0xff;
+			if (o == 0x10) at(a) = v & kOn ? (v & ~kOn) | 1u << 28 : v & ~(1u << 28);      // nobody there
+			else if (!(o >= 0x14 && o < 0x28) && v & kOn) say("another port's register %05x = %08x", a, v);
+			else if (!o) at(a) |= 1u << 7;
+			return true;
+		}
+		return false;
+	}
 	void tick(double d)
 	{
 		us += d;
 		if (pipeRuns && !clock()) say("the pipe runs without a clock: a real machine may hang");
-		if (pipeRuns && !frozen && at(0x46140 + 4 * p) && at(0x60400 + T()) & kOn) frames += d / 16667;
+		if (pipeRuns && !frozen && at(0x46140 + 4 * p) && at(0x60400 + T()) & kOn) frames += d / frameUs();
 		if (pipeRuns && !(at(0x70008 + T()) & kOn) && !neverStops) pipeRuns = false;
 	}
 	void aux()
@@ -70,13 +192,15 @@ struct Chip {
 		uint8_t b[20] = {}, out[20] = {};
 		for (int i = 0; i < 20; i++) b[i] = (uint8_t)(at(c + 4 + (i & ~3)) >> (24 - 8 * (i & 3)));
 		us += 300;
-		if (silent || !(at(0x45404) & 1u << (2 + 2 * port))) { at(c) = (at(c) & ~kOn) | 1u << 28; return; }
+		if (silent || (cold && !(dp && plugged)) || !(at(0x45404) & 1u << (2 + 2 * port))) { at(c) = (at(c) & ~kOn) | 1u << 28; return; }
 		uint32_t cmd = b[0] >> 4, addr = (b[0] & 15u) << 16 | b[1] << 8 | b[2], len = b[3] + 1u, n = 1;
 		if (cmd == 8) for (uint32_t i = 0; i < len; i++) dpcd[addr + i] = b[4 + i];
+		if (cmd == 4 && addr == 0x50) edidAt = b[4];
+		if ((cmd == 5 || cmd == 1) && addr == 0x50) { for (uint32_t i = 0; i < len; i++) out[1 + i] = kEdid[edidAt++ % 128]; n = 1 + len; }
 		if (cmd == 9) {
 			// it sees the port only if clock, lanes and pattern are right; wants voltage step 1, then equalization in its own pattern
 			uint32_t buf = at(0x64000 + D()), tp = at(0x64040 + D()), pat = tp >> 8 & 7;
-			bool link = clock() && buf & kOn && tp & kOn && us - bufOnAt >= 518 && dpcd[0x100] == 10 && (dpcd[0x101] & 0x1f) == (buf >> 1 & 7) + 1 && dpcd[0x600] == 1;
+			bool link = clock() && buf & kOn && tp & kOn && us - bufOnAt >= 518 && dpcd[0x100] == (!cold ? 10 : (at(0x6C058) >> 7 & 7) == 0 ? 20 : (at(0x6C058) >> 7 & 7) == 1 ? 10 : 6) && (dpcd[0x101] & 0x1f) == (buf >> 1 & 7) + 1 && dpcd[0x600] == 1;
 			bool cr = link && !deaf && !deafFor && (buf >> 24 & 15) >= 4, eq = cr && (dpcd[0x102] & 3) == (pat == 1 ? 2 : pat == 4 ? 3 : 9);
 			for (int i = 0; i < 2; i++) dpcd[0x202 + i] = eq ? 0x77 : cr ? 0x11 : 0;
 			dpcd[0x204] = eq;
@@ -93,10 +217,11 @@ struct Chip {
 		us += 1;
 		if (goneAt && reads + writes >= goneAt) return ~0u;
 		if (zeroAt && reads + writes >= zeroAt) return 0;
-		uint32_t v = at(a);
+		uint32_t v = a >= 0xB0000 ? hi[a] : at(a);
+		if (cold) v = coldRd(a, v);
 		if (a == 0x70008 + T()) v = (v & ~(1u << 30)) | (pipeRuns ? 1u << 30 : 0);
 		if (a == 0x70040 + T()) v = (uint32_t)frames;
-		if (a == 0x70048 + T()) v = (uint32_t)((uint32_t)frames * 16667.0);
+		if (a == 0x70048 + T()) v = (uint32_t)((uint32_t)frames * frameUs());
 		if (a == 0x64000 + D()) v = (v & ~(1u << 7)) | (!neverIdle && !(v & kOn) && us - bufOffAt > 8 ? 1u << 7 : 0);
 		if (a == 0x64044 + D()) v = (at(0x64040 + D()) >> 8 & 7) == 2 ? 1u << 25 : 0;
 		if (oddRead == reads) return oddKind == 0 ? ~0u : oddKind == 1 ? 0 : oddKind == 2 ? v ^ kOn : v ^ 0x00010101;
@@ -109,10 +234,12 @@ struct Chip {
 		if (goneAt && reads + writes >= goneAt) { writesGone++; return; }
 		if (zeroAt && reads + writes >= zeroAt) return;
 		if (lostWrite == writes) return;
-		uint32_t was = at(a), t = T(), buf = at(0x64000 + D()), conf = at(0x70008 + t), func = at(0x60400 + t);
+		const bool far = a >= 0xB0000;
+		uint32_t was = far ? hi[a] : at(a), t = T(), buf = at(0x64000 + D()), conf = at(0x70008 + t), func = at(0x60400 + t);
 		bool planes = false;
 		for (uint32_t i = 1; i < 4; i++) planes = planes || at(0x70080 + t + 0x100 * i) & kOn;
-		at(a) = v;
+		(far ? hi[a] : at(a)) = v;
+		if (cold && coldWr(a, v, was)) return;
 		if (a == 0x64010 + D()) { at(a) = v & ~(1u << 30 | 1u << 28 | 1u << 25); if (v & kOn) aux(); return; }     // done and errors: cleared by ones
 		if (a > 0x64010 + D() && a < 0x64028 + D()) return;
 		if (a == 0x70008 + t) {
@@ -147,7 +274,7 @@ struct Chip {
 				bufOffAt = us;
 				if (at(0x46140 + 4 * p)) say("port off before the transcoder's clock");
 				if (func & kOn || pipeRuns) say("port off under the pipe");
-				if (dp && !silent && dpcd[0x600] != 2) say("the monitor wasn't told to sleep");
+				if (dp && !silent && !cold && dpcd[0x600] != 2) say("the monitor wasn't told to sleep");
 			}
 			return;
 		}
@@ -252,6 +379,28 @@ static Chip chip(int p, int port, Kind k, bool scaled = false)
 	c.dpcd[0] = 0x12; c.dpcd[1] = 10; c.dpcd[2] = 0xc4;
 	c.dpcd[0x100] = 10; c.dpcd[0x101] = 0x84; c.dpcd[0x204] = 1; c.dpcd[0x600] = 1;
 	c.surfLive = 0x40000;
+	return c;
+}
+
+// what the firmware of an OptiPlex 3040 (HD 530, 8086:1912 rev 6) leaves on screen: DVI, 1440x900, pipe A, port C. Read 2026-12-27
+static Chip realChip()
+{
+	Chip c;
+	c.p = 0;
+	c.port = 2;
+	c.dp = false;
+	static const uint32_t v[][2] = {
+		{0x42000, 0x8e000000}, {0x46408, 0x30}, {0x46000, 0x0c000544}, {0x46010, 0xc0000000}, {0x46014, 0x80000000}, {0x46040, 0x00202418}, {0x46060, 0x00202418},
+		{0x6C058, 0x845}, {0x6C05C, 0x00ad00c0}, {0x6C060, 0x1111}, {0x6C040, 0x8060018f}, {0x6C044, 0x3a8}, {0x6C00C, 0x4000},
+		{0x45404, 0x50000041}, {0x45008, 0xc000000a}, {0x41000, 0x80002900}, {0x60400, 0xa1020000}, {0x70008, 0xc0000000},
+		{0x60000, 0x076f059f}, {0x60004, 0x076f059f}, {0x60008, 0x068705ef}, {0x6000C, 0x03a50383}, {0x60010, 0x03a50383}, {0x60014, 0x038c0386},
+		{0x6001C, 0x059f0383}, {0x45270, 0x90}, {0x46140, 0x60000000}, {0x64200, 0x80000000},
+		{0x68180, 0x90800000}, {0x68174, 0x05a00384}, {0x70180, 0x84000000}, {0x70188, 0x5a}, {0x70190, 0x0383059f}, {0x7027C, 0x01bd0000}, {0x70240, 0x80004003},
+	};
+	for (auto &e : v) c.r[e[0]] = e[1];
+	for (uint32_t i = 0; i < 10; i++) { c.r[0x64EC0 + 8 * i] = i < 9 ? 0x18 : 0x80003015; c.r[0x64EC4 + 8 * i] = i < 9 ? 0 : 0x87; }
+	for (uint32_t i = 1; i < 8; i++) c.r[0x70240 + 4 * i] = 0x4007;
+	for (uint32_t i = 0; i < 8; i++) c.r[0x70140 + 4 * i] = 0x4007;
 	return c;
 }
 
@@ -532,9 +681,236 @@ static void sweeps()
 	}
 }
 
+static void real()
+{
+	Chip c = realChip();
+	const Regs was = left(c);
+	IDisp d = open(c);
+	CHECK(d.link == kIDDVI && idGen9Arm(&d), "%s", c.log.c_str());
+	for (int i = 0; i < 3; i++) {
+		CHECK(idSetPower(&d, false) && c.dark(), "off\n%s", c.log.c_str());
+		c.chickenPulse = false;
+		CHECK(idSetPower(&d, true) && c.shows(), "on\n%s", c.log.c_str());
+		same(was, c, "the real one");
+		rules(c, "the real one");
+	}
+}
+
+// ---- from nothing
+enum Start { kReset, kNever, kHalf, kPicture };
+static const char *const kStart[] = {"after a reset", "never set up", "half on", "with the firmware's picture"};
+
+static Chip nothing(Start s, int port, bool dp)
+{
+	Chip c;
+	if (s == kReset || s == kPicture || s == kHalf) c = realChip();
+	if (s == kReset || s == kHalf) {           // what a function reset of the real chip left. "Half": all else as it was
+		static const uint32_t gone[] = {0x46014, 0x46140, 0x70180, 0x70188, 0x70190, 0x7027C, 0x70240, 0x68180, 0x68174, 0x6001C, 0x45270, 0x60000, 0x60004,
+			0x60008, 0x6000C, 0x60010, 0x60014, 0x70008};
+		for (uint32_t a : gone) if (s == kReset || a == 0x70008) c.r[a] = 0;
+		c.pipeRuns = c.planeShown = false;
+		c.r[0x60400] = s == kReset ? 0x00030000 : 0xa1020000;
+		if (s == kReset) { c.r[0x64200] = 0x80; c.r[0x45008] = 0xa; c.r[0x6C060] = 0x1011; }
+	}
+	if (s == kNever) { c.r[0x42000] = 0x88000000; c.r[0x46000] = 0; c.pipeRuns = c.planeShown = false; }
+	else c.others = 0xA0000082;
+	c.p = 0;
+	c.port = port;
+	c.dp = dp;
+	c.cold = true;
+	c.plugged = 1u << port;
+	c.ddc = dp ? 0 : port == 1 ? 5 : port == 2 ? 4 : 6;
+	c.dpcd[0] = 0x12; c.dpcd[1] = 10; c.dpcd[2] = 0xc4;
+	return c;
+}
+static IDisp driver(Chip &c)
+{
+	IDisp d = {};
+	d.io = IDIO{&c, ioRd, ioWr, ioDelay, ioLog};
+	d.gen = kIDGen9;
+	return d;
+}
+static bool mode(IDisp *d, const FBMode &m)
+{
+	IDState s;
+	return idModeOK(d, m) && idCompute(d, m, IDSurface{0x8000000, (m.srcW * 4u + 63) & ~63u}, &s) && idSetMode(d, &s);
+}
+static uint32_t milli(const FBMode &m) { return (uint32_t)(m.pclkKHz * 1000000ull / ((m.hActive + m.hBlank) * (uint32_t)(m.vActive + m.vBlank))); }
+
+static void cold()
+{
+	FBMode list[16];
+	const uint32_t n = idEdidModes(kEdid, 128, list, 16);
+	CHECK(n > 3 && list[0].hActive == 1440, "%u modes", n);
+	IDGen9Pll pll;
+	CHECK(idGen9Wrpll(106500, &pll) && pll.cfgcr1 == 0x8060018f && pll.cfgcr2 == 0x3a8, "the firmware's own dividers: %08x %08x", pll.cfgcr1, pll.cfgcr2);
+	for (int st = kReset; st <= kPicture; st++)
+		for (int port = 1; port < 4; port++)
+			for (Kind k : {kHDMI, kDVI, kDP}) {
+				if (st == kPicture && port != 2) continue;     // the picture was on that port
+				Chip c = nothing((Start)st, port, k == kDP);
+				IDisp d = driver(c);
+				double t = c.us;
+				CHECK(idColdStart(&d) && c.dark(), "%s, port %d: %s", kStart[st], port, c.log.c_str());
+				rules(c, "cold start");
+				CHECK(d.ddi == port && d.link == (k == kDP ? kIDDP : kIDDVI) && d.sink.edidLen == 128 && idCanSetModes(&d) && !d.on, "monitor\n%s", c.log.c_str());
+				CHECK(d.cdclkKHz == (st == kNever ? 337500 : 675000), "%u kHz", d.cdclkKHz);
+				CHECK(idConnected(&d) && idPlugged(&d) == 1u << port, "plugged");
+				d.sink.hdmi = k == kHDMI;
+				for (uint32_t i = 0; i < n; i++) {
+					c.chickenPulse = false;
+					CHECK(mode(&d, list[i]) && d.on && c.shows(), "%s, %d%d, %ux%u: %s", kStart[st], port, k, list[i].hActive, list[i].vActive, c.log.c_str());
+					uint32_t mHz = 0, want = milli(list[i]);
+					CHECK(idRunning(&d, &mHz) && mHz + 60 > want && mHz < want + 60, "%u mHz for %u", mHz, want);
+					CHECK(c.at(0x70188) == list[i].srcW * 4u / 64 && c.at(0x70190) == ((list[i].srcH - 1u) << 16 | (list[i].srcW - 1u)), "plane");
+					CHECK(c.surfLive == 0x8000000 && c.at(0x64E00 + 0x60 * port + (k == kDP ? 0 : 72)), "surface, voltage");
+					if (!i) CHECK(c.us - t < 700000, "%.0f us", c.us - t);
+					rules(c, "a mode");
+				}
+				if (k == kDVI && port == 2 && st == kReset) {      // the firmware's registers, but for its scaler, buffer share and unlit bits
+					CHECK(mode(&d, list[0]), "again");
+					Chip f = realChip();
+					for (uint32_t a : {0x60000, 0x60004, 0x60008, 0x6000C, 0x60010, 0x60014, 0x6001C, 0x45270, 0x46140, 0x64200, 0x6C040, 0x6C044, 0x6C05C, 0x6C00C, 0x70188, 0x70190, 0x64F08, 0x64F0C})
+						CHECK(c.at(a) == f.at(a), "%05x is %08x, the firmware's %08x", a, c.at(a), f.at(a));
+					CHECK(c.at(0x60400) == (f.at(0x60400) | 0) && (c.at(0x6C058) & 0xfff) == (f.at(0x6C058) & 0xfff), "%08x %08x", c.at(0x60400), c.at(0x6C058));
+				}
+				for (int i = 0; i < 3; i++) {
+					Regs was = left(c);
+					CHECK(idSetPower(&d, false) && !d.on && c.dark(), "off\n%s", c.log.c_str());
+					uint32_t w = c.writes;
+					CHECK(idSetPower(&d, false) && w == c.writes, "off twice");
+					c.chickenPulse = false;
+					CHECK(idSetPower(&d, true) && d.on && c.shows(), "on\n%s", c.log.c_str());
+					same(was, c, "off and on");
+				}
+				CHECK(!idRestoreFirmware(&d) && c.dark(), "end");
+				rules(c, "to the end");
+			}
+	{	// a mode that the monitor has to be scaled for
+		Chip c = nothing(kReset, 2, false);
+		IDisp d = driver(c);
+		CHECK(idColdStart(&d), "start");
+		FBMode m = list[0];
+		m.srcW = 1024; m.srcH = 640; m.scaled = 1;
+		CHECK(mode(&d, m) && c.shows() && c.at(0x68180) == kOn && c.at(0x68174) == (1440 << 16 | 900) && c.at(0x6001C) == (1023 << 16 | 639), "scaled\n%s", c.log.c_str());
+		CHECK(mode(&d, list[0]) && !c.at(0x68180), "and not any more");
+		rules(c, "scaled");
+	}
+	{	// nobody there; then a monitor comes, in the last socket; then it moves
+		Chip c = nothing(kReset, 3, false);
+		c.plugged = c.ddc = 0;
+		IDisp d = driver(c);
+		CHECK(idColdStart(&d) && !d.sink.edidLen && !d.on && idCanSetModes(&d), "nobody\n%s", c.log.c_str());
+		CHECK(!idPlugged(&d), "sockets");
+		c.plugged = 1u << 3; c.ddc = 6;
+		IDisp f = d;
+		CHECK(idFindMonitor(&f, idPlugged(&d)) && f.ddi == 3 && f.sink.edidLen == 128, "found");
+		idTake(&d, &f);
+		CHECK(mode(&d, list[0]) && c.shows(), "late monitor\n%s", c.log.c_str());
+		CHECK(idSetPower(&d, false) && c.dark(), "off");
+		c.port = 1; c.plugged = 1u << 1; c.ddc = 5;
+		CHECK(!idConnected(&d), "it has gone");
+		f = d;
+		CHECK(idFindMonitor(&f, idPlugged(&d)) && f.ddi == 1, "found again");
+		idTake(&d, &f);
+		CHECK(mode(&d, list[0]) && c.shows() && c.at(0x6C05C) & 1u << 18, "moved\n%s", c.log.c_str());
+		rules(c, "monitors");
+	}
+	{	// pins numbered the other way: taken if there is only one monitor
+		Chip c = nothing(kReset, 3, false);
+		c.ddc = 2;
+		IDisp d = driver(c);
+		CHECK(idColdStart(&d) && d.ddi == 3 && d.sink.edidLen == 128 && !d.sink.otherPin, "other pins");
+		c = nothing(kReset, 3, false);
+		c.ddc = 2; c.plugged |= 1u << 1;
+		d = driver(c);
+		CHECK(idColdStart(&d) && !d.sink.edidLen, "whose is it?");
+	}
+	for (int s = 1; s < Chip::kStucks; s++) {      // what doesn't answer
+		Chip c = nothing(kNever, 2, false);
+		c.stuck = (decltype(c.stuck))s;
+		IDisp d = driver(c);
+		double t = c.us;
+		bool ok = idColdStart(&d);
+		CHECK(ok == (s == Chip::kPortPll), "stuck %d", s);
+		CHECK(!ok || !mode(&d, list[0]), "stuck %d: a mode", s);
+		CHECK(c.lines >= 1 && c.lines < 8 && !d.on && !c.pipeRuns && c.us - t < 900000, "stuck %d: %d lines, %.0f us\n%s", s, c.lines, c.us - t, c.log.c_str());
+		CHECK(c.bad.empty(), "stuck %d: %s", s, c.bad[0].c_str());
+	}
+	{	// a pipe that runs and doesn't stop: hands off
+		Chip c = nothing(kPicture, 2, false);
+		c.neverStops = true;
+		IDisp d = driver(c);
+		CHECK(!idColdStart(&d) && c.at(0x46014) & kOn && c.at(0x64200) & kOn, "stuck pipe");
+		rules(c, "stuck pipe");
+	}
+	for (uint32_t a : {0x64000u, 0x64400u, 0x6F400u, 0x7F008u}) {
+		Chip c = nothing(kPicture, 2, false);
+		c.at(a) = kOn;
+		IDisp d = driver(c);
+		uint32_t was = c.at(0x70180);
+		CHECK(!idColdStart(&d) && c.at(0x70180) == was && c.pipeRuns, "panel %05x", a);
+	}
+}
+
+// One fault at each single access of a cold start and its first mode
+static void coldSweeps()
+{
+	FBMode list[16];
+	idEdidModes(kEdid, 128, list, 16);
+	for (int st : {(int)kReset, (int)kNever, (int)kPicture})
+		for (Kind k : {kDVI, kDP}) {
+			if (st == kPicture && k == kDP) continue;
+			Chip c0 = nothing((Start)st, 2, k == kDP);
+			IDisp d0 = driver(c0);
+			CHECK(idColdStart(&d0) && mode(&d0, list[0]), "plain");
+			const uint32_t R = c0.reads, W = c0.writes;
+			int refused = 0;
+			for (int zero = 0; zero < 2; zero++)
+				for (uint32_t n = 1; n <= R + W; n += kStep) {
+					Chip c = nothing((Start)st, 2, k == kDP);
+					(zero ? c.zeroAt : c.goneAt) = n;
+					IDisp d = driver(c);
+					double t = c.us;
+					bool ok = idColdStart(&d) && mode(&d, list[0]);
+					if (ok) idSetPower(&d, false);
+					CHECK(c.us - t < 6000000 && c.lines < 40, "%s from %u: %.0f us, %d lines\n%s", zero ? "zeros" : "ones", n, c.us - t, c.lines, c.log.c_str());
+					CHECK(!ok || n > R + W - 20, "%s from %u of %u: said to be on\n%s", zero ? "zeros" : "ones", n, R + W, c.log.c_str());
+				}
+			for (uint32_t kind = 0; kind < 4; kind++)
+				for (uint32_t n = 1; n <= R; n += kStep) {
+					Chip c = nothing((Start)st, 2, k == kDP);
+					c.oddRead = n;
+					c.oddKind = kind;
+					IDisp d = driver(c);
+					bool ok = idColdStart(&d) && d.sink.edidLen && mode(&d, list[0]);
+					CHECK(!ok || c.shows(), "odd %u at %u\n%s", kind, n, c.log.c_str());
+					refused += !ok;
+					rules(c, "odd cold start");
+					if (ok) continue;
+					d = driver(c);
+					CHECK(idColdStart(&d) && mode(&d, list[0]) && c.shows(), "odd %u at %u: not at the second try\n%s", kind, n, c.log.c_str());
+				}
+			for (uint32_t n = 1; n <= W; n++) {
+				Chip c = nothing((Start)st, 2, k == kDP);
+				c.lostWrite = n;
+				IDisp d = driver(c);
+				double t = c.us;
+				if (idColdStart(&d) && d.sink.edidLen) mode(&d, list[0]);
+				CHECK(c.us - t < 6000000, "lost write %u", n);
+				d = driver(c);
+				CHECK(idColdStart(&d) && mode(&d, list[0]) && c.shows(), "lost write %u: not at the second try\n%s", n, c.log.c_str());
+			}
+			printf("  cold start %s, %s: %u reads, %u writes; %d of the wrong answers cost a second try\n", kStart[st], k == kDP ? "DisplayPort" : "DVI", R, W, refused);
+		}
+}
+
 int main()
 {
 	good();
+	real();
+	cold();
+	coldSweeps();
 	unarmed();
 	faults();
 	sweeps();

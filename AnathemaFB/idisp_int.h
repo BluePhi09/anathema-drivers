@@ -38,5 +38,9 @@ bool dpTrainLink(IDisp *d, const IDState *s);      // needs rateKHz, lanes, enha
 // idisp_gen9.cpp
 bool gen9ClockOn(const IDisp *d);
 bool gen9Power(IDisp *d, bool on);
+bool gen9Cold(IDisp *d);                           // clocks and power for a start from nothing, everything else off
+bool gen9AllOff(IDisp *d);
+bool gen9Compute(const IDisp *d, const IDSurface &surf, IDState *s);
+bool gen9Mode(IDisp *d, const IDState *s);
 
 } // namespace idi

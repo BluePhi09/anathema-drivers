@@ -674,6 +674,7 @@ static void readLimits(IDisp *d)
 // power has an order of its own) and the PCH's VGA link are left out.
 void idAllOff(IDisp *d)
 {
+	if (d->gen == kIDGen9) gen9AllOff(d);
 	if (d->gen != kIDHaswell || d->ultULX) return;
 	bool any = false;
 	for (int i = 2; i >= 0; i--) if (rd(d, WM_LP[i]) & ON) wr(d, WM_LP[i], rd(d, WM_LP[i]) & ~ON);
@@ -713,7 +714,7 @@ void idAllOff(IDisp *d)
 	d->on = false;
 }
 
-bool idColdStart(IDisp *d)
+static bool hswCold(IDisp *d)
 {
 	if (d->gen != kIDHaswell || d->ultULX) return false;
 	rmw(d, WELL_DRIVER, 0, ON);
@@ -725,6 +726,12 @@ bool idColdStart(IDisp *d)
 		return false;
 	}
 	idAllOff(d);
+	return true;
+}
+
+bool idColdStart(IDisp *d)
+{
+	if (!(d->gen == kIDGen9 ? gen9Cold(d) : hswCold(d))) return false;
 	d->pipes = 0;
 	d->pipe = d->trans = 0;
 	d->cold = true;
@@ -822,21 +829,23 @@ bool idReadSink(IDisp *d)
 		// the usual wiring is B on 5, C on 4, D on 6. A board may differ: then any pin, best the monitor whose own size
 		// is on screen
 		static const uint8_t usual[3] = {5, 4, 6};
-		// (Gen9: always so, Cannon Point numbers the pins differently)
-		uint32_t pin = d->gen == kIDHaswell && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
+		// (Gen9 with the firmware's picture: always so, Cannon Point numbers the pins differently)
+		uint32_t pin = (d->gen == kIDHaswell || d->cold) && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
 		if (!pin || !edidOn(d, pin)) {
 			IDSink first = IDSink{};
-			uint32_t firstPin = 0;
+			uint32_t firstPin = 0, answers = 0;
 			for (pin = 1; pin <= 6; pin++) {
 				if (!edidOn(d, pin)) continue;
+				answers++;
 				FBMode m;
 				if (idEdidModes(d->sink.edid, d->sink.edidLen, &m, 1) && m.hActive == d->fwMode.hActive &&
-				    m.vActive == d->fwMode.vActive) break;
+				    m.vActive == d->fwMode.vActive && !d->cold) break;
 				if (!firstPin) { firstPin = pin; first = d->sink; }
 			}
 			if (pin > 6) { pin = firstPin; d->sink = first; }
 			if (!pin) return false;
-			d->sink.otherPin = true;
+			// one monitor and one answer belong together, whatever the pin's number
+			d->sink.otherPin = d->gen != kIDGen9 || !d->cold || answers != 1 || idPlugged(d) != 1u << d->ddi;
 		}
 		idEdidSink(&d->sink);
 		// a DisplayPort-to-HDMI adapter names itself at 0x40: one without its own limit is good for 165 MHz
@@ -861,8 +870,8 @@ bool idReadSink(IDisp *d)
 
 bool idCanSetModes(const IDisp *d)
 {
-	return d->gen == kIDHaswell && !d->ultULX && d->pipes < 2 && !d->sink.otherPin && d->trans >= 0 && d->trans < 3 && d->ddi >= 1 && d->ddi <= 3 &&
-	       (d->link == kIDHDMI || d->link == kIDDVI || d->link == kIDDP) && d->cdclkKHz && d->memLat[0];
+	return (d->gen == kIDHaswell ? !d->ultULX && d->memLat[0] : d->cold) && d->pipes < 2 && !d->sink.otherPin && d->trans >= 0 && d->trans < 3 && d->ddi >= 1 && d->ddi <= 3 &&
+	       (d->link == kIDHDMI || d->link == kIDDVI || d->link == kIDDP) && d->cdclkKHz;
 }
 
 bool idModeOK(const IDisp *d, const FBMode &m)
@@ -901,14 +910,13 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 		for (int i = 0; i < 9; i++) { s->trans[2 * i] = kDPTrans[i][0]; s->trans[2 * i + 1] = kDPTrans[i][1]; }
 		dpLink(const_cast<IDisp *>(d), s, l);
 	} else {
-		IDPll pll;
-		if (!idHswWrpll(m.pclkKHz * 1000, &pll)) return false;
+		IDPll pll = {0, m.pclkKHz};
+		if (d->gen == kIDHaswell && !idHswWrpll(m.pclkKHz * 1000, &pll)) return false;
 		s->pll = pll.ctl;
 		s->pclkKHz = pll.kHz;
 		s->clkSel = CLK_WRPLL1 + ((uint32_t)d->wrpll << 29);
 		s->bufCtl = d->lanesKeep;
-		s->trans[18] = kHDMITrans[0];
-		s->trans[19] = kHDMITrans[1];
+		if (d->gen == kIDHaswell) { s->trans[18] = kHDMITrans[0]; s->trans[19] = kHDMITrans[1]; }
 		s->funcCtl |= (uint32_t)(d->sink.hdmi ? kIDHDMI : kIDDVI) << 24;
 		if (d->sink.hdmi) {
 			s->dipCtl = 1u << 12;                  // the AVI infoframe, every frame
@@ -919,6 +927,7 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 		s->pfCtl = ON | (1u << 23) | (uint32_t)d->pipe << 29;
 		s->pfSize = (uint32_t)m.hActive << 16 | m.vActive;
 	}
+	if (d->gen == kIDGen9) return gen9Compute(d, surf, s);
 	s->planeCtl = ON | 6u << 26;                   // XRGB8888, linear, no gamma table
 	s->planeStride = surf.stride;
 	s->planeSurf = surf.ggtt;
@@ -959,16 +968,27 @@ bool idRunning(IDisp *d, uint32_t *milliHz)
 	return false;
 }
 
+static bool gen9On(IDisp *d, IDState *s)
+{
+	for (uint32_t skip = 0;; ) {
+		if (gen9Mode(d, s)) return true;
+		IDDpLink l;                                // as in outputOn(): the next wider link, if a monitor is there at all
+		if (d->on || d->dead || !isDP(d) || d->g9.silent ||
+		    !idDpPick(s->pclkKHz, d->sink.dpcd[1] * 27000u, d->sink.dpcd[2] & 0x1f, ++skip, &l)) return false;
+		dpLink(d, s, l);
+	}
+}
+
 bool idSetMode(IDisp *d, IDState *s)
 {
 	if (!idCanSetModes(d)) return false;
 	uint32_t irq = d->irqBits, hpd = d->irqHpd;
 	if (irq) idIrqDisable(d);
-	if (d->on) outputOff(d);
+	if (d->on && d->gen == kIDHaswell) outputOff(d);
 	bool ok = !d->dead;
 	if (ok) {
 		d->cur = *s;
-		ok = outputOn(d, &d->cur);
+		ok = d->gen == kIDGen9 ? gen9On(d, &d->cur) : outputOn(d, &d->cur);
 	}
 	if (ok) *s = d->cur;
 	else if (!d->dead) {
@@ -982,6 +1002,7 @@ bool idSetMode(IDisp *d, IDState *s)
 bool idRestoreFirmware(IDisp *d)
 {
 	if (!idCanSetModes(d)) return true;            // never changed
+	if (d->gen == kIDGen9) { gen9Power(d, false); return false; }
 	outputOff(d);
 	if (d->cold || d->dead) return false;
 	d->cur = d->fw;
@@ -993,8 +1014,9 @@ bool idRestoreFirmware(IDisp *d)
 bool idSetPower(IDisp *d, bool on)
 {
 	if (d->dead) return false;
-	if (d->gen != kIDHaswell) return !d->g9.armed || gen9Power(d, on);
+	if (d->gen != kIDHaswell && !idCanSetModes(d)) return !d->g9.armed || gen9Power(d, on);
 	if (!idCanSetModes(d) || on == d->on) return true;
+	if (!on && d->gen == kIDGen9) return gen9Power(d, false);
 	if (!on) { outputOff(d); return !d->dead; }
 	IDState s = d->cur;
 	return idSetMode(d, &s);
@@ -1038,7 +1060,8 @@ static uint32_t hswEvent(IDisp *d)
 const IDPlug *idPlug(const IDisp *d)
 {
 	static const IDPlug hsw = {hswLive, hswWatch, hswEvent};
-	return d->gen == kIDHaswell ? &hsw : nullptr;
+	// Sunrise Point and its successors have these bits of ports B to D where Lynx Point has them
+	return d->gen == kIDHaswell || d->cold ? &hsw : nullptr;
 }
 
 uint32_t idPlugged(IDisp *d)

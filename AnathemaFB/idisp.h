@@ -137,7 +137,7 @@ bool idFindMonitor(IDisp *d, uint32_t sockets);   // the first of these with a m
 void idTake(IDisp *d, const IDisp *found); // the output, off, goes to the socket found. The firmware's mode belonged to another monitor: gone
 void idAllOff(IDisp *d);                   // every pipe, port B..D and their PLLs off, whoever set them
 bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD
-bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, Gen9, ULT,
+bool idCanSetModes(const IDisp *d);        // false: firmware timing only (eDP, FDI, MST, ULT, Gen9 with a firmware picture,
                                            // two pipes running, no certain EDID)
 bool idModeOK(const IDisp *d, const FBMode &m);
 bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &s, IDState *out);

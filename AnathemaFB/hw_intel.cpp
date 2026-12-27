@@ -223,7 +223,7 @@ bool intelProbe(FBHW *h)
 	in->d.ultULX = h->kind == kFBIntelHSW && (h->deviceID & 0xff00) == 0x0a00;
 	if (!idProbe(&in->d)) {
 		// nothing on screen: a chip handed to a VM. Turning it on writes registers, so that waits for start()
-		in->d.cold = h->kind == kFBIntelHSW && !in->d.ultULX && (h->flags & kANFBModes);
+		in->d.cold = h->kind == kFBIntelHSW ? !in->d.ultULX && (h->flags & kANFBModes) : h->flags & (kANFBModes | kANFBGen9Off);
 		FB_LOG("intel: the firmware left no pipe running%s", in->d.cold ? ": starting one" : "");
 		return in->d.cold;
 	}
@@ -322,7 +322,7 @@ static const uint64_t LATER = 2560 * 1600 * 4;
 static bool startModeSets(FBHW *h)
 {
 	Intel *in = I(h);
-	if (!(h->flags & kANFBModes)) return false;
+	if (!(h->flags & kANFBModes) && !in->d.cold) return false;
 	// the firmware's picture with nothing in any socket: it stays as it is, and the first monitor that says what it is takes over
 	const bool alone = !in->d.sink.edidLen && !in->d.cold && idCanSetModes(&in->d) && !idPlugged(&in->d);
 	if (!idCanSetModes(&in->d) || (!in->d.sink.edidLen && !in->none && !alone)) {
@@ -428,7 +428,7 @@ bool intelStart(FBHW *h)
 		h->curMode = 0;
 	}
 
-	if (h->kind == kFBIntelGen9 && h->flags & kANFBGen9Off)
+	if (h->kind == kFBIntelGen9 && h->flags & kANFBGen9Off && !in->setsModes)
 		FB_LOG("intel: the output %s while the display sleeps", idGen9Arm(&in->d) ? "goes off" : "stays on");
 
 	if (h->kind == kFBIntelHSW && !(h->flags & kANFBNoCursor)) {

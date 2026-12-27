@@ -73,7 +73,7 @@ struct FBHW {
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
        kANFBModes = 32,                // Haswell: real mode sets (idisp); without it the firmware's timing stays
-       kANFBGen9Off = 64 };            // Gen9: the output goes off while the display sleeps. NOT TESTED on a real chip
+       kANFBGen9Off = 64 };            // Gen9: the output goes off while the display sleeps, and is started if the firmware left none
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)

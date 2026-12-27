@@ -16,12 +16,8 @@
 //                                             with and without a mode to go back to
 //   idisp_vfio arm 0000:00:02.0               Gen9: would idisp turn this output off? Prints every register it looked at; only reads
 //   idisp_vfio off 0000:00:02.0 [SECONDS] [TIMES]  Gen9: the firmware's picture off for so long and on again, then every register
-//                                             against what it was. NO driver may be bound, also not vfio-pci (it resets the chip,
-//                                             and Gen9 can't start from nothing yet): start Linux with module_blacklist=i915
-//   idisp_vfio arm 0000:00:02.0               Gen9: would idisp turn this output off? Prints every register it looked at; only reads
-//   idisp_vfio off 0000:00:02.0 [SECONDS] [TIMES]  Gen9: the firmware's picture off for so long and on again, then every register
-//                                             against what it was. NO driver may be bound, not even vfio-pci (it resets the chip,
-//                                             and Gen9 can't start from nothing yet): start Linux with module_blacklist=i915
+//                                             against what it was. NO driver may be bound, also not vfio-pci (it resets the chip):
+//                                             start Linux with module_blacklist=i915
 //   trace as the first word                   every register access is printed BEFORE it is done, and waits for a byte on
 //                                             standard input: whoever reads the output has the last access on record when the
 //                                             machine hangs. "@W reg value", "@R reg" and "=value" after it, "@S step"
@@ -201,7 +197,7 @@ static uint32_t crc()
 {
 	const uint32_t P = (uint32_t)d.pipe * 0x1000, CTL = 0x60050 + P, RES = 0x60064 + P;
 	if (!d.on || !idClockOn(&d)) return 0;
-	ioWr(nullptr, CTL, 1u << 31 | 2u << 29);      // source: behind the panel fitter
+	ioWr(nullptr, CTL, 1u << 31 | (d.gen == kIDGen9 ? 4u << 28 : 2u << 29));      // source: behind the panel fitter; Gen9: where the planes meet
 	(void)ioRd(nullptr, CTL);
 	uint32_t last = 0, same = 0, frame = ioRd(nullptr, 0x70040 + P);
 	for (int f = 0; f < 60 && same < 4; f++) {
@@ -234,7 +230,18 @@ static int readBack(const IDState &s)
 {
 	if (!d.on || !idClockOn(&d)) { puts("  the output isn't running"); return 99; }
 	const uint32_t T = (uint32_t)d.trans * 0x1000, P = (uint32_t)d.pipe * 0x1000, D = (uint32_t)d.ddi;
-	const struct { const char *name; uint32_t reg, want, mask; } all[] = {
+	struct Reg { const char *name; uint32_t reg, want, mask; };
+	const Reg gen9[] = {
+		{"LCPLL2", 0x46014, 1u << 31, ~0u}, {"DPLL_STATUS", 0x6C060, 0x101, 0x101}, {"CFGCR1", 0x6C040, s.pll, d.link < 2 ? ~0u : 0}, {"CFGCR2", 0x6C044, s.clkSel, d.link < 2 ? ~0u : 0},
+		{"TRANS_CLK_SEL", 0x46140 + 4u * (uint32_t)d.trans, (D + 1) << 29, ~0u}, {"HTOTAL", 0x60000 + T, s.htotal, ~0u},
+		{"HBLANK", 0x60004 + T, s.hblank, ~0u}, {"HSYNC", 0x60008 + T, s.hsync, ~0u}, {"VTOTAL", 0x6000C + T, s.vtotal, ~0u},
+		{"VBLANK", 0x60010 + T, s.vblank, ~0u}, {"VSYNC", 0x60014 + T, s.vsync, ~0u}, {"PIPESRC", 0x6001C + P, s.pipesrc, ~0u},
+		{"FUNC_CTL", 0x60400 + T, s.funcCtl | 1u << 31, ~0u}, {"CONF", 0x70008 + T, 3u << 30, ~0u}, {"BUF_CTL", 0x64000 + 0x100 * D, s.bufCtl | 1u << 31, ~1u},
+		{"PLANE_CTL", 0x70180 + P, s.planeCtl, ~0u}, {"PLANE_STRIDE", 0x70188 + P, s.planeStride, ~0u}, {"PLANE_SURF", 0x7019C + P, s.planeSurf, ~0u},
+		{"PLANE_LIVE", 0x701AC + P, s.planeSurf, ~0xfffu}, {"PS_CTRL", 0x68180 + P / 2, s.pfCtl, ~0u}, {"LINETIME", 0x45270 + 4u * (uint32_t)d.pipe, s.linetime, ~0u},
+		{"DIP_CTL", 0x60200 + T, s.dipCtl, ~0u},
+	};
+	const Reg hsw[] = {
 		{"PLL", 0x46040 + 0x20u * (uint32_t)d.wrpll, s.pll, ~0u}, {"PORT_CLK_SEL", 0x46100 + 4 * D, s.clkSel, ~0u},
 		{"TRANS_CLK_SEL", 0x46140 + 4u * (uint32_t)d.trans, (D + 1) << 29, ~0u}, {"HTOTAL", 0x60000 + T, s.htotal, ~0u},
 		{"HBLANK", 0x60004 + T, s.hblank, ~0u}, {"HSYNC", 0x60008 + T, s.hsync, ~0u}, {"VTOTAL", 0x6000C + T, s.vtotal, ~0u},
@@ -248,8 +255,10 @@ static int readBack(const IDState &s)
 		{"WM_LP2", 0x4510C, s.wmLP[1], ~0u}, {"WM_LP3", 0x45110, s.wmLP[2], ~0u}, {"LINETIME", 0x45270 + 4u * (uint32_t)d.pipe, s.linetime, ~0u},
 		{"DIP_CTL", 0x60200 + T, s.dipCtl, ~0u},
 	};
+	const bool nine = d.gen == kIDGen9;
 	int bad = 0;
-	for (auto &e : all) {
+	for (size_t i = 0; i < (nine ? sizeof gen9 : sizeof hsw) / sizeof(Reg); i++) {
+		const Reg &e = nine ? gen9[i] : hsw[i];
 		uint32_t v = ioRd(nullptr, e.reg);
 		if ((v & e.mask) == (e.want & e.mask)) continue;
 		printf("  %s: chip %08x, written %08x\n", e.name, v, e.want);
@@ -264,17 +273,20 @@ static bool allOff()
 	bool off = true;
 	for (uint32_t t = 0; t < 3; t++) off = off && !(ioRd(nullptr, 0x70008 + t * 0x1000) >> 30) && !(ioRd(nullptr, 0x60400 + t * 0x1000) >> 31);
 	for (uint32_t p = 1; p <= 3; p++) off = off && !(ioRd(nullptr, 0x64000 + p * 0x100) >> 31);
+	if (d.gen == kIDGen9) return off && !(ioRd(nullptr, 0x46014) >> 31);
 	return off && !(ioRd(nullptr, 0x46040) >> 31) && !(ioRd(nullptr, 0x46060) >> 31);
 }
 
 const uint32_t GGTT = 0x8000000;
 static uint8_t *fb;
 static size_t bytes;
+static IDGen gen;
 
 static bool screen(int cont)                      // one screen for the largest mode, in the GGTT at 128 MB
 {
 	d = IDisp{};
 	d.io = IDIO{nullptr, ioRd, ioWr, ioDelay, ioLog};
+	d.gen = gen;
 	bool warm = idProbe(&d);
 	printf("%s\n", warm ? "an output is running" : "nothing is running: cold start");
 	if (warm ? !idReadSink(&d) : !idColdStart(&d)) { puts("no monitor found"); return false; }
@@ -297,9 +309,11 @@ static bool screen(int cont)                      // one screen for the largest 
 	const int pages = (int)(bytes / 4096), guard = 128;                    // the display engine reads over the ends
 	for (int i = -guard; i < pages + guard; i++) {
 		int p = i < 0 ? 0 : i < pages ? i : pages - 1;
-		ioWr(nullptr, 0x200000 + (uint32_t)((int)(GGTT / 4096) + i) * 4, (uint32_t)(iova + (uint64_t)p * 4096) | 1);
+		const uint32_t at = (uint32_t)((int)(GGTT / 4096) + i), pte = (uint32_t)(iova + (uint64_t)p * 4096) | 1;
+		if (gen == kIDGen9) *(volatile uint64_t *)(mmio + 0x800000 + at * 8) = pte;
+		else ioWr(nullptr, 0x200000 + at * 4, pte);
 	}
-	(void)ioRd(nullptr, 0x200000 + GGTT / 1024);
+	(void)ioRd(nullptr, gen == kIDGen9 ? 0x800000 + GGTT / 512 : 0x200000 + GGTT / 1024);
 	ioWr(nullptr, 0x101008, 1);
 	return true;
 }
@@ -315,7 +329,14 @@ static void draw(int pic, const FBMode &m, uint32_t stride)
 	_mm_mfence();
 }
 
-static bool underrun() { return ioRd(nullptr, 0x44040) & 1u << (3 * d.pipe); }
+static bool underrun()
+{
+	if (gen != kIDGen9) return ioRd(nullptr, 0x44040) & 1u << (3 * d.pipe);
+	const uint32_t P = (uint32_t)d.pipe * 0x10, was = ioRd(nullptr, 0x44408 + P);
+	ioWr(nullptr, 0x44404 + P, 0x7fffffff);       // recorded from here on; no interrupt is enabled
+	ioWr(nullptr, 0x44408 + P, 1u << 31);
+	return was >> 31;
+}
 
 static int setModes(int cont, int n, char **want)
 {
@@ -347,6 +368,7 @@ static int setModes(int cont, int n, char **want)
 		int regs = readBack(s);
 		uint32_t got = 0, vbl = 0, c1 = crc(), r1 = i915Crc(file, m[i], 1);
 		idRunning(&d, &got);
+		if (gen == kIDGen9) { underrun(); usleep(200000); }
 		idIrqEnable(&d, true, true);              // the interrupt's status bits, polled: nothing takes the interrupt
 		before("@S %s: 2000 polls of the interrupt, not listed\n", name);
 		bool was = trace;
@@ -366,7 +388,7 @@ static int setModes(int cont, int n, char **want)
 		for (unsigned t = 0; t < show * 4 && !stop; t++) { before("@S %s: shown for %u/4 s\n", name, t); usleep(250000); }
 		under = under || underrun();
 		uint32_t dhz = got > hz ? got - hz : hz - got;
-		bool ok = !regs && !regs2 && dhz < hz / 200 && !under && off && on && vbl > 100 && c1 && c1 == c2 && c0 && c0 != c1 &&
+		bool ok = !regs && !regs2 && dhz < hz / 200 && !under && off && on && (vbl > 100 || gen == kIDGen9) && c1 && c1 == c2 && c0 && c0 != c1 &&
 		          (!file || (c1 == r1 && c0 == r0));
 		printf("%s: %s: registers %d and %d different, %u mHz (EDID %u), %u vblanks, underrun %d, off %d, on %d, "
 		       "checksums %08x %08x %08x, i915 %08x %08x\n", name, ok ? "OK" : "BAD", regs, regs2, got, hz, vbl, under, off, on, c1, c2,
@@ -477,6 +499,9 @@ int main(int c, char **v)
 	int cont;
 	before("@S open the device (vfio resets it)\n");
 	openDevice(sys, v[2], &cont);
+	unsigned id = 0;
+	if (FILE *f = fopen((sys + "/device").c_str(), "r")) { if (fscanf(f, "%x", &id) != 1) id = 0; fclose(f); }
+	gen = id >> 8 == 0x19 || id >> 8 == 0x59 || id >> 8 == 0x3e || id >> 8 == 0x9b ? kIDGen9 : kIDHaswell;
 	int rc = cur ? cursorTest(cont, atoi(v[3]), atoi(v[4]), c > 6 ? atoi(v[5]) : 300, c > 6 ? atoi(v[6]) : 300) : ice ? frozenMode(cont) : setModes(cont, c - 3, v + 3);
 	before("@S exit\n");
 	return rc;
