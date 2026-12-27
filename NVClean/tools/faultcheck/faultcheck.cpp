@@ -53,7 +53,9 @@ static bool noThread;
 static int threadHeld;                  // whether the kext was held when its thread began
 void mk_init(void) {}
 void mk_log(const char *, ...) {}
-int mk_boot_screen(mk_screen *s) { *s = screen; return 1; }
+static bool otherDisplay;
+int mk_boot_screen(mk_screen *s) { *s = screen; return screen.width != 0; }
+static bool mk_other_display(IOPCIDevice *) { return otherDisplay; }
 uint64_t mk_boot_arg(const char *, uint64_t def) { return def; }
 int mk_thread_start(mk_thread_fn *, void *) { threadHeld = kextHeld; return noThread; }
 static bool nvc_kernel_ok() { return true; }
@@ -94,13 +96,13 @@ static void timers(void)
     CHECK(timersFreed == 1, "a timer at rest was not freed");
 }
 
-static bool takes(uint64_t base, uint32_t pitch, uint32_t height)
+static bool takes(uint64_t base, uint32_t pitch, uint32_t height, uint32_t width = 1920)
 {
     IOPCIDevice pci;
     NVCleanFB fb;
     SInt32 score = 0;
     screen = {};
-    screen.base = base; screen.width = 1920; screen.height = height; screen.depth = 32; screen.pitch = pitch;
+    screen.base = base; screen.width = width; screen.height = height; screen.depth = 32; screen.pitch = pitch;
     return fb.probe(&pci, &score) != nullptr;
 }
 
@@ -113,6 +115,11 @@ static void bootScreen(void)
     CHECK(!takes(bar + size, 7680, 1080), "a boot screen above BAR1 was taken");
     CHECK(!takes(bar, 65536, 16384), "a boot screen of 1 GB in a BAR1 of 256 MB was taken");
     CHECK(!takes(bar + size - 4096, 7680, 1080), "a boot screen that runs over BAR1's end was taken");
+    CHECK(takes(0, 0, 0, 0), "a card whose monitor was off at the start was refused");
+    otherDisplay = true;
+    CHECK(!takes(0, 0, 0, 0), "a card without a boot screen was taken beside another graphics device");
+    CHECK(takes(bar, 7680, 1080), "the card with the boot screen was refused because of another graphics device");
+    otherDisplay = false;
 }
 
 static void edid(void)

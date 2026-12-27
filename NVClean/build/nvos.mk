@@ -26,6 +26,10 @@ CFLAGS := $(TARGET) -include $(C)/sdk/nvidia/inc/cpuopsys.h $(INC) -std=gnu11 -O
   -DNV_CONTAINERS_NO_TEMPLATES -DNV_XZ_CUSTOM_MEM_HOOKS -DXZ_DEC_SINGLE \
   -Wall -Wno-unused-parameter -Wno-unused-function -Wno-missing-braces -Werror=implicit-function-declaration \
   -Werror=incompatible-pointer-types -Werror=int-conversion -Wframe-larger-than=1536 -Werror=frame-larger-than= -ffile-prefix-map=$(NV)=nv -ffile-prefix-map=$(HERE)/..=nvclean
+# a monitor that is not there, for a card without one (src/nvos/testmon.h): never in what is shipped
+ifeq ($(NVC_TEST_MONITOR),1)
+CFLAGS += -DNVC_TEST_MONITOR
+endif
 
 # accel.c on this machine over a model of RM's mapping rules: the same headers and defines, without the kernel's flags
 HOSTFLAGS := $(filter-out -target x86_64-apple-macos11 -mkernel -msoft-float -mno-% -fno-pic -O2,$(CFLAGS)) -U__linux__ -O1 \

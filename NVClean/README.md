@@ -173,8 +173,13 @@ system memory); macOS' own look at the screen's surface can get a white spot.
 shown on it. The driver restarts the PC: in order through launchd, and with a reset after 45 s if that hangs. The next start draws without the card, the one after tries it again. Lost before the login
 screen, or twice within a day: off until the user presses "Try again" in the companion app, over updates of the driver, too.
 
-The monitor has to be connected and switched on when the PC starts: without a boot screen from the firmware on the card (`no usable boot screen` in the log) the driver leaves
-a card with outputs alone for that start.
+**A monitor that is off or unplugged when the PC starts** (no boot screen on the card): the driver takes the card all the same if it is the only graphics device. macOS gets a
+1920x1080 screen that nobody sees, and the login and the desktop are drawn into it by the card. The driver looks at the sockets when the card reports a change and every 2 s besides; a
+monitor that comes is lit with that picture. It keeps 1920x1080 until the next start, even if it could do more. A PC whose other graphics chip shows a picture, or that has one
+at all, keeps using that one: `no usable boot screen` in the log, and the card is left alone for that start.
+
+`NVC_TEST_MONITOR=1 bash build.sh` builds a driver for test machines without a monitor (`src/nvos/testmon.h`): `nvc_testmon=S` hands NVIDIA's display core a made-up EDID
+S seconds after the display starts (0: it is there from the start), `nvc_testmon_off=S` pulls that monitor S seconds later for 20 s, `nvc_testmon_1440=1` lets it prefer 2560x1440. Every start of such a build says `TEST BUILD`. Never ship it.
 
 On a system whose shared cache or `com.apple.CoreDisplay.plist` keeps WindowServer on the processor, it opens the pipe all the same and draws without it. The driver sees
 that in the lit surface, leaves it alone, and nothing counts against the card.

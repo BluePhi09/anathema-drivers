@@ -18,6 +18,7 @@ void trace_init(void);
 // When the platform gave the boot screen as the low 32 bits of an address inside BAR1 (bar1 above 4 GB), use the full
 // address from then on.
 void mk_boot_screen_rebase(IOPCIDevice *card, uint64_t bar1, uint64_t size);
+bool mk_other_display(IOPCIDevice *card);       // a graphics device besides this one
 
 // The GPU start is coming or running (on) or over (off). Until it is over, screen_opening (called when the framebuffer
 // is opened, before WindowServer gets its mapping) waits.
