@@ -444,7 +444,7 @@ bool displayClock(IDisp *d)
 		uint32_t fuse;
 		if (!steady(d, LIMIT_FUSE, &fuse)) return false;
 		uint32_t pick = fuse >> 23 & 3;
-		for (uint32_t i = pick; i < 4; i++) if (kClock[i].kHz == d->cdclkSeen) pick = i;
+		for (uint32_t i = pick; i < 4; i++) if (kClock[i].kHz == idChip(d)->cdclkSeen) pick = i;
 		const uint32_t rate = kClock[pick].select << 26 | (kClock[pick].kHz / 500 - 2);
 		letter = kClock[pick].letter;
 		put(d, CDCLK, rate);
@@ -466,7 +466,7 @@ bool displayClock(IDisp *d)
 	if (!steady(d, at(d, CDCLK), &cd)) return false;
 	uint32_t kHz = ((cd & 0x7ff) + 2) * 500;
 	if (kHz < 300000 || kHz > 675000) { LOG(d, "gen9: display clock %08x?", cd); return false; }
-	d->cdclkKHz = d->cdclkSeen = kHz;
+	idChip(d)->cdclkKHz = idChip(d)->cdclkSeen = kHz;
 	return true;
 }
 
@@ -523,7 +523,7 @@ bool idi::gen9Cold(IDisp *d)
 {
 	uint32_t v, asked;
 	d->g9 = IDGen9Out{};
-	d->cdclkKHz = 0;
+	idChip(d)->cdclkKHz = 0;
 	if (!steady(d, RESET_WARN, &v)) { LOG(d, "gen9: no answer from the chip"); return false; }
 	if (!(v & 1u << 4)) wr(d, RESET_WARN, v | 1u << 4);
 	if (!fuses(d, 0)) return false;
@@ -543,7 +543,7 @@ bool idi::gen9Cold(IDisp *d)
 	if (!wait(d, at(d, DBUF), 3u << 30, 3u << 30, 1000)) { LOG(d, "gen9: the data buffer doesn't come on"); return false; }
 	if (!steady(d, at(d, VGA), &v)) return false;
 	if (!(v & ON)) put(d, VGA, v | ON);
-	LOG(d, "gen9: ready to start from nothing: display clock %u kHz, wells %08x", d->cdclkKHz, get(d, WELLS));
+	LOG(d, "gen9: ready to start from nothing: display clock %u kHz, wells %08x", idChip(d)->cdclkKHz, get(d, WELLS));
 	return true;
 }
 
@@ -670,11 +670,11 @@ inline uint32_t pipeIrq(const IDisp *d, uint32_t reg) { return 0x44400 + 0x10 * 
 enum { IMR = 4, IIR = 8, IER = 12 };
 // the render and the copy engine: they wait in the same word, and their driver clears and switches them itself
 const uint32_t MASTER_GT = 3, GT_IER = 0x4430C;
-inline uint32_t masterOn(const IDisp *d) { return d->irqBits || d->gt ? DE_MASTER : 0; }
+inline uint32_t masterOn(const IDisp *d) { return idChip(d)->irqBits || idChip(d)->gt ? DE_MASTER : 0; }
 
 void sources(IDisp *d)
 {
-	const uint32_t want = d->irqBits & VBLANK_EV;
+	const uint32_t want = idChip(d)->irqBits & VBLANK_EV;
 	wr(d, pipeIrq(d, IER), 0);
 	wr(d, pipeIrq(d, IMR), ~(want ? want | UNDERRUN : 0));
 	for (int i = 0; i < 2; i++) { wr(d, pipeIrq(d, IIR), ~0u); (void)rd(d, pipeIrq(d, IIR)); }
@@ -686,47 +686,47 @@ void idi::gen9IrqOn(IDisp *d, bool vblank, bool hotplug)
 {
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
-	d->irqBits = vblank || hotplug ? DE_MASTER | (vblank ? VBLANK_EV : 0) | (hotplug ? DE_PCH : 0) : 0;
-	d->irqHpd = hotplug ? kIDSockets : 0;
+	idChip(d)->irqBits = vblank || hotplug ? DE_MASTER | (vblank ? VBLANK_EV : 0) | (hotplug ? DE_PCH : 0) : 0;
+	idChip(d)->irqHpd = hotplug ? kIDSockets : 0;
 	sources(d);
-	if (const IDPlug *p = idPlug(d)) p->watch(d, d->irqHpd);
+	if (const IDPlug *p = idPlug(d)) p->watch(d, idChip(d)->irqHpd);
 	wr(d, MASTER, masterOn(d));                        // the 3D driver's interrupts go on
 	(void)rd(d, MASTER);
 }
 
 void idi::gen9IrqOff(IDisp *d)
 {
-	if (d->irqBits) gen9IrqOn(d, false, false);        // never on: the firmware's stay as they are
+	if (idChip(d)->irqBits) gen9IrqOn(d, false, false);        // never on: the firmware's stay as they are
 }
 
 void idi::gen9IrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 {
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
-	d->gt = fn;
-	d->gtCtx = ctx;
-	d->gtOff = d->gtPause = 0;
+	idChip(d)->gt = fn;
+	idChip(d)->gtCtx = ctx;
+	idChip(d)->gtOff = idChip(d)->gtPause = 0;
 	wr(d, MASTER, masterOn(d));
 	(void)rd(d, MASTER);
 }
 
 bool idi::gen9IrqCheck(IDisp *d)
 {
-	const uint32_t m = rd(d, MASTER), want = d->irqBits & VBLANK_EV, hpd = d->irqHpd << 20;
-	const bool ours = d->irqBits != 0;                 // else only the 3D driver's: the pipe's registers may have no power
+	const uint32_t m = rd(d, MASTER), want = idChip(d)->irqBits & VBLANK_EV, hpd = idChip(d)->irqHpd << 20;
+	const bool ours = idChip(d)->irqBits != 0;                 // else only the 3D driver's: the pipe's registers may have no power
 	const bool sockets = ours && idPlug(d);            // else those registers are the firmware's
 	// SDEIMR keeps only the bits the chip has (HD 530: 03020000 after ff1fffff): ours alone count, SDEIER stops the others
 	if (m == ~0u) return false;                        // no chip answers: next time
-	if (d->gt && d->gtOff && !--d->gtOff) wr(d, GT_IER, d->gtIer);
+	if (idChip(d)->gt && idChip(d)->gtOff && !--idChip(d)->gtOff) wr(d, GT_IER, idChip(d)->gtIer);
 	const uint32_t imr = ~(want ? want | UNDERRUN : 0);
 	const uint32_t saw[6] = {m, ours ? rd(d, pipeIrq(d, IMR)) : imr, ours ? rd(d, pipeIrq(d, IER)) : 0, ours ? rd(d, pipeIrq(d, IIR)) : 0, sockets ? rd(d, SDEIMR) : 0, sockets ? rd(d, SDEIER) : hpd};
 	// an event that waits is a lost message only if none came since the last look; else it may just be on its way, and
 	// setting up again would swallow it
-	const bool waits = m & ((ours ? masterPipe(d) | MASTER_PCH : 0) | (d->gt ? MASTER_GT : 0)), came = d->irqs != d->irqsLooked;
-	d->irqsLooked = d->irqs;
+	const bool waits = m & ((ours ? masterPipe(d) | MASTER_PCH : 0) | (idChip(d)->gt ? MASTER_GT : 0)), came = idChip(d)->irqs != idChip(d)->irqsLooked;
+	idChip(d)->irqsLooked = idChip(d)->irqs;
 	const bool good = m >> 31 && saw[1] == imr && saw[2] == want && !(saw[4] & hpd) && saw[5] == hpd;
 	if (good && (!waits || came)) return false;
-	for (int i = 0; i < 6; i++) d->irqSaw[i] = saw[i];
+	for (int i = 0; i < 6; i++) idChip(d)->irqSaw[i] = saw[i];
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
 	if (ours) sources(d);
@@ -745,36 +745,36 @@ uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
 	wr(d, MASTER, 0);
 	const uint32_t m = rd(d, MASTER);
 	const bool gone = m == ~0u;
-	if (d->irqHpd) wr(d, SDEIER, 0);                   // as in idIrq()
-	if (!gone && d->irqHpd && m & MASTER_PCH)
-		if (const uint32_t at = idPlug(d)->event(d)) { d->plugSeen |= at; ev |= kIDEvHotplug; }
+	if (idChip(d)->irqHpd) wr(d, SDEIER, 0);                   // as in idIrq()
+	if (!gone && idChip(d)->irqHpd && m & MASTER_PCH)
+		if (const uint32_t at = idPlug(d)->event(d)) { idChip(d)->plugSeen |= at; ev |= kIDEvHotplug; }
 	if (!gone && m & masterPipe(d)) {
 		const uint32_t is = rd(d, pipeIrq(d, IIR));
 		wr(d, pipeIrq(d, IIR), is);
-		if (is != ~0u && is & d->irqBits & VBLANK_EV) ev |= kIDEvVblank;
+		if (is != ~0u && is & idChip(d)->irqBits & VBLANK_EV) ev |= kIDEvVblank;
 		if (is != ~0u && is & UNDERRUN) d->dry++;
 	}
-	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = d->irqAll = 0; }
-	if (d->gt && !gone && m & MASTER_GT) {
-		d->gt(d->gtCtx);
+	if (ms - idChip(d)->irqSince >= 1000) { idChip(d)->irqSince = ms; idChip(d)->irqCount = idChip(d)->irqAll = 0; }
+	if (idChip(d)->gt && !gone && m & MASTER_GT) {
+		idChip(d)->gt(idChip(d)->gtCtx);
 		// As in idIrq(): off, and another try after 1 s, then 2, 4 up to 64. Only what still waits after its handler counts, since
 		// many short jobs make 25000 honest ones a second. Also in a pause: an engine reset switches its causes on again
-		if (rd(d, MASTER) & MASTER_GT && ++d->irqAll > 20000) {
-			d->gtIer = rd(d, GT_IER);
+		if (rd(d, MASTER) & MASTER_GT && ++idChip(d)->irqAll > 20000) {
+			idChip(d)->gtIer = rd(d, GT_IER);
 			wr(d, GT_IER, 0);
-			d->gtOff = d->gtPause = d->gtPause ? d->gtPause < 64 ? d->gtPause * 2 : 64 : 1;
-			d->irqAll = 0;
+			idChip(d)->gtOff = idChip(d)->gtPause = idChip(d)->gtPause ? idChip(d)->gtPause < 64 ? idChip(d)->gtPause * 2 : 64 : 1;
+			idChip(d)->irqAll = 0;
 			ev |= kIDEvGTStorm;
 		}
 	}
-	if (!gone && m & (masterPipe(d) | MASTER_PCH) && ++d->irqCount > 5000) {
+	if (!gone && m & (masterPipe(d) | MASTER_PCH) && ++idChip(d)->irqCount > 5000) {
 		gen9IrqOn(d, false, false);
-		d->irqOff = true;
+		idChip(d)->irqOff = true;
 		return ev | kIDEvStorm;
 	}
 	wr(d, MASTER, masterOn(d));
 	(void)rd(d, MASTER);
-	if (d->irqHpd) wr(d, SDEIER, d->irqHpd << 20);
+	if (idChip(d)->irqHpd) wr(d, SDEIER, idChip(d)->irqHpd << 20);
 	return ev;
 }
 
@@ -783,7 +783,7 @@ bool idGen9Arm(IDisp *d)
 	d->g9 = IDGen9Out{};
 	const char *why = nullptr;
 	if (d->gen != kIDGen9 || d->dead || !d->on) why = "no running Gen9 output";
-	else if (d->pipes != 1) why = "more than one pipe runs";
+	else if (idChip(d)->pipes != 1) why = "more than one pipe runs";
 	else if (d->pipe != d->trans || d->trans > 2 || d->ddi < 1 || d->ddi > 3) why = "not an external output (port B to D)";
 	else if (d->link != kIDHDMI && d->link != kIDDVI && d->link != kIDDP) why = "neither HDMI, DVI nor DisplayPort";
 	else if (!save(d)) return false;                              // has said why
