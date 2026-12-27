@@ -137,7 +137,7 @@ static void panel()
 	for (int i = 0; i < 3; i++) { CHECK(apBehind(&p, &from, &to) && from == p.home && to == last); apCopied(&p, to); }
 	const int n0 = c.writes;
 	for (int i = 0; i < 30; i++) { dly(&c, 100000); CHECK(apLook(&p, ns()) == kAPWait); }
-	CHECK(c.writes == n0 + 9);                                  // three registers each time
+	CHECK(c.writes == n0 + 6);                                  // two registers each time
 	c.deaf = false; dly(&c, 17000); CHECK(apLook(&p, ns()) == kAPDone && !apBehind(&p, &from, &to));
 
 	// the card is gone in the middle of a flip: nobody waits, nothing is drawn or written

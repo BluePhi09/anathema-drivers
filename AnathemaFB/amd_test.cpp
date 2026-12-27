@@ -1,40 +1,7 @@
 // Host test of hw_amd.cpp itself: a DCN pipe and the card's memory in plain memory, and as much of IOKit as it touches.
-#include <stdarg.h>
-#include <stddef.h>
 #include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
-#include <string>
 #include <vector>
-#pragma GCC diagnostic ignored "-Wunused-function"
-#pragma GCC diagnostic ignored "-Wformat"
-#ifdef __clang__
-#pragma clang diagnostic ignored "-Wmismatched-tags"
-#endif
-static int bad;
-#define CHECK(x) do { if (!(x)) { printf("amd_test.cpp:%d: %s\n", __LINE__, #x); bad++; } } while (0)
-
-typedef int IOReturn;
-typedef uint64_t IOPhysicalAddress;
-typedef int task_t;
-enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress5 = 0x24, kIOMapWriteCombineCache = 2, kIODirectionOut = 2, kIODirectionInOut = 3 };
-static const task_t TASK_NULL = 0;
-static const uint64_t page_size = 4096;
-static std::string logged;
-static void IOLog(const char *f, ...) { char b[400]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); logged += b; }
-#define IONewZero(T, n) ((T *)calloc(n, sizeof(T)))
-#define IODelete(p, T, n) free(p)
-#define IOMalloc(n) malloc(n)
-#define IOFree(p, n) free(p)
-#define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
-#define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
-struct IOLock { bool held; };
-static IOLock *IOLockAlloc() { return (IOLock *)calloc(1, sizeof(IOLock)); }
-static void IOLockFree(IOLock *l) { free(l); }
-static void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
-static void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
-
 // the chip: what hw_amd.cpp reads and writes is this memory, so frames pass whenever time does
 static const uint32_t REGS = 0x80000, WIN = 64u << 20, HOME = 0,             // where the ROG has it
 	 OFF = 0x1000000, ROOM = 0x7f0000, W = 1920, H = 1080;
@@ -56,37 +23,7 @@ static void pass(uint64_t us)
 	// no access is trapped here: "pending" is what isn't on the screen yet
 	if (!gone) R(0x61b) = (R(0x61b) & ~0x100u) | (R(0x621) != R(0x60a) || R(0x622) != R(0x60b) ? 0x100 : 0);
 }
-static void IODelay(unsigned us) { pass(us); }
-static void IOSleep(unsigned m) { pass(m * 1000); }
-static uint64_t mach_absolute_time() { pass(tick); return ns; }
-static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *o) { *o = t; }
-
-struct OSObject { int refs = 1; virtual ~OSObject() {} void retain() { refs++; } void release() { if (!--refs) delete this; } };
-struct OSData : OSObject { std::vector<uint8_t> b; unsigned getLength() { return (unsigned)b.size(); } const void *getBytesNoCopy() { return b.data(); } };
-#define OSDynamicCast(T, x) dynamic_cast<T *>(x)
-static int maps;
-struct IOMemoryMap : OSObject { void *p; uint64_t n; IOMemoryMap(void *a, uint64_t l) : p(a), n(l) { maps++; } ~IOMemoryMap() { maps--; } uint64_t getVirtualAddress() { return (uint64_t)p; } uint64_t getLength() { return n; } };
-struct IOMemoryDescriptor : OSObject {
-	uint8_t *p = nullptr; uint64_t n = 0; int wired = 0;
-	int prepare(int) { wired++; return 0; }
-	void complete(int) { wired--; }
-	uint64_t getLength() { return n; }
-	uint64_t readBytes(uint64_t at, void *to, uint64_t c) { if (at + c > n) return 0; memcpy(to, p + at, c); return c; }
-	IOMemoryMap *map(int) { return new IOMemoryMap(p, n); }
-	static IOMemoryDescriptor *withAddressRange(uint64_t at, uint64_t len, int, task_t) { CHECK(at >= 0xe0000000 && at - 0xe0000000 + len <= WIN); auto d = new IOMemoryDescriptor; d->p = mem.data() + (at - 0xe0000000); d->n = len; return d; }
-};
-struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
-	std::vector<uint8_t> v;
-	void *getBytesNoCopy() { return p; }
-	static IOBufferMemoryDescriptor *withOptions(int, uint64_t len, uint64_t) { auto d = new IOBufferMemoryDescriptor; d->v.assign(len, 0xa5); d->p = d->v.data(); d->n = len; return d; }
-};
-struct IODeviceMemory { uint64_t getPhysicalAddress() { return 0xe0000000; } uint64_t getLength() { return WIN; } };
-struct IOPCIDevice {
-	IODeviceMemory m; OSData *screens = nullptr;
-	IODeviceMemory *getDeviceMemoryWithRegister(int r) { CHECK(r == 0x10); return &m; }
-	IOMemoryMap *mapDeviceMemoryWithRegister(int r) { CHECK(r == 0x24); return new IOMemoryMap(regs, sizeof regs); }
-	OSObject *getProperty(const char *k) { CHECK(!strcmp(k, "AnathemaRadeonScreens")); return screens; }
-};
+#include "amd_kit.h"
 class IOService;
 #include "hw_amd.cpp"
 #ifdef AMD_TEST_OLD          // against the source before these four existed: what AnathemaFB.cpp did then

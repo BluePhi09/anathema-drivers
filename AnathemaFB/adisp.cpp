@@ -115,7 +115,7 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 
 static void point(ADisp *d, uint64_t addr)
 {
-	hw(d, kFlipCntl, d->fwFlip & ~(kFlipLock | kFlipImmediate | kFlipPending));
+	if (hr(d, kFlipCntl) & (kFlipLock | kFlipImmediate)) hw(d, kFlipCntl, d->fwFlip & ~(kFlipLock | kFlipImmediate | kFlipPending));
 	hw(d, kAddrHigh, (uint32_t)(addr >> 32));
 	hw(d, kAddr, (uint32_t)addr);
 	d->shown = addr;

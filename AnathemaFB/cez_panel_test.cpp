@@ -1,0 +1,191 @@
+// Host test of hw_amd.cpp, apanel.h and adisp.cpp on the pretend Cezanne (AnathemaRadeon/tests/cez): that one says what the chip would not forgive, and what
+// somebody in front of the panel sees. Built by cez_panel.sh; the rules the model follows are its own, not this driver's.
+extern "C" {
+#include "cez.h"
+}
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <vector>
+static const uint32_t REGS = 0x80000, WIN = 256u << 20, HOME = 0, OFF = 0x900000, ROOM = 0x8d0000, W = 1920, H = 1200;
+static const uint64_t VRAM = 0xf400000000ULL;
+static uint32_t regs[1];
+static struct { uint8_t *p; uint8_t *data() { return p; } } mem;
+static uint64_t ns = 1000000000;
+static uint32_t tick = 1, writes;
+static struct cez *chip;
+static void pass(uint64_t us) { ns += us * 1000; }
+struct Reg {
+	uint32_t o;
+	operator uint32_t() const { return cez_mmio_read(chip, o * 4); }
+	void operator=(uint32_t v) const { writes++; cez_mmio_write(chip, o * 4, v); }
+};
+#define AMD_REG(h, r) (Reg{r})
+#include "amd_kit.h"
+class IOService;
+#include "hw_amd.cpp"
+
+static const char *scene = "";
+static int noDma(void *, uint64_t, void *, unsigned, int) { return -1; }
+static void nothing(void *) {}
+static void error(void *, const char *t) { printf("%s: CHIP ERROR %.300s\n", scene, t); bad++; }
+static uint64_t now(void *) { return ns; }
+static IOPCIDevice pci;
+static FBHW h;
+static IOBufferMemoryDescriptor *surf;
+static struct cez_panel panel() { struct cez_panel p; ::cez_panel(chip, &p); return p; }
+#define OK(x) do { if (!(x)) { printf("%s: line %d: %s\n", scene, __LINE__, #x); bad++; } } while (0)
+
+static uint32_t dot(uint32_t c, uint32_t x, uint32_t y) { return 0xff000000 | ((c * 77777 + x * 3 + y * 5) & 0xffffff); }
+static void draw(uint8_t *to, uint32_t c) { for (uint32_t y = 0; y < H; y++) for (uint32_t x = 0; x < W; x++) ((uint32_t *)to)[y * W + x] = dot(c, x, y); }
+static bool seen(uint32_t c)          // the picture on the panel, by its rows as the panel reads them
+{
+	const struct cez_panel p = panel();
+	if (!p.lit || p.width != W || p.height != H) return false;
+	for (uint32_t y = 0; y < H; y += 7) for (uint32_t x = 0; x < W; x += 13) {
+		uint32_t v; memcpy(&v, mem.data() + p.offset + (uint64_t)y * p.stride + x * 4, 4);
+		if ((v ^ dot(c, x, y)) & 0xffffff) return false;
+	}
+	return true;
+}
+static AnaScanoutFrame frame(uint32_t c)
+{
+	draw(surf->p, c);
+	AnaScanoutFrame f = {};
+	f.w = W; f.h = H; f.stride = W * 4; f.format = 'BGRA'; f.md = surf;
+	return f;
+}
+static void light(const char *sw)
+{
+	static const struct cez_ops ops = {noDma, nothing, error, nothing, now};
+	mem.p = (uint8_t *)calloc(1, CEZ_VRAM);
+	chip = cez_new(&ops, nullptr, mem.p, 0x3f0000000ULL);
+	cez_firmware_picture(chip);
+	cez_panel_surfaces(chip, OFF, ROOM, 3);
+	if (*sw) OK(cez_panel_set(chip, sw) == 0);
+	h = {}; h.pci = &pci; h.kind = kFBAmd;
+	RadeonScreens s = {OFF, ROOM, 3, kRadeonScreensVersion};
+	if (!pci.screens) pci.screens = new OSData;
+	pci.screens->b.assign((uint8_t *)&s, (uint8_t *)(&s + 1));
+	writes = 0; tick = 1;
+}
+static bool up(const char *name, const char *sw = "")
+{
+	scene = name; light(sw);
+	const bool ok = amdProbe(&h);
+	OK(writes == 0);                                     // looking changes nothing on the chip
+	return ok && amdStart(&h) && amdFlipMemory(&h);
+}
+static void down()
+{
+	amdStop(&h); pass(100000); amdFree(&h); OSSafeReleaseNULL(h.mmioMap);
+	cez_panel_end(chip);
+	OK(!cez_stats(chip)->errors && !maps);
+	free(chip); free(mem.p);
+}
+static void live(int ms) { for (int next = 0; ms > 0; ms--) { if (--next <= 0) next = (int)amdLook(&h); IOSleep(1); } }
+static bool show(uint32_t c, bool wait = true)
+{
+	const uint64_t t0 = ns;
+	AnaScanoutFrame f = frame(c);
+	if (amdFlipShow(&h, &f)) return false;
+	while (wait && !amdFlipDone(&h, f.seq)) IOSleep(1);
+	OK(ns - t0 < 1000000000);                            // WindowServer is never held for a second
+	return true;
+}
+static void sw(const char *t) { OK(cez_panel_set(chip, t) == 0); }
+static void software(uint32_t c) { draw(mem.p + HOME, c); }
+
+int main()
+{
+	surf = IOBufferMemoryDescriptor::withOptions(0, (uint64_t)W * H * 4, 4096);
+
+	OK(up("frames")); OK(h.stride == 7680 && h.surfOffset == HOME && panel().offset == HOME);
+	for (int i = 1; i <= 60; i++) { OK(show(i)); OK(seen(i)); live(i % 23); }
+	amdFlipServer(&h, false); software(99); live(100); OK(seen(99) && panel().offset == HOME);
+	amdFlipServer(&h, true); OK(show(61) && seen(61));
+	down();
+
+	// the next frame while the last one is only asked for, at every point of a frame
+	OK(up("two at once"));
+	for (int i = 1; i <= 90; i++) { pass(i * 371 % 16667); OK(show(i, false) && show(i + 1000, false)); live(40); OK(seen(i + 1000)); }
+	down();
+
+	// back to software, or to sleep, while a flip is only asked for
+	for (int i = 0; i < 40; i++) {
+		OK(up("home while a flip is under way")); OK(show(1)); pass(i * 431); OK(show(2, false)); pass(i * 97 % 900);
+		if (i & 1) { amdFlipServer(&h, false); software(5); live(700); OK(seen(5) && panel().offset == HOME); }
+		down(); 
+	}
+
+	// a flip that lands late, never, or not any more
+	const char *late[] = {"noflip=1", "noflip=2", "noflip=3", "noflip=8", "noflip=-1"};
+	for (const char *n : late) {
+		OK(up(n)); OK(show(1) && seen(1)); sw(n);
+		for (int i = 2; i < 12; i++) { OK(show(i)); live(300); OK(seen(i)); }                          // each picture is seen, whichever screen it takes
+		amdFlipServer(&h, false); software(50); live(400); OK(seen(50)); software(51); live(400); OK(seen(51));       // software's too
+		sw("noflip=0"); live(1500); software(52); live(400); OK(seen(52));
+		amdFlipServer(&h, true); live(1200); for (int i = 20; i < 24; i++) { OK(show(i)); live(300); OK(seen(i)); }
+		down();
+	}
+
+	// the card gone: before a flip, between its halves, right after, for good and for a moment
+	const char *lost[] = {"gone=1", "goneflip=1", "goneflip=2", "gonehalf=1"};
+	for (const char *n : lost) for (int back = 0; back < 2; back++) {
+		OK(up(n)); OK(show(1) && seen(1)); sw(n);
+		for (int i = 2; i < 6; i++) { show(i); live(30); }
+		amdFlipServer(&h, false); live(50); amdSleep(&h);
+		if (back) sw("gone=0");
+		amdWake(&h); amdFlipServer(&h, true); show(9); live(300);
+		down();
+	}
+
+	// other rates, places of the latch, the counter's end, a counter that stands still under way, underflow, immediate flips
+	const char *kinds[] = {"hz=48", "hz=144", "vstartup=1", "vstartup=45", "count=16777200", "pitch=1919", "pitch=1920", "underflow=7", "underflow=15"};
+	for (const char *n : kinds) { OK(up(n, n)); for (int i = 1; i < 30; i++) { OK(show(i)); OK(seen(i)); live(i % 7); } down(); }
+	OK(up("nocount=1 under way")); OK(show(1)); sw("nocount=1"); for (int i = 2; i < 9; i++) { OK(show(i)); live(300); OK(seen(i)); } down();
+	OK(up("nocount=2 under way")); OK(show(1)); sw("nocount=2"); for (int i = 2; i < 9; i++) { OK(show(i)); live(300); } down();
+
+	// dark at the start: hands off
+	const char *dark[] = {"dark=1", "dark=2", "dark=3", "gone=1", "nocount=1"};
+	for (const char *n : dark) { const bool ok = up(n, n); if (strcmp(n, "dark=3")) OK(!ok); down(); }
+
+	// sleep: what the firmware leaves
+	for (int k = 0; k < 4; k++) {
+		char t[16]; snprintf(t, sizeof t, "s3=%d", k);
+		OK(up(t, t)); OK(show(1)); amdSleep(&h); pass(100000); cez_reset(chip, 1);
+		const bool ok = amdWake(&h);
+		printf("%s: wake %d, lit %d\n", t, ok, panel().lit);
+		if (!k) { OK(ok); amdFlipServer(&h, true); for (int i = 2; i < 9; i++) { OK(show(i)); OK(seen(i)); } }
+		down();
+	}
+
+	// WindowServer went over to software while the panel slept, and the way home comes late: the picture in between must not come back over software's
+	OK(up("software since the sleep")); OK(show(1)); sw("noflip=-1"); OK(show(2, false)); amdSleep(&h); amdFlipServer(&h, false);
+	OK(amdWake(&h)); software(5); live(700); OK(seen(5)); software(6); live(300); OK(seen(6)); software(7); sw("noflip=0"); live(1500); OK(seen(7)); down();
+
+	// anything in any order, then quiet: the newest picture is on the panel
+	const int rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 40;
+	for (int r = 0; r < rounds; r++) {
+		static char name[32]; snprintf(name, sizeof name, "random %d", r); srand(r + 1);
+		OK(up(name));
+		bool gpu = true, off = false; uint32_t c = 1;
+		for (int i = 0, k; i < 40; i++) switch (k = rand() % 9, getenv("SAY") ? (void)printf("%d:%d ", i, k) : (void)0, k) {
+		case 0: case 1: case 2: if (gpu && !off) OK(show(++c, rand() & 1)); break;
+		case 3: live(rand() % 200); break;
+		case 4: pass(rand() % 20000); break;
+		case 5: gpu = !gpu; amdFlipServer(&h, gpu); if (!gpu) software(++c); break;
+		case 6: { char t[16]; snprintf(t, sizeof t, "noflip=%d", rand() % 5 - 1); sw(t); break; }
+		case 7: if (!off && rand() % 3 == 0) { amdSleep(&h); off = true; } break;
+		case 8: if (off) { live(rand() % 50); off = !amdWake(&h); if (!off && gpu) amdFlipServer(&h, true); } break;
+		}
+		sw("noflip=0"); if (off) { pass(200000); OK(amdWake(&h)); }
+		live(1500);
+		if (gpu) OK(show(++c)); else software(++c);
+		live(700); OK(seen(c));
+		if (getenv("SAY")) printf("round %d: gpu %d, stuck %d, gave up %d, going %d, front %d, newest %x, shown at %x\n", r, gpu, A(&h)->p.stuck, A(&h)->p.gaveUp, A(&h)->p.going, A(&h)->p.front, A(&h)->p.newest, panel().offset);
+		down();
+	}
+	printf("cez panel: %s\n", bad ? "FAILED" : "ok");
+	return bad != 0;
+}

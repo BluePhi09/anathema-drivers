@@ -25,15 +25,18 @@ struct Amd {
 };
 static Amd *A(FBHW *h) { return (Amd *)h->amd; }
 
+#ifndef AMD_REG                                         // the test on the pretend chip has registers that are no memory
+#define AMD_REG(h, r) (*(volatile uint32_t *)((h)->mmio + (uint64_t)(r) * 4))
+#endif
 static uint32_t rd(void *c, uint32_t r)
 {
 	FBHW *h = (FBHW *)c;
-	return (uint64_t)r * 4 + 4 <= h->mmioLen ? *(volatile uint32_t *)(h->mmio + (uint64_t)r * 4) : 0xffffffffu;
+	return (uint64_t)r * 4 + 4 <= h->mmioLen ? (uint32_t)AMD_REG(h, r) : 0xffffffffu;
 }
 static void wr(void *c, uint32_t r, uint32_t v)
 {
 	FBHW *h = (FBHW *)c;
-	if ((uint64_t)r * 4 + 4 <= h->mmioLen) *(volatile uint32_t *)(h->mmio + (uint64_t)r * 4) = v;
+	if ((uint64_t)r * 4 + 4 <= h->mmioLen) AMD_REG(h, r) = v;
 }
 static void wait(void *, uint32_t us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }
 static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
@@ -209,6 +212,12 @@ void amdFlipHome(FBHW *h)
 	if (!a || !a->lock) return;
 	IOLockLock(a->lock);
 	if (!a->stopped) apHome(&a->p, nowNS());
+	// asked for once the frame under way is there (or given up): after a stop nobody else would do it
+	while (!a->stopped && a->p.homeNext && look(a) == kAPWait && a->p.homeNext) {
+		IOLockUnlock(a->lock);
+		IOSleep(1);
+		IOLockLock(a->lock);
+	}
 	IOLockUnlock(a->lock);
 }
 
@@ -282,7 +291,9 @@ bool amdWake(FBHW *h)
 		d.mode = a->p.d.mode;
 		a->p.d = d;
 		a->p.front = -1;
-		a->p.going = a->p.stuck = false;
+		a->p.stuck = a->p.homeNext = false;
+		a->p.going = true;                      // the way home from before may still be under way: the chip takes one at a time
+		a->p.askedNS = nowNS();
 		a->p.gaveUp = 0;                        // it starts afresh
 		a->p.newest = a->p.home;
 	}

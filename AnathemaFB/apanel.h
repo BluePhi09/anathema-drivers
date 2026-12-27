@@ -15,6 +15,7 @@ struct APanel {
 	uint32_t newest;          // where the newest picture is: the last frame's screen, or the firmware's, where software draws
 	bool soft;                // software draws, not the display pipe
 	bool going;               // asked for (a frame, or the way home) and not seen on the screen yet
+	bool homeNext;            // the way home is to be asked for as soon as the frame asked for is there: the chip takes one at a time
 	bool stuck;               // that never came: no more flips, frames are drawn into what is on the screen
 	int gaveUp;               // how often
 };
@@ -34,7 +35,7 @@ static inline void apInit(APanel *p, uint64_t vram)
 	p->seq = p->askedNS = p->shown = 0;
 	p->newest = p->home;
 	p->soft = true;
-	p->going = p->stuck = false;
+	p->going = p->stuck = p->homeNext = false;
 	p->gaveUp = 0;
 }
 
@@ -67,6 +68,7 @@ static inline bool apTarget(APanel *p, uint32_t *at)
 static inline void apStuck(APanel *p, uint64_t now)
 {
 	adHome(&p->d);
+	p->homeNext = false;
 	p->stuck = p->going = true;
 	p->front = -1;
 	p->askedNS = now;
@@ -79,6 +81,12 @@ static inline APDone apLook(APanel *p, uint64_t now)
 	if (!p->going) return kAPDone;
 	const bool there = adFlipDone(&p->d);
 	if (p->d.dead) return kAPDone;                              // gone: nobody waits for it
+	if (there && p->homeNext) {
+		p->homeNext = false;
+		adHome(&p->d);
+		p->askedNS = now;
+		return kAPWait;
+	}
 	if (there) {
 		p->going = false;
 		if (p->front >= 0) p->shown = p->seq;
@@ -128,6 +136,7 @@ static inline void apHome(APanel *p, uint64_t now)
 	p->newest = p->home;
 	if (p->front < 0) return;
 	p->front = -1;
+	if (p->going) { p->homeNext = true; return; }
 	p->going = true;
 	p->askedNS = now;
 	adHome(&p->d);
