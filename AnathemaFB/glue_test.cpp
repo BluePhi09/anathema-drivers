@@ -114,6 +114,8 @@ struct IOFramebuffer : IOService {
 	IOReturn registerForInterruptType(IOSelect, IOFBInterruptProc, OSObject *, void *, void **) { return kIOReturnUnsupported; }
 	IOReturn unregisterInterrupt(void *) { return kIOReturnBadArgument; }
 };
+static const char *const kIOFBGammaWidthKey = "IOFBGammaWidth", *const kIOFBGammaCountKey = "IOFBGammaCount";
+struct AnathemaFBColourScreen { static AnathemaFBColourScreen *make(void *, const char *) { static AnathemaFBColourScreen one; return noMemory ? nullptr : &one; } };
 struct AnathemaFB : IOFramebuffer {
 	FBHW hw = {};
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
@@ -139,8 +141,17 @@ struct AnathemaFB : IOFramebuffer {
 	bool noMonitor();
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	int accelIndex = -1;
-	void setProperty(const char *key, unsigned long long v, int = 0) { if (!strcmp(key, "IOAccelIndex")) accelIndex = (int)v; }
 	void setLocation(const char *) {}
+	AnathemaFBColourScreen *colours = nullptr;
+	bool metal = false;
+	unsigned gammaWidth = 0, gammaCount = 0;
+	bool metalOn() const { return metal; }
+	void setProperty(const char *key, unsigned long long v, int = 0)
+	{
+		if (!strcmp(key, "IOAccelIndex")) accelIndex = (int)v;
+		if (key == kIOFBGammaWidthKey) gammaWidth = (unsigned)v;
+		if (key == kIOFBGammaCountKey) gammaCount = (unsigned)v;
+	}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
 	uint64_t deskAt = 1;
 	void *deskTask = this;
@@ -181,6 +192,28 @@ static void testCursor()
 	CHECK(none.start(&pci) && none.setCursorImage(nullptr) == kIOReturnUnsupported);
 	noMemory = false;
 	free(fb.cursorPlane);
+}
+
+// colour tables: only where the card shows the very memory macOS draws into, and then macOS is told that they are taken
+static void testColours()
+{
+	IOService pci;
+	int chip;
+	const struct { FBKind kind; bool intel, metal, memory, want; } cases[] = {
+		{ kFBBochs, false, false, true, true }, { kFBBochs, false, false, false, false }, { kFBIntelHSW, true, false, true, true },
+		{ kFBIntelHSW, true, true, true, false }, { kFBSvga, false, false, true, false },
+	};
+	for (const auto &c : cases) {
+		AnathemaFB fb;
+		fb.hw.kind = c.kind;
+		if (c.intel) fb.hw.intel = &chip;
+		fb.metal = c.metal;
+		noMemory = !c.memory;
+		CHECK(fb.start(&pci) && !!fb.colours == c.want);
+		CHECK(fb.gammaWidth == (c.want ? 16u : 0u) && fb.gammaCount == (c.want ? 256u : 0u));
+		noMemory = false;
+		free(fb.cursorPlane);
+	}
 }
 
 static void testStartRefused()
@@ -465,6 +498,7 @@ int main()
 {
 	testClose();
 	testCursor();
+	testColours();
 	testClient();
 	testTakenOver();
 	testStartRefused();
