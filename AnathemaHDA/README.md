@@ -15,10 +15,12 @@ What macOS gets:
   Speakers", "Line Out", or "Headphones" while some are plugged in, with the others silent; pulling them out switches
   back. Each has a volume of its own, which starts at -20 dB.
 - **Line Out** on a PC with a speaker inside and a line-out jack. Where the jack has a DAC of its own it is an output of
-  its own, there while something is plugged in, and always if the jack can't tell. Where both share one DAC the Built-in
+  its own, there while something is plugged in, and always if the jack can't tell; macOS makes it the default when it
+  comes and goes back to the speaker when it goes. Where both share one DAC the Built-in
   Output plays through the jack while something is plugged in, else through the speaker. A jack that has said "plugged
-  in" since the start may be wrong: until it has once said "empty" the speaker is never silenced for it, and it is not
-  offered as the better output. While it says "empty" it plays what the speaker plays.
+  in" since the start may be wrong: until it has once said "empty" the speaker is never silenced for it, it plays what
+  the speaker plays until somebody chooses Line Out, and it is not offered as the better output. While it says "empty"
+  it plays what the speaker plays.
 - **Microphone (rear)**, **Microphone (front)**, **Microphone** (a jack at the side), **Line In**: a device for every
   input jack, in the sizes and rates that the ADCs have, as many at a time as there are ADCs (two on the ALC1220). Input
   volume is the ADC's amplifier; microphone jacks have a fixed boost on top (two of the pin's steps, 20 dB on Realtek's).

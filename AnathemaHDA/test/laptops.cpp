@@ -20,6 +20,7 @@ static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vecto
 uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
 static int deaf;	// a pin that doesn't answer what is in it
+static int dead;	// a part of the codec that answers nothing
 static int nonsense; static std::vector<Codec> everyChip;	// one answer in this many is anything at all
 static uint32_t verb(uint32_t v)
 {
@@ -61,7 +62,7 @@ void hostDelay()
 	if (!answers) return;
 	if (dev && dev->regs && (dev->r16(HDA_IRS) & HDA_IRS_ICB)) {	// one at a time, without the rings
 		uint32_t v = dev->r32(HDA_IC);
-		if (displayAt || (deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09)) return;
+		if (displayAt || (deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) return;
 		if (answers > 0) answers--;
 		dev->w32(HDA_IR, verb(v)); dev->w16(HDA_IRS, HDA_IRS_IRV); return;
 	}
@@ -73,7 +74,7 @@ void hostDelay()
 		if (displayAt && int(v >> 28) == displayAt) { displayTurn(v); continue; }
 		if (spoken) spoken->push_back(v);
 		if (displayAt) displayLate();
-		if (deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) continue;
+		if ((deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) continue;
 		answer(verb(v), v >> 28);
 	}
 }

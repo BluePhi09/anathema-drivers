@@ -22,7 +22,7 @@ enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystem
 	kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2 };
 #define FOURCC(a, b, c, d) ((UInt32)(a) << 24 | (b) << 16 | (c) << 8 | (d))
 enum : UInt32 { kIOAudioSelectorControlSelectionValueInternalSpeaker = FOURCC('i','s','p','k'),
-	kIOAudioSelectorControlSelectionValueHeadphones = FOURCC('h','d','p','n'), kIOAudioSelectorControlSelectionValueLine = FOURCC('l','i','n','e'),
+	kIOAudioSelectorControlSelectionValueHeadphones = FOURCC('h','d','p','n'), kIOAudioSelectorControlSelectionValueExternalSpeaker = FOURCC('e','s','p','k'), kIOAudioSelectorControlSelectionValueLine = FOURCC('l','i','n','e'),
 	kIOAudioSelectorControlSelectionValueInternalMicrophone = FOURCC('i','m','i','c'),
 	kIOAudioSelectorControlSelectionValueExternalMicrophone = FOURCC('e','m','i','c'), kIOAudioDeviceTransportTypeBuiltIn = FOURCC('b','l','t','n'), kIOAudioDeviceTransportTypeHdmi = FOURCC('h','d','m','i') };
 enum { kIOAudioStreamDirectionOutput, kIOAudioStreamDirectionInput, kIOAudioControlUsageOutput, kIOAudioControlUsageInput,

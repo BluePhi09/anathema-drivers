@@ -1,7 +1,7 @@
 // A PC with a speaker inside and a line out, as Dell's OptiPlex 3040 has them: which one plays, what it is called, and the
 // line out as a device of its own where it has a converter of its own. Asks only what macOS and an ear would.
 static const int kSpk = 0x14, kLine = 0x1b, kHP = 0x21;
-static UInt32 kISpk = kIOAudioSelectorControlSelectionValueInternalSpeaker, kILine = kIOAudioSelectorControlSelectionValueLine, kIHP = kIOAudioSelectorControlSelectionValueHeadphones;
+static UInt32 kISpk = kIOAudioSelectorControlSelectionValueInternalSpeaker, kILine = kIOAudioSelectorControlSelectionValueLine, kIHP = kIOAudioSelectorControlSelectionValueHeadphones, kESpk = kIOAudioSelectorControlSelectionValueExternalSpeaker;
 
 static int streamAt(int nid, int depth = 0)	// the stream that is heard at a pin, 0: silence
 {
@@ -64,7 +64,7 @@ static void twoDevices(const char *name)
 	ok(level(kSpk) == level(kLine), "%s: the line out does not follow the volume", when);
 	when = "just plugged in"; event(kLine, true); dev->interrupt(dev, nullptr, 0); SOUND(kSpk);	// it plays on without a gap
 	when = "plugged in"; jackTo(kLine, true); auto *line = lineOut(); if (!ok(line, "no line out with a plug in it")) return;
-	called(out, kISpk, "Internal Speakers"); called(line, kILine, "Line Out"); SOUND(kSpk); SILENCE(kLine);
+	called(out, kISpk, "Internal Speakers"); called(line, kESpk, "Line Out"); SOUND(kSpk); SILENCE(kLine);
 	ok(line->tag != out->tag && line->index != out->index, "both use one stream");
 	when = "both play"; line->startAudioEngine(); SOUND(kSpk); ok(streamAt(kSpk) == out->tag && streamAt(kLine) == line->tag, "the speaker plays stream %d, the line out %d", streamAt(kSpk), streamAt(kLine));
 	turn(control(line, 1), 70); turn(control(out, 1), 50); int s = level(kSpk), l = level(kLine); ok(s != l, "one volume for both");
@@ -131,8 +131,17 @@ static void allLineOuts()
 	ok(two >= 6, "only %d of the ways gave a line out of its own", two);
 
 	// jacks that are wrong or cannot say: never silence, never the default output by itself
-	chip = dell; when = "always plugged in"; if (begin(when, true)) { SOUND(kSpk); called(mainOut(), kISpk, "Internal Speakers"); auto *l = lineOut(); if (ok(l, "no line out")) { ok(!control(l, 3), "macOS would take it for the best output"); l->startAudioEngine(); SOUND(kLine); SOUND(kSpk); }
+	chip = dell; when = "always plugged in"; if (begin(when, true)) { SOUND(kSpk); called(mainOut(), kISpk, "Internal Speakers"); auto *l = lineOut(); if (ok(l, "no line out")) { ok(!control(l, 3), "macOS would take it for the best output"); auto *o = mainOut(); int at = 0;
+		// speakers that were plugged in all the time play too, until somebody uses the line out
+		for (int i = 0; i < 2; i++) { ok(streamAt(kSpk) == o->tag && streamAt(kLine) == o->tag && level(kLine) == level(kSpk), "%s: %d at %d and %d at %d", when, streamAt(kSpk), level(kSpk), streamAt(kLine), level(kLine)); turn(control(o, 1), 50); i || (sleepNow(true), 1); }
+		turn(control(l, 1), 70); ok(level(kLine) == level(kSpk), "the slider of a line out that nobody uses"); turn(control(o, 2), 1); SILENCE(kSpk); SILENCE(kLine); turn(control(o, 2), 0); jackTo(kHP, true); SILENCE(kSpk); SILENCE(kLine); SOUND(kHP); jackTo(kHP, false); SOUND(kLine); at = level(kSpk);
+		o->stopAudioEngine(); SILENCE(kLine); o->startAudioEngine(); SOUND(kLine);
+		l->startAudioEngine(); ok(streamAt(kLine) == l->tag && streamAt(kSpk) == o->tag && level(kSpk) == at && level(kLine) > at, "used: %d at %d, the speaker %d at %d", streamAt(kLine), level(kLine), streamAt(kSpk), level(kSpk));
+		l->stopAudioEngine(); SILENCE(kLine); SOUND(kSpk); sleepNow(true); SILENCE(kLine); SOUND(kSpk); }
 		sleepNow(true); SOUND(kSpk); ok(lineOut(), "gone after a sleep"); }
+	// a line out that does not start was not used: the speakers in it go on with the others
+	chip = dell; when = "always plugged in, no start"; if (begin(when, true)) { auto *o = mainOut(), *l = lineOut(); int dac = 0; for (int i = 0; i < dev->codec.dacs.groups[0].nconv; i++) if (dev->lineDacs & (1u << i)) dac = dev->codec.dacs.groups[0].conv[i];
+		if (ok(l && dac, "no line out")) { dead = dac; ok(l->startAudioEngine() != kIOReturnSuccess, "started with dac %02x dead", dac); dead = 0; o->stopAudioEngine(); o->startAudioEngine(); ok(streamAt(kLine) == o->tag && level(kLine) == level(kSpk), "%s: %d at %d", when, streamAt(kLine), level(kLine)); SOUND(kSpk); } }
 	chip = dell; chip.n[kLine].pin &= ~4u; when = "cannot tell"; if (begin(when, false)) { SOUND(kSpk); called(mainOut(), kISpk, "Internal Speakers"); ok(lineOut(), "no line out"); }
 	chip = one; when = "one converter, always plugged in"; if (begin(when, true)) { SOUND(kSpk); SOUND(kLine); called(mainOut(), kILine, "Line Out"); jackTo(kHP, true); SILENCE(kSpk); SILENCE(kLine); jackTo(kHP, false); SOUND(kSpk); SOUND(kLine); }
 	chip = one; chip.n[kLine].pin &= ~4u; when = "one converter, cannot tell"; if (begin(when, false)) { SOUND(kSpk); SOUND(kLine); called(mainOut(), kISpk, "Internal Speakers"); }

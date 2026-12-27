@@ -116,6 +116,8 @@ private:
 	void lookAtLine();
 	bool canSplit();
 	bool lineShown() const { return engines[kAnaHDALine] != nullptr; }
+	bool lineOwn() const;
+	bool routeLine();
 	bool sounds(AnaHDAWay way) const;
 	void jacksChanged(bool first);
 	void showLine();
@@ -176,6 +178,7 @@ private:
 	// a PC with a speaker inside and a line out
 	bool lineIn = false;	// its jack's last answer; true for one that cannot tell and has a device of its own
 	bool lineEmpty = false;	// its jack has said "empty" once: then "plugged in" can be believed
+	bool lineUsed = false;	// somebody has chosen the line out as a device: it plays only its own sound
 	bool split = false;	// the line out has converters of its own, and is a device while something is plugged in
 	uint32_t lineDacs = 0;	// which of the group's
 	bool lineMuted = false;
@@ -209,6 +212,8 @@ public:
 
 	UInt32 getCurrentSampleFrame() override;
 	IOReturn performAudioEngineStart() override;
+	IOReturn begin();
+	IOReturn refused = kIOReturnSuccess;	// why the last start failed
 	IOReturn performAudioEngineStop() override;
 	IOReturn performFormatChange(IOAudioStream *s, const IOAudioStreamFormat *f, const IOAudioSampleRate *r) override;
 	IOReturn clipOutputSamples(const void *mixBuf, void *sampleBuf, UInt32 firstSampleFrame, UInt32 numSampleFrames,

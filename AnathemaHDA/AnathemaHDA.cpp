@@ -696,7 +696,7 @@ void AnathemaHDADevice::applyVolume()
 	// the DACs of the surround jacks are not in azalia's group
 	for (int i = split ? 0 : 1; i < g->nconv; i++) {
 		if (split)
-			level(lineShown() && (lineDacs & (1u << i)) ? kAnaHDALineOut : way);
+			level(lineOwn() && (lineDacs & (1u << i)) ? kAnaHDALineOut : way);
 		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps)
 			azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc);
 	}
@@ -716,10 +716,29 @@ void AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
 	azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
 }
 
+// Does the line out play its own sound? A jack that has never said "empty" may have had speakers in it since the start:
+// they play what the built-in output plays, as with one converter, until somebody chooses the line out. From then on the
+// two are apart: whoever goes back to the speakers wants only those.
+bool AnathemaHDADevice::lineOwn() const
+{
+	return lineShown() && (lineEmpty || lineUsed);
+}
+
+// the line out goes over to its own sound or back: silent in between
+bool AnathemaHDADevice::routeLine()
+{
+	for (int i = 0; i < nOut[kAnaHDALineOut]; i++)
+		setOutputPin(outPins[kAnaHDALineOut][i], false);
+	bool ok = connectOutputs();
+	applyVolume();
+	applyOutput();
+	return ok;
+}
+
 // is this way heard now, if nothing is muted
 bool AnathemaHDADevice::sounds(AnaHDAWay w) const
 {
-	if (w == kAnaHDALineOut && lineShown())
+	if (w == kAnaHDALineOut && lineOwn())
 		return true;
 	if (w == way)
 		return true;
@@ -730,7 +749,7 @@ bool AnathemaHDADevice::sounds(AnaHDAWay w) const
 
 void AnathemaHDADevice::applyOutput()
 {
-	auto on = [&](int w) { return sounds((AnaHDAWay)w) && !(w == kAnaHDALineOut && lineShown() ? lineMuted : muted); };
+	auto on = [&](int w) { return sounds((AnaHDAWay)w) && !(w == kAnaHDALineOut && lineOwn() ? lineMuted : muted); };
 
 	// the pins that go silent first
 	for (int pass = 0; pass < 2; pass++)
@@ -743,7 +762,7 @@ void AnathemaHDADevice::applyOutput()
 		const convgroup_t *g = &codec.dacs.groups[0];
 		for (int i = 0; i < g->nconv; i++)
 			if (codec.w[g->conv[i]].outamp_cap & COP_AMPCAP_MUTE) {
-				muteAmp(g->conv[i], true, 0, lineShown() && (lineDacs & (1u << i)) ? lineMuted : muted);
+				muteAmp(g->conv[i], true, 0, lineOwn() && (lineDacs & (1u << i)) ? lineMuted : muted);
 				changed = true;
 			}
 	} else {
@@ -756,7 +775,7 @@ void AnathemaHDADevice::applyOutput()
 			}
 		}
 	}
-	if (changed && (!muted || (lineShown() && !lineMuted)))
+	if (changed && (!muted || (lineOwn() && !lineMuted)))
 		applyVolume();	// azalia does not move an amplifier that is muted
 }
 
@@ -772,7 +791,7 @@ bool AnathemaHDADevice::connectOutputs()
 	bool ok = true;
 
 	for (int i = 0; i < g->nconv; i++) {
-		const AnathemaHDAEngine *e = engines[lineShown() && (lineDacs & (1u << i)) ? kAnaHDALine : kAnaHDAOutput];
+		const AnathemaHDAEngine *e = engines[lineOwn() && (lineDacs & (1u << i)) ? kAnaHDALine : kAnaHDAOutput];
 		uint16_t fmt = 0;
 		UInt32 want = 0;
 		if (e && e->running && !azalia_params2fmt(e->rate, e->bits, e->channels, &fmt))
@@ -962,9 +981,7 @@ void AnathemaHDADevice::showLine()
 		LOG("no stream is free for the line out");
 	}
 	LOG("the line out is %s", lineShown() ? "a device now" : "no device now");
-	connectOutputs();
-	applyVolume();
-	applyOutput();
+	routeLine();
 }
 
 void AnathemaHDADevice::askForJackEvents()
@@ -1408,9 +1425,12 @@ const char *AnathemaHDAEngine::name() const
 
 // System Settings lists a built-in device once for each source it has, all under the name of the one in use: so there
 // is only ever the one in use
+// The line out as an output of its own says "external speaker": measured, macOS 27.3 then makes it the default output the first time
+// something is plugged in. With "line" it stays with the inner speaker until somebody chooses the line out once.
 UInt32 AnathemaHDAEngine::sourceCode() const
 {
-	return input() ? hda->inputs[jack].code : kind == kAnaHDALine || hda->way == kAnaHDALineOut ? kIOAudioSelectorControlSelectionValueLine :
+	return input() ? hda->inputs[jack].code : kind == kAnaHDALine ? kIOAudioSelectorControlSelectionValueExternalSpeaker :
+	       hda->way == kAnaHDALineOut ? kIOAudioSelectorControlSelectionValueLine :
 	       hda->way == kAnaHDAHeadphones ? kIOAudioSelectorControlSelectionValueHeadphones : kIOAudioSelectorControlSelectionValueInternalSpeaker;
 }
 
@@ -1609,6 +1629,16 @@ bool AnathemaHDAEngine::connectScreen()
 
 IOReturn AnathemaHDAEngine::performAudioEngineStart()
 {
+	IOReturn r = begin();
+
+	if (r && r != refused)	// once for each reason: macOS may ask again and again
+		LOG("%s does not start: %x", sourceName(), r);
+	refused = r;
+	return r;
+}
+
+IOReturn AnathemaHDAEngine::begin()
+{
 	UInt32 ctl = sd(HDA_SD_CTL), bytes = kFrames * frameBytes;
 	uint16_t fmt = 0;
 
@@ -1658,8 +1688,15 @@ IOReturn AnathemaHDAEngine::performAudioEngineStart()
 			return kIOReturnError;
 	} else if (hda->split && kind != kAnaHDADigital) {
 		running = true;
-		if (!hda->connectOutputs()) {
+		bool first = kind == kAnaHDALine && !hda->lineOwn();
+		if (first)
+			hda->lineUsed = true;
+		if (!(first ? hda->routeLine() : hda->connectOutputs())) {
 			running = false;
+			if (first) {
+				hda->lineUsed = false;
+				hda->routeLine();
+			}
 			return kIOReturnError;
 		}
 	} else {
