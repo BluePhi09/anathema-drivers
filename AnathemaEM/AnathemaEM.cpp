@@ -63,6 +63,7 @@
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
 #include "../shared/irq_storm.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
 #include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
@@ -176,6 +177,10 @@ public:
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
         if (provider == pci && provider->isOpen(this)) provider->close(this);
         return IOEthernetController::didTerminate(provider, options, defer);
+    }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
     }
     void free() override;
 
