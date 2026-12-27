@@ -58,14 +58,15 @@ static inline bool flipDone(Flip *f, const FlipPlane *p, uint64_t seq, uint64_t 
 	return true;
 }
 
-// the software drawing's screen again. program false: the caller sets the plane itself (a mode set, power)
+// the software drawing's screen again. program false: the caller sets the plane itself (a mode set, power). p NULL: the plane
+// doesn't run, or the chip doesn't say so: flipAgain does it when it does
 static inline void flipHome(Flip *f, const FlipPlane *p, bool program)
 {
 	if (!program) f->homing = false;
 	if (!f->n || f->front < 0) return;                   // no screens of ours yet, or not on one
 	f->front = -1;
 	f->homing = program;
-	if (program) p->set(p->ctx, f->home);
+	if (program && p) p->set(p->ctx, f->home);
 }
 
 // Once a second: a write can be lost (a chip that does not answer for a while), and the way home is asked for only once. Without

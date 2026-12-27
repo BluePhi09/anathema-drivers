@@ -493,7 +493,7 @@ void intelFlipHome(FBHW *h, bool program)
 	if (!in || !in->flipLock) return;
 	FlipPlane p = plane(h);
 	IOLockLock(in->flipLock);
-	flipHome(&in->flip, &p, program && planeRuns(h));
+	flipHome(&in->flip, planeRuns(h) ? &p : nullptr, program);
 	IOLockUnlock(in->flipLock);
 }
 
