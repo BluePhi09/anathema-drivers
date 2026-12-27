@@ -26,6 +26,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "../shared/anx_off.h"
 #include "../shared/fw_file.h"
 #include "btfw.h"
+#include "btid.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaBTFirmware: " fmt "\n", ##__VA_ARGS__)
 
@@ -120,6 +121,7 @@ private:
 	void letGo();
 	bool endLoad();
 	void giveBack();
+	void showAs();
 	void quiet();
 	bool haveFiles();
 	void work();
@@ -408,6 +410,20 @@ void AnathemaBTFirmware::giveBack()
 	letGo();
 }
 
+/* before giveBack(): from then on Apple's service may look. It reads the node's properties, not the descriptor; we, and
+ * the pipes, go by the descriptor. The properties end with the node, so every plugging in and every reset comes through
+ * here again */
+void AnathemaBTFirmware::showAs()
+{
+	uint32_t to = btid_shown(ids);
+	if (to == ids || anxOff("btid"))
+		return;
+	dev->setProperty("AnathemaBTOwnId", ids, 32);
+	dev->setProperty("idVendor", to >> 16, 16);
+	dev->setProperty("idProduct", to & 0xffff, 16);
+	LOG("%04x:%04x is shown to macOS as %04x:%04x", ids >> 16, ids & 0xffff, to >> 16, to & 0xffff);
+}
+
 /* nobody writes into our memory any more, and no completion comes */
 void AnathemaBTFirmware::quiet()
 {
@@ -481,8 +497,10 @@ bool AnathemaBTFirmware::start(IOService *provider)
 	}
 	if (why) {
 		LOG("%04x:%04x %s", vendor, product, why);
-		if (st != BTFW_FAILED)
+		if (st != BTFW_FAILED) {
 			remember({ location, ids, 0, 0, 0 });
+			showAs();
+		}
 		giveBack();
 		super::stop(provider);
 		return false;
@@ -592,6 +610,7 @@ void AnathemaBTFirmware::work()
 			LOG("%s loaded in %llu ms", core.files[0], nowMs() - t);
 		remember({ location, ids, 0, 0, 0 });
 		dev->setProperty(kReady, kOSBooleanTrue);
+		showAs();
 		giveBack();
 		if (!endLoad() && terminate(kIOServiceSynchronous))
 			dev->registerService();

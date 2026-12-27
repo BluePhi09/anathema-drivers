@@ -3,6 +3,8 @@
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 tmp=$(mktemp -d); trap 'rm -r -- "$tmp"' EXIT
+${CC:-gcc} -Wall -Wextra -Werror -o "$tmp/id" "$here/test_id.c"
+"$tmp/id"
 for t in hand btfw mtk qca; do
 	${CC:-gcc} -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -Wno-format-truncation \
 	    -o "$tmp/$t" "$here/test_$t.c" "$here/model.c" "$here"/../btfw.c "$here"/../btfw_intel.c "$here"/../btfw_rtl.c "$here"/../btfw_mtk.c "$here"/../btfw_qca.c
