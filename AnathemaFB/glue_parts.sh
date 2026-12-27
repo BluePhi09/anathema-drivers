@@ -6,8 +6,8 @@ cd "$(dirname "$0")"
 sed -n '/^bool AnathemaFB::start(/,/kFBVirtio || hw.kind == kFBSvga || hw.kind == kFBBochs) {/p' AnathemaFB.cpp | sed '$d' > "$1/fb_parts.inc"
 [ -s "$1/fb_parts.inc" ] || { echo "glue_parts: no start in AnathemaFB.cpp"; exit 1; }
 printf '\treturn true;\n}\n' >> "$1/fb_parts.inc"
-for f in irqFilter plugSettled registerForInterruptType unregisterInterrupt getDDCBlock setCursorImage; do
-	sed -n "/^[a-zA-Z]* AnathemaFB::$f(/,/^}/p" AnathemaFB.cpp > "$1/one.inc"
+for f in irqFilter pullLeft plugSettled registerForInterruptType unregisterInterrupt getDDCBlock setCursorImage; do
+	sed -n "/^[a-zA-Z0-9_]* AnathemaFB::$f(/,/^}/p" AnathemaFB.cpp > "$1/one.inc"
 	[ -s "$1/one.inc" ] || { echo "glue_parts: no $f in AnathemaFB.cpp"; exit 1; }
 	cat "$1/one.inc" >> "$1/fb_parts.inc"
 done

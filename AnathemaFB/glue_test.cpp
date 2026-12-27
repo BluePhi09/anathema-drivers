@@ -115,6 +115,9 @@ struct AnathemaFB : IOFramebuffer {
 	uint64_t vblanks = 0, vblankAt = 0;
 	bool poweredOff = false, monitorIn = false, seen = false;
 	void monitorSeen(bool there) { seen = there; }
+	uint64_t goneAt = 0, ms = 5000;
+	uint64_t uptimeMS() { return ms; }
+	uint32_t pullLeft();
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	void setProperty(const char *, unsigned long long, int = 0) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
@@ -237,13 +240,43 @@ static void testPlugTold()
 	fb.plugTimer = &t;
 	fb.hw.kind = kFBIntelHSW;
 	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess);
-	const int says[5] = {1, 3, 2, 4, 5}, calls[5] = {1, 2, 2, 2, 2};
+	const int says[5] = {4, 3, 2, 4, 5}, calls[5] = {0, 1, 1, 1, 1};
 	for (int i = 0; i < 5; i++) {
 		fb.plugAsked = true;
 		replugSays = says[i];
 		AnathemaFB::plugSettled(&fb, &t);
 		CHECK(l.calls == calls[i]);
 	}
+	// pulled: the lid's rule hears of it at once, macOS four seconds later, once
+	const int before = l.calls;
+	replugSays = 1;
+	lookIn = 9000;                                             // the next look is later than macOS has to hear
+	fb.plugAsked = true;
+	there = false;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(!fb.seen && l.calls == before && fb.pullLeft() == 4000 && t.ms == 4000);
+	replugSays = 4;
+	fb.ms += 3999;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before && fb.pullLeft() == 1);
+	fb.ms += 1;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 1 && !fb.pullLeft());
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 1);
+	// put back before macOS heard: told of a monitor, never that it was gone
+	replugSays = 1;
+	fb.plugAsked = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	replugSays = 3;
+	there = true;
+	fb.plugAsked = true;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 2 && !fb.pullLeft());
+	replugSays = 4;
+	fb.ms += 9000;
+	AnathemaFB::plugSettled(&fb, &t);
+	CHECK(l.calls == before + 2);
 	// the lid's rule: seen at this look, or not; asleep nobody looks
 	CHECK(fb.seen);
 	there = false;
