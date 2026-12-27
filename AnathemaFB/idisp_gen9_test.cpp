@@ -92,6 +92,36 @@ struct Chip {
 		return q < 1 || dco > mid * 1.0101 || dco < mid * 0.9399 ? 0 : dco / (P[b >> 2 & 7] * q * K[b >> 5 & 3]) / 5;
 	}
 	double frameUs() { double m = cold ? pixelMHz() : 0; return !cold ? 16667 : m ? ((at(0x60000) >> 16) + 1.0) * ((at(0x6000C) >> 16) + 1.0) / m : 1e12; }
+	// interrupts: IIR (with a second event behind it) & IER of the pipe and the ports -> MASTER_INT_CTL -> one message when that rises
+	uint32_t behind = 0, messages = 0;
+	bool told = false;
+	uint32_t pi(uint32_t reg) const { return 0x44400 + 0x10 * (uint32_t)p + reg; }
+	uint32_t waits() { return (at(pi(8)) & at(pi(12)) ? 1u << (16 + p) : 0) | (hi[0xC4008] & hi[0xC400C] ? 1u << 23 : 0); }
+	void line() { const bool now = at(0x44200) & kOn && waits(); if (now && !told) messages++; told = now; }
+	void vblank()
+	{
+		if (at(pi(4)) & 1) return;
+		if (at(pi(8)) & 1) behind |= 1;
+		at(pi(8)) |= 1;
+		line();
+	}
+	void plug(int socket, bool in)
+	{
+		plugged = in ? plugged | 1u << socket : plugged & ~(1u << socket);
+		if (!(hi[0xC4030] & 0x10u << (8 * (socket - 1)))) return;      // no detection there
+		hi[0xC4030] |= 2u << (8 * (socket - 1));
+		if (!(hi[0xC4004] & 1u << (20 + socket))) hi[0xC4008] |= 1u << (20 + socket);
+		line();
+	}
+	bool irqWr(uint32_t a, uint32_t v, uint32_t was)
+	{
+		if (a == pi(8)) { at(a) = (was & ~v) | (behind & v); behind &= ~v; }
+		else if (a == 0xC4008) hi[a] = was & ~v;
+		else if (a == 0xC4030) hi[a] = (v & ~0x030303u) | (was & 0x030303 & ~v);
+		else if (a != 0x44200 && a != pi(4) && a != pi(12) && a != 0xC4004 && a != 0xC400C) return false;
+		line();
+		return true;
+	}
 	uint32_t coldRd(uint32_t a, uint32_t v)
 	{
 		if (a == 0x138124) return stuck == kMailBusy || us - mailAt < 20 ? v : v & ~kOn;
@@ -221,6 +251,7 @@ struct Chip {
 		if (zeroAt && reads + writes >= zeroAt) return 0;
 		uint32_t v = a >= 0xB0000 ? hi[a] : at(a);
 		if (cold) v = coldRd(a, v);
+		if (a == 0x44200) v = (v & kOn) | waits();
 		if (a == 0x70008 + T()) v = (v & ~(1u << 30)) | (pipeRuns ? 1u << 30 : 0);
 		if (a == 0x70040 + T()) v = (uint32_t)frames;
 		if (a == 0x70048 + T()) v = (uint32_t)((uint32_t)frames * frameUs());
@@ -241,7 +272,7 @@ struct Chip {
 		bool planes = false;
 		for (uint32_t i = 1; i < 4; i++) planes = planes || at(0x70080 + t + 0x100 * i) & kOn;
 		(far ? hi[a] : at(a)) = v;
-		if (cold && coldWr(a, v, was)) return;
+		if (irqWr(a, v, was) || (cold && coldWr(a, v, was))) return;
 		if (a == 0x64010 + D()) { at(a) = v & ~(1u << 30 | 1u << 28 | 1u << 25); if (v & kOn) aux(); return; }     // done and errors: cleared by ones
 		if (a > 0x64010 + D() && a < 0x64028 + D()) return;
 		if (a == 0x70008 + t) {
@@ -977,6 +1008,82 @@ static void coldSweeps()
 		}
 }
 
+static void interrupts()
+{
+	for (int p = 0; p < 3; p++) {                          // the firmware's picture: a vertical blank, no sockets
+		Chip c = chip(p, 1 + p % 3, kDVI);
+		IDisp d = open(c);
+		CHECK(idGen9Arm(&d), "arm\n%s", c.log.c_str());
+		idIrqDisable(&d);
+		c.vblank();
+		CHECK(!c.messages && idIrq(&d) == 0 && !idIrqCheck(&d), "before it is asked for");
+		idIrqEnable(&d, true, true);
+		CHECK(d.irqBits && !d.irqHpd && !c.hi[0xC400C] && !c.hi[0xC4030], "sockets nobody looks at");
+		for (uint32_t i = 1; i < 20; i++) {
+			c.vblank();
+			CHECK(c.messages == i && idIrq(&d) == kIDEvVblank, "pipe %d: frame %u, %u messages", p, i, c.messages);
+			CHECK(!idIrqCheck(&d), "nothing wrong");
+		}
+		c.messages = 0;
+		c.vblank();
+		c.vblank();                                          // the second waits behind the first: a new message, or it all stops
+		CHECK(idIrq(&d) == kIDEvVblank && c.messages == 2 && idIrq(&d) == kIDEvVblank && !c.at(c.pi(8)), "two at once: %u messages", c.messages);
+		CHECK(idSetPower(&d, false) && !d.on && idSetPower(&d, true) && d.on, "off and on\n%s", c.log.c_str());
+		c.vblank();
+		CHECK(idIrq(&d) == kIDEvVblank, "after the screen slept");
+		// each register lost alone, and a message lost
+		for (uint32_t a : {0x44200u, c.pi(4), c.pi(12)}) {
+			const uint32_t good = c.at(a);
+			c.at(a) = a == c.pi(4) ? ~0u : 0;
+			CHECK(idIrqCheck(&d) && c.at(a) == good && !idIrqCheck(&d), "%05x: %08x", a, c.at(a));
+		}
+		c.vblank();
+		c.messages = 0;
+		CHECK(idIrqCheck(&d) && c.messages == 0, "an event that nobody served");
+		c.vblank();
+		CHECK(c.messages == 1 && idIrq(&d) == kIDEvVblank, "and on it goes");
+		// a cause that never clears
+		uint32_t n = 0, ev = 0;
+		while (n < 20000 && !(ev & kIDEvStorm)) { c.vblank(); ev = idIrq(&d, 5); n++; }
+		CHECK(ev & kIDEvStorm && d.irqOff && !(c.at(0x44200) & kOn) && !c.at(c.pi(12)), "%u without an end", n);
+		idIrqEnable(&d, true, true);
+		CHECK(!(c.at(0x44200) & kOn), "off stays off");
+	}
+	{	// started from nothing: the sockets too
+		Chip c = nothing(kReset, 2, false);
+		IDisp d = driver(c);
+		FBMode list[16];
+		CHECK(idEdidModes(kEdid, 128, list, 16) > 3 && idColdStart(&d) && mode(&d, list[0]), "start\n%s", c.log.c_str());
+		idIrqEnable(&d, true, true);
+		c.plug(2, false);
+		CHECK(c.messages == 1 && idIrq(&d) == kIDEvHotplug && d.plugSeen == 4 && !idPlugged(&d) && !c.hi[0xC4008], "pulled out: %u", c.messages);
+		c.plug(2, true);
+		c.vblank();
+		CHECK(idIrq(&d) == (kIDEvHotplug | kIDEvVblank) && idPlugged(&d) == 4, "back, in the same moment as a frame");
+		c.plug(1, true);
+		CHECK(idIrq(&d) == kIDEvHotplug && d.plugSeen == 6, "another socket: %x", d.plugSeen);
+		c.plug(1, false);
+		idIrq(&d);
+		CHECK(mode(&d, list[1]), "a mode\n%s", c.log.c_str());
+		c.messages = 0;
+		c.vblank();
+		CHECK(c.messages == 1 && idIrq(&d) == kIDEvVblank, "after a mode set");
+		c.hi[0xC400C] = 0;
+		CHECK(idIrqCheck(&d) && c.hi[0xC400C] == 0xE00000, "the sockets' switch");
+		rules(c, "interrupts");
+		// gone: ones everywhere are no events
+		c.goneAt = c.reads + c.writes + 1;
+		CHECK(idIrq(&d) == 0 && !idIrqCheck(&d), "events of a chip that is gone");
+		c.goneAt = 0;
+		idIrqCheck(&d);
+		idIrqDisable(&d);
+		c.messages = 0;
+		c.vblank();
+		c.plug(2, false);
+		CHECK(!c.messages && !(c.at(0x44200) & kOn) && idIrq(&d) == 0, "off");
+	}
+}
+
 int main()
 {
 	good();
@@ -984,6 +1091,7 @@ int main()
 	cold();
 	leftovers();
 	coldSweeps();
+	interrupts();
 	unarmed();
 	faults();
 	sweeps();

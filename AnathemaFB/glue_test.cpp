@@ -80,7 +80,8 @@ static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
-static bool changed;
+static bool changed, setsModes = true;
+static bool intelSetsModes(FBHW *) { return setsModes; }
 static uint32_t lookIn;
 static bool intelSocketsChanged(FBHW *) { return changed; }
 static uint32_t intelLookAgain(FBHW *) { return lookIn; }
@@ -234,10 +235,30 @@ static void testEdidBlock()
 	CHECK(fb.getDDCBlock(0, 0x2000000, 0, 0, d, &n) == kIOReturnBadArgument);       // * 128 is 0 in 32 bits
 }
 
+// the firmware's picture taken over: its vertical blank comes from the chip, a hot plug nobody would ever tell
+static void testTakenOver()
+{
+	AnathemaFB fb;
+	IOFilterInterruptEventSource src;
+	IOTimerEventSource t;
+	fb.irqSource = &src;
+	fb.plugTimer = &t;
+	Listener l;
+	void *ref = nullptr;
+	setsModes = false;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnUnsupported && !ref);
+	CHECK(fb.registerForInterruptType(kIOFBVBLInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess);
+	AnathemaFB::irqFilter(&fb, nullptr);
+	CHECK(l.calls == 1 && fb.unregisterInterrupt(ref) == kIOReturnSuccess);
+	setsModes = true;
+	CHECK(fb.registerForInterruptType(kIOFBConnectInterruptType, vblank, &l, nullptr, &ref) == kIOReturnSuccess && fb.unregisterInterrupt(ref) == kIOReturnSuccess);
+}
+
 int main()
 {
 	testCursor();
 	testClient();
+	testTakenOver();
 	testStartRefused();
 	testPlugAsleep();
 	testEdidBlock();

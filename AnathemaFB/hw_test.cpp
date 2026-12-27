@@ -198,8 +198,9 @@ bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
 bool idSetMode(IDisp *d, IDState *) { return lightsUp(d); }
 bool idRestoreFirmware(IDisp *) { return true; }
 bool idClockOn(IDisp *d) { return d->io.rd(d->io.ctx, CLOCK) != 0; }
-void idIrqEnable(IDisp *, bool, bool) {}
-void idIrqDisable(IDisp *) {}
+static int irqsOn;
+void idIrqEnable(IDisp *, bool, bool) { irqsOn++; }
+void idIrqDisable(IDisp *) { irqsOn--; }
 bool idIrqCheck(IDisp *) { return false; }
 void idIrqGT(IDisp *, void (*)(void *), void *) {}
 uint32_t idIrq(IDisp *, uint64_t) { return 0; }
@@ -627,6 +628,12 @@ static void testGen9Off()
 		armed = powers = 0;
 		CHECK(intelProbe(&h) && intelStart(&h) && !intelSetsModes(&h));
 		CHECK(armed == !!flag && intelSwitches(&h) == !!flag && !intelDark(&h));
+		// the chip's vertical blank, but nobody who goes round the sockets: the firmware's output stays where it is
+		const int irqs = irqsOn;
+		intelIrqEnable(&h, true);
+		CHECK(irqsOn == irqs + !!flag && intelInterrupts(&h) == !!flag && !intelLookAgain(&h));
+		intelIrqEnable(&h, false);
+		CHECK(irqsOn == irqs);
 		if (!flag) {
 			CHECK(intelPower(&h, false) && intelPower(&h, true) && !powers && I(&h)->d.on);
 			intelStop(&h);

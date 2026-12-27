@@ -617,6 +617,87 @@ bool idi::gen9Power(IDisp *d, bool want)
 	return want ? on(d) : off(d);
 }
 
+// ---- interrupts. Skylake PRM vol. 12, "Interrupt Service Routine", and vol. 2c: MASTER_INT_CTL (what waits, by kind, and one
+// switch for all), DE_PIPE_INTERRUPT (ISR, IMR, IIR, IER of each pipe; an IIR keeps a second event and shows it once cleared),
+// SDE_INTERRUPT and SHOTPLUG_CTL (ports B to D as on Haswell)
+namespace {
+const uint32_t MASTER = 0x44200, MASTER_PCH = 1u << 23, VBLANK_EV = 1;
+inline uint32_t masterPipe(const IDisp *d) { return 1u << (16 + d->pipe); }
+inline uint32_t pipeIrq(const IDisp *d, uint32_t reg) { return 0x44400 + 0x10 * (uint32_t)d->pipe + reg; }
+enum { IMR = 4, IIR = 8, IER = 12 };
+
+void sources(IDisp *d)
+{
+	const uint32_t want = d->irqBits & VBLANK_EV;
+	wr(d, pipeIrq(d, IER), 0);
+	wr(d, pipeIrq(d, IMR), ~want);
+	for (int i = 0; i < 2; i++) { wr(d, pipeIrq(d, IIR), ~0u); (void)rd(d, pipeIrq(d, IIR)); }
+	wr(d, pipeIrq(d, IER), want);
+}
+}
+
+void idi::gen9IrqOn(IDisp *d, bool vblank, bool hotplug)
+{
+	wr(d, MASTER, 0);
+	(void)rd(d, MASTER);
+	d->irqBits = vblank || hotplug ? DE_MASTER | (vblank ? VBLANK_EV : 0) | (hotplug ? DE_PCH : 0) : 0;
+	d->irqHpd = hotplug ? kIDSockets : 0;
+	sources(d);
+	if (const IDPlug *p = idPlug(d)) p->watch(d, d->irqHpd);
+	wr(d, MASTER, d->irqBits & DE_MASTER);
+	(void)rd(d, MASTER);
+}
+
+void idi::gen9IrqOff(IDisp *d)
+{
+	if (d->irqBits) gen9IrqOn(d, false, false);        // never on: the firmware's stay as they are
+}
+
+bool idi::gen9IrqCheck(IDisp *d)
+{
+	const uint32_t m = rd(d, MASTER), want = d->irqBits & VBLANK_EV, hpd = d->irqHpd << 20;
+	const bool sockets = idPlug(d) != nullptr;         // else those registers are the firmware's
+	if (m == ~0u) return false;                        // no chip answers: next time
+	if (m >> 31 && !(m & (masterPipe(d) | MASTER_PCH)) && rd(d, pipeIrq(d, IMR)) == ~want && rd(d, pipeIrq(d, IER)) == want &&
+	    (!sockets || (rd(d, SDEIMR) == ~hpd && rd(d, SDEIER) == hpd))) return false;
+	wr(d, MASTER, 0);
+	(void)rd(d, MASTER);
+	sources(d);
+	if (sockets) {                                     // not watch(): an event that waits there is still to come
+		wr(d, SDEIMR, ~hpd);
+		wr(d, SDEIER, hpd);
+	}
+	wr(d, MASTER, DE_MASTER);                          // off and on: what stands there makes a new message
+	(void)rd(d, MASTER);
+	return true;
+}
+
+uint32_t idi::gen9Irq(IDisp *d, uint64_t ms)
+{
+	uint32_t ev = 0;
+	wr(d, MASTER, 0);
+	const uint32_t m = rd(d, MASTER);
+	const bool gone = m == ~0u;
+	if (d->irqHpd) wr(d, SDEIER, 0);                   // as in idIrq()
+	if (!gone && d->irqHpd && m & MASTER_PCH)
+		if (const uint32_t at = idPlug(d)->event(d)) { d->plugSeen |= at; ev |= kIDEvHotplug; }
+	if (!gone && m & masterPipe(d)) {
+		const uint32_t is = rd(d, pipeIrq(d, IIR));
+		wr(d, pipeIrq(d, IIR), is);
+		if (is != ~0u && is & d->irqBits & VBLANK_EV) ev |= kIDEvVblank;
+	}
+	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = 0; }
+	if (!gone && m & (masterPipe(d) | MASTER_PCH) && ++d->irqCount > 5000) {
+		gen9IrqOn(d, false, false);
+		d->irqOff = true;
+		return kIDEvStorm;
+	}
+	wr(d, MASTER, DE_MASTER);
+	(void)rd(d, MASTER);
+	if (d->irqHpd) wr(d, SDEIER, d->irqHpd << 20);
+	return ev;
+}
+
 bool idGen9Arm(IDisp *d)
 {
 	d->g9 = IDGen9Out{};

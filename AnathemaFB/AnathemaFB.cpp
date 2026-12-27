@@ -328,10 +328,10 @@ bool AnathemaFB::start(IOService *provider)
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
-	if (hw.intel && intelSetsModes(&hw)) startInterrupts();
+	if (hw.intel && intelInterrupts(&hw)) startInterrupts();
 	if (hw.intel && intelSwitches(&hw) && getWorkLoop() && (darkTimer = IOTimerEventSource::timerEventSource(this, stillDark)) &&
 	    getWorkLoop()->addEventSource(darkTimer) != kIOReturnSuccess) OSSafeReleaseNULL(darkTimer);
-	if (hw.kind == kFBIntelHSW && (flipLoop = IOWorkLoop::workLoop())) {
+	if ((hw.kind == kFBIntelHSW || irqSource) && (flipLoop = IOWorkLoop::workLoop())) {
 		flipTimer = IOTimerEventSource::timerEventSource(this, flipTick);
 		if (flipTimer && flipLoop->addEventSource(flipTimer) == kIOReturnSuccess) flipTimer->setTimeoutMS(1000);
 	}
@@ -499,6 +499,7 @@ void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
 	if (intelIrqOff(&fb->hw)) FB_LOG("intel: the display interrupt doesn't stop: off, no vblank or hot plug events any more");
+	if (!intelSetsModes(&fb->hw)) return;
 	fb->plugAsked = true;
 	fb->plugTimer->setTimeoutMS(500);
 }
@@ -531,7 +532,8 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	if (i < 0 || !(irqSource || (i == 1 && (hw.kind == kFBSvga || plugTimer)))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	const bool have = i == 1 ? hw.kind == kFBSvga || (plugTimer && intelSetsModes(&hw)) : irqSource != nullptr;
+	if (i < 0 || !have) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
 	return kIOReturnSuccess;
@@ -874,7 +876,8 @@ void AnathemaFB::hardwareSleep()
 	if (hw.kind == kFBVirtio) virtioSleep(&hw);
 	if (hw.kind == kFBSvga) svgaSleep(&hw);
 	if (hw.kind == kFBBochs) bochsSleep(&hw);
-	if (hw.intel && intelSetsModes(&hw)) { intelIrqEnable(&hw, false); intelPower(&hw, false); }
+	if (hw.intel) intelIrqEnable(&hw, false);
+	if (hw.intel && intelSetsModes(&hw)) intelPower(&hw, false);
 	poweredOff = true;
 	FB_LOG("sleep: output %u off", hw.head);
 }
@@ -886,7 +889,7 @@ void AnathemaFB::hardwareWake()
 	// unless it sets modes itself (idisp); otherwise the picture does not come back
 	bool ok = hw.kind == kFBBochs ? bochsWake(&hw) : hw.kind == kFBVirtio ? virtioWake(&hw) : hw.kind == kFBSvga ? svgaWake(&hw) :
 	          (intelSetsModes(&hw) || intelSwitches(&hw)) && intelPower(&hw, true);     // Gen9: if its clocks are still there
-	if (hw.intel) intelIrqEnable(&hw, true);
+	if (hw.intel && (ok || intelSetsModes(&hw))) intelIrqEnable(&hw, true);       // the firmware's output: only with its power there
 	poweredOff = false;
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
 }

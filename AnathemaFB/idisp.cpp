@@ -50,9 +50,7 @@ const uint32_t TP_ENHANCED = 1u << 18, TP_PAT1 = 0, TP_PAT2 = 1u << 8, TP_IDLE =
                TP_PAT3 = 4u << 8, TP_IDLE_DONE = 1u << 25;
 // interrupts
 const uint32_t DEIMR = 0x44004, DEIIR = 0x44008, DEIER = 0x4400C, ERR_INT = 0x44040;
-const uint32_t SDEISR = 0xC4000, SDEIMR = 0xC4004, SDEIIR = 0xC4008, SDEIER = 0xC400C, SHOTPLUG = 0xC4030;
 const uint32_t GTIMR = 0x44014, GTIER = 0x4401C, GT_RENDER_USER = 1;
-const uint32_t DE_MASTER = 1u << 31, DE_PCH = 1u << 28;
 
 // DDI buffer settings (intel_ddi_buf_trans.c). DisplayPort: one entry per voltage swing and pre-emphasis step.
 const uint32_t kDPTrans[9][2] = {
@@ -1078,8 +1076,9 @@ static uint32_t gtMaster(const IDisp *d) { return d->gt ? DE_MASTER : 0; }
 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 {
-	if (d->gen != kIDHaswell || d->pipe < 0 || d->irqOff) return;
-	hotplug = hotplug && d->ddi >= 1 && d->ddi <= 3;         // every socket: the cable may come back in another one
+	if (d->pipe < 0 || d->irqOff) return;
+	hotplug = hotplug && idPlug(d) && d->ddi >= 1 && d->ddi <= 3;         // every socket: the cable may come back in another one
+	if (d->gen == kIDGen9) { gen9IrqOn(d, vblank, hotplug); return; }
 	const uint32_t de = (vblank ? 1u << (5 * d->pipe) : 0) | (hotplug ? DE_PCH : 0);
 	wr(d, DEIER, 0);
 	post(d, DEIER);
@@ -1094,7 +1093,7 @@ void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 
 void idIrqDisable(IDisp *d)
 {
-	if (d->gen != kIDHaswell) return;
+	if (d->gen == kIDGen9) { gen9IrqOff(d); return; }
 	wr(d, DEIER, 0);
 	post(d, DEIER);
 	idPlug(d)->watch(d, 0);
@@ -1125,6 +1124,7 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 // idIrq turns the master bit off and on: lose the second write once, or the message itself, and no interrupt comes again
 bool idIrqCheck(IDisp *d)
 {
+	if (d->gen == kIDGen9) return d->irqBits && gen9IrqCheck(d);
 	const uint32_t want = d->irqBits | gtMaster(d), de = d->irqBits & ~DE_MASTER;
 	if (d->gen != kIDHaswell || !want) return false;
 	if (d->gt && d->gtOff && !--d->gtOff) {        // whole words, as below
@@ -1157,6 +1157,7 @@ uint32_t idIrq(IDisp *d, uint64_t ms)
 {
 	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
 	if (!ier) return 0;
+	if (d->gen == kIDGen9) return gen9Irq(d, ms);
 	wr(d, DEIER, ier & ~DE_MASTER);
 	post(d, DEIER);
 	// the PCH interrupt is one level into the CPU's: off while its cause is cleared, or an edge can get lost

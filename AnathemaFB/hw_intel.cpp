@@ -667,6 +667,7 @@ static void gaveUp(FBHW *h)
 
 bool intelSetsModes(FBHW *h) { return I(h) && I(h)->setsModes; }
 bool intelSwitches(FBHW *h) { return I(h) && I(h)->d.g9.armed; }
+bool intelInterrupts(FBHW *h) { return intelSetsModes(h) || intelSwitches(h); }
 bool intelDark(FBHW *h) { return intelSwitches(h) && !I(h)->d.on && !I(h)->d.dead && I(h)->d.g9.onFails < 6; }
 
 // the output off (monitor sleeps) and on again. false: it came back at the firmware's mode, not at the current one
@@ -688,7 +689,7 @@ bool intelPower(FBHW *h, bool on)
 
 void intelIrqEnable(FBHW *h, bool on)
 {
-	if (!intelSetsModes(h)) return;
+	if (!intelInterrupts(h)) return;
 	RegLock l(h);                                  // intelIrqCheck looks at the same registers
 	if (on) idIrqEnable(&I(h)->d, true, true);
 	else idIrqDisable(&I(h)->d);
@@ -718,6 +719,7 @@ bool intelNoMonitor(FBHW *h) { return I(h) && I(h)->none; }
 uint32_t intelLookAgain(FBHW *h)
 {
 	Intel *in = I(h);
+	if (!in->setsModes) return 0;                  // the firmware's output stays on its socket
 	const bool waiting = in->none || in->looks;
 	return in->looks >= 30 ? 30000 : waiting || !in->d.irqHpd ? 2000 : 0;
 }
