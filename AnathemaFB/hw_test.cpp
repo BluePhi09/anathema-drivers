@@ -1090,6 +1090,10 @@ static void testTwo()
 	sets = 0;
 	CHECK(intelReplug(&a) == 2 && !sets && intelReplug(&b) == 2 && sets == 1);
 	CHECK(!I(&a)->d.plugSeen && !I(&a)->plugSeen && !I(&b)->plugSeen && !intelSocketsChanged(&a) && !intelSocketsChanged(&b));
+	// one of the first one's: the second doesn't flicker for it
+	I(&a)->d.plugSeen = 2;
+	sets = 0;
+	CHECK(intelReplug(&a) == 2 && sets == 1 && intelReplug(&b) == 2 && sets == 1);
 	// pulled, and back in another socket, while the first one shows
 	socketsAre(0b0010, 1, 0, 0);
 	later(20);
