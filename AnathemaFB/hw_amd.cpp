@@ -20,6 +20,7 @@ struct Amd {
 	IOBufferMemoryDescriptor *wire;                 // the accelerator family wants pages it can wire, and copies frames there that we don't take (amdFlipPush)
 	uint32_t *line;
 	bool stopped, tried;                            // tried: there are no screens to be had, said once
+	bool away;                                      // the card was given up, and amdLook has seen it
 	uint64_t backNS;                                // when a card that was given up was asked last
 	uint64_t said, softNS;                          // softNS: when WindowServer said that software draws now
 	uint32_t row, from, to;                         // the copy into the screen shown (amdLook)
@@ -243,6 +244,9 @@ uint32_t amdLook(FBHW *h)
 	Amd *a = A(h);
 	uint32_t ms = 200, from, to;
 	IOLockLock(a->lock);
+	// first after as long as any flip gets: the one under way when the card fell silent may still be waiting in it
+	if (a->p.d.dead && !a->away) a->backNS = nowNS() - kBackNS + kAPGiveUpNS;
+	a->away = a->p.d.dead;
 	if (!a->stopped && a->p.d.dead && nowNS() - a->backNS >= kBackNS) {
 		a->backNS = nowNS();
 		if (apBack(&a->p, a->backNS)) FB_LOG("radeon: the card answers again: the picture goes on");

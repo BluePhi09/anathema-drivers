@@ -13,7 +13,9 @@ enum {
 };
 enum : uint32_t {
 	kHubpBlank = 1, kUnderflow = 0x70000000, kUnderflowClear = 0x80000000,
-	kFlipLock = 1, kFlipImmediate = 2, kFlipPending = 0x100, kCrcEn = 1, kCrcCont = 0x10, kGone = 0xffffffff,
+	kFlipLock = 1, kFlipImmediate = 2, kFlipPending = 0x100,
+	kFlipKnown = 0x3ff00303,                 // with those the master lock's state and the delay of "pending"; the rest is stereo and skipped frames: not a plain picture's
+	kCrcEn = 1, kCrcCont = 0x10, kGone = 0xffffffff,
 	kLampOn = 1u << 24, kLampOurs = 1u << 25,
 };
 
@@ -85,7 +87,9 @@ ADResult adTakeOver(ADisp *d)
 	m.preferred = 1;
 	d->strideBytes = (((pitch & 0x3fff) + 1) & ~63u) * 4;        // linear rows are whole 64 pixels; some firmware leaves pixels there, not pixels - 1
 	d->fwAddr = (uint64_t)(sr(d, kAddrHigh) & 0xffff) << 32 | sr(d, kAddr);
+	// a flip writes this back: an odd answer is not kept. 0: the register is left alone (point)
 	d->fwFlip = sr(d, kFlipCntl);
+	if ((d->fwFlip & ~kFlipKnown) || hr(d, kFlipCntl) != d->fwFlip) d->fwFlip = 0;
 	d->fwLamp = lamp(d);
 	if (gone(d)) return kADGone;
 	if (m.srcW < 640 || m.srcH < 400 || m.hActive < 640 || m.vActive < 400 || d->strideBytes < m.srcW * 4 || !d->fwAddr || (d->fwAddr & 0xff))
@@ -125,7 +129,8 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 
 static void point(ADisp *d, uint64_t addr)
 {
-	if (hr(d, kFlipCntl) & (kFlipLock | kFlipImmediate)) hw(d, kFlipCntl, d->fwFlip & ~(kFlipLock | kFlipImmediate | kFlipPending));
+	const uint32_t ours = kFlipLock | kFlipImmediate;
+	if ((d->fwFlip & ours) && (hr(d, kFlipCntl) & ours)) hw(d, kFlipCntl, d->fwFlip & ~(ours | kFlipPending));
 	hw(d, kAddrHigh, (uint32_t)(addr >> 32));
 	hw(d, kAddr, (uint32_t)addr);
 	d->shown = addr;
@@ -159,7 +164,9 @@ bool adFlipDone(ADisp *d)
 {
 	if (!d->taken || gone(d)) return false;
 	// as hubp1_is_flip_pending does: "pending" ends when the address is taken over; the old screen is free only once nothing is read from it any more
-	return !(hr(d, kFlipCntl) & kFlipPending) && pair(d, kEarliest) == d->shown;
+	// Twice: a low half that reads 0 once is the firmware's picture, if that lies at the start of the memory
+	for (int i = 0; i < 2; i++) if ((hr(d, kFlipCntl) & kFlipPending) || pair(d, kEarliest) != d->shown) return false;
+	return true;
 }
 
 ADResult adFlipWait(ADisp *d, uint32_t us)
