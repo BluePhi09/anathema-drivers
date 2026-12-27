@@ -177,13 +177,14 @@ int main(int argc, char **)
 	}
 	{   // asleep between two jobs (nobody should, but another driver can release forcewake): not read, woken again
 		Rig r(v);
-		r.h->awake = false; r.s.reg[FORCEWAKE_ACK] = 0;
-		int e; HgtSpace *a = hgtOpen(r.h.get(), &e); uint64_t q; HgtBatch b{0x10000, 8};
-		CHECK(a && !hgtSubmit(r.h.get(), a, &b, 1, &q));
-		r.run();
-		if (v || r.h->lost) printf("  put to sleep by somebody else: lost %d, resets %llu, dead %d\n", r.h->lost, (unsigned long long)r.h->st.resets, a->dead);
-		CHECK(!r.h->lost && r.h->st.asleep && !r.s.violations);
-		Buf c(r, a, 0x20000, 1); if (!a->dead) { c.store(0x20800, 9); CHECK(!c.go(&q)); r.run(); CHECK(c.p()[512] == 9 && !r.s.violations); }
+		HgtSpace *a = open(r); uint64_t q;
+		{
+			Buf c(r, a, 0x10000, 1); c.store(0x10800, 9);
+			r.h->awake = false; r.s.reg[FORCEWAKE_ACK] = 0;
+			CHECK(!c.go(&q)); r.run();
+			if (v || r.h->lost) printf("  put to sleep by somebody else: lost %d, resets %llu, dead %d, says %u\n", r.h->lost, (unsigned long long)r.h->st.resets, a->dead, c.p()[512]);
+			CHECK(!r.h->lost && !a->dead && c.p()[512] == 9 && r.h->st.asleep && !r.s.violations);
+		}
 		hgtStop(r.h.get());
 	}
 	{   // a client's jobs run in a row while others wait, but not for ever, and nobody's overtake each other
