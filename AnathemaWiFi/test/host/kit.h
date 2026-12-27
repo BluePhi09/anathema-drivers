@@ -7,6 +7,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #pragma once
+#include <sched.h>
 #include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -71,20 +72,21 @@ static inline void clock_interval_to_deadline(uint32_t n, uint32_t scale, uint64
 static inline bool OSCompareAndSwapPtr(void *a, void *b, void *volatile *p) { return __sync_bool_compare_and_swap(p, a, b); }
 
 /* ---- locks ---- */
-struct IOLock { int held; };
+struct IOLock { int held; const void *by; };	/* by: which real thread; a test may have more than one, and those wait for each other */
+inline thread_local char kitSelf;
 struct IOSimpleLock { int held; };
 typedef int IOInterruptState;
 static inline IOLock *IOLockAlloc() { return new IOLock{}; }
 static inline void IOLockFree(IOLock *l) { KIT_CHECK(!l->held, "mutex freed while held"); delete l; }
-static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held, "mutex taken twice"); l->held = 1; }
-static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->held = 0; }
+static inline void IOLockLock(IOLock *l) { kitMayBlock("IOLockLock"); KIT_CHECK(!l->held || l->by != &kitSelf, "mutex taken twice"); while (__sync_lock_test_and_set(&l->held, 1)) sched_yield(); l->by = &kitSelf; }
+static inline void IOLockUnlock(IOLock *l) { KIT_CHECK(l->held, "mutex not held"); l->by = nullptr; __sync_lock_release(&l->held); }
 enum { THREAD_UNINT = 0, THREAD_AWAKENED = 0, THREAD_TIMED_OUT = 1 };
 static inline int IOLockSleepDeadline(IOLock *l, void *, uint64_t until, UInt32)
 {
 	kitMayBlock("IOLockSleepDeadline"); KIT_CHECK(l->held, "sleep without the mutex");
-	l->held = 0;
+	l->by = nullptr; __sync_lock_release(&l->held);
 	if (kitOnSleep) kitOnSleep();
-	kitNs += 1000000; l->held = 1;
+	kitNs += 1000000; while (__sync_lock_test_and_set(&l->held, 1)) sched_yield(); l->by = &kitSelf;
 	return kitNs >= until ? THREAD_TIMED_OUT : THREAD_AWAKENED;
 }
 static inline void IOLockWakeup(IOLock *, void *, bool) {}
@@ -194,22 +196,26 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 };
 struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
+struct IOEventSource;
+inline void (*kitOnRemove)(IOEventSource *) = nullptr;      /* a source leaves its work loop */
 inline void (*kitOnConfig)(int o, uint16_t v) = nullptr;   /* a word is about to be written to the configuration space */
+inline UInt16 (*kitCfg)(int o, UInt16 holds) = nullptr;     /* a card that answers something else than its configuration space holds */
+inline bool kitCfgDeaf = false;                  /* ... and takes nothing written there */
 inline void (*kitOnMsi)() = nullptr;             /* a message interrupt is registered, before macOS switches bus mastering on */
 struct IOPCIDevice : IOService {
 	uint8_t cfg[256] = {};
-	UInt16 configRead16(int o) { return (uint16_t)(cfg[o] | cfg[o + 1] << 8); }
+	UInt16 configRead16(int o) { UInt16 v = (uint16_t)(cfg[o] | cfg[o + 1] << 8); return kitCfg ? kitCfg(o, v) : v; }
 	bool setProperty(const char *, const char *) { return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
-	void configWrite16(int o, UInt16 v) { if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
+	void configWrite16(int o, UInt16 v) { if (kitCfgDeaf) return; if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
 	UInt32 extendedConfigRead8(int o) { return cfg[o & 255]; } UInt32 extendedConfigRead16(int o) { return configRead16(o & 254); } UInt32 extendedConfigRead32(int o) { return configRead32(o & 252); }
 	void extendedConfigWrite8(int o, UInt32 v) { cfg[o & 255] = (uint8_t)v; } void extendedConfigWrite16(int o, UInt32 v) { configWrite16(o & 254, (UInt16)v); } void extendedConfigWrite32(int o, UInt32 v) { configWrite32(o & 252, v); }
 	bool master() { return cfg[kIOPCIConfigCommand] & 4; }
 	bool setBusMasterEnable(bool on) { bool was = master(); cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~4) | (on ? 4 : 0); if (on != was && kitOnMaster) kitOnMaster(on); return was; }
 	bool setMemoryEnable(bool on) { cfg[kIOPCIConfigCommand] = (cfg[kIOPCIConfigCommand] & ~2) | (on ? 2 : 0); return true; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; }
-	uint8_t findPCICapability(uint8_t id, uint8_t *at) { for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
+	uint8_t findPCICapability(uint8_t id, uint8_t *at) { if (kitCfg && kitCfg(0, 0x10ec) != 0x10ec) return 0; for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
 	IODeviceMemory place;                   /* where macOS put it, whatever the card says */
 	IODeviceMemory *getDeviceMemoryWithRegister(int) { return &place; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
@@ -234,7 +240,7 @@ struct IOWorkLoop : OSObject {
 	int gate = 0;
 	typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *);
 	static IOWorkLoop *workLoop() { return new IOWorkLoop; }
-	IOReturn addEventSource(IOEventSource *) { return 0; } IOReturn removeEventSource(IOEventSource *) { return 0; }
+	IOReturn addEventSource(IOEventSource *) { return 0; } IOReturn removeEventSource(IOEventSource *s) { if (kitOnRemove) kitOnRemove(s); return 0; }
 	bool inGate() { return gate > 0; } bool onThread() { return gate > 0; }
 	void closeGate() { kitMayBlock("closeGate"); gate++; } void openGate() { gate--; }
 	IOReturn runAction(Action a, OSObject *o, void *b = 0, void *c = 0, void *d = 0, void *e = 0) { closeGate(); IOReturn r = a(o, b, c, d, e); openGate(); return r; }

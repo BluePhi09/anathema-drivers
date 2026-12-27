@@ -361,6 +361,9 @@ public:
 
 	bool allocDma(DmaBlock &b, size_t len);
 	void freeDma(DmaBlock &b);
+	bool ran = false;               /* the card was told where our memory is */
+	bool loose = false;             /* and may go on writing there after we left */
+	uint32_t kept = 0;              /* KB left to it */
 	bool allocBufs(BufPool &p, uint32_t n, uint32_t size);
 	void freeBufs(BufPool &p);
 	bool allocRings();
@@ -449,7 +452,7 @@ public:
 	void openGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *rsc, bool taken);
 	static IOReturn startGroupNumbers(OSObject *self, void *idx, void *key, void *start, void *goOn);
 	bool groupFresh(int keyId, int ctr, uint64_t pn);
-	bool numbersLost(bool group, int ctr, bool fresh);
+	bool numbersLost(const struct anx_ccmp_replay *r, bool group, int ctr, uint64_t pn, bool fresh);
 	int removeGroupKey();
 	bool txDrained(uint32_t ms, bool mgmtToo);
 	int sendNull();
@@ -566,6 +569,11 @@ bool Mt76Backend::allocDma(DmaBlock &b, size_t len)
 
 void Mt76Backend::freeDma(DmaBlock &b)
 {
+	if (loose) {
+		kept += b.va ? (uint32_t)(b.len >> 10) : 0;
+		b = {};
+		return;
+	}
 	if (b.cmd) { b.cmd->clearMemoryDescriptor(); b.cmd->release(); b.cmd = nullptr; }
 	if (b.md) { b.md->complete(); b.md->release(); b.md = nullptr; }
 	b.va = nullptr;
@@ -749,11 +757,13 @@ Mt76Backend::~Mt76Backend()
 	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	loose = !anaPCIOff(pci) && ran;
 	OSSafeReleaseNULL(wl);
 	OSSafeReleaseNULL(target);
 	for (auto &r : rx) { freeBufs(r.bufs); freeDma(r.desc); }
 	freeBufs(tokenBufs); freeBufs(fwdlBufs); freeBufs(mcuBufs); freeDma(txDesc); freeDma(descPool);
+	if (kept)
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	OSSafeReleaseNULL(map);
 	if (mcuLock) IOLockFree(mcuLock);
 	if (evLock) IOLockFree(evLock);
@@ -1673,6 +1683,7 @@ int Mt76Backend::start()
 	wr(MT_PCIE_MAC_INT_ENABLE, 0xff);
 	if (!dmaDisable())
 		goto out;
+	ran = true;
 	resetRings();
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
@@ -2275,11 +2286,11 @@ void Mt76Backend::handleData(const uint8_t *f, uint32_t len, bool decrypted, int
 }
 
 /* a frame whose number was looked at (pnLock held). True: nothing gets in any more, the link has to be made anew */
-bool Mt76Backend::numbersLost(bool group, int ctr, bool fresh)
+bool Mt76Backend::numbersLost(const struct anx_ccmp_replay *r, bool group, int ctr, uint64_t pn, bool fresh)
 {
 	if (!fresh)
-		return anx_replay_row_refused(&row, group, ctr, nowMs());
-	anx_replay_row_note(&row, group, ctr, 1);
+		return anx_replay_row_refused(&row, r, group, ctr, pn, nowMs());
+	anx_replay_row_note(&row, r, group, ctr, pn, 1);
 	return false;
 }
 
@@ -2293,7 +2304,7 @@ bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
 	int idx = gtkIdx;
 	bool known = gtkBeside ? keyId && (gtkOpen >> keyId & 1) : idx >= 0 && (keyId == idx || !keyId);
 	bool fresh = known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
-	bool lost = known && numbersLost(true, ctr, fresh);
+	bool lost = known && numbersLost(&rxGtk[gtkBeside ? keyId : idx], true, ctr, pn, fresh);
 	bool odd = !keyId || (gtkBeside ? !(gtkGiven >> keyId & 1) : keyId != idx);
 	if (idx >= 0 && odd)
 		gtkSays = kGtkStrict;                   /* until the next join */
@@ -2337,7 +2348,7 @@ void Mt76Backend::deliver(const uint8_t *eth, uint32_t len, bool multicast, uint
 		} else {
 			IOSimpleLockLock(pnLock);
 			fresh = anx_ccmp_replay_check(&rxPtk, ctr, pn);
-			bool lost = numbersLost(false, ctr, fresh);
+			bool lost = numbersLost(&rxPtk, false, ctr, pn, fresh);
 			IOSimpleLockUnlock(pnLock);
 			if (lost)
 				post(EV_NUMBERS);

@@ -222,6 +222,28 @@ static void rtw_sw_beacon_loss_check(struct rtw_dev *rtwdev,
 /* process TX/RX statistics periodically for hardware,
  * the information helps hardware to enhance performance
  */
+/* Anathema: a card that for a time answered some reads wrongly keeps the damage:
+ * most of its settings are read, changed in part and written back. Once four
+ * rounds in a row were right it is to be started anew. Two wrong answers, so
+ * that a single one costs nobody his connection
+ */
+static void rtw_check_answers(struct rtw_dev *rtwdev)
+{
+	int wrong = rtwdev->hci.ops->wrong_answers ?
+		    rtwdev->hci.ops->wrong_answers(rtwdev) : -1;
+
+	if (wrong < 0)
+		return;
+	if (wrong) {
+		if (!rtwdev->wrong_answers)
+			rtw_warn(rtwdev, "the card answers wrongly: %d of 32 times\n", wrong);
+		rtwdev->wrong_answers += wrong;
+		rtwdev->right_rounds = 0;
+	} else if (rtwdev->wrong_answers >= 2 && ++rtwdev->right_rounds >= 4) {
+		rtw_want_start();
+	}
+}
+
 static void rtw_watch_dog_work(struct work_struct *work)
 {
 	struct rtw_dev *rtwdev = container_of(work, struct rtw_dev,
@@ -268,6 +290,9 @@ static void rtw_watch_dog_work(struct work_struct *work)
 	stats->rx_unicast = 0;
 	stats->tx_cnt = 0;
 	stats->rx_cnt = 0;
+
+	if (!test_bit(RTW_FLAG_LEISURE_PS_DEEP, rtwdev->flags))
+		rtw_check_answers(rtwdev);
 
 	if (test_bit(RTW_FLAG_SCANNING, rtwdev->flags))
 		goto unlock;
@@ -1541,6 +1566,8 @@ int rtw_core_start(struct rtw_dev *rtwdev)
 	ieee80211_queue_delayed_work(rtwdev->hw, &rtwdev->watch_dog_work,
 				     RTW_WATCH_DOG_DELAY_TIME);
 
+	rtwdev->wrong_answers = 0;
+	rtwdev->right_rounds = 0;
 	set_bit(RTW_FLAG_RUNNING, rtwdev->flags);
 
 	return 0;

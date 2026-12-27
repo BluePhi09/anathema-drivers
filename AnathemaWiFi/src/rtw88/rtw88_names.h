@@ -62,6 +62,9 @@
 #define rtw_sta_leave r88_rtw_sta_leave
 #define rtw_sta_numbers_lost r88_rtw_sta_numbers_lost
 #define rtw_sta_poll r88_rtw_sta_poll
+#define rtw_sta_start_anew r88_rtw_sta_start_anew
+#define rtw_want_start r88_rtw_want_start
+#define rtw_sta_numbers_lost r88_rtw_sta_numbers_lost
 #define rtw_sta_probe r88_rtw_sta_probe
 #define rtw_sta_radio_off r88_rtw_sta_radio_off
 #define rtw_sta_remove r88_rtw_sta_remove

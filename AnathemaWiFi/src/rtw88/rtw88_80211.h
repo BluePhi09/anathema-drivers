@@ -18,6 +18,16 @@
 #endif
 #include "../rtw89/rtw89_80211.h"
 
+/* A card that answers nonsense gives a reason to complain with every frame and every interrupt: not the whole log full of it */
+void rtw_want_start(void);					/* rtw89_sta.c: this card has to be started anew */
+bool rtw88_may_say(void);					/* rtw88_card.c */
+#undef dev_err
+#undef dev_warn
+#undef WARN
+#define dev_err(d, f, a...) ((void)(rtw88_may_say() && (rtw_os_log(RTW_LOG_NAME ": " f, ##a), 1)))
+#define dev_warn dev_err
+#define WARN(c, f, a...) ({ bool __w = !!(c); if (__w && rtw88_may_say()) rtw_os_log(RTW_LOG_NAME ": warning at %s:%d: " f, __func__, __LINE__, ##a); __w; })
+
 /* ---- frames and capabilities ---- */
 #define ieee80211_is_ctl(fc) (((fc) & IEEE80211_FCTL_FTYPE) == IEEE80211_FTYPE_CTL)
 #define IEEE80211_MAX_DATA_LEN 2304

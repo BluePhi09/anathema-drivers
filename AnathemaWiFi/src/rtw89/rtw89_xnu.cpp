@@ -53,6 +53,9 @@ struct Os {
 	volatile SInt32 threads;
 	volatile bool polling;
 	bool irqDead;
+	bool ran;               /* it was told where our memory is */
+	bool loose;             /* it may go on writing to memory after we left */
+	uint32_t kept;          /* KB left to it */
 	uint32_t irqs, polled;
 	AnaStorm storm;
 } card;
@@ -227,6 +230,8 @@ bool rtw_xnu_attach(IOPCIDevice *pci, void (*service)(void *), void *ctx)
 
 void rtw_xnu_run(bool on)
 {
+	if (on)
+		card.ran = true;
 	card.polling = on;
 	if (!on)
 		anaPCIQuiet(card.pci);
@@ -255,10 +260,14 @@ void rtw_xnu_detach(void)
 		IOSleep(10);
 	}
 	OSSafeReleaseNULL(card.soft);
+	/* A card that doesn't confirm it may still write received frames into our buffers: those stay with it, 17 MB less until the restart */
+	card.loose = !anaPCIOff(card.pci) && card.ran;
 	if (card.lock) {
 		IOLockLock(card.lock);
 		rtw_skb_free_all();
 		IOLockUnlock(card.lock);
+		if (card.kept)
+			LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", card.kept);
 	}
 	OSSafeReleaseNULL(card.wl);
 	OSSafeReleaseNULL(card.target);
@@ -413,6 +422,11 @@ void *rtw_os_dma_alloc(size_t n, uint64_t *bus, void **handle)
 void rtw_os_dma_free(void *handle)
 {
 	DmaMem *d = (DmaMem *)handle;
+	if (card.loose) {
+		card.kept += (uint32_t)(d->md->getLength() >> 10);
+		IOFree(d, sizeof *d);
+		return;
+	}
 	if (d->cmd) {
 		d->cmd->clearMemoryDescriptor();
 		d->cmd->release();

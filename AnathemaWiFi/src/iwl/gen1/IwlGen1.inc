@@ -173,8 +173,9 @@ IwlGen1Backend::~IwlGen1Backend()
 	for (unsigned i = 0; i < nPhyDb; i++)
 		IOFree(phyDb[i].data, phyDb[i].len);
 	nPhyDb = 0;
-	freeDma(fwBuf); freeDma(kwPage); freeDma(scdBc); freeDma(cmdRing); freeDma(dataRing); freeDma(idleRing);
-	for (auto &b : paging) freeDma(b);
+	static_assert(6 + NUM_OF_FW_PAGING_BLOCKS <= sizeof left / sizeof *left, "no room for the blocks");
+	leave(fwBuf); leave(kwPage); leave(scdBc); leave(cmdRing); leave(dataRing); leave(idleRing);
+	for (auto &b : paging) leave(b);
 }
 
 bool IwlGen1Backend::allocRings()

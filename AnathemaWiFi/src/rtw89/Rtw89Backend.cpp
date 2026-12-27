@@ -114,6 +114,47 @@ int wifiErr(int e)
 	}
 }
 
+/* A card whose registers were damaged can go on answering, its firmware too, and hear nothing more: no error ever says so. So when
+ * scans of channels where there were networks find none, kScans in a row and for kMs, it gets its reset. That can as well be
+ * a PC that was carried away, so kRestarts times only, with a pause that doubles; hearing networks for kGoodMs forgives them. */
+struct DeafCard {
+	enum { kScans = 4, kRestarts = 3 };
+	static constexpr uint64_t kMs = 10000, kPauseMs = 60000, kGoodMs = 600000;
+	uint64_t at[4] = {};                                    /* by channel: networks were heard there */
+	uint64_t since = 0, restartAt = 0;
+	unsigned scans = 0, restarts = 0;
+
+	void heard(unsigned channel, uint64_t now)
+	{
+		at[channel >> 6 & 3] |= 1ull << (channel & 63);
+		scans = 0;
+		if (restarts && now - restartAt >= kGoodMs)
+			restarts = 0;
+	}
+	/* a scan that began at T0 found no network. True: restart the card */
+	bool nothing(const WiFiScanRequest &q, uint64_t t0, uint64_t now)
+	{
+		bool there = !q.nChannels && (at[0] | at[1] | at[2] | at[3]);
+		for (int i = 0; i < q.nChannels && i < kWiFiMaxScanChannels; i++)
+			there |= at[q.channels[i] >> 6 & 3] >> (q.channels[i] & 63) & 1;
+		if (!there)
+			return false;
+		if (!scans++)
+			since = t0;
+		return scans >= kScans && now - since >= kMs && restart(now);
+	}
+	/* a restart is wanted. True: go ahead */
+	bool restart(uint64_t now)
+	{
+		if (restarts >= kRestarts || (restarts && now - restartAt < kPauseMs << (restarts - 1)))
+			return false;
+		scans = 0;
+		restarts++;
+		restartAt = now;
+		return true;
+	}
+};
+
 class Rtw89Backend : public WiFiBackend {
 public:
 	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c, const struct rtw89_card *k = &rtw89_cards[0]) : pci(p), client(c), card(k) { bzero(&wpa, sizeof wpa); }
@@ -148,6 +189,7 @@ private:
 	bool osUp = false, probed = false;
 	volatile bool up = false, awaitRadio = false, startAnew = false;
 	IONotifier *sleepWake = nullptr;
+	DeafCard deaf;						/* the control thread's */
 	uint64_t polledAt = 0, sayAt = 0;                       /* 30 s after the link came up: how it does */
 	bool slept = false;                                     /* went to sleep with the card in use */
 	volatile bool asleep = false;                           /* the machine sleeps or goes down: the card stays off */
@@ -833,6 +875,8 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		if (!got) {
 			LOG("the scan did not end");
 			waitEvents(EV_SCAN_DONE, 1000);
+			if (linkState == kLinkUp)
+				post(EV_BEACON_MISS);   /* is the card back on our channel? checkAp() asks the AP */
 		}
 	}
 	scanning = false;
@@ -848,6 +892,14 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 		LOG("scan: %d networks, %d of them on 5 GHz, strongest %d dBm", seen, five, best);
 	else
 		LOG("scan: no network");
+	if (seen) {
+		for (int i = 0; i < kMaxScan; i++)
+			if (bss[i].valid && bss[i].seenAt >= t0)
+				deaf.heard(bss[i].r.channel, nowMs());
+	} else if (up && linkState != kLinkUp && !(got & (EV_FW_ERROR | EV_QUIT)) && deaf.nothing(q, t0, nowMs())) {
+		LOG("nothing heard any more where there were networks: the card starts anew (%u)", deaf.restarts);
+		post(EV_FW_ERROR);
+	}
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
@@ -1393,6 +1445,10 @@ void Rtw89Backend::ctlLoop()
 			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
 				LOG("every frame from the access point counts as sent before: the link is made anew");
 				doDisconnect(1 /* unspecified */, true);
+			}
+			if (rtw_sta_start_anew() && !(got & EV_FW_ERROR) && deaf.restart(nowMs())) {
+				LOG("the card answered wrongly for a time and is right again: it starts anew (%u)", deaf.restarts);
+				got |= EV_FW_ERROR;
 			}
 		}
 		if (got & EV_FW_ERROR) {

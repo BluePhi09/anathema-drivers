@@ -25,6 +25,7 @@ enum {
 	ANX_CCMP_CTR_NONQOS = 16,         /* data frames without a QoS control field */
 	ANX_CCMP_CTR_MGMT = 17,           /* protected management frames */
 	ANX_CCMP_NCTR = 18,
+	ANX_CCMP_WIDE = 1 << 10, ANX_CCMP_FAR = 1 << 20,        /* steps of one counter, anx_ccmp_replay_skipped() */
 };
 
 /* the counters of one key (a pairwise key, or one group key index) */
@@ -32,6 +33,8 @@ struct anx_ccmp_replay {
 	uint64_t last[ANX_CCMP_NCTR];   /* the highest PN seen */
 	uint64_t floor[ANX_CCMP_NCTR];  /* strict minimum allowed PN (0 for PTK, RSC for GTK) */
 	uint64_t mask[ANX_CCMP_NCTR];   /* bit d = 1 if (last - d) has been seen, d in 0..63 */
+	uint64_t before[ANX_CCMP_NCTR]; /* anx_ccmp_replay_skipped(): the counter before its last step */
+	uint32_t wide;                  /* bit c = 1: that step was a wide one */
 	uint32_t late;                  /* bit c = 1: counter c takes a late PN it has not seen */
 };
 
@@ -54,7 +57,9 @@ static inline void anx_ccmp_replay_reset(struct anx_ccmp_replay *r, uint64_t sta
 		r->last[i] = start;
 		r->floor[i] = start;
 		r->mask[i] = 0;
+		r->before[i] = start;
 	}
+	r->wide = 0;
 }
 
 /* six bytes, least significant first (the order of a key's RSC) */
@@ -94,6 +99,13 @@ static inline int anx_ccmp_replay_counter(const uint8_t *hdr, size_t len)
 	}
 }
 
+/* PN was refused. 1: it was never accepted either, it lies in what the last step skipped. After a damaged number, far too
+ * high, that is so for every genuine frame, and never for one that somebody recorded and sends again */
+static inline int anx_ccmp_replay_skipped(const struct anx_ccmp_replay *r, int c, uint64_t pn)
+{
+	return c >= 0 && c < ANX_CCMP_NCTR && pn > r->before[c] && pn < r->last[c];
+}
+
 /* 1: PN is new for this counter, which now remembers it. 0: a replay, or too old to tell (or no such counter); nothing changes. */
 static inline int anx_ccmp_replay_check(struct anx_ccmp_replay *r, int counter, uint64_t pn)
 {
@@ -102,6 +114,10 @@ static inline int anx_ccmp_replay_check(struct anx_ccmp_replay *r, int counter, 
 	uint64_t last = r->last[counter];
 	if (pn > last) {
 		uint64_t diff = pn - last;
+		/* (a far step right after a wide one: two damaged numbers, the genuine ones go on before the first) */
+		if (diff <= ANX_CCMP_FAR || !(r->wide >> counter & 1))
+			r->before[counter] = last;
+		r->wide = (r->wide & ~(1u << counter)) | (diff > ANX_CCMP_WIDE ? 1u << counter : 0);
 		r->mask[counter] = (diff >= 64) ? 1ULL : ((r->mask[counter] << diff) | 1ULL);
 		r->last[counter] = pn;
 		return 1;
@@ -110,6 +126,7 @@ static inline int anx_ccmp_replay_check(struct anx_ccmp_replay *r, int counter, 
 	if (!(r->late >> counter & 1) || diff >= 64 || (r->mask[counter] & (1ULL << diff)))
 		return 0;
 	r->mask[counter] |= (1ULL << diff);
+	r->before[counter] = last;
 	return 1;
 }
 

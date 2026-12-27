@@ -885,9 +885,8 @@ static void test_ap_silent_uncounted(void)
 	seconds(10, true, false); OK(!lost);
 	seconds(4, false, false); OK(!lost);
 	seconds(1, true, false); seconds(4, false, false); OK(!lost);		/* it was there: from the start again */
-	seconds(10, false, true); OK(!lost);				/* on other channels: it can't hear any */
-	seconds(4, false, false); OK(!lost);
-	seconds(1, false, false); OK(lost == 1);
+	seconds(10, false, true); OK(!lost);				/* on other channels: it can't hear any. But what was counted stays, */
+	seconds(1, false, false); OK(lost == 1);			/* or macOS, which looks around all the time, never notices */
 	seconds(5, false, false); OK(lost == 2);				/* and again, should it stay */
 	seconds(10, true, false); OK(lost == 2);
 	printf("  an access point without power: noticed after 5 seconds, %u of 2 times\n", lost);
