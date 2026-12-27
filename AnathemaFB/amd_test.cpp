@@ -36,7 +36,8 @@ static void IOLockLock(IOLock *l) { CHECK(!l->held); l->held = true; }
 static void IOLockUnlock(IOLock *l) { CHECK(l->held); l->held = false; }
 
 // the chip: what hw_amd.cpp reads and writes is this memory, so frames pass whenever time does
-static const uint32_t REGS = 0x80000, WIN = 64u << 20, HOME = 0x100000, OFF = 0x1000000, ROOM = 0x7f0000, W = 1920, H = 1080;
+static const uint32_t REGS = 0x80000, WIN = 64u << 20, HOME = 0,             // where the ROG has it
+	 OFF = 0x1000000, ROOM = 0x7f0000, W = 1920, H = 1080;
 static const uint64_t VRAM = 0xf400000000ULL;
 static uint32_t regs[REGS / 4];
 static std::vector<uint8_t> mem;
@@ -113,7 +114,7 @@ static void up(bool give)
 	frozen = deaf = gone = false; oddUntil = 0;
 	logged.clear();
 	for (int i = 1; i < 4; i++) R(0x5f3 + 0xdc * i) = 1;
-	R(0x5e5) = 8; R(0x5ea) = H << 16 | W; R(0x607) = W - 1; R(0x60a) = R(0x621) = HOME; R(0x60b) = R(0x622) = 0xf4;
+	R(0x5e5) = 8; R(0x5ea) = H << 16 | W; R(0x607) = W; R(0x60a) = R(0x621) = HOME; R(0x60b) = R(0x622) = 0xf4;
 	R(0x1b41) = 1; R(0x1b2a) = 2199; R(0x1b2f) = 1124; R(0x1b2b) = 192 << 16 | 2112; R(0x1b36) = 41 << 16 | 1121; R(0x1b2c) = 44 << 16; R(0x1b37) = 5 << 16;
 	R(0x493) = 0xf400; R(0x494) = 0xf41f;
 	h = {}; h.pci = &pci; h.kind = kFBAmd;

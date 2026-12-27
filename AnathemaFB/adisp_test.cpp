@@ -208,6 +208,9 @@ int main()
 	lit(0); c.hubp(0x5e9) = 64; CHECK(adTakeOver(&d) == kADNotPlain);
 	lit(0); c.hubp(0x61a) = 2; CHECK(adTakeOver(&d) == kADNotPlain);
 	lit(0); c.otg(0x1b2b) = 2112 << 16 | 192; CHECK(adTakeOver(&d) == kADNotPlain);
+	// the field is "pixels - 1", but the ROG's firmware leaves 1920 there for rows of 1920 (seen 2026-12-27): rows are whole 64 pixels, so both are the same
+	lit(0); c.hubp(0x607) = 1920; CHECK(adTakeOver(&d) == kADOk && d.strideBytes == 7680);
+	lit(0); c.hubp(0x607) = 1983; CHECK(adTakeOver(&d) == kADOk && d.strideBytes == 7936);
 	lit(0); c.hubp(0x607) = 100; CHECK(adTakeOver(&d) == kADNotPlain);
 	CHECK(c.writes == 0);
 	// random registers: it ends, and a refused output is never written

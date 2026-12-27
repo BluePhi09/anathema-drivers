@@ -74,7 +74,7 @@ ADResult adTakeOver(ADisp *d)
 	m.vSyncW = (uint16_t)vsw;
 	m.scaled = m.srcW != m.hActive || m.srcH != m.vActive;
 	m.preferred = 1;
-	d->strideBytes = ((pitch & 0x3fff) + 1) * 4;
+	d->strideBytes = (((pitch & 0x3fff) + 1) & ~63u) * 4;        // linear rows are whole 64 pixels; some firmware leaves pixels there, not pixels - 1
 	d->fwAddr = (uint64_t)(sr(d, kAddrHigh) & 0xffff) << 32 | sr(d, kAddr);
 	d->fwFlip = sr(d, kFlipCntl);
 	if (gone(d)) return kADGone;
