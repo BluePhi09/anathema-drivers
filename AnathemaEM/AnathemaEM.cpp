@@ -63,7 +63,9 @@
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
 #include "../shared/irq_storm.h"
+#include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
+#include "../shared/pci_d3.h"
 #include <IOKit/network/IOEthernetController.h>
 #include <IOKit/network/IOEthernetInterface.h>
 #include <IOKit/network/IOEthernetStats.h>
@@ -176,6 +178,10 @@ public:
         if (provider == pci && provider->isOpen(this)) provider->close(this);
         return IOEthernetController::didTerminate(provider, options, defer);
     }
+    void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+        IOEthernetController::detach(provider);
+        anaPCIAgain(this, provider);
+    }
     void free() override;
 
     bool createWorkLoop() override;
@@ -187,6 +193,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
     IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
+    IOReturn sleepGated(void *stopping, void *, void *, void *);
     void systemWillShutdown(IOOptionBits specifier) override {
         anaNetShutdown(this, workLoop, specifier);
         if (pci && keepsMaster() && (specifier == kIOMessageSystemWillPowerOff || specifier == kIOMessageSystemWillRestart)) anaPCIQuiet(pci);
@@ -246,6 +253,8 @@ private:
     uint8_t mta[ETHER_ADDR_LEN * MAX_NUM_MULTICAST_ADDRESSES];
     uint32_t mcCount;
     bool up;                 /* the interface is up; enabled: and the chip runs */
+    bool sleepsD3, attached; /* attached: start() is through and stop() has not begun */
+    bool inD3() const { return asleep && sleepsD3; }   /* no register answers */
     bool enabled, promisc, allMulti;
     bool msiAllowed;         /* em_attach's PCI_FLAGS_MSI_ENABLED */
     struct AnaStorm storm;
@@ -1170,6 +1179,7 @@ bool AnathemaEM::passedBy() {
 
 /* the first half of em_intr, at interrupt time: whether the interrupt is ours. The rest runs on the work loop. */
 bool AnathemaEM::interruptFilter(IOFilterInterruptEventSource *) {
+    if (inD3()) return false;   /* a neighbour on the same line, or a late message */
     struct em_hw *hw = &sc.hw;
     if (intrMode == kIntrMSIX) { anaCame(&storm); return true; }   /* our own vector; EIAC already cleared its cause */
     /* a shared line can fire while the work loop has our causes masked: reading ICR then would throw away causes
@@ -1188,6 +1198,7 @@ bool AnathemaEM::interruptFilter(IOFilterInterruptEventSource *) {
 
 /* em_intr, em_queue_intr_msix and em_link_intr_msix, all on the one vector */
 void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
+    if (inD3()) return;
     struct em_hw *hw = &sc.hw;
     uint32_t icr = __sync_fetch_and_and(&pendingIcr, 0);
     if (intrMode == kIntrMSIX) icr |= E1000_READ_REG(hw, ICR);
@@ -1222,6 +1233,7 @@ void AnathemaEM::interrupt(IOInterruptEventSource *, int) {
  * behind, since nothing on macOS polls the link the way ifconfig does on OpenBSD */
 void AnathemaEM::tick(IOTimerEventSource *src) {
     if (!up) return;
+    if (inD3()) { src->setTimeoutMS(1000); return; }
     src->setTimeoutMS(card.rest ? ANA_POLL_MS : 1000);
     if (card.rest && ++polls % (1000 / ANA_POLL_MS)) {
         txeof();
@@ -1343,7 +1355,7 @@ bool AnathemaEM::start(IOService *provider) {
     if (!super::start(provider)) return false;   /* creates the work loop and output queue */
     if (!pci->open(this)) { LOG("cannot open the PCI device"); goto fail; }
 
-    if (pci->hasPCIPowerManagement(kPCIPMCD3Support)) pci->enablePCIPowerManagement(kPCIPMCSPowerStateD0);
+    sleepsD3 = anaPCISleepD3(pci);
     pci->setMemoryEnable(true);
     map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
     if (!map) { LOG("cannot map BAR0"); goto fail; }
@@ -1509,7 +1521,8 @@ bool AnathemaEM::start(IOService *provider) {
 
     queue = getOutputQueue();
     if (!queue) { LOG("no output queue"); goto fail; }
-    if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
+    attached = true;
+    if (!attachInterface((IONetworkInterface **)&netif, false)) { attached = false; LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
     registerService();
@@ -1527,6 +1540,8 @@ fail:
 }
 
 void AnathemaEM::stop(IOService *provider) {
+    if (workLoop)   /* no sleepGated beside or after this */
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaEM::sleepGated), this, this);
     if (netif) {
         detachInterface(netif, true);
         netif->release();
@@ -1601,6 +1616,17 @@ IOReturn AnathemaEM::registerWithPolicyMaker(IOService *policyMaker) {
     return policyMaker->registerPowerDriver(this, states, 2);
 }
 
+/* before D3: the chip stopped, also if the family left the interface up; the tick starts it again after waking */
+IOReturn AnathemaEM::sleepGated(void *stopping, void *, void *, void *) {
+    if (stopping) attached = false;
+    if (!attached || !enabled) return kIOReturnSuccess;
+    anaBegin(&card, 2000);
+    hwStop();
+    enabled = false;
+    card.next = 0;
+    return kIOReturnSuccess;
+}
+
 IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
     anaPCIBackForget(&back);
     if (state && asleep) {
@@ -1610,6 +1636,8 @@ IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
     } else if (!state && !asleep) {
         LOG("going to sleep%s", enabled ? " with the interface still enabled" : "");
     }
+    if (!state && !asleep && sleepsD3 && attached)
+        workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaEM::sleepGated), this);
     asleep = state == 0;
     return IOPMAckImplied;
 }
@@ -1622,7 +1650,7 @@ IOReturn AnathemaEM::getHardwareAddress(IOEthernetAddress *addr) {
 IOReturn AnathemaEM::setHardwareAddress(const IOEthernetAddress *addr) {
     memcpy(enaddr, addr->bytes, ETHER_ADDR_LEN);
     memcpy(sc.hw.mac_addr, enaddr, ETHER_ADDR_LEN);
-    em_rar_set(&sc.hw, sc.hw.mac_addr, 0);
+    if (!inD3()) em_rar_set(&sc.hw, sc.hw.mac_addr, 0);
     return kIOReturnSuccess;
 }
 
@@ -1661,7 +1689,7 @@ IOReturn AnathemaEM::selectMedium(const IONetworkMedium *medium) {
     if (!medium) medium = mediumAuto;
     anaBegin(&card, 2000);
     /* em_ioctl: check SOL/IDER usage */
-    if (em_check_phy_reset_block(hw)) {
+    if (!inD3() && em_check_phy_reset_block(hw)) {
         LOG("media change is blocked due to SOL/IDER session");
         return kIOReturnBusy;
     }
@@ -1680,7 +1708,7 @@ IOReturn AnathemaEM::selectMedium(const IONetworkMedium *medium) {
     /* as the speed/duplex settings may have changed we need to reset the PHY */
     hw->phy_reset_disable = FALSE;
     setSelectedMedium(medium);
-    if (up) bringUp();
+    if (up && !inD3()) bringUp();
     return kIOReturnSuccess;
 }
 

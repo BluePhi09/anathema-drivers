@@ -187,6 +187,7 @@ struct rl_softc {
 	int			sc_allmulti;	/* IFF_ALLMULTI */
 	int			sc_waitfails;	/* PHY accesses that never ended, since a tick without one */
 	int			sc_waitseen;	/* as many as at the last tick */
+	int			sc_phyoff;	/* re_phy_off: re_init switches it on again */
 	int			sc_goneSaid;	/* the log has the line about it */
 	uint32_t		sc_idleintrs;	/* interrupts without work, in a row */
 	struct AnaCard		sc_card;	/* how long a call may still wait, and when to set a stopped chip up again */
@@ -270,6 +271,7 @@ int	re_gone(struct rl_softc *);
 void	re_fault(struct rl_softc *);
 int	re_recover(struct rl_softc *);
 void	re_stop(struct rl_softc *);
+void	re_phy_off(struct rl_softc *);
 void	re_iff(struct rl_softc *);
 int	re_intr(struct rl_softc *);
 int	re_unserved(struct rl_softc *);

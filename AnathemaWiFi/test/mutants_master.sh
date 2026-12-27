@@ -25,21 +25,48 @@ done
 I=src/iwl/IwlBackend.cpp M=src/mt76/Mt76Backend.cpp Q=src/qwx/QwxBackend.cpp R=src/rtw89/rtw89_xnu.cpp
 G='anaPCIQuiet(pci);'
 try INTEL $I $'	stopMaster();\n	swReset();\n	if (irqIndex' '	if (irqIndex'
-for k in 2 3 4 5; do try INTEL $I "$G" ';' $k; done
+for k in 2 3 4; do try INTEL $I "$G" ';' $k; done
 try INTEL $I 'anaPCIMaster(pci, !gate.late());' ';'
 try INTEL $I $'	irqSwitch(true);\n	poller' $'	anaPCIMaster(pci, true);\n	irqSwitch(true);\n	poller'
 try INTEL src/iwl/gen1/IwlGen1.inc "$G" ';'
 try MEDIATEK $M $'		wfsysReset();\n		wr(MT' '		wr(MT'
-for k in 2 3 4 5; do try MEDIATEK $M "$G" ';' $k; done
-try MEDIATEK $M $'	resetRings();\n	anaPCIMaster(pci, !gate.late());' $'	anaPCIMaster(pci, true);\n	resetRings();'
+for k in 2 3 4; do try MEDIATEK $M "$G" ';' $k; done
+try MEDIATEK $M $'	resetRings();\n	IOLockLock(evLock);\n	fwDied = false;\n	IOLockUnlock(evLock);\n	anaPCIMaster(pci, !gate.late());' $'	anaPCIMaster(pci, true);\n	resetRings();\n	IOLockLock(evLock);\n	fwDied = false;\n	IOLockUnlock(evLock);'
 try MEDIATEK $M 'case kIOMessageSystemWillRestart:' ''
 try QUALCOMM $Q '*reset = was | 1;' ''
 try QUALCOMM $Q $'*reset = was & ~1u;' ''
-for k in 2 4 6; do try QUALCOMM $Q "$G" ';' $k; done
+for k in 2 4; do try QUALCOMM $Q "$G" ';' $k; done
 try REALTEK $R '*haxi = (was | 1u << 17) & ~(1u << 15 | 1u << 7);' ''
 try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 2
 try REALTEK $R 'anaPCIQuiet(card.pci);' ';' 3
 try REALTEK $R 'on && card.polling' 'on'
+try REALTEK $R $'	if (card.polling)\n		card.poller->setTimeoutMS(storming' '		card.poller->setTimeoutMS(storming'
+try REALTEK $R '	if (card.loose) {' '	if (false) {'
+try REALTEK $R '!anaPCIOff(card.pci) && card.ran' '!anaPCIOff(card.pci)'
+try REALTEK $R '!anaPCIOff(card.pci) && card.ran' '(anaPCIQuiet(card.pci), false)'
+# the last word at unload, and the memory of a card that doesn't confirm it (shared/pci_quiet.h, the last thing in the destructors)
+P=../shared/pci_quiet.h
+for m in INTEL MEDIATEK QUALCOMM REALTEK; do
+	C='pci->configWrite16(kIOPCIConfigCommand, 0x400);'
+	try $m $P "$C" ''
+	try $m $P "$C" 'anaPCIQuiet(pci);'
+	try $m $P "$C" 'pci->configWrite16(kIOPCIConfigCommand, pci->configRead16(kIOPCIConfigCommand) | 0x400);'
+	try $m $P 'return !(is & ~0x400) && id && id != 0xffff;' 'return is != 0xffff;'
+	try $m $P ' && id && ' ' && '
+done
+for m in INTEL MEDIATEK QUALCOMM; do try $m $P '(is & ~0x400)' '(is ^ 0x400)'; done
+for m in "INTEL $I" "MEDIATEK $M" "QUALCOMM $Q"; do
+	try $m 'anaPCIOff(pci)' '(anaPCIQuiet(pci), true)'
+	try $m 'anaPCIOff(pci)' '(anaPCIOff(pci), true)'
+done
+for m in "INTEL $I" "MEDIATEK $M"; do try $m '!anaPCIOff(pci) && ran' '!anaPCIOff(pci)'; done
+try QUALCOMM $Q '!off && (ran || leftLoose)' '!off'
+try QUALCOMM $Q '(ran || leftLoose)' 'ran'
+for m in "INTEL $I" "MEDIATEK $M"; do try $m '	if (loose) {' '	if (false) {'; done
+try INTEL $I $'	for (auto &b : left)\n		freeDma(b);' ''
+try INTEL src/iwl/gen1/IwlGen1.inc 'leave(cmdRing);' 'freeDma(cmdRing);'
+try INTEL src/iwl/gen1/IwlGen1.inc 'for (auto &b : paging) leave(b);' ''
+try QUALCOMM $Q '	if (!loose)' '	if (true)'
 # sleep, shutdown and restart while a start runs (start_gate.h)
 W=src/mlme/start_gate.h
 for m in INTEL MEDIATEK QUALCOMM; do

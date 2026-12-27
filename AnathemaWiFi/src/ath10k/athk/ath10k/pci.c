@@ -2169,6 +2169,10 @@ static void ath10k_pci_hif_stop(struct ath10k *ar)
 
 	cancel_work_sync(&ar_pci->dump_work);
 
+	/* ANX: before the reset, not only in the flush after it: the reset puts the rings' indices back and sleeps, and the timer then takes the
+	 * full rings for empty ones and fills them again, over the packets that are in them: those never come back */
+	ath10k_pci_rx_retry_sync(ar);
+
 	/* Most likely the device has HTT Rx ring configured. The only way to
 	 * prevent the device from accessing (and possible corrupting) host
 	 * memory is to reset the chip now.

@@ -60,4 +60,5 @@ for card in 8852C 8852A; do
 	# RTW89_TRACE_TO=file: the commands of one session of the RTL8852CE, to compare with a trace of Linux
 	[ -z "${RTW89_TRACE_TO:-}" ] || [ $card != 8852C ] || RTW89_FW=$fw RTW89_TRACE=$RTW89_TRACE_TO "$O/test_pci"
 	[ -z "$fw" ] || CARD=$card OBJ=$OBJ O=$O RTW89_FW=$fw bash test/rtw89/mutants_lost.sh
+	[ -z "$fw" ] || CARD=$card OBJ=$OBJ O=$O RTW89_FW=$fw bash test/rtw89/mutants_stand.sh
 done

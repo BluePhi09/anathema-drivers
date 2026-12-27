@@ -13,6 +13,7 @@
 #include "anx_abi_gen.h"
 #include "wifi_backend.h"
 #include "anx_scan_plan.h"
+#include "anx_back_to_strong.h"
 #include "anx_beacon.h"
 #include "anx_restart.h"
 #include "../../shared/start_again.h"
@@ -117,6 +118,8 @@ private:
 	void onScanResult(const anxwifi::WiFiScanResult &r, const uint8_t *ies, size_t iesLen);
 	void onScanDone(int status);
 	void onLink(uint32_t state, int reason);
+	void backLook();
+	void backMove();
 	void joinTimeout(IOTimerEventSource *);
 	void testJoin(IOTimerEventSource *);
 	void lqmTick(IOTimerEventSource *);
@@ -188,9 +191,14 @@ private:
 	bool scanActive = false;
 	AnxScanPlan scanPlan{};              /* the names macOS asked for, and which scan of the card comes next */
 	anxwifi::WiFiScanRequest scanReq{};
+	bool scanWaits = false;              /* with scanActive: it starts when our own look has ended */
+	/* back to the stronger access point (anx_back_to_strong.h): our own scan runs; the link is being given up for it */
+	AnxBackToStrong back;
+	bool looking = false, moving = false;
+	uint64_t lookingMs = 0, movingMs = 0;
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
 	bool joinSecured = false, sent211 = false, leaving = false;
-	uint8_t joinBssid[6] = {};
+	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0;
 	AnxBeacon beacon{};                  /* the last one of the network we are in, for request 346 */
 	uint8_t curChannel = 0, lastChannel = 6;
 	char country[3] = { 'Z', 'Z', 0 };   /* what macOS set; until then the world (02 §3, request 51): never a guess */

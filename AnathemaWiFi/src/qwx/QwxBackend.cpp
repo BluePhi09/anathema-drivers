@@ -40,7 +40,9 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../../include/wifi_backend.h"
 #include "qwx_glue.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm_wifi.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "qwx_fw.h"
 #include "../wpa/wpa.h"
 #include "../wpa/ccmp_replay.h"
@@ -110,6 +112,17 @@ static uint64_t nowNs()
 	return ns;
 }
 static uint64_t nowMs() { return nowNs() / 1000000; }
+/* A wait that took this much longer than asked: the machine itself stood still (a paused VM, firmware that keeps every CPU).
+ * What the card said meanwhile still lies in its rings, so that time is no silence of the card */
+static const uint64_t kStandMs = 500;
+/* sleep for 2 ms; how many ms the machine stood still in it */
+static uint64_t napMs()
+{
+	uint64_t t = nowMs();
+	IOSleep(2);
+	t = nowMs() - t;
+	return t > kStandMs ? t : 0;
+}
 
 /* errno from the chip code (positive) -> the interface's codes */
 static int wifiErr(int e)
@@ -183,6 +196,7 @@ public:
 	IOWorkLoop *wl = nullptr;
 	IOInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *poller = nullptr;
+	AnaStorm storm = {};
 	AnxQwxTarget *target = nullptr;
 	IOLock *cardLock = nullptr;
 	IOLock *evLock = nullptr;
@@ -191,6 +205,7 @@ public:
 	volatile bool asleep = false;
 	bool slept = false;                                     /* went to sleep with the card in use */
 	StartGate gate;                                         /* powerOn() or powerOff() runs */
+	bool ran = false;                                       /* the card was told where our memory is */
 	CardBack back;						/* its configuration, for a slot that lost its power */
 	IONotifier *sleepWake = nullptr;
 
@@ -223,7 +238,8 @@ public:
 	volatile bool txQuiet = false;                          /* ... and nothing may be sent until then */
 
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	volatile bool ctlBusy = false;
 
 	Bss bss[kMaxScan];
@@ -256,7 +272,8 @@ public:
 
 	void lock() { IOLockLock(cardLock); }
 	void unlock() { IOLockUnlock(cardLock); }
-	void service(bool timer);
+	uint32_t service(bool timer);
+	void interrupt(int count);
 	void handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint32_t channel);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t flags, const uint8_t *iv);
 
@@ -282,10 +299,10 @@ public:
 	bool numberFresh(struct anx_ccmp_replay *r, bool group, int counter, uint64_t pn)
 	{
 		if (anx_ccmp_replay_check(r, counter, pn)) {
-			anx_replay_row_note(&row, group, counter, 1);
+			anx_replay_row_note(&row, r, group, counter, pn, 1);
 			return true;
 		}
-		if (anx_replay_row_refused(&row, group, counter, nowMs()))
+		if (anx_replay_row_refused(&row, r, group, counter, pn, nowMs()))
 			post(EV_NUMBERS);
 		return false;
 	}
@@ -319,8 +336,7 @@ public:
 	static void ctlMain(void *arg, wait_result_t)
 	{
 		((QwxBackend *)arg)->ctlLoop();
-		((QwxBackend *)arg)->ctlThread = nullptr;
-		thread_terminate(current_thread());
+		anaThreadOver(&((QwxBackend *)arg)->ctlRunning);
 	}
 };
 
@@ -400,8 +416,16 @@ int qwx_os_tsleep(void *ctx, void *chan, const char *what, uint64_t ns)
 	nanoseconds_to_absolutetime(ns, &dt);
 	clock_absolutetime_interval_to_deadline(dt, &deadline);
 	uint64_t since = nowNs();
+	if (be->givesUp())
+		return EWOULDBLOCK;
 	if (IOLockSleepDeadline(be->cardLock, chan, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
 		return 0;
+	if (nowNs() - since > ns + kStandMs * 1000000) {        /* the machine stood still: the whole time once more */
+		since = nowNs();
+		clock_absolutetime_interval_to_deadline(dt, &deadline);
+		if (IOLockSleepDeadline(be->cardLock, chan, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
+			return 0;
+	}
 	/* a second or more without the answer to a command, nor anything else: the firmware is gone */
 	if (be->up && ns >= 1000000000ULL && be->heardAt < since) {
 		LOG("no answer from the firmware (%s)", what);
@@ -451,6 +475,19 @@ static DmaMem *takeKept(size_t size, size_t align, bool any)
 		}
 	IOSimpleLockUnlock(poolLock);
 	return d;
+}
+
+static bool leftLoose;                  /* what is kept there may still be written to by a card that is gone from here */
+static uint32_t keptKB()
+{
+	size_t n = 0;
+	if (!poolLock)
+		return 0;
+	IOSimpleLockLock(poolLock);
+	for (DmaMem *d = keptDma; d; d = d->next)
+		n += d->size;
+	IOSimpleLockUnlock(poolLock);
+	return (uint32_t)(n >> 10);
 }
 
 static DmaMem *newDma(size_t size, size_t align)
@@ -776,7 +813,7 @@ void qwx_glue_scan_done(void *os, int failed)
 }
 void qwx_glue_reg_changed(void *os) { report((QwxBackend *)os, EV_REG); }
 void qwx_glue_beacon_miss(void *os) { report((QwxBackend *)os, EV_BEACON_MISS); }
-void qwx_glue_bus_master(void *os) { QwxBackend *b = (QwxBackend *)os; anaPCIMaster(b->pci, !b->gate.late()); }
+void qwx_glue_bus_master(void *os) { QwxBackend *b = (QwxBackend *)os; b->ran = true; anaPCIMaster(b->pci, !b->gate.late()); }
 
 void qwx_glue_fw_crash(void *os) { report((QwxBackend *)os, EV_FW_ERROR); }
 
@@ -838,7 +875,7 @@ bool QwxBackend::attach()
 	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxQwxTarget *)o)->be->service(false); },
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxQwxTarget *)o)->be->interrupt(n); },
 		    pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
@@ -863,8 +900,12 @@ bool QwxBackend::attach()
 	showNotes(pci);
 	if (!card)
 		return false;
-	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&QwxBackend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and wake: the card will not work after a sleep");
@@ -913,17 +954,18 @@ QwxBackend::~QwxBackend()
 		sleepWake->remove();
 	asleep = true;
 	__sync_synchronize();
+	quitting = true;
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 3000 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: Qualcomm");
 	}
 	stopCard();
+	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
-	anaPCIQuiet(pci);
+	const bool off = anaPCIOff(pci), loose = !off && (ran || leftLoose);
+	leftLoose = loose;
 	OSSafeReleaseNULL(wl);
 	if (card) {
 		lock();
@@ -931,8 +973,13 @@ QwxBackend::~QwxBackend()
 		card = nullptr;
 		unlock();
 	}
-	while (DmaMem *d = takeKept(0, 0, true))
-		dropDma(d);
+	/* A card that doesn't confirm it is off the bus may still write there: what it was told about stays where it is, until a card
+	 * does confirm it, else until the restart. The reserve and the frames always do */
+	if (!loose)
+		while (DmaMem *d = takeKept(0, 0, true))
+			dropDma(d);
+	else if (uint32_t kept = keptKB())
+		LOG("the card doesn't confirm that it is off the bus: %u KB it could write to are not given back", kept);
 	while (rxHead) {
 		struct mbuf *m = rxHead;
 		rxHead = qwx_frame_next(m);
@@ -970,12 +1017,31 @@ static void showNotes(IOPCIDevice *pci)
 
 /* ---- the interrupt and the timer (the work loop's thread) ------------------------------------------------ */
 
-void QwxBackend::service(bool timer)
+void QwxBackend::interrupt(int count)
 {
+	uint32_t found = service(false);
+	/* (also while it is off: then it stays quiet until start(), which has the timer running from the beginning) */
+	if (anaStormCount(&storm, nowNs(), count, found, pci, irq)) {
+		if (up) {
+			lock();
+			pollAt = nowMs() + 1;
+			poller->setTimeoutMS(1);
+			unlock();
+		}
+		if (storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+	}
+}
+
+/* how much there was to do: frames, and rounds that had work for the rings without any */
+uint32_t QwxBackend::service(bool timer)
+{
+	if (timer)
+		anaStormTick(&storm, nowNs(), pci, irq);
 	lock();
 	if (!card) {
 		unlock();
-		return;
+		return 0;
 	}
 	uint64_t now = nowMs();
 	inIntr = true;
@@ -996,7 +1062,7 @@ void QwxBackend::service(bool timer)
 			irqDead = true;
 			LOG("the card has had work %u times and never interrupted: polling only", pollFinds);
 		}
-		uint32_t next = irq && !irqDead ? 100 : 5;
+		uint32_t next = storm.end ? 1 : irq && !irqDead ? 100 : 5;
 		pollAt = now + next;
 		poller->setTimeoutMS(next);
 		qwx_card_timeouts(card, now);
@@ -1010,9 +1076,11 @@ void QwxBackend::service(bool timer)
 	txSpace = false;
 	unlock();
 
+	uint32_t found = passes;
 	while (list) {
 		struct mbuf *m = list;
 		list = qwx_frame_next(m);
+		found++;
 		uint64_t note = qwx_frame_noted(m);
 		int len;
 		const uint8_t *f = qwx_frame_data(m, &len);
@@ -1030,6 +1098,7 @@ void QwxBackend::service(bool timer)
 		post(ev);
 	if (space)
 		client->wifiTxSpace();
+	return found;
 }
 
 void QwxBackend::post(uint32_t ev)
@@ -1042,14 +1111,18 @@ void QwxBackend::post(uint32_t ev)
 
 uint32_t QwxBackend::waitEvents(uint32_t mask, uint32_t ms)
 {
-	uint64_t deadline;
+	uint64_t deadline, start = nowMs();
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask)) {
-		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
+	for (bool again = false; !(events & mask) && !givesUp();) {
+		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) != THREAD_TIMED_OUT)
+			continue;
+		if (again || (events & mask) || nowMs() - start <= ms + kStandMs)
 			break;
+		again = true;           /* the machine stood still: once more */
+		clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	}
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -1469,11 +1542,17 @@ int QwxBackend::start()
 	events = 0;
 	req = REQ_NONE;
 	IOLockUnlock(evLock);
+	anaStormOver(&storm, pci, irq);
 	lock();
 	pollAt = nowMs() + 5;
 	poller->setTimeoutMS(5);
 	uint64_t t0 = nowMs();
 	int r = qwx_card_up(card, userMacSet ? userMac : nullptr);
+	if (!r && qwx_card_is_dead(card)) {     /* it failed after its last answer: ctlLoop() drops that news while the card is not up */
+		LOG("the firmware failed while it was being started");
+		qwx_card_down(card);
+		r = EIO;
+	}
 	if (!r) {
 		memcpy(permMac, qwx_card_mac(card), 6);
 		memcpy(mac, userMacSet ? userMac : permMac, 6);
@@ -1481,6 +1560,7 @@ int QwxBackend::start()
 		fiveGHz = qwx_card_has_5ghz(card);
 		snprintf(fwName, sizeof fwName, "%s 0x%08x", qwx_card_name(card), qwx_card_fwver(card));
 		txFull = txSpace = false;
+		up = true;                      /* before the lock goes: the next interrupt may bring the news that it failed */
 	}
 	unlock();
 	if (r) {
@@ -1491,7 +1571,6 @@ int QwxBackend::start()
 	}
 	LOG("%s up in %llu ms, %s: %u interrupts, %u times work found by polling", fwName, nowMs() - t0,
 	    irq ? "MSI" : "no MSI", irqs, pollFinds);
-	up = true;
 	return kWiFiOK;
 }
 
@@ -1984,7 +2063,9 @@ bool QwxBackend::txDrained(uint32_t ms)
 		was = n;
 		if (now - moved >= 300 || now - start >= ms)
 			return false;
-		IOSleep(2);
+		uint64_t stood = napMs();
+		start += stood;
+		moved += stood;
 	}
 }
 
@@ -2010,9 +2091,9 @@ bool QwxBackend::txFlush()
 		return false;
 	bool sent = false;
 	uint32_t mark = 0;
-	uint64_t start = nowMs(), moved = start;
-	for (int was = -1; nowMs() - start < 600; IOSleep(2)) {
-		uint64_t now = nowMs();
+	uint64_t start = nowMs(), moved = start, stood = 0;
+	for (int was = -1; start + stood + 600 > nowMs(); stood += napMs()) {
+		uint64_t now = nowMs() - stood;         /* (without the time the machine stood still) */
 		lock();
 		int all = qwx_card_tx_waiting(card), old = qwx_card_tx_before(card, mark);
 		if (all != was)
@@ -2030,7 +2111,8 @@ bool QwxBackend::txFlush()
 				LOG("%d sent frames were never reported done", lost);
 			return true;
 		} else if (now - moved >= 200) {
-			start = 0;                      /* nothing comes any more */
+			unlock();
+			return false;                   /* nothing comes any more */
 		}
 		unlock();
 	}

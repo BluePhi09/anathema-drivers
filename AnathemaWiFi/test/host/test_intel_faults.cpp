@@ -5,7 +5,11 @@
  *  - one register read of the card's address gives nonsense: the address stays the one the interface was made with;
  *  - an interrupt message gets lost: the card masks its vector with each message and sends no other one until it is opened;
  *  - the card reads as zeros or as some old value, its causes too, so that they cannot be taken back: no endless interrupt;
- *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that.
+ *  - the card sends messages without end, its vector closed or not: they are not listened to until the next look;
+ *  - one frame's packet number is damaged, far too high: all after it are refused, and the link has to be made anew;
+ *  - the card says that it filled another receive buffer than it did: no buffer may be lost or handed over twice by that;
+ *  - the driver goes (unload, card pulled) while its thread waits for a silent card: nothing is freed before the thread has ended,
+ *    and that does not take long.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -16,6 +20,7 @@ static void fakeWr8(uint32_t r, uint8_t v);
 #define ANX_IWL_FAKE_REGS
 #include "../../src/iwl/IwlBackend.cpp"
 #include "fake_card.h"
+#include "two.h"
 #include <map>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -43,7 +48,11 @@ static int bad;
 static const char *card;
 #define CHECK(c, ...) do { if (!(c)) { bad++; printf("FAIL %s: ", card); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
-struct Told : FakeClient { int fatal = 0; void wifiFatalError(int) override { fatal++; } };
+struct Told : FakeClient {
+	int fatal = 0, downs = 0; IwlBackend *leave = nullptr;
+	void wifiFatalError(int) override { fatal++; }
+	void wifiLinkChanged(uint32_t s, int) override { if (s == kLinkDown) { downs++; if (leave) leave->quitting = true; } }
+};
 
 struct Late : IwlBackend {
 	using IwlBackend::IwlBackend;
@@ -84,7 +93,7 @@ static void lateDeath(IOPCIDevice *pci, const iwl_pci_dev *d)
 				CHECK(!b->up && b->stops == 1, "dead at command %d: up %d, stopped %d times", at, b->up, b->stops);
 			}
 			b->up = false;
-			delete b;
+			b->ctlRunning = false; delete b;
 			if (at >= all && at >= 0) break;
 		}
 }
@@ -230,6 +239,40 @@ static void lostMessage(IwlBackend *b)
 		CHECK(wait() == 5, "causes always read %u: next look only in %u ms", stale, wait());
 		b->irqEmpty = 0;
 	}
+	/* messages without end, whatever the vector: the source is switched off, and the card's messages are masked in the
+	 * PCI configuration, or their delivery alone costs a processor */
+	{
+		uint32_t n = b->irqCount;
+		const uint8_t at = 0xb0, oldAt = b->msixAt;
+		auto control = [&] { return b->pci->configRead16(at + 2); };
+		b->msixAt = at;
+		b->pci->configWrite16(at + 2, 0x800f);
+		for (int look = 0; look < 200; look++) {
+			for (int i = 0; i < 100; i++) if (b->irq->on) b->interrupt(nullptr, 0);
+			b->pollTick(b->poller);
+			CHECK(b->irq->on, "messages without end: not listened to after look %d", look);
+			CHECK(control() == 0x800f, "messages without end: control word 0x%04x after look %d", control(), look);
+			CHECK(wait() == 5, "messages without end: next look only in %u ms", wait());
+		}
+		CHECK(b->irqCount - n < 1000, "messages without end: the thread ran %u times in a second", b->irqCount - n);
+		while (b->irq->on && b->irqCount - n < 100000) b->interrupt(nullptr, 0);
+		CHECK(!b->irq->on, "messages without end: still listened to");
+		CHECK(control() == 0xc00f, "messages without end: the card still sends them, control word 0x%04x", control());
+		b->irqSwitch(false);
+		for (int i = 0; i < 3; i++) b->pollTick(b->poller);
+		CHECK(!b->irq->on, "the poll switched on what the control thread switched off");
+		b->irqSwitch(true);
+		CHECK(b->irq->on, "switched on, and not listened to");
+		CHECK(control() == 0x800f, "switched on, and still masked: control word 0x%04x", control());
+		for (uint16_t gone : { (uint16_t)0xffff, (uint16_t)0x000f }) {  /* no card there, or one that lost its configuration */
+			b->pci->configWrite16(at + 2, gone);
+			b->irqMask(true); b->irqMask(false);
+			CHECK(control() == gone, "control word 0x%04x became 0x%04x", gone, control());
+		}
+		b->pci->configWrite16(at + 2, 0);
+		b->msixAt = oldAt;
+		b->irqEmpty = 0;
+	}
 	b->irqSwitch(false);
 	masked = false; opened = 0;
 	cause(b, CSR_MSIX_FH_INT_CAUSES_AD, MSIX_FH_INT_CAUSES_Q0, true);
@@ -238,11 +281,119 @@ static void lostMessage(IwlBackend *b)
 	b->up = false;
 }
 
+/* one frame whose number was damaged, far too high: all after it are refused, for as long as the key lives. Said once after 5 s, never
+ * before, and nothing that was refused is ever handed on */
+static void numbers(IwlBackend *b, Told &cl)
+{
+	static const uint8_t me[6] = { 2, 0, 0, 0, 0, 1 }, ap[6] = { 2, 0, 0, 0, 0, 2 }, other[6] = { 2, 0, 0, 0, 0, 3 };
+	static const uint8_t all[6] = { 255, 255, 255, 255, 255, 255 }, llc[8] = { 0xaa, 0xaa, 3, 0, 0, 0, 8, 0 };
+	memcpy(b->mac, me, 6);
+	memcpy(b->cur.r.bssid, ap, 6);
+	b->linkState = kLinkUp;
+	b->keysSet = b->assocDone = true;
+	uint16_t seq = 0;
+	auto rx = [&](int group, uint64_t pn) {
+		uint8_t f[24 + 8 + 8 + 20] = { 0x08, 0x42 }, *iv = f + 24;
+		unsigned before = cl.packets;
+		memcpy(f + 4, group ? all : me, 6); memcpy(f + 10, ap, 6); memcpy(f + 16, other, 6);
+		seq += 16; f[22] = seq; f[23] = seq >> 8;
+		iv[0] = pn; iv[1] = pn >> 8; iv[3] = 0x20 | (group ? 2 << 6 : 0);
+		for (int i = 0; i < 4; i++) iv[4 + i] = pn >> (16 + 8 * i);
+		memcpy(f + 32, llc, 8);
+		b->handleData(f, sizeof f, IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK);
+		return cl.packets - before;
+	};
+	for (int group = 0; group < 2; group++) {
+		unsigned taken = 0, said = 0, early = 0;
+		uint64_t pn = 100000;
+		auto second = [&] {
+			kitNs += 1000000000ull; b->events = 0;
+			for (int i = 0; i < 20; i++) taken += rx(group, pn++);
+			return !!(b->events & EV_NUMBERS);
+		};
+		anx_replay_row_anew(&b->row); b->row.wait = 0;
+		for (int i = 0; i < 10; i++) said += second();
+		CHECK(taken == 200 && !said, "group %d: %u of 200 frames, said %u times", group, taken, said);
+		CHECK(rx(group, pn | 1ull << 40) == 1, "group %d: the damaged one", group);
+		taken = 0;
+		for (int i = 0; i < 4; i++) early += second();
+		for (int i = 0; i < 5; i++) said += second();
+		CHECK(!taken && !early && said == 1, "group %d: after a damaged number %u taken, said %u times too early, %u times then", group, taken, early, said);
+	}
+	/* the control thread makes the link anew: it leaves, and the front end hears of it */
+	b->up = true; b->events = 0; b->post(EV_NUMBERS);
+	cl.downs = 0; cl.leave = b;
+	b->ctlLoop();
+	CHECK(cl.downs == 1 && b->linkState == kLinkDown, "numbers lost: the front end heard %d times that the link is down", cl.downs);
+}
+
+/* deleted at wait N of the thread's step: a scan the card took and never ends, a scan it does not even take, a link's end, and
+ * something of seven seconds that cannot be cut short */
+static IwlBackend *goer;
+static const void *goerKind;
+static bool answers;
+static volatile bool threadEnded, gone;
+static uint64_t goneIn;
+static int inStep;
+static bool leavingAt(IOPCIDevice *pci, int step, int n)
+{
+	static struct Slow : Told { bool slow; void wifiScanDone(int) override { for (int i = 0; slow && i < 700; i++) IOSleep(10); } } cl;
+	cl.slow = step == 3;
+	threadEnded = gone = false; answers = step == 0;
+	auto *b = goer = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+	if (!b) { CHECK(false, "no backend: %s", kitLastLog); return false; }
+	goerKind = *(void **)b;
+	b->fwDead = false; b->up = true;
+	for (auto &f : b->chFlags) f |= NVM_CHANNEL_VALID;
+	if (b->dev->gen == IWL_GEN1) { auto *g = (IwlGen1Backend *)b; g->chan[0] = 1; g->nChan = 1; }
+	if (step == 2) { b->linkState = kLinkUp; b->staAdded = b->macAdded = true; b->post(EV_DEAUTH); }
+	else {
+		WiFiScanRequest q = {};
+		q.nChannels = 1; q.channels[0] = 1;
+		CHECK(b->startScan(q) == kWiFiOK, "no scan");
+	}
+	static uint64_t began; began = kitNs;
+	kitOnSleep = [] {
+		if (answers && !gone && goer->cmdWaiting) goer->events |= EV_CMD_DONE;
+		if (!twoSecond) CHECK(!gone, "the driver is gone and its thread still runs");
+		twoSlept();
+		if (!twoSecond && !gone) CHECK(*(void **)goer == goerKind, "the thread still runs, and what a subclass had is gone");
+	};
+	twoBegin(n, [] {
+		uint64_t t = kitNs;
+		inStep += goer->ctlBusy;
+		delete goer;
+		gone = true;
+		if (kitNs - t > goneIn) goneIn = kitNs - t;
+		CHECK(threadEnded, "the driver did not wait for its thread's end");
+	});
+	kitThread = (thread_t)32;
+	IwlBackend::ctlMain(b, 0);
+	kitThread = (thread_t)16;
+	threadEnded = true;
+	bool more = kitNs - began < 40000000000ull;
+	twoEnd();
+	kitOnSleep = nullptr;
+	return more && !bad;
+}
+static void leaving(IOPCIDevice *pci)
+{
+	kitQuiet = true;
+	for (int step = 0; step < 4; step++) {
+		int count = 0;
+		inStep = 0; goneIn = 0;
+		for (int n = 1; leavingAt(pci, step, n) && n < 60000; n += 1 + n / 6) count++;
+		CHECK(count > 20 && inStep > 5, "step %d: only %d moments, %d in the step", step, count, inStep);
+		CHECK(goneIn < (step == 3 ? 8000000000ull : 1000000000ull), "step %d: going took %llu ms", step, (unsigned long long)goneIn / 1000000);
+		printf("%s step %d: %d moments, %d in the step, at most %llu ms\n", card, step, count, inStep, (unsigned long long)goneIn / 1000000);
+	}
+}
+
 int main()
 {
 	int all = 0;
 	for (auto &c : kCards)
-		for (int part = 0; part < 4; part++) {
+		for (int part = 0; part < 6; part++) {
 			fflush(stdout);
 			pid_t kid = fork();
 			if (!kid) {
@@ -251,11 +402,12 @@ int main()
 				IOPCIDevice *pci = fakePci(c);
 				const iwl_pci_dev *d = iwl_pci_lookup(c.device);
 				if (part == 3) ring(pci, d);
+				else if (part == 5) leaving(pci);
 				else if (part) {
 					Told cl;
 					auto *b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 					if (!b) { printf("no backend: %s", kitLastLog); _exit(1); }
-					part == 1 ? address(b) : lostMessage(b);
+					part == 1 ? address(b) : part == 2 ? lostMessage(b) : numbers(b, cl);
 				} else lateDeath(pci, d);
 				fflush(stdout);
 				_exit(bad != 0);

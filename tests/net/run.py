@@ -18,7 +18,7 @@ MODELS = {
     "vmxnet3": ("VMX", "", "vmx"), "vmxnet3-tap": ("VMX", "", "vmx"),   # -tap: on a tap device in a network namespace of our own, so that QEMU offers large receive and checked sums
 }
 FORWARD = """IOKit/IOLib.h IOKit/IOWorkLoop.h IOKit/IOTimerEventSource.h IOKit/IOFilterInterruptEventSource.h IOKit/IOInterruptEventSource.h
-IOKit/IOBufferMemoryDescriptor.h IOKit/IODMACommand.h IOKit/IOMessage.h IOKit/IOMapper.h IOKit/IODeviceMemory.h IOKit/IOService.h IOKit/IOTypes.h IOKit/pci/IOPCIDevice.h IOKit/network/IOEthernetController.h
+IOKit/IOBufferMemoryDescriptor.h IOKit/IODMACommand.h IOKit/IOMessage.h IOKit/IOMapper.h IOKit/IODeviceMemory.h IOKit/IOService.h IOKit/IOPlatformExpert.h IOKit/IOTypes.h IOKit/pci/IOPCIDevice.h IOKit/network/IOEthernetController.h
 IOKit/network/IOEthernetInterface.h IOKit/network/IOEthernetStats.h IOKit/network/IOGatedOutputQueue.h IOKit/network/IOBasicOutputQueue.h
 IOKit/network/IONetworkMedium.h IOKit/network/IONetworkStats.h IOKit/network/IONetworkData.h IOKit/network/IOPacketQueue.h sys/systm.h net/kpi_interface.h net/ethernet.h sys/kpi_mbuf.h libkern/libkern.h
 libkern/OSByteOrder.h libkern/OSAtomic.h machine/endian.h sys/errno.h kern/clock.h mach/mach_time.h libkern/c++/OSString.h libkern/c++/OSNumber.h pexpert/pexpert.h""".split()
@@ -65,6 +65,7 @@ def run(exe, qemu, model, tmp, args=(), limit=int(os.getenv("LIMIT", "600"))):
                 if (n / "qt").exists(): break
                 time.sleep(0.1)
         r = subprocess.run((["nsenter", "-t", str(q.pid), "-U", "-n", "--preserve-credentials", "env", "TAP=1"] if tap else []) + [exe, row, n / "qt", n / "qmp", n, ram, *args], stdout=subprocess.PIPE, text=True, errors="replace", timeout=limit)
+        if r.returncode < 0: r.stdout += f"FAIL  ended by signal {-r.returncode}\n"
         return r.returncode, r.stdout + ("" if r.stdout and "QEMU went away" not in r.stdout else (n / "err").read_text()[-400:])
     except subprocess.TimeoutExpired as e: return 99, (e.stdout or b"").decode(errors="replace") + "FAIL  no end\n"
     finally: q.kill(); q.wait(); ram.unlink(); shutil.rmtree(n)

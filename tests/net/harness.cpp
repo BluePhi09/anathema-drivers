@@ -382,6 +382,7 @@ static void down(bool goneAway = false) { if (goneAway) { bool defer = false; dr
 	drv->stop(nub); quiet("after stop()", true); drv->release(); drv = NULL; check(live.empty(), "stop() gave all memory back (%zu left)", live.size()); live.clear(); }
 
 #include "faults.h"
+#include "d3.h"
 
 int main(int argc, char **argv) {
 	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
@@ -412,6 +413,7 @@ int main(int argc, char **argv) {
 		if (pm) { drv->disable(nif); drv->setPowerState(0, drv); } quiet("asleep"); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c);
 		if (pm) { drv->setPowerState(1, drv); enable(); } traffic("after waking"); }
 	if (on("sleep-down")) { drv->disable(nif); drv->setPowerState(0, drv); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c); drv->setPowerState(1, drv); quiet("awake with the interface down"); enable(); traffic("up after waking"); }
+	if (on("d3")) sleepInD3();
 	auto keepQueueing = [&](unsigned ms) { for (unsigned i = 0; i < ms; i += 100) { if (waiting.size() < 600) queueFrame(serial++); go(100); } };
 	if (on("stuck")) { unsigned r = resets; bellStuck = true; uint64_t t = now; while (now - t < 15000000000ull && resets == r) keepQueueing(100); double s = (now - t) / 1e9;
 		check(resets > r && s >= 3 && s <= 8, "a transmitter that sends nothing is reset after %.1f s (%u resets)", s, resets - r); bellStuck = false; go(500); drv->fq->flush(); traffic("after the watchdog"); }

@@ -46,6 +46,7 @@ int	qwx_deauth(struct qwx_softc *);
 int	qwx_assoc(struct qwx_softc *);
 int	qwx_run(struct qwx_softc *);
 int	qwx_run_stop(struct qwx_softc *);
+void	qwx_dp_rx_refill_missing(struct qwx_softc *);
 int	qwx_dp_tx(struct qwx_softc *, struct qwx_vif *, uint8_t, struct ieee80211_node *, struct mbuf *);
 void	qwx_dp_tx_free_txbuf(struct qwx_softc *, int, struct dp_tx_ring *);
 int	qwx_wmi_send_peer_flush_tids_cmd(struct qwx_softc *, const uint8_t *, uint8_t, uint8_t, uint32_t);
@@ -344,6 +345,14 @@ qwx_card_timeouts(struct qwx_softc *sc, uint64_t now)
 			to->to_func(to->to_arg);
 		}
 	}
+	if (sc->sc_running)
+		qwx_dp_rx_refill_missing(sc);
+	/* A look comes every 100 ms at least. A far longer gap: the machine itself stood still, and the card may have as well */
+	if (sc->sc_looked_at && now - sc->sc_looked_at > 1000) {
+		sc->sc_tx_done_at += now - sc->sc_looked_at;
+		sc->sc_tx_look_at = now + 1000;		/* (nor is a frame lost because it got old meanwhile) */
+	}
+	sc->sc_looked_at = now;
 	/*
 	 * The transmit watchdog: frames are waiting and the chip has finished none for five seconds (what Linux gives it
 	 * to empty its queues), or ten while it is away from the channel for a scan. A frame nobody acknowledges is
@@ -505,6 +514,7 @@ qwx_card_dead(struct qwx_softc *sc)
 	set_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags);
 }
 
+int qwx_card_is_dead(struct qwx_softc *sc) { return test_bit(ATH11K_FLAG_CRASH_FLUSH, sc->sc_flags) != 0; }
 uint64_t qwx_card_tx_errors(struct qwx_softc *sc) { return sc->sc_ic.ic_if.if_oerrors; }
 
 void

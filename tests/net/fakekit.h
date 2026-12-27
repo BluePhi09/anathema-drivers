@@ -106,7 +106,11 @@ enum { kIOReturnSuccess = 0, kIOReturnError = 1, kIOReturnUnsupported, kIOReturn
 enum { kIOMessageSystemWillPowerOff = 0x250, kIOMessageSystemWillRestart = 0x310 };
 enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, kIOPMAckImplied = 0 };
 #define IOPMAckImplied kIOPMAckImplied
-enum { kPCIPMCD3Support = 0xc800, kPCIPMCSPowerStateD0 = 0 };
+enum { kPCIPMCD3Support = 0xc800, kPCIPMCSPowerStateD0 = 0, kPCIPMCSPowerStateD3 = 3 };
+#ifdef __cplusplus
+typedef class IOService IOPlatformExpert;
+#endif
+extern bool idleSleep;               // this PC sleeps without S3
 enum { kIOInterruptTypePCIMessaged = 0x10000, kIOInterruptTypePCIMessagedX = 0x20000 };
 enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigCommand = 4, kIOPCIConfigStatus = 6,
 	kIOPCIConfigRevisionID = 8, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress1 = 0x14,
@@ -167,7 +171,8 @@ struct IOService : OSObject {
 	bool setProperty(const char *, bool) { return true; }
 	bool setProperty(const char *, unsigned long long, unsigned) { return true; }
 	void removeProperty(const char *) {}
-	OSObject *getProperty(const char *) { return NULL; }
+	OSObject *getProperty(const char *n) { return idleSleep && !strcmp(n, "AnathemaIdleSleep") ? kOSBooleanTrue : NULL; }
+	static IOService *getPlatform() { static IOService p; return &p; }
 	OSObject *copyProperty(const char *) { return NULL; }
 	const char *getName() { return "fake"; }
 };
@@ -205,7 +210,7 @@ struct IOPCIDevice : IOService {
 	void configWrite32(int o, UInt32 v) { cfgw(o, v, 4); } void configWrite16(int o, UInt16 v) { cfgw(o, v, 2); } void configWrite8(int o, UInt8 v) { cfgw(o, v, 1); }
 	UInt32 extendedConfigRead32(uint64_t o) { return cfg(o, 4); } void extendedConfigWrite32(uint64_t o, UInt32 v) { cfgw(o, v, 4); }
 	bool setBusMasterEnable(bool on); bool setMemoryEnable(bool on); bool setIOEnable(bool on, bool exclusive = false);
-	bool hasPCIPowerManagement(IOOptionBits = 0) { return true; } IOReturn enablePCIPowerManagement(IOOptionBits) { return 0; }
+	bool hasPCIPowerManagement(IOOptionBits = 0) { return true; } unsigned sleepState = 0; IOReturn enablePCIPowerManagement(IOOptionBits s) { sleepState = s; return 0; }   // what IOPCIFamily writes at sleep
 	bool isopen = false; bool open(IOService *) { return isopen = true; } void close(IOService *) override { isopen = false; } bool isOpen(IOService * = NULL) override { return isopen; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int reg, IOOptionBits = 0); IODeviceMemory *getDeviceMemoryWithRegister(int reg);
 	UInt32 findPCICapability(UInt8 id, UInt8 *off = NULL); UInt32 extendedFindPCICapability(UInt32, uint64_t *) { return 0; }

@@ -664,7 +664,7 @@ static void test_commands(void)
 	hung = true;
 	for (int i = 0; i < 12 && !died; i++) {
 		rtw_os_lock(); one_command(); one_command(); rtw_os_delay_us(1000000); rtw_os_unlock();
-		rtw_sta_poll(); OK(!died == (i < 8));
+		rtw_sta_poll(); OK(!died == (i < 9));	/* eight seconds, and one look more (silent_twice) */
 	}
 	rtw_sta_poll(); OK(died == 1);					/* said once */
 	hung = false;
@@ -885,9 +885,8 @@ static void test_ap_silent_uncounted(void)
 	seconds(10, true, false); OK(!lost);
 	seconds(4, false, false); OK(!lost);
 	seconds(1, true, false); seconds(4, false, false); OK(!lost);		/* it was there: from the start again */
-	seconds(10, false, true); OK(!lost);				/* on other channels: it can't hear any */
-	seconds(4, false, false); OK(!lost);
-	seconds(1, false, false); OK(lost == 1);
+	seconds(10, false, true); OK(!lost);				/* on other channels: it can't hear any. But what was counted stays, */
+	seconds(1, false, false); OK(lost == 1);			/* or macOS, which looks around all the time, never notices */
 	seconds(5, false, false); OK(lost == 2);				/* and again, should it stay */
 	seconds(10, true, false); OK(lost == 2);
 	printf("  an access point without power: noticed after 5 seconds, %u of 2 times\n", lost);
@@ -974,6 +973,10 @@ static void trace_run(const char *file)
 	fclose(trace); trace = NULL;
 }
 
+#include "stand.h"
+void rtw_firmware_spoke(struct rtw89_dev *d, const struct sk_buff *c2h);	/* rtw89_watch.c */
+static void commands_unanswered(void) { dev->fw.h2c_seq += 20; }
+static void commands_answered(void) { struct sk_buff *s = dev_alloc_skb(16); memset(skb_put(s, 16), 0, 16); for (int i = 0; i < 40; i++) rtw_firmware_spoke(dev, s); dev_kfree_skb(s); }
 /* The firmware goes silent and is given up. Until the card starts anew its rings stay as they are, and once it can write to memory
  * again it hands in what it has received. By then the station, its queues, the keys and the scan are freed: nothing of the driver may
  * still point at them (seen in macOS: a panic in the receive path). STEP 1 with a scan under way */
@@ -989,6 +992,7 @@ static void give_up_joined(struct rtw_sta_bss *b, int step)
 	a_beacon();
 	OK(rtw_sta_join(b) == 0); OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, beacon + 36, 36) == 0); OK(rtw_sta_set_key(1, 0, key, NULL) == 0); OK(rtw_sta_authorize() == 0);
 	test_receive();
+	if (!step) { ENTER(); commands_answered(); LEAVE(); test_stand(commands_unanswered, commands_answered, 33); }
 	scan_ends = 0;
 	if (step) {
 		away = false;
@@ -1069,6 +1073,11 @@ int main(void)
 		exit(bad || faults);
 	}
 	test_download();
+	if (getenv("STAND_ONLY")) {			/* mutants_stand.sh */
+		memcpy(b.bssid, ap, 6); give_up_joined(&b, 0);
+		printf("rtw89 stand: %d checks, %d failed, %u complaints of the card\n", checks, bad, faults);
+		exit(bad || faults);
+	}
 	for (int round = 0; round < 3; round++) {
 		r = rtw_sta_start(NULL);
 		if (r) printf("  start: %d; last register %x, %u times; last word: %s", r, polled_at, polls, host_last);

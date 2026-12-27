@@ -85,7 +85,8 @@ void rtw_firmware_spoke(struct rtw89_dev *dev, const struct sk_buff *c2h)
 	}
 	count(dev);
 	if (W.unanswered)
-		W.longest = max(W.longest, rtw_os_now_ns() - W.since);
+		/* no more than SILENT_NS: a PC that stood still for an hour would teach it that this firmware takes an hour */
+		W.longest = min_t(u64, max(W.longest, rtw_os_now_ns() - W.since), SILENT_NS);
 	W.unanswered = 0;
 	W.words++;
 }

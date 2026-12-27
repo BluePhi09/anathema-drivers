@@ -43,6 +43,9 @@ try 'a silent firmware is not asked' hung src/ath10k/ath10k_card.c '			ath10k_wm
 try 'a lost interrupt stays lost' mute src/ath10k/ath10k_card.c '			napi_schedule(&ar->napi);' '			;'
 try 'commands into a card that is down' crash $K/htc.c ' || htc->ar->state == ATH10K_STATE_RESTARTING' ''
 try 'the bus stays on when it stops' base $K/pci.c '	ath10k_pci_bus(ar, false);	/* ANX: before its memory goes */' ''
+try 'the rings are filled again while the card is reset' refill $K/pci.c '	ath10k_pci_rx_retry_sync(ar);
+
+	/* Most likely' '	/* Most likely'
 try 'the bus on before the rings are in' base $K/pci.c '	ath10k_pci_retry_off(ar_pci->pdev);
 	ret = ath10k_pci_force_wake(ar);' '	ath10k_pci_bus(ar, true);
 	ret = ath10k_pci_force_wake(ar);'
@@ -75,6 +78,10 @@ try 'packets back while the boot loader has them' nobmi $K/pci.c '		ath10k_pci_b
 try 'a card that is gone is asked for ever' goes $K/pci.c '	if (ath10k_pci_has_device_gone(ar)) {	/* ANX: "every' '	if (false) {	/* ANX: "every'
 try 'it has sent what it was never given' ahead $K/ce.c '		if (CE_RING_DELTA(nentries_mask, sw_index, read_index) >
 		    CE_RING_DELTA(nentries_mask, sw_index, src_ring->write_index))' '		if (false)'
+try 'memory for the firmware, as much as it says' wants $K/wmi.c 'num_units > ATH10K_WMI_CHUNK_MAX / round_up(unit_len, 4)' 'false'
+try 'memory for the firmware in pieces of any size' wants $K/wmi.c '!unit_len || unit_len > ATH10K_WMI_CHUNK_MAX ||' '!unit_len ||'
+try 'memory for the firmware in pieces of nothing' wants $K/wmi.c '!unit_len || unit_len >' 'unit_len >'
+try 'more requests for memory than there are' wants $K/wmi.c '		if (!arg.mem_reqs[i]) {' '		if (false) {'
 }
 all
 echo "$n mutants$([ $bad = 0 ] && echo ', all caught')"

@@ -1376,6 +1376,50 @@ re_tx_free(struct rl_softc *sc)
 	return (free);
 }
 
+/*
+ * The PHY off for sleep without wake-on-LAN, and on again, as Realtek's BSD
+ * driver does it (re_phy_power_down, re_phy_power_up).  Nothing is stored in
+ * the chip for good.  RL_PMCH is written only from a value that came twice.
+ */
+static int
+re_pmch(struct rl_softc *sc, uint8_t *val)
+{
+	*val = CSR_READ_1(sc, RL_PMCH);
+	return (!re_gone(sc) && CSR_READ_1(sc, RL_PMCH) == *val);
+}
+
+void
+re_phy_off(struct rl_softc *sc)
+{
+	uint8_t val;
+
+	/* their management firmware may be using the link */
+	if (sc->sc_hwrev == RL_HWREV_8168DP || sc->sc_hwrev == RL_HWREV_8168EP ||
+	    sc->sc_hwrev == RL_HWREV_8168FP)
+		return;
+	if (!re_begin(sc, 100))
+		return;
+	sc->sc_phyoff = 1;
+	re_gmii_writereg(sc, 1, 0x1f, 0);
+	re_gmii_writereg(sc, 1, MII_BMCR, BMCR_AUTOEN | BMCR_PDOWN);
+	if ((sc->rl_flags & RL_FLAG_PHYWAKE_PM) && re_pmch(sc, &val))
+		CSR_WRITE_1(sc, RL_PMCH, val & ~0x80);
+}
+
+static void
+re_phy_on(struct rl_softc *sc)
+{
+	uint8_t val;
+
+	if ((sc->rl_flags & RL_FLAG_PHYWAKE_PM) && re_pmch(sc, &val))
+		CSR_WRITE_1(sc, RL_PMCH, val | 0x80);
+	re_gmii_writereg(sc, 1, 0x1f, 0);
+	if (sc->rl_flags & RL_FLAG_PHYWAKE)
+		re_gmii_writereg(sc, 1, 0x0e, 0);
+	re_gmii_writereg(sc, 1, MII_BMCR, BMCR_AUTOEN);
+	sc->sc_phyoff = 0;
+}
+
 int
 re_init(struct rl_softc *sc)
 {
@@ -1393,6 +1437,9 @@ re_init(struct rl_softc *sc)
 	re_stop(sc);
 	if (!re_begin(sc, 1500))
 		return (-1);
+
+	if (sc->sc_phyoff)
+		re_phy_on(sc);
 
 	/* Put controller into known state. */
 	re_reset(sc);

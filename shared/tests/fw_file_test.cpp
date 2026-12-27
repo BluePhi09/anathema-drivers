@@ -11,6 +11,7 @@
 #include <cstring>
 #include <mutex>
 #include <thread>
+#include <vector>
 #include <errno.h>
 #include "../fw_file.h"
 
@@ -49,7 +50,10 @@ static void IOSleep(uint32_t ms) { std::this_thread::sleep_for(std::chrono::micr
 static bool OSCompareAndSwapPtr(void *o, void *n, void *volatile *p) { return __sync_bool_compare_and_swap(p, o, n); }
 struct OSObject { std::atomic<int> refs{1}; void retain() { refs++; } void release() { if (!--refs) delete this; } virtual ~OSObject() {} };
 struct OSString : OSObject { static OSString *withCString(const char *) { return new OSString; } };
-struct OSArray : OSObject { static OSArray *withCapacity(int) { return new OSArray; } void setObject(OSString *) {} };
+struct OSArray : OSObject {
+	std::vector<OSObject *> v; static OSArray *withCapacity(int) { return new OSArray; } unsigned getCount() { return v.size(); }
+	void setObject(OSObject *o) { o->retain(); v.push_back(o); } ~OSArray() { for (auto *o : v) o->release(); }
+};
 #define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
 struct IOService : OSObject {
 	std::mutex m; OSObject *prop = nullptr; std::atomic<bool> inactive{false};
@@ -57,7 +61,8 @@ struct IOService : OSObject {
 	OSObject *copyProperty(const char *) { std::lock_guard<std::mutex> g(m); if (prop) prop->retain(); return prop; }
 	void removeProperty(const char *) { std::lock_guard<std::mutex> g(m); OSSafeReleaseNULL(prop); }
 	void setProperty(const char *, OSObject *o) { std::lock_guard<std::mutex> g(m); o->retain(); OSSafeReleaseNULL(prop); prop = o; }
-	void registerService() { registered++; }
+	virtual void registerService() { registered++; }
+	bool start(IOService *) { return true; } void stop(IOService *) {} void free() {}        /* for ../../AnxWiFi80211/test/test_offer_again.cpp */
 };
 typedef int wait_result_t; typedef void *thread_t; static thread_local char me;
 static void *current_thread() { return &me; }
@@ -82,18 +87,20 @@ static void uio_addiov(uio_t u, uint8_t *p, uint32_t n) { u->p = p; n = u->n >= 
 static uint32_t asked; static uint32_t uio_resid(uio_t u) { return asked - u->n; }
 static void uio_free(uio_t u) { delete u; }
 static int VNOP_READ(vnode_t, uio_t u, int, vfs_context_t) { asked = u->n ? u->n : 1; return 0; }
-extern "C" { const char anx_fw_dir[] = "/fw/"; const anx_fw_pin anx_fw_pins[] = {{"a.bin", 9000, {}}, {nullptr, 0, {}}};
-int anx_fw_pin_index(const char *n) { return strcmp(n, "a.bin") ? -1 : 0; } int anx_fw_check(int, const uint8_t *, size_t) { return 0; } }
+extern "C" { const char anx_fw_dir[] = "/fw/"; const anx_fw_pin anx_fw_pins[] = {[0 ... 129] = {"x.bin", 1, {}}, [130] = {"a.bin", 9000, {}}, [131] = {nullptr, 0, {}}};  /* place 130: one word of bits is not enough */
+int anx_fw_pin_index(const char *n) { return strcmp(n, "a.bin") ? -1 : 130; } int anx_fw_check(int, const uint8_t *, size_t) { return 0; } }
 #define KERNEL
 class IOService;
 bool anxFwAwait(IOService *nub, const char *driver);
 void anxFwGone(IOService *nub);
-bool anxFwLater(IOService *nub, uint32_t ms);
+bool anxFwLater(IOService *nub, uint32_t ms, void (*first)(void) = nullptr);
 static const char kAnxStartTries[] = "AnathemaStartTries";
 #include "fw_file.inc"
 
 static void ms(int n) { std::this_thread::sleep_for(std::chrono::milliseconds(n)); }
 static const char *const names[] = {"a.bin"};
+static std::atomic<int> firsts; static std::atomic<bool> stuck;
+static void first() { T(!registered, "called after the card was matched"); firsts++; while (stuck) ms(1); }
 static void unload(const char *what, IOService *card)
 {
 	anxFwStop(); gone = true; ms(60);                                /* longer than two seconds of the driver */
@@ -135,6 +142,16 @@ int main()
 		T(anxFwLater(card, 300000), "nobody waits after the second load"); ms(round * 7); card->inactive = true; anxFwGone(card);
 		T(card->refs == 1, "held %d times after the card went in the pause", card->refs.load()); T(!registered, "a card that went is matched again"); card->inactive = false;
 		still = false; unload("after the pauses", card);
+	}
+	/* something to do before the match; the stop routine may refuse while a thread is stuck in it, and not for ever */
+	for (int round = 0; round < 3; round++) {
+		T(anxFwIdle(100), "a driver that never waited is not idle"); firsts = 0; registered = 0; still = false; T(anxFwLater(card, 1000, first), "nobody waits");
+		for (int i = 0; i < 200 && !registered; i++) ms(5);
+		T(firsts == 1 && registered == 1, "called %d times, matched %d times", firsts.load(), registered.load()); firsts = 0; registered = 0; still = true;
+		T(anxFwLater(card, 300000, first), "nobody waits"); ms(round * 7); T(anxFwIdle(5000), "not idle though its thread can end"); T(!firsts && !registered, "called by a driver that is unloaded");
+		still = false; stuck = true; T(anxFwLater(card, 100, first), "nobody waits"); for (int i = 0; i < 200 && !firsts; i++) ms(1);
+		T(!anxFwIdle(500), "idle with a thread in the kernel"); stuck = false; for (int i = 0; i < 200 && !registered; i++) ms(1);
+		T(registered == 1, "the refused stop took the card's match away"); T(anxFwIdle(5000), "still busy"); unload("after a refused stop", card);
 	}
 	card->release(); anxFwStop(); T(!memory, "a stop of a driver that never waited");
 	printf("fw_file: %s\n", bad ? "FAILED" : "ok"); return bad != 0;

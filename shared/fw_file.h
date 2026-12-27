@@ -40,6 +40,8 @@ bool anx_fw_get(const char *name, const uint8_t **data, size_t *len);
 bool anx_fw_need(const char *const *names, unsigned count);
 /* from the kext's stop routine, when no object of the driver is left: ends the waiting threads and frees the files */
 void anxFwStop(void);
+/* before it, from a stop routine that can refuse: asks the threads to end; false: one is still busy after MS, and they go on */
+bool anxFwIdle(uint32_t ms);
 #ifdef __cplusplus
 }
 #ifdef KERNEL
@@ -49,8 +51,8 @@ class IOService;
 bool anxFwAwait(IOService *nub, const char *driver);
 /* `nub` is inactive (from its stop()): returns once no thread waits for it or holds it any more */
 void anxFwGone(IOService *nub);
-/* `nub` is matched again after MS, by a thread that ends as those above do (start_again.h) */
-bool anxFwLater(IOService *nub, uint32_t ms);
+/* `nub` is matched again after MS, by a thread that ends as those above do (start_again.h); FIRST is called just before */
+bool anxFwLater(IOService *nub, uint32_t ms, void (*first)(void) = nullptr);
 static const char kAnxStartTries[] = "AnathemaStartTries";      /* on the card: how often start_again.h has tried */
 #endif
 #endif

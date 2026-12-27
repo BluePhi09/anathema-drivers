@@ -15,6 +15,7 @@
 #include "../shared/intel_desk.h"
 #include "desk.h"
 #include "desk_watch.h"
+#include "hgt.h"
 
 static IOPCIDevice *pci;
 static const volatile bool *stopAsked;          // the kext is going
@@ -71,12 +72,14 @@ bool hswDeskMay(IOPCIDevice *device, const volatile bool *stop)
 	return false;
 }
 
-static void failed(const char *why)
+// slow: no picture in time, and nothing against the chip
+static void failed(const char *why, bool slow = false)
 {
-	nvc_accel_mark_off(pci, why);
+	nvc_accel_mark_off(pci, slow ? nullptr : why);
 	pipeFlag(false);
 	mk_log("desktop: %s: software from WindowServer's next start on", why);
-	if (kept) persist_accel_result(false, why);
+	if (kept && slow) persist_accel_slow(why);
+	else if (kept) persist_accel_result(false, why);
 }
 
 void hswDeskFailed(const char *why)             // before it was offered
@@ -138,12 +141,15 @@ static void watch(void *)
 		IntelDesk now = {};
 		if (fb->callPlatformFunction(kIntelDeskAsk, false, &now, nullptr, nullptr, nullptr) != kIOReturnSuccess) break;
 		const uint64_t t = mk_now_ns(), first = d.first;
-		const HswDeskSays s = hswDeskLook(&d, now, t);
+		const AccelJobs jobs = accelJobsUnpack(nvc_server_jobs());
+		const HswDeskSays s = hswDeskLook(&d, now, t, jobs, HGT_JOB_ALONE_MS);     // no job may take longer, not even one that nobody waits for
 		if (!first && d.first) mk_log("desktop: first picture %llu ms after WindowServer's open", (d.first - d.seen) / 1000000);
 		if (s == kDeskPlain) mk_log("desktop: WindowServer draws in software (the shared cache or com.apple.CoreDisplay.plist)");
 		if (s == kDeskGood) mk_log("desktop: good");
-		if (s == kDeskNoPicture) {
-			failed("no picture came from the chip");
+		if (s == kDeskStuck || s == kDeskTooSlow) {
+			accel_no_picture_log(s == kDeskStuck ? kAccelStuck : kAccelTooSlow, t - d.seen, accelPictureLimitNs(d.firstOpen, kDeskFirstPictureNs), d.firstOpen, jobs);
+			if (s == kDeskStuck) failed("no picture came from the chip");
+			else failed("no picture came in time, the PC is slow", true);
 			proc_t p = proc_find(now.pid);
 			if (!p) break;
 			char name[MAXCOMLEN + 1] = {};

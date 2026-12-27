@@ -2130,6 +2130,10 @@ struct rtw_dev {
 	struct rtw_wow_param wow;
 
 	bool need_rfk;
+
+	/* Anathema: rtw_check_answers() */
+	unsigned int wrong_answers;
+	unsigned int right_rounds;
 	struct completion fw_scan_density;
 	bool ap_active;
 

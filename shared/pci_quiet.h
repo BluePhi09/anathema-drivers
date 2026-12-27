@@ -11,6 +11,7 @@
 //                       reset, so there ours go in first.
 //   stopping it         transmit and receive off, reset, then anaPCIQuiet(). Interface down, sleep, stop(), and
 //                       anaNetShutdown() for shutdown and restart, where stop() isn't called.
+//   unloading           the same, then anaPCIOff() after the interrupt source is gone.
 // docs/kext-citizenship.md.
 #pragma once
 #include <IOKit/IOMessage.h>
@@ -27,6 +28,19 @@ static inline void anaPCIMaster(IOPCIDevice *pci, bool on)
 // "Stop" on the chip is a request, and a start() that failed half way never made it; a card that goes on writing writes
 // into memory that belongs to somebody else by then. In stop(): while the device is still open, before memory is freed.
 static inline void anaPCIQuiet(IOPCIDevice *pci) { anaPCIMaster(pci, false); }
+
+// The last word to a card at unload, once its interrupt source is off the work loop and before its memory is freed. With a
+// message interrupt's source macOS switches the messages off and the card's wire on, and nobody answers there: a card that
+// goes on interrupting keeps a processor busy. So no wire, no bus mastering, no registers. Not made from what the card
+// answers, which may be nonsense by now; the next start switches on what it needs.
+// False: the card doesn't confirm it (all ones, zeros, nonsense). It may still write to memory it was told about, which must
+// not be given back then: received frames ended up in page tables. (A card without a wire may leave bit 10 at 0.)
+static inline bool anaPCIOff(IOPCIDevice *pci)
+{
+	pci->configWrite16(kIOPCIConfigCommand, 0x400);
+	const uint16_t is = pci->configRead16(kIOPCIConfigCommand), id = pci->configRead16(kIOPCIConfigVendorID);
+	return !(is & ~0x400) && id && id != 0xffff;
+}
 
 // A network driver's systemWillShutdown(): the interface goes down as for "ifconfig down".
 template <class T> static inline void anaNetShutdown(T *driver, IOWorkLoop *workLoop, IOOptionBits specifier)
