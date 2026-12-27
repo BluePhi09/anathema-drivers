@@ -111,8 +111,10 @@ static void bad_(const FakeCard &c, bool h, int how, int want, const char *what,
 	Wpa3 a(c, h, how);
 	a.odd = odd;
 	if (how & kTokens) a.tokens = 100;              /* without end */
+	kitAllLog[0] = 0;
 	int r = a.go(pw);
 	T(r == want && !a.joined(), "%s: %d, not %d (%s)", what, r, want, kitLastLog);
+	T(!(how & kTokens) || (a.count(0xb0) == 3 && strstr(kitAllLog, "token again and again")), "%s: %u commits, and the log says: %s", what, a.count(0xb0), kitAllLog);
 	T(nowMs() - a.t0 < 8000, "%s: %llu ms", what, (unsigned long long)(nowMs() - a.t0));
 	T(a.count(0xb0) <= 6 && !a.count(0x00), "%s: %u authentication frames", what, a.count(0xb0));
 	a.clean(what);
@@ -130,23 +132,23 @@ static void nonsense(const FakeCard &c, bool h)
 		bad_(c, h, how, want, what, "correct horse", f);
 	};
 	auto status = [](int st) { return [st](Bytes &x) { x[4] = (char)st; x.resize(st == 77 ? 8 : 6); }; };
-	odd(kOdd, kWiFiErrAuth, "commit: failure", status(1)); odd(kOdd, kWiFiErrAuth, "commit: too many stations", status(17));
-	odd(kOdd, kWiFiErrAuth, "commit: group refused", status(77)); odd(kOdd, kWiFiErrAuth, "commit: try later", status(30));
-	odd(kOddConfirm, kWiFiErrAuth, "confirm: failure", status(1)); odd(kOddConfirm, kWiFiErrAuth, "confirm: too many attempts", status(17));
-	odd(kOdd, kWiFiErrTimeout, "group 20", [](Bytes &x) { x[6] = 20; }); odd(kOdd, kWiFiErrTimeout, "group 0", [](Bytes &x) { x[6] = 0; });
-	odd(kOdd, kWiFiErrTimeout, "group 65535", [](Bytes &x) { x[6] = x[7] = (char)0xff; });
-	odd(kOdd, kWiFiErrTimeout, "scalar 0", [](Bytes &x) { x.replace(8, 32, Bytes(32, 0)); });
-	odd(kOdd, kWiFiErrTimeout, "scalar 1", [](Bytes &x) { x.replace(8, 32, Bytes(31, 0) + Bytes(1, 1)); });
-	odd(kOdd, kWiFiErrTimeout, "scalar = order", [r](Bytes &x) { x.replace(8, 32, r); });
-	odd(kOdd, kWiFiErrTimeout, "scalar all ones", [](Bytes &x) { x.replace(8, 32, Bytes(32, (char)0xff)); });
-	odd(kOdd, kWiFiErrTimeout, "a point off the curve", [](Bytes &x) { x[103] ^= 1; });
-	odd(kOdd, kWiFiErrTimeout, "the point 0, 0", [](Bytes &x) { x.replace(40, 64, Bytes(64, 0)); });
-	odd(kOdd, kWiFiErrTimeout, "half a commit", [](Bytes &x) { x.resize(60); });
+	odd(kOdd, kWiFiErrAuth, "commit: failure", status(1)); odd(kOdd, 17, "commit: too many stations", status(17));
+	odd(kOdd, 77, "commit: group refused", status(77)); odd(kOdd, 30, "commit: try later", status(30));
+	odd(kOddConfirm, kWiFiErrAuth, "confirm: failure", status(1)); odd(kOddConfirm, 17, "confirm: too many attempts", status(17));
+	odd(kOdd, 16, "group 20", [](Bytes &x) { x[6] = 20; }); odd(kOdd, 16, "group 0", [](Bytes &x) { x[6] = 0; });
+	odd(kOdd, 16, "group 65535", [](Bytes &x) { x[6] = x[7] = (char)0xff; });
+	odd(kOdd, 16, "scalar 0", [](Bytes &x) { x.replace(8, 32, Bytes(32, 0)); });
+	odd(kOdd, 16, "scalar 1", [](Bytes &x) { x.replace(8, 32, Bytes(31, 0) + Bytes(1, 1)); });
+	odd(kOdd, 16, "scalar = order", [r](Bytes &x) { x.replace(8, 32, r); });
+	odd(kOdd, 16, "scalar all ones", [](Bytes &x) { x.replace(8, 32, Bytes(32, (char)0xff)); });
+	odd(kOdd, 16, "a point off the curve", [](Bytes &x) { x[103] ^= 1; });
+	odd(kOdd, 16, "the point 0, 0", [](Bytes &x) { x.replace(40, 64, Bytes(64, 0)); });
+	odd(kOdd, 16, "half a commit", [](Bytes &x) { x.resize(60); });
 	odd(kOddConfirm, kWiFiErrTimeout, "half a confirm", [](Bytes &x) { x.resize(20); });
 	odd(kOddConfirm, kWiFiErrAuth, "a wrong confirm", [](Bytes &) {});
 	for (int st = 0; st < 2; st++) {        /* it throws us out in the middle, before and after the commits */
 		Wpa3 a(c, h, st ? kNoConfirm : kNoCommit); a.in(300, [&a] { a.clear(0xc0, kReason7); }); int g = a.go();
-		T(g == kWiFiErrAuth && nowMs() - a.t0 < 1000 && !a.joined(), "goodbye in the middle (%d): %d, %llu ms", st, g, (unsigned long long)(nowMs() - a.t0));
+		T(g == (st ? (int)kWiFiErrAuth : 16) && nowMs() - a.t0 < 1000 && !a.joined(), "goodbye in the middle (%d): %d, %llu ms", st, g, (unsigned long long)(nowMs() - a.t0));
 		a.clean("goodbye in the middle"); a.how = 0; a.there = false; T(a.go() == kWiFiOK, "the join after that");
 	}
 }
@@ -160,9 +162,9 @@ int main()
 			good(c, h, 0, kRequired, "a join"); good(c, h, 0, kOptional, "a mixed network"); good(c, h, kAtOnce, kRequired, "both frames at once");
 			good(c, h, kLoseCommit, kRequired, "lost commits"); good(c, h, kLoseConfirm, kRequired, "lost confirms");
 			good(c, h, kTokens, kRequired, "tokens"); good(c, h, kForged, kRequired, "forged frames"); good(c, h, kFlood, kRequired, "a flood");
-			bad_(c, h, kNoCommit, kWiFiErrTimeout, "no answer"); bad_(c, h, kNoConfirm, kWiFiErrTimeout, "no confirm");
+			bad_(c, h, kNoCommit, 16, "no answer"); bad_(c, h, kNoConfirm, kWiFiErrTimeout, "no confirm");
 			bad_(c, h, kSay15, kWiFiErrAuth, "a wrong password, told", "wrong horse"); bad_(c, h, 0, kWiFiErrAuth, "a wrong password", "wrong horse");
-			bad_(c, h, kTokens, kWiFiErrAuth, "tokens without end"); bad_(c, h, 0, kWiFiErrInval, "no password", "");
+			bad_(c, h, kTokens, 76, "tokens without end"); bad_(c, h, 0, kWiFiErrInval, "no password", "");
 			if (&c == &kCards[0]) nonsense(c, h);    /* the same code for every card */
 		}
 		{ Wpa3 a(c, false, 0, kPlain); T(a.go() == kWiFiErrUnsupported && !a.count(0xb0), "SAE without protected management frames"); }

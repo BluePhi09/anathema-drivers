@@ -27,6 +27,7 @@ inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
 inline char kitLastLog[512];
+inline char kitAllLog[8192];                    /* the lines since a test last emptied it */
 inline int kitLogs = 0;                          /* lines the driver has logged */
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
 inline uint64_t kitDmaMax = ~0ull;              /* no piece longer than this is left */
@@ -40,6 +41,7 @@ static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 
 static inline void IOLog(const char *fmt, ...)
 {
 	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a); kitLogs++;
+	strncat(kitAllLog, kitLastLog, sizeof kitAllLog - 1 - strlen(kitAllLog));
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
 /* the boot arguments of the made-up PC: none, unless a test names one with a number */

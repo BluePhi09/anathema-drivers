@@ -3028,6 +3028,8 @@ void IwlBackend::protectAgain()
  * WPA3's authentication (802.11 12.4), the password element being ready in sae. Every wait has an end: a commit goes out
  * three times at most (and once more for each token the access point asks back, two at most), a confirm three times, and
  * all of it has five seconds. Frames that make no sense are passed over, not answered: anybody can write one.
+ * A refusal that has nothing to do with the password is returned as its 802.11 status (> 0): macOS asks for the password
+ * again after kWiFiErrAuth, and the right one would be typed in vain.
  */
 int IwlBackend::saeAuth()
 {
@@ -3065,7 +3067,7 @@ int IwlBackend::saeAuth()
 		for (bool send = false; !send && nowMs() < until;) {
 			const uint32_t got = waitEvents(EV_AUTH | EV_DEAUTH | EV_QUIT, (uint32_t)(until - nowMs()) + 1);
 			if (got & (EV_DEAUTH | EV_QUIT))
-				return got & EV_QUIT ? kWiFiErrNotUp : kWiFiErrAuth;
+				return got & EV_QUIT ? kWiFiErrNotUp : confirms ? kWiFiErrAuth : 16;
 			if (!(got & EV_AUTH))
 				break;
 			for (;;) {
@@ -3087,8 +3089,10 @@ int IwlBackend::saeAuth()
 					protectAgain();         /* for the association */
 					return kWiFiOK;
 				case ANX_SAE_REFUSED:
-					LOG("authentication refused (SAE, status %u%s)", sae.status, sae.status == 15 ? ": wrong password?" : "");
-					return kWiFiErrAuth;
+					LOG("authentication refused (SAE, status %u%s)", sae.status, sae.status == 15 ? ": wrong password?" :
+					    sae.status == 76 ? ": it asks for a token again and again" :
+					    sae.status == 77 ? ": it does not take our group, 19" : "");
+					return sae.status == 15 || sae.status == 1 ? (int)kWiFiErrAuth : sae.status;
 				case ANX_SAE_SEND_COMMIT:
 				case ANX_SAE_SEND_CONFIRM:
 					send = true;
@@ -3105,7 +3109,8 @@ int IwlBackend::saeAuth()
 		return kWiFiErrAuth;
 	}
 	LOG("authentication timed out (SAE, %d commits, %d confirms sent)", commits, confirms);
-	return kWiFiErrTimeout;
+	/* silence before the password played a part is only silence; after our confirm it may mean that it was wrong */
+	return confirms ? kWiFiErrTimeout : 16;
 }
 
 int IwlBackend::sendAssoc(const WiFiJoinParams &p)
@@ -3351,7 +3356,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		IOLockUnlock(evLock);
 		anxWipe(&sae, sizeof sae);
 		if (r) {
-			if (r == kWiFiErrTimeout)
+			if (r == kWiFiErrTimeout || r == 16)
 				forgetBss(cur.r.bssid);
 			doDisconnect(1, false);
 			return r;

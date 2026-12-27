@@ -64,9 +64,11 @@ try $B 'the first frame counts' '		if (saeWanted && sub == 0xb0) {' '		if (saeWa
 try $B 'a full queue' 'saeGot < 4 && ' ''
 try $B 'quitting' 'if (got & (EV_DEAUTH | EV_QUIT))' 'if (false)'
 try $B 'a goodbye in the middle' 'if (got & (EV_DEAUTH | EV_QUIT))' 'if (got & EV_QUIT)'
-try $B 'a refusal does not end it' '					return kWiFiErrAuth;
-				case ANX_SAE_SEND_COMMIT:' '					break;
-				case ANX_SAE_SEND_COMMIT:'
+try $B 'a refusal does not end it' '					return sae.status == 15 || sae.status == 1 ? (int)kWiFiErrAuth : sae.status;' '					break;'
+try $B 'a refusal taken for a wrong password' '(int)kWiFiErrAuth : sae.status;' '(int)kWiFiErrAuth : (int)kWiFiErrAuth;'
+try $B 'silence taken for a wrong password' 'return confirms ? kWiFiErrTimeout : 16;' 'return kWiFiErrTimeout;'
+try $B 'a goodbye taken for a wrong password' 'confirms ? kWiFiErrAuth : 16;' 'kWiFiErrAuth;'
+try $B 'the log does not name the tokens' 'sae.status == 76 ?' 'false ?'
 try $B 'a wrong password is not named' '	if (wrong) {' '	if (false) {'
 wait
 r=0; for i in $(seq 1 $n); do [ -f "$d/$i.bad" ] && { r=1; echo "mutants_sae: $(cat "$d/$i.bad")"; }; done
