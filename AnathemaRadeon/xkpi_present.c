@@ -1,0 +1,140 @@
+/* SPDX-License-Identifier: MIT */
+/* The desktop's finished frame, copied to the panel by the GPU's copy engine (radeonpresent=1, after the gate opened). The
+ * processor reads such a frame at some 60 MB/s, the copy engine at memory speed.
+ * The source is a surface in system memory, given as its physical pages: they are entered read-only and snooped in a range of
+ * GART that amdgpu's own allocator gave us, so nothing of amdgpu's moves there. The destination is never taken from the caller:
+ * it is the address the display pipe itself scans out (DCN's register), and only while that lies in the part of VRAM the
+ * display guard reserved. Any failure is for the caller to answer with its own copy. */
+#include "amdgpu.h"
+#include "amdgpu_ttm.h"
+#include "amdgpu_gart.h"
+#include <drm/drm_mm.h>
+#include <linux/dma-fence.h>
+#include "xb/xb.h"
+
+int xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, uint64_t *reserved);	/* xkpi_guard.c */
+
+struct source {
+	struct drm_mm_node node;	/* pages of GART */
+	uint32_t pages;
+};
+
+static struct amdgpu_device *present_dev;
+static uint64_t panel_addr, panel_size;
+static uint32_t panel_row, panel_w, panel_h;
+
+/* after the gate opened: 1 when frames may be copied */
+int
+xkpi_present_enable(struct amdgpu_device *adev)
+{
+	struct amdgpu_ring *ring = adev->mman.buffer_funcs_ring;
+	uint64_t addr = 0, reserved = 0;
+	uint32_t pitch = 0, w = 0, h = 0;
+
+	if (!adev->mman.buffer_funcs_enabled || ring == NULL || !ring->sched.ready || adev->gart.ptr == NULL) {
+		printf("AnathemaRadeon: present: no copy engine\n");
+		return (0);
+	}
+	if (!xkpi_guard_scanout(&addr, &pitch, &w, &h, &reserved)) {
+		printf("AnathemaRadeon: present: not exactly one 32-bit pipe is scanning out\n");
+		return (0);
+	}
+	/* (u64) pitch is in pixels, 4 bytes each */
+	if (addr < adev->gmc.vram_start || addr - adev->gmc.vram_start + (uint64_t)pitch * 4 * h > reserved || w > pitch) {
+		printf("AnathemaRadeon: present: the panel's %#llx (%u, %ux%u) is not in the reserved %#llx bytes of VRAM\n",
+		    (unsigned long long)addr, pitch, w, h, (unsigned long long)reserved);
+		return (0);
+	}
+	panel_addr = addr;
+	panel_row = pitch * 4;
+	panel_w = w;
+	panel_h = h;
+	panel_size = (uint64_t)panel_row * h;
+	smp_store_release(&present_dev, adev);
+	printf("AnathemaRadeon: present: the copy engine (%s) may write the panel at %#llx, %ux%u, %u bytes/row\n", ring->name,
+	    (unsigned long long)addr, w, h, panel_row);
+	return (1);
+}
+
+/* enters n pages in GART; the caller keeps them wired until xkpi_present_unbind. Returns a positive errno. */
+int xkpi_present_bind(const uint64_t *phys, uint32_t n, void **out);
+int
+xkpi_present_bind(const uint64_t *phys, uint32_t n, void **out)
+{
+	struct amdgpu_device *adev = smp_load_acquire(&present_dev);
+	struct amdgpu_gtt_mgr *mgr;
+	struct source *s;
+	int r;
+
+	if (adev == NULL)
+		return (ENXIO);
+	if (n == 0 || (uint64_t)n << PAGE_SHIFT > panel_size + 2 * PAGE_SIZE)
+		return (EINVAL);
+	s = kzalloc(sizeof(*s), GFP_KERNEL);
+	if (s == NULL)
+		return (ENOMEM);
+	mgr = &adev->mman.gtt_mgr;
+	spin_lock(&mgr->lock);
+	r = drm_mm_insert_node(&mgr->mm, &s->node, n);
+	spin_unlock(&mgr->lock);
+	if (r != 0) {
+		kfree(s);
+		return (-r);
+	}
+	s->pages = n;
+	/* read-only: the copy engine has no business writing a program's surface */
+	amdgpu_gart_map(adev, (uint64_t)s->node.start << PAGE_SHIFT, n, __DECONST(dma_addr_t *, phys),
+	    adev->gart.gart_pte_flags | AMDGPU_PTE_VALID | AMDGPU_PTE_SYSTEM | AMDGPU_PTE_SNOOPED | AMDGPU_PTE_READABLE,
+	    adev->gart.ptr);
+	amdgpu_gart_invalidate_tlb(adev);
+	*out = s;
+	return (0);
+}
+
+void xkpi_present_unbind(void *cookie);
+void
+xkpi_present_unbind(void *cookie)
+{
+	struct amdgpu_device *adev = present_dev;
+	struct amdgpu_gtt_mgr *mgr = &adev->mman.gtt_mgr;
+	struct source *s = cookie;
+
+	amdgpu_gart_unbind(adev, (uint64_t)s->node.start << PAGE_SHIFT, s->pages);
+	spin_lock(&mgr->lock);
+	drm_mm_remove_node(&s->node);
+	spin_unlock(&mgr->lock);
+	kfree(s);
+}
+
+/* Copies the whole panel from offset off of a bound source and waits for the fence. Returns a positive errno; after ETIMEDOUT the
+ * copy may still run, so the source must stay bound and wired for good, and nothing more is copied. */
+int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h);
+int
+xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h)
+{
+	struct amdgpu_device *adev = smp_load_acquire(&present_dev);
+	struct source *s = cookie;
+	struct dma_fence *fence = NULL;
+	long t;
+	int r;
+
+	if (adev == NULL)
+		return (ENXIO);
+	if (row != panel_row || w != panel_w || h != panel_h || (off & 3) != 0 ||
+	    off > (uint64_t)s->pages << PAGE_SHIFT || panel_size > ((uint64_t)s->pages << PAGE_SHIFT) - off)
+		return (EINVAL);
+	mutex_lock(&adev->mman.gtt_window_lock);	/* amdgpu's own copies go to the same scheduler entity under it */
+	r = amdgpu_copy_buffer(adev->mman.buffer_funcs_ring, adev->gmc.gart_start + ((uint64_t)s->node.start << PAGE_SHIFT) + off,
+	    panel_addr, (uint32_t)panel_size, NULL, &fence, false, false, 0);
+	mutex_unlock(&adev->mman.gtt_window_lock);
+	if (r != 0 || fence == NULL)
+		return (r < 0 ? -r : EIO);
+	t = dma_fence_wait_timeout(fence, false, HZ / 2);
+	r = t > 0 ? (fence->error != 0 ? EIO : 0) : ETIMEDOUT;
+	dma_fence_put(fence);
+	if (r != 0) {
+		smp_store_release(&present_dev, NULL);
+		printf("AnathemaRadeon: present: copy failed (%d), no more of them\n", r);
+	}
+	return (r);
+}

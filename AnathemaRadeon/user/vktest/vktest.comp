@@ -1,0 +1,5 @@
+#version 450
+// each word becomes 3 * index + 1: a wrong or missing invocation shows as a wrong word
+layout(local_size_x = 64) in;
+layout(set = 0, binding = 0) buffer Out { uint v[]; };
+void main() { v[gl_GlobalInvocationID.x] = 3u * gl_GlobalInvocationID.x + 1u; }
