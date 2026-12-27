@@ -36,6 +36,7 @@ int main()
 				bad++;
 			}
 		}
+		b->ctlRunning = false;          /* 0.2.0: nobody runs the control thread here, and the destructor waits for its end */
 		delete b;
 	}
 	printf("test_header: %s\n", bad ? "FAILED" : "ok");
