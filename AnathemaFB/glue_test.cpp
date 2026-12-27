@@ -75,6 +75,7 @@ static bool bochsStart(FBHW *) { return true; }
 static bool virtioStart(FBHW *) { return true; }
 static uint32_t virtioScanouts(FBHW *) { return 1; }
 static void virtioCursorHide(FBHW *) {}
+static const uint8_t *virtioEdidBlock(FBHW *, uint32_t) { return nullptr; }
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
