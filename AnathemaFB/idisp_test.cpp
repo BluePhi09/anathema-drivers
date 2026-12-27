@@ -533,6 +533,8 @@ static void testIrq()
 		s.r[l.first] = l.second;
 		CHECK(idIrqCheck(&d) && s.r[l.first] == good && s.r[0x4400C] == 0x90000001 && !idIrqCheck(&d), "%05x: %08x", l.first, s.r[l.first]);
 	}
+	s.r[0xC4004] &= 0x03E20000;                    // a chip may not keep the bits it doesn't have (Gen9's doesn't)
+	CHECK(!idIrqCheck(&d), "bits of the mask that aren't there");
 	s.r[0x44008] = 1;
 	CHECK(idIrqCheck(&d) && idIrq(&d) == kIDEvVblank && !idIrqCheck(&d), "a lost message");
 	inGT = 0;

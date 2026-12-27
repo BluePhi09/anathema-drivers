@@ -119,7 +119,8 @@ struct Chip {
 		if (a == pi(8)) { at(a) = (was & ~v) | (behind & v); behind &= ~v; }
 		else if (a == 0xC4008) hi[a] = was & ~v;
 		else if (a == 0xC4030) hi[a] = (v & ~0x030303u) | (was & 0x030303 & ~v);
-		else if (a != 0x44200 && a != pi(4) && a != pi(12) && a != 0xC4004 && a != 0xC400C) return false;
+		else if (a == 0xC4004) hi[a] = v & 0x03E20000;               // the other bits aren't there: a real HD 530 read 03020000 after ff1fffff
+		else if (a != 0x44200 && a != pi(4) && a != pi(12) && a != 0xC400C) return false;
 		line();
 		return true;
 	}
@@ -1149,8 +1150,13 @@ static void interrupts()
 		c.messages = 0;
 		c.vblank();
 		CHECK(c.messages == 1 && idIrq(&d) == kIDEvVblank, "after a mode set");
+		CHECK(!idIrqCheck(&d) && c.hi[0xC4004] == 0x03020000, "nothing wrong with the sockets: %08x", c.hi[0xC4004]);
 		c.hi[0xC400C] = 0;
 		CHECK(idIrqCheck(&d) && c.hi[0xC400C] == 0xE00000, "the sockets' switch");
+		for (uint32_t off : {0x03E20000u, 0x00200000u}) {
+			c.hi[0xC4004] = 0x03020000 | off;
+			CHECK(idIrqCheck(&d) && c.hi[0xC4004] == 0x03020000 && !idIrqCheck(&d), "the sockets' mask: %08x", c.hi[0xC4004]);
+		}
 		rules(c, "interrupts");
 		// gone: ones everywhere are no events
 		c.goneAt = c.reads + c.writes + 1;

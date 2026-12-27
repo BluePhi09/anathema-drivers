@@ -1150,7 +1150,7 @@ bool idIrqCheck(IDisp *d)
 	const uint32_t ier = rd(d, DEIER);
 	if (ier == ~0u) return false;                  // no chip answers: next time
 	bool bad = ier != want || (rd(d, DEIIR) & want & ~DE_MASTER);
-	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || rd(d, SDEIMR) != ~(d->irqHpd << 20) || rd(d, SDEIER) != d->irqHpd << 20;
+	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || (rd(d, SDEIMR) & d->irqHpd << 20) || rd(d, SDEIER) != d->irqHpd << 20;
 	if (d->gt && !d->gtOff) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
 	if (!bad) return false;
 	wr(d, DEIER, 0);

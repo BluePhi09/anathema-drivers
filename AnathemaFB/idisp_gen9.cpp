@@ -681,9 +681,10 @@ bool idi::gen9IrqCheck(IDisp *d)
 {
 	const uint32_t m = rd(d, MASTER), want = d->irqBits & VBLANK_EV, hpd = d->irqHpd << 20;
 	const bool sockets = idPlug(d) != nullptr;         // else those registers are the firmware's
+	// SDEIMR keeps only the bits the chip has (HD 530: 03020000 after ff1fffff): ours alone count, SDEIER stops the others
 	if (m == ~0u) return false;                        // no chip answers: next time
 	if (m >> 31 && !(m & (masterPipe(d) | MASTER_PCH)) && rd(d, pipeIrq(d, IMR)) == ~want && rd(d, pipeIrq(d, IER)) == want &&
-	    (!sockets || (rd(d, SDEIMR) == ~hpd && rd(d, SDEIER) == hpd))) return false;
+	    (!sockets || (!(rd(d, SDEIMR) & hpd) && rd(d, SDEIER) == hpd))) return false;
 	wr(d, MASTER, 0);
 	(void)rd(d, MASTER);
 	sources(d);
