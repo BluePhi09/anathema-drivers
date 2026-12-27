@@ -34,24 +34,36 @@ struct IOService : Plain {
 	static Platform *getPlatform() { return platform(); }
 	void pump() { for (size_t i = 0; i < clients.size();) { IOService *c = clients[i]; c->pump(); if (c->terminated) { c->stop(this); c->detach(this); } else i++; } }
 };
+static OSObject *kOSBooleanTrue = new OSObject;
 struct Platform : IOService {
 	std::map<std::string, IOService *> named; int left, busy;            // busy: own vectors still registered
-	bool atInterruptLevel() { return false; }
+	bool atInterruptLevel() { return false; } bool idle = false; OSObject *getProperty(const char *) { return idle ? kOSBooleanTrue : nullptr; }
 	void registerInterruptController(const OSSymbol *n, IOService *c) { ok(!named.count(n->s), "no two controllers of one name"); c->retain(); named[n->s] = c; }
 	IOReturn deregisterInterruptController(OSSymbol *n) { left++; ok(!busy, "it leaves only after our own vectors were given back"); auto i = named.find(n->s); if (i == named.end()) { ok(false, "deregistered under its own name"); return 1; } i->second->release(); named.erase(i); return 0; }
 };
 static Platform *platform() { static Platform *p = new Platform; return p; }
 struct Mapped : IOMemoryMap { size_t getLength() override { return 2 << 20; } };
 struct IODeviceMemory : OSObject { size_t getLength() { return 32 << 20; } uint64_t getPhysicalAddress() { return 0xe0000000; } };
+typedef Platform IOPlatformExpert; enum { kPCIPMCSPowerStateMask = 3, kPCIPMCSPowerStateD3 = 3, kIOPCIConfigShadowPermanent = 1 };
 struct IOPCIDevice : IOService {
 	IODeviceMemory windows; bool opened, dead, dies; struct { OSObject *t; IOInterruptAction f; } own[8];
 	const char *kind() const override { return "IOPCIDevice"; }
 	IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) override { return kIOReturnSuccess; }       // the PC's own tables
 	bool open(IOService *) { return !refused() && (opened = true); } void close(IOService *) { ok(opened, "closed once"); opened = false; }
-	uint16_t configRead16(int r) { return dead ? 0xffff : r == kIOPCIConfigDeviceID ? 0x201d : r == 0x82 ? 3 : 0; } void configWrite16(int, uint16_t) {}
+	uint16_t configRead16(int r) { return dead ? 0xffff : r == kIOPCIConfigDeviceID ? 0x201d : r == 0x82 ? 3 : r == 0x44 ? pmcs : pmcs ? 0xffff : 0; } void configWrite16(int r, uint16_t v) { if (r == 0x44 && !v) on(); }
 	void setMemoryEnable(bool) {} void setBusLeadEnable(bool) {}
 	IOMemoryMap *mapDeviceMemoryWithRegister(int, int) { return refused() ? nullptr : new Mapped; } IODeviceMemory *getDeviceMemoryWithRegister(int) { return &windows; }
-	bool findPCICapability(int, UInt8 *c) { *c = 0x80; return true; } IOReturn configureInterrupts(int, int, int) { return refused(); }
+	/* D3 as a card and IOPCIFamily do it: what is written there is lost for `slow` tries, the configuration space comes back empty until it is restored */
+	uint32_t space[6] = { 0xc0000004, 1, 0xd0000000, 0, 0xe0000004, 2 }, copy[6]; int pmcs = 0, slow = 0, odd = 0, saves = 0, restores = 0, wants = 0;
+	bool findPCICapability(int id, UInt8 *c) { *c = id == kIOPCICapabilityIDPowerManagement ? 0x40 : 0x80; return true; }
+	IOReturn enablePCIPowerManagement(int s) { wants = s; return kIOReturnSuccess; }
+	uint32_t configRead32(int r) { if (odd) { odd--; return 0x5a5a5a5a; } return dead || pmcs ? ~0u : space[(r - 0x10) / 4]; }
+	void saveDeviceState(unsigned) { saves++; memcpy(copy, space, sizeof copy); }
+	void restoreDeviceState() { restores++; if (!pmcs) memcpy(space, copy, sizeof copy); }
+	bool placed() { static const uint32_t at[6] = { 0xc0000004, 1, 0xd0000000, 0, 0xe0000004, 2 }; return !memcmp(space, at, sizeof at); }
+	void on() { if (slow) { slow--; return; } if (pmcs) memset(space, 0, sizeof space); pmcs = 0; }
+	void sleeps() { if (!saves) memcpy(copy, space, sizeof copy); if (wants == 3) pmcs = 3; } void wakes() { on(); restoreDeviceState(); restores--; }
+	IOReturn configureInterrupts(int, int, int) { return refused(); }
 	IOReturn getInterruptType(int i, int *t) { *t = kIOInterruptTypePCIMessagedX; return i < 4 ? 0 : 1; }
 	IOReturn registerInterrupt(int i, OSObject *t, IOInterruptAction f) { if (refused()) return 1; own[i] = { t, f }; platform()->busy++; return 0; }
 	void enableInterrupt(int) { if (dies) dead = true; } void disableInterrupt(int) {}
@@ -162,6 +174,21 @@ int main() {
 		b.c->unregisterInterrupt(b.nub, 0); d->release(); platform()->pump();
 	}
 	clean("nothing left after that");
+	{   // sleep without S3
+		auto night = [&](AnathemaVMD *d) { d->setPowerState(1, pci); pci->sleeps(); const int was = pci->pmcs; IOPCIAddressSpace a {}; a.es.busNum = d->first;
+			ok(!d->at(a, 0) == (was == 3), "nobody touches the config window in D3, everybody may otherwise"); pci->wakes(); d->setPowerState(2, pci);
+			ok(pci->dead || d->at(a, 0), "the drives' config space is back"); return was; };
+		AnathemaVMD *d = begin(); ok(d && !night(d) && !pci->saves && !d->d3, "with S3 all stays as it was"); end(d);
+		platform()->idle = true;
+		d = begin(); ok(d->d3 && night(d) == 3 && night(d) == 3 && !pci->restores && pci->saves == 2, "in D3, twice, back at once"); 
+		pci->odd = 2; ok(night(d) == 3 && d->d3, "two odd answers before sleep are asked again"); end(d);
+		d = begin(); pci->odd = 3; pci->saves = 0; ok(night(d) == 0 && !d->d3 && pci->saves == 1, "odd answers before sleep: it stays on"); pci->odd = 0; ok(night(d) == 0 && pci->saves == 2, "from then on, and the copy is still renewed"); end(d);
+		d = begin(); pci->slow = 4; ok(night(d) == 3 && !pci->pmcs && pci->placed() && !d->d3, "late: written back again"); ok(night(d) == 0, "and stays on from then"); end(d);
+		d = begin(); d->setPowerState(1, pci); d->setPowerState(2, pci); ok(d->d3 && !d->asleep, "a sleep given up halfway"); 
+		d->setPowerState(1, pci); pci->sleeps(); pci->dead = true; pci->wakes(); d->setPowerState(2, pci); ok(!d->d3 && !d->asleep, "never back: it ends, and stays on"); pci->dead = false; pci->on(); pci->restoreDeviceState(); end(d);
+		platform()->idle = false; pci->pmcs = 0; platform()->pump();
+	}
+	clean("nothing left after sleeping");
 	printf("%s: %d ways out of start(), %d of them after the controller was made\n", bad ? "FAILED" : "ok", gaveUp, made);
 	return bad != 0;
 }
