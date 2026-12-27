@@ -117,6 +117,7 @@ struct AnathemaFB : IOFramebuffer {
 	bool poweredOff = false;
 	IOWorkLoop *getWorkLoop() { return &loop; }
 	void setProperty(const char *, unsigned long long, int = 0) {}
+	void setLocation(const char *) {}
 	static bool virtioCursorImage(void *, IOHardwareCursorInfo *) { return false; }
 	uint64_t deskAt = 1;
 	void *deskTask = this;
