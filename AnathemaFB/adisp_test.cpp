@@ -28,8 +28,9 @@ static void frame(Chip *c)
 static uint32_t rd(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; }
 	if (c->gone || o >= 0x6000) return 0xffffffff;
 	// a low half read holds its high half still for the next read of that one
-	if (o == 0x34c0 + 0x621u + 0xdc * c->pipe) { c->highIs = c->hubp(0x622); c->held = true; }
-	if (o == 0x34c0 + 0x622u + 0xdc * c->pipe && c->held) { c->held = false; return c->highIs; }
+	if (o == 0x34c0 + 0x621u + 0xdc * c->pipe || o == 0x34c0 + 0x622u + 0xdc * c->pipe) return 0;      // SURFACE_INUSE on a laptop's panel the firmware lit (read 2026-12-27)
+	if (o == 0x34c0 + 0x625u + 0xdc * c->pipe) { c->highIs = c->hubp(0x626); c->held = true; }
+	if (o == 0x34c0 + 0x626u + 0xdc * c->pipe && c->held) { c->held = false; return c->highIs; }
 	return c->r[o]; }
 static void wr(void *x, uint32_t o, uint32_t v)
 {
@@ -201,7 +202,7 @@ int main()
 	CHECK(!(c.hubp(0x61b) & 0x100) && c.hubp(0x621) == 0x12346000 && !adFlipDone(&d));
 	dly(&c, 900); CHECK(adFlipDone(&d));
 	// the two halves belong together, also when the last look was long ago
-	CHECK(adState(&d, &s) == kADOk); (void)rd(&c, 0x34c0 + 0x621);
+	CHECK(adState(&d, &s) == kADOk); (void)rd(&c, 0x34c0 + 0x625);
 	CHECK(adFlip(&d, 0xf612347000ULL) == kADOk); dly(&c, 20000); CHECK(adState(&d, &s) == kADOk && s.inUse == 0xf612347000ULL);
 	// the check sum looks at the whole picture, and leaves the firmware's windows as they were
 	lit(0); adTakeOver(&d); c.otg(0x1b6a) = 5; c.otg(0x1b6d) = 6;

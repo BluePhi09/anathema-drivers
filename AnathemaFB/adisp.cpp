@@ -6,7 +6,7 @@
 enum {
 	kHubpStep = 0xdc, kOtgStep = 0x80,
 	kSurfConfig = 0x5e5, kTiling = 0x5e7, kVpStart = 0x5e9, kVpSize = 0x5ea, kHubpCntl = 0x5f3,
-	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kInUse = 0x621, kEarliest = 0x625,
+	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kEarliest = 0x625,
 	kHTotal = 0x1b2a, kHBlank = 0x1b2b, kHSync = 0x1b2c, kVTotal = 0x1b2f, kVBlank = 0x1b36, kVSync = 0x1b37,
 	kOtgCntl = 0x1b41, kFrame = 0x1b4c, kCrcCntl = 0x1b68, kCrcWindow = 0x1b6a, kCrcRG = 0x1b6e, kCrcB = 0x1b6f,
 };
@@ -141,8 +141,8 @@ static uint64_t pair(ADisp *d, uint32_t r)
 bool adFlipDone(ADisp *d)
 {
 	if (!d->taken || gone(d)) return false;
-	// "pending" ends when the address is taken over; the old screen is free only once nothing is read from it any more
-	return !(hr(d, kFlipCntl) & kFlipPending) && pair(d, kInUse) == d->shown && pair(d, kEarliest) == d->shown;
+	// as hubp1_is_flip_pending does: "pending" ends when the address is taken over; the old screen is free only once nothing is read from it any more
+	return !(hr(d, kFlipCntl) & kFlipPending) && pair(d, kEarliest) == d->shown;
 }
 
 ADResult adFlipWait(ADisp *d, uint32_t us)
@@ -168,7 +168,7 @@ ADResult adState(ADisp *d, ADState *s)
 {
 	if (!d->taken) return kADNoPicture;
 	const uint32_t c = hr(d, kHubpCntl), otg = hr(d, kOtgCntl);
-	s->inUse = pair(d, kInUse);
+	s->inUse = pair(d, kEarliest);       // not SURFACE_INUSE: with the firmware's picture on a laptop's panel that reads 0 (2026-12-27), AMD's driver never asks it
 	if (gone(d)) return kADGone;
 	s->frame = hr(d, kFrame);
 	s->blank = c & kHubpBlank;
