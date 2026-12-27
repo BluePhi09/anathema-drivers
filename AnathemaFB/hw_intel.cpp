@@ -54,6 +54,10 @@ struct Intel {
 	FBMode pref;                           // the timing the monitor likes best of those this output can make
 	bool none;                             // no monitor yet: a screen in memory, the output off
 	bool asleep;                           // macOS has turned the output off
+	bool gone;                             // it was pulled, and macOS has been told. The output runs on
+	uint64_t awayAt;                       // since when its socket is empty; 0: it isn't
+	uint64_t litAt;                        // when macOS turned the output on last
+	uint32_t live;                         // sockets that have shown a monitor: only there does an empty one mean anything
 	uint32_t sockets;                      // with something in them at the last look without an interrupt
 	uint32_t looks;                        // at sockets with something in them that says nothing, in a row
 	uint64_t fwSurf, fwMax;                // its surface in the aperture
@@ -372,6 +376,8 @@ static FBMode noMonitorMode()
 	return m;
 }
 
+static uint32_t ownSocket(const Intel *in) { return in->d.ddi < 1 || in->none ? 0 : 1u << in->d.ddi & kIDSockets; }
+
 bool intelStart(FBHW *h)
 {
 	Intel *in = I(h);
@@ -392,6 +398,7 @@ bool intelStart(FBHW *h)
 	if (in->none) FB_LOG("intel: no monitor: waiting for one in any socket");
 	else if (!h->edidLen) FB_LOG("intel: no EDID");
 	in->setsModes = startModeSets(h);
+	if (in->setsModes) in->live = idPlugged(&in->d) & ownSocket(in);
 	if (in->d.cold) {
 		// the screen must be there before IOFramebuffer starts: the monitor's own mode, or the first that comes up
 		bool up = false;
@@ -672,6 +679,7 @@ bool intelPower(FBHW *h, bool on)
 	intelFlipHome(h, false);
 	h->curVisible = false;
 	in->asleep = !on;
+	if (on) in->litAt = nowNS();
 	if (on) flipBindAgain(h);
 	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);   // gone after a system sleep
 	if (on && h->hwCursor) ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, curGuard(h));
@@ -701,10 +709,29 @@ void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx)
 	idIrqGT(&I(h)->d, fn, ctx);
 }
 
-#ifdef IDISP_TEST_LATE
+#if defined(IDISP_TEST_LATE) || defined(IDISP_TEST_AWAY)
 bool idTestPlugged(uint32_t seconds) { return nowNS() > seconds * 1000000000ull; }
 #endif
-bool intelNoMonitor(FBHW *h) { return I(h) && I(h)->none; }
+bool intelNoMonitor(FBHW *h) { return I(h) && (I(h)->none || I(h)->gone); }
+
+// does an empty socket say that the monitor was pulled? Not where nothing shows it, and not with an adapter that never did
+bool intelSeesUnplug(FBHW *h) { return intelSetsModes(h) && idPlug(&I(h)->d) && I(h)->live & ownSocket(I(h)); }
+
+// The monitor's socket is empty: is that the moment to tell macOS? Not for a cable that is only moved, and not while the screen
+// is off or has just come on: many monitors leave the socket when they sleep and need seconds to come back. macOS would take
+// the display away and move every window for that
+static bool pulled(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in->gone || !intelSeesUnplug(h)) return false;
+	const uint64_t now = nowNS();
+	if (!in->awayAt) {
+		in->awayAt = now;
+		FB_LOG("intel: the monitor's socket is empty%s", in->asleep ? " while the screen is off" : "");
+	}
+	if (in->asleep || now - in->awayAt < 1500000000ull || now - in->litAt < 10000000000ull) return false;
+	return in->gone = true;
+}
 
 // How long until the next look at the sockets, ms; 0: the interrupt says when. Without a monitor there is always a next one: an
 // edge may be lost, and a monitor that wakes up may be in its socket for seconds before it says what it is. One that never does
@@ -712,7 +739,11 @@ bool intelNoMonitor(FBHW *h) { return I(h) && I(h)->none; }
 uint32_t intelLookAgain(FBHW *h)
 {
 	Intel *in = I(h);
-	const bool waiting = in->none || in->looks;
+#ifdef IDISP_TEST_AWAY                             // no interrupt tells of that one
+	return 1000;
+#endif
+	if (in->awayAt && !in->gone && !in->asleep) return 1000;
+	const bool waiting = in->none || in->looks || in->awayAt;
 	return in->looks >= 30 ? 30000 : waiting || !in->d.irqHpd ? 2000 : 0;
 }
 
@@ -722,7 +753,8 @@ bool intelSocketsChanged(FBHW *h)
 	Intel *in = I(h);
 	const uint32_t was = in->sockets;
 	in->sockets = idPlugged(&in->d);
-	return in->none || in->looks || in->sockets != was;
+	in->live |= in->sockets & ownSocket(in);
+	return in->none || in->looks || in->awayAt || in->sockets != was || (in->live & ownSocket(in) & ~in->sockets);
 }
 
 // The mode for a monitor that has just come: as large as what macOS shows now if it can, else its own
@@ -747,8 +779,8 @@ static uint32_t modeFor(FBHW *h, const FBMode &was)
 	return h->modeCount++;
 }
 
-// after a hot plug event has settled. 1: unplugged, 2: the same monitor is back, 3: another monitor, the mode list is new,
-// 4: still none
+// after a hot plug event has settled. 1: unplugged, 2: the same monitor is back and macOS never knew, 3: a monitor macOS has to
+// ask about, the mode list may be new, 4: nothing to tell (still none, or not yet sure that it is gone)
 int intelReplug(FBHW *h)
 {
 	Intel *in = I(h);
@@ -760,26 +792,34 @@ int intelReplug(FBHW *h)
 		seen = d->plugSeen;
 		d->plugSeen = 0;
 	}
-	if (!plugged) { in->looks = 0; return in->none ? 4 : 1; }
+	in->live |= here;
+	if (here && !in->gone) in->awayAt = 0;
+	if (!plugged) { in->looks = 0; return pulled(h) ? 1 : 4; }
 	IDisp *now = IONew(IDisp, 1);                  // the output runs on while the sockets are asked
-	if (!now) return in->none ? 4 : 2;
+	if (!now) return in->none || in->gone || !here ? 4 : 2;
 	*now = *d;
 	const bool found = idFindMonitor(now, here ? here : plugged);
 	if (!found && !here) {
 		in->looks++;
 		IODelete(now, IDisp, 1);
-		return in->none ? 4 : 1;
+		return pulled(h) ? 1 : 4;
 	}
-	if (!found && !d->sink.edidLen) {              // the firmware's picture, and something in the socket that doesn't talk yet
+	// the firmware's picture, and something in the socket that doesn't talk yet; or a monitor that was pulled, and what is there
+	// now may be another one: it gets some looks to say so
+	if (!found && (!d->sink.edidLen || (in->gone && in->looks < 5))) {
 		in->looks++;
 		IODelete(now, IDisp, 1);
 		return 4;
 	}
+	const bool told = in->gone;                    // then macOS has to hear of the same one too
+	in->gone = false;
+	in->awayAt = 0;
 	const bool same = !in->none && (!found || !memcmp(now->sink.edid, d->sink.edid, sizeof(d->sink.edid)));
 	const bool moved = found && (now->ddi != d->ddi || (now->link == kIDDP) != (d->link == kIDDP));
 	if (same && !moved) {
 		IODelete(now, IDisp, 1);
-		if (in->asleep) return 2;                  // turning it on trains the link anyway
+		if (told) in->looks = 0;
+		if (in->asleep) return told ? 3 : 2;       // turning it on trains the link anyway
 		// a DisplayPort receiver lost its training with the cable; and an output that didn't come up without its monitor
 		// (screen on again before the monitor was) gets its next chance now
 		if (d->on ? d->link == kIDDP && (!seen || seen & here) : true) {
@@ -787,7 +827,7 @@ int intelReplug(FBHW *h)
 			IDState st = d->cur;
 			if (!idSetMode(d, &st)) gaveUp(h);
 		}
-		return 2;
+		return told ? 3 : 2;
 	}
 	const FBMode was = h->modes[h->curMode];
 	const uint32_t wasIdx = h->curMode, wasCount = h->modeCount;
@@ -814,7 +854,8 @@ int intelReplug(FBHW *h)
 	in->looks = 0;
 	h->native = in->pref;
 	h->curMode = idx;
-	const bool kept = same && idx == wasIdx && h->modeCount == wasCount;       // macOS needs to hear nothing
+	in->live |= ownSocket(in);
+	const bool kept = same && !told && idx == wasIdx && h->modeCount == wasCount;       // macOS needs to hear nothing
 	const bool resized = h->modes[idx].srcW != was.srcW || h->modes[idx].srcH != was.srcH;
 	showing(h, true, idx, strideFor(h->modes[idx]));
 	if (resized) fbClearSurface(h, (uint64_t)h->stride * h->modes[idx].srcH);

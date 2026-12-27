@@ -1020,7 +1020,7 @@ bool idSetPower(IDisp *d, bool on)
 }
 
 // ---- interrupts and hot plug
-#ifdef IDISP_TEST_LATE
+#if defined(IDISP_TEST_LATE) || defined(IDISP_TEST_AWAY)
 bool idTestPlugged(uint32_t seconds);          // hw_intel.cpp
 #endif
 static uint32_t hswLive(IDisp *d)
@@ -1028,6 +1028,9 @@ static uint32_t hswLive(IDisp *d)
 #ifdef IDISP_TEST_EDID
 #ifdef IDISP_TEST_LATE                             // plugged in so many seconds after the machine's start
 	if (!idTestPlugged(IDISP_TEST_LATE)) return 0;
+#endif
+#ifdef IDISP_TEST_AWAY                             // pulled at that second, back at IDISP_TEST_BACK
+	if (idTestPlugged(IDISP_TEST_AWAY) && !idTestPlugged(IDISP_TEST_BACK)) return 0;
 #endif
 	(void)d;
 	return 1u << 1;
