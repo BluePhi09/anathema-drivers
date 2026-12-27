@@ -22,8 +22,10 @@ static void tell(const uint8_t *e, int n)
 		q[tail++ % 4096].n = k;
 	}
 }
+static bool small;                      /* results of one packet: a reader never loses its step */
 static void result(void)
 {
+	if (small) { static const uint8_t one[9] = { 0xff, 7 }; tell(one, 9); return; }
 	uint8_t e[2 + 43] = { 0x3e, 43, 2 };
 	for (int i = 3; i < 45; i++)
 		e[i] = (uint8_t)rand();
@@ -66,7 +68,7 @@ static const struct btfw_ops ops = { .control = control, .event = event, .now_ms
 static struct btfw b;
 static void fresh(const char *w)
 {
-	what = w; head = tail = 0; searching = false; lost = refuse = broken = answer_status = resets = commands = 0;
+	what = w; head = tail = 0; searching = small = false; lost = refuse = broken = answer_status = resets = commands = 0;
 	btfw_init(&b, &ops, 0, BTFW_REALTEK, 0x8771);
 }
 /* like Apple's service: collects bytes, trusts the length at the start, never looks for its way again. Does it see the answer? */
@@ -122,7 +124,7 @@ int main(void)
 	fresh("pulled out"); broken = 1; IS(btfw_settle(&b), -1); IS(resets, 1);
 	fresh("the chip says no"); answer_status = 0x0c; IS(btfw_settle(&b), -1);
 	/* looking at a chip that never falls silent and answers nothing must end: start() waits for it */
-	fresh("identify, a search without end"); lost = 100; searching = true; now = 0;
+	fresh("identify, a search without end"); lost = 100; searching = small = true; now = 0;
 	struct btfw_ops deaf = ops; deaf.control = 0;
 	extern int deaf_control(void *, const uint8_t *, uint32_t, uint32_t); deaf.control = deaf_control; b.ops = &deaf;
 	IS(btfw_identify(&b), BTFW_FAILED); IS(now < 30000, true);
