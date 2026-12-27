@@ -530,6 +530,23 @@ static void test_nomem(void)
 	}
 	host_quiet = 0;
 }
+/* No memory for a receive buffer: the driver tries again 50 ms later, and just then the card is being reset, which takes that long. The rings
+ * look empty in there; filled a second time, what was in them never comes back */
+static void test_refill(void)
+{
+	int k = 1, refused = 0;
+	host_on_sleep = host_settle;			/* while the driver sleeps, what is due runs: else this shows one time in four */
+	for (; k < 1000; k++) {
+		card_power_on(); card_sw.long_reset = true; host_dma_fail = k; host_quiet = 1;
+		int r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);
+		bool past = host_dma_fail != 0; host_dma_fail = 0; host_quiet = 0;
+		if (r == 0) rtw_sta_remove(); else refused++;
+		gone(__LINE__);
+		if (past) break;
+	}
+	host_on_sleep = NULL;
+	OK(k > 10 && k < 1000 && refused < k - 5); printf("  one of %d requests refused, long resets: %d times not recognised\n", k - 1, refused);
+}
 /* the firmware asks for memory, as some do: what it can mean is given, anything else is refused before macOS is asked */
 static void test_wants(void)
 {
@@ -553,6 +570,7 @@ static void one_case(const char *c)
 #define IS(x) (!strcmp(c, x))
 	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
 	if (IS("nomem")) { test_nomem(); return; }
+	if (IS("refill")) { test_refill(); return; }
 	if (IS("wants")) { test_wants(); return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }

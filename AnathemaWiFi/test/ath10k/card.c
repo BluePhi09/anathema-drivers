@@ -509,7 +509,7 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	R(a) = v;
 	switch (a) {
 	case GLOBAL_RESET: if (v & 1 && !(old & 1)) cpu_reset(); break;
-	case SOC_RESET: if (v & 0x40) { cpu_reset(); R(SOC_RESET) &= ~0x40u; }	/* (goes back by itself) */
+	case SOC_RESET: if (v & 0x40) { cpu_reset(); R(SOC_RESET) &= ~0x40u; if (card_sw.long_reset) rtw_os_delay_us(60000); }	/* (goes back by itself) */
 		 if (v & 1 && !(old & 1)) for (int i = 0; i < 8; i++) memset(&R(CE(i)), 0, 0x400); break;
 	case FW_IND: if (!(v & 1)) R(IRQ_CAUSE) &= ~0x400u; break;
 	case IRQ_CLEAR: R(IRQ_CLEAR) = 0; break;
