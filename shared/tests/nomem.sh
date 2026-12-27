@@ -2,6 +2,7 @@
 # nomem.sh [NAME ...]: fault case 8 of the small drivers on ../test_nomem.h: every request for memory refused in turn, in
 # the driver's own source, as a program. KEEP=FOLDER: the programs stay there. SRC=FILE: another version of that driver (one NAME); for
 # acpiplatform and hsw a folder. That one runs on ACPICA itself, half a minute to compile. Touches no hardware.
+# A driver that asks for ever is ended at 3 GB: one wrong version of ACPICA once took all the memory of the PC.
 set -euo pipefail
 cd "$(dirname "$0")"; K=$(cd ../.. && pwd)
 if [ -n "${KEEP:-}" ]; then O=$KEEP; mkdir -p "$O"; else O=$(mktemp -d); trap 'rm -rf -- "$O"' EXIT; fi
@@ -30,6 +31,6 @@ for n in "${@:-usbconsole usbmap cppc acpiplatform hsw}"; do for n in $n; do
   # the processor's own instructions go (but for cppc.h's question who made it), and an address here is no kernel's
   sed 's/^    __asm__.*cpuid.*/    r[0] = 0x80000008; r[1] = leaf ? 1u << 27 : 0x68747541;/; /__asm__/d; s/< 0xffffff8000000000ull/< 4096/' "$src" > "$O/$n/driver.inc"
   ${CXX:-clang++} $F -I"$O/$n" -I"$d" -o "$O/$n/t" "nomem_$n.cpp" "${more[@]}"
-  ASAN_OPTIONS=detect_leaks=0 "$O/$n/t" || { rc=1; echo "$n: FAILED"; }
+  ASAN_OPTIONS=detect_leaks=0:hard_rss_limit_mb=3000 "$O/$n/t" || { rc=1; echo "$n: FAILED"; }
 done; done
 exit $rc
