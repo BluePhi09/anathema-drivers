@@ -31,6 +31,7 @@
 #include "probe_policy.h"
 #include "virtio_park.h"
 #include "../shared/pci_back.h"
+#include "../shared/edid_modes.h"
 #include <pexpert/pexpert.h>
 // The SDK's IOPMAssertionTypes.h is empty but for its licence, and RootDomain.h needs these names. The widths are those in
 // the kernel's own symbols (createPMAssertion(y, j, ...), setPMAssertionLevel(y, j)); on is 255 as in the public IOPMLib.h
@@ -100,6 +101,10 @@ enum { CURSOR_DIM = 64, CQ_SLOTS = 16, CQ_REQ = 2048, CQ_RESP = 3072 };   // cur
 struct VHead {
 	uint32_t sends;                 // times the refresh sent changed rows
 	uint32_t index;                  // the scanout
+	bool away;                       // no monitor here (monitorAway)
+	uint32_t plugSeen;               // the last of the host's display changes this output has looked at (VGPU::plugGen)
+	uint32_t rawLen;                 // the EDID as the host gave it, whole: the modes come from it
+	uint8_t raw[1024];
 	IOBufferMemoryDescriptor *fbmem;
 	uint8_t *fbva;
 	uint64_t fbpa, fbLen;
@@ -781,11 +786,8 @@ static bool displayInfo(VGPU *g)
 	return ok;
 }
 
-// Every virtio-gpu mode is a 60 Hz timing: the output is a window or a screen on the host, nearly always a 60 Hz
-// monitor, and the guest paces frames by the refresh it reports (AnathemaGA's VBL follows it, so does the AGDC
-// endpoint). The host's EDID can prefer another rate (QEMU's said 75 Hz for 1920x1080), which on a 60 Hz host
-// gives uneven frames; only its sizes are taken. 1920x1080 is the CEA-861 1080p60 timing (VIC 16).
-static void syntheticTiming(FBMode &m, uint32_t w, uint32_t h)
+// A timing for a size and a rate, where only those two count (the host shows a window). 1920x1080 is the CTA-861 one.
+static void syntheticTiming(FBMode &m, uint32_t w, uint32_t h, uint32_t milliHz = 60000)
 {
 	m = FBMode{};
 	m.srcW = m.hActive = (uint16_t)w;
@@ -794,12 +796,11 @@ static void syntheticTiming(FBMode &m, uint32_t w, uint32_t h)
 		m.hBlank = 280; m.hSyncOff = 88; m.hSyncW = 44;
 		m.vBlank = 45; m.vSyncOff = 4; m.vSyncW = 5;
 		m.hSyncPos = m.vSyncPos = 1;
-		m.pclkKHz = 148500;
-		return;
+	} else {
+		m.hBlank = (uint16_t)(w / 5); m.hSyncOff = (uint16_t)(w / 40); m.hSyncW = (uint16_t)(w / 20);
+		m.vBlank = (uint16_t)(h / 25 + 3); m.vSyncOff = 3; m.vSyncW = 5;
 	}
-	m.hBlank = (uint16_t)(w / 5); m.hSyncOff = (uint16_t)(w / 40); m.hSyncW = (uint16_t)(w / 20);
-	m.vBlank = (uint16_t)(h / 25 + 3); m.vSyncOff = 3; m.vSyncW = 5;
-	m.pclkKHz = (uint32_t)((uint64_t)(w + m.hBlank) * (h + m.vBlank) * 60 / 1000);
+	m.pclkKHz = (uint32_t)((uint64_t)(w + m.hBlank) * (h + m.vBlank) * milliHz / 1000000);
 }
 
 // Rows are padded to 256 bytes: WindowServer rounds the row length up whatever the framebuffer reports (at 1234
@@ -808,6 +809,7 @@ static void syntheticTiming(FBMode &m, uint32_t w, uint32_t h)
 // row length directly.
 uint32_t virtioStride(uint32_t width) { return (width * 4 + 255) & ~255u; }
 
+static bool hostSilent(VGPU *g);
 static VHead *headOf(FBHW *h) { return (VHead *)h->vhead; }
 static void cursorUpload(thread_call_param_t p0, thread_call_param_t);
 static void cursorHideLater(thread_call_param_t p0, thread_call_param_t);
@@ -939,12 +941,23 @@ bool virtioAttachHead(FBHW *h, FBHW *primary, uint32_t index)
 	return headAlloc(h, index);
 }
 
+// QEMU's own EDID ("RHT") with the 75 Hz it writes where its window did not say a rate?
+static bool saidNothing(const uint8_t *edid)
+{
+	AnMode m[1];
+	AnEdidInfo info;
+	if (edid[8] != 0x49 || edid[9] != 0x14 || !anEdidModes(edid, 128, m, 1, &info)) return false;
+	const uint32_t rate = anMilliHz(&m[0].t);
+	return rate > 74800 && rate < 75200;
+}
+
 // the output's EDID, with its serial number set to the output index: QEMU gives every output the same EDID, and
 // macOS tells displays apart (and keeps their arrangement) by vendor, product and serial
 static void readEdid(FBHW *h)
 {
 	VGPU *g = (VGPU *)h->virt;
-	h->edidLen = 0;
+	VHead *v = headOf(h);
+	h->edidLen = v->rawLen = 0;
 	if (!g->edid) return;
 	ReqEdid rq = {};
 	rq.h = vgHdr(GET_EDID);
@@ -954,10 +967,20 @@ static void readEdid(FBHW *h)
 	if (command(g, &rq, sizeof rq, sizeof(RespEdid), OK_EDID, "edid", r)) {
 		uint32_t n = r->size < sizeof h->edid ? r->size : sizeof h->edid;
 		memcpy(h->edid, r->edid, n);
+		v->rawLen = r->size < sizeof v->raw ? r->size : (uint32_t)sizeof v->raw;
+		memcpy(v->raw, r->edid, v->rawLen);
 		if (edidValid(h->edid)) {
 			h->edidLen = n >= 256 && h->edid[126] ? 256 : 128;
 			uint32_t serial = 0x414e0000u | h->head;          // "AN" + output
 			memcpy(h->edid + 12, &serial, 4);
+			// macOS starts with the mode of the EDID's first timing, whichever we call the default: QEMU's 75 Hz (see
+			// makeModes) is written down as 60 there too
+			if (saidNothing(v->raw)) {        // (raw: its checksum still holds)
+				uint8_t *d = h->edid + 54;
+				const uint32_t across = (d[2] | (d[4] & 0xf0u) << 4) + (d[3] | (d[4] & 15u) << 8), down = (d[5] | (d[7] & 0xf0u) << 4) + (d[6] | (d[7] & 15u) << 8);
+				const uint32_t clock = across * down * 60 / 10000;        // tens of kHz
+				d[0] = (uint8_t)clock; d[1] = (uint8_t)(clock >> 8);
+			}
 			uint8_t sum = 0;
 			for (int i = 0; i < 127; i++) sum += h->edid[i];
 			h->edid[127] = (uint8_t)(0x100 - sum);
@@ -977,27 +1000,148 @@ static void createBlob(VGPU *g, VHead *v)
 	if (command(g, &b, sizeof b, sizeof(Hdr), OK_NODATA, "create blob")) v->blobRes = v->res = b.id;
 }
 
+// The modes of the monitor on this output; false: not one fits into `room` bytes (0: any size, the framebuffer is made after this).
+// The rates are the monitor's, from its EDID: the host says there how often its screen shows a picture, and macOS paces frames by it.
+// One exception: QEMU writes 75 Hz where its window did not say (VNC, no window). That is nobody's rate, and on a 60 Hz host it gives
+// uneven frames, so 60 is the default there and 75 only offered.
+static bool makeModes(FBHW *h, uint64_t room)
+{
+	VHead *v = headOf(h);
+	enum { N = 96 };
+	AnMode *e = IONew(AnMode, N);
+	if (!e) return false;
+	AnEdidInfo info;
+	const int n = h->edidLen ? anEdidModes(v->raw, v->rawLen, e, N, &info) : 0;
+	const uint32_t rate = n ? anMilliHz(&e[0].t) : 0;
+	const bool unsaid = !n || saidNothing(v->raw);
+	const auto fits = [&](uint32_t w, uint32_t hh) { return !room || (uint64_t)virtioStride(w) * hh <= room; };
+	// mode 1 (the default): the host's preferred size from the EDID. QEMU builds that EDID from its window, which is
+	// still the firmware's 640x480 VGA screen when this runs (xres/yres only seed it), so anything smaller than
+	// 1024x768 means "not chosen yet" and the default is 1920x1080. The window then grows to the mode the guest sets.
+	uint32_t w = 1920, hh = 1080;
+	if (n && (uint32_t)e[0].t.h * e[0].t.v >= 1024u * 768 && e[0].t.h <= 3840 && e[0].t.v <= 2160) { w = e[0].t.h; hh = e[0].t.v; }
+	// a monitor larger than the memory this output was started with: the largest of its sizes that fits
+	if (!fits(w, hh)) {
+		w = hh = 0;
+		for (int i = 0; i < n; i++)
+			if (fits(e[i].t.h, e[i].t.v) && (uint32_t)e[i].t.h * e[i].t.v > w * hh) { w = e[i].t.h; hh = e[i].t.v; }
+		if (!w && fits(1024, 768)) { w = 1024; hh = 768; }
+	}
+	const bool ok = w != 0;
+	if (ok) {
+		h->modeCount = 0;
+		const auto add = [&](uint32_t aw, uint32_t ah, uint32_t mHz) {
+			if (h->modeCount >= FB_MAX_MODES || mHz < 23000 || mHz > 500000) return;
+			for (uint32_t i = 0; i < h->modeCount; i++) {
+				const uint32_t o = h->modes[i].refreshMilliHz();
+				if (h->modes[i].srcW == aw && h->modes[i].srcH == ah && (o > mHz ? o - mHz : mHz - o) <= 30) return;
+			}
+			syntheticTiming(h->modes[h->modeCount++], aw, ah, mHz);
+		};
+		add(w, hh, unsaid ? 60000 : rate);
+		add(w, hh, 60000);
+		h->native = h->modes[0];
+		h->native.preferred = h->modes[0].preferred = 1;
+		// nothing larger than the default (a VM window shows a bigger mode scaled down; WindowServer picked 3840x2160 when it was offered)
+		for (int i = 0; i < n; i++)
+			if (e[i].t.h <= w && e[i].t.v <= hh) add(e[i].t.h, e[i].t.v, anMilliHz(&e[i].t));
+		addStdModes(h, h->native, false, w, hh, room ? room : (uint64_t)virtioStride(w) * hh);
+	}
+	IODelete(e, AnMode, N);
+	return ok;
+}
+
+// Is there no monitor on this output? The host says so for each one (QEMU: a window that was closed, or never opened). An output that
+// would leave macOS without any screen counts as there: output 0 while no other has a monitor.
+static bool monitorAway(VGPU *g, uint32_t i)
+{
+	if (i >= 16 || g->display[i].enabled) return false;
+	if (i) return true;
+	for (uint32_t k = 1; k < g->scanouts && k < 16; k++) if (g->heads[k] && g->display[k].enabled) return true;
+	return false;
+}
+// a block of the monitor's EDID beyond the two that FBHW keeps (macOS asks for as many as byte 126 says), or null
+const uint8_t *virtioEdidBlock(FBHW *h, uint32_t n) { VHead *v = headOf(h); return v && h->edidLen && n < v->rawLen / 128 ? v->raw + n * 128 : nullptr; }
+bool virtioNoMonitor(FBHW *h) { VHead *v = headOf(h); return v && v->away; }
+
+// from the refresh of every output: has the host said that its displays changed, and has this output not looked yet? Output 0 asks
+// the device, four times a second (its event has no interrupt of its own that we take, only this bit).
+bool virtioPlugLook(FBHW *h)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (!g || !v || g->asleep || g->stopped || hostSilent(g)) return false;
+	if (v->index == 0 && g->scanouts > 1) {
+		uint64_t ns = 0;
+		const uint64_t now = mach_absolute_time();
+		absolutetime_to_nanoseconds(now - g->plugAt, &ns);
+		if (ns >= 250000000ull) {
+			g->plugAt = now;
+			const uint32_t ev = *(volatile uint32_t *)g->devcfg;
+			if (ev != ~0u && (ev & 1)) {
+				*(volatile uint32_t *)(g->devcfg + 4) = 1;       // before the question: what changes after it says so again
+				if (displayInfo(g)) g->plugGen++;
+				else g->plugMissed = true;
+			} else if (g->plugMissed && displayInfo(g)) { g->plugMissed = false; g->plugGen++; }
+		}
+	}
+	return v->plugSeen != g->plugGen;
+}
+
+// under IOFramebuffer's lock. What became of this output's monitor
+int virtioReplug(FBHW *h)
+{
+	VGPU *g = (VGPU *)h->virt;
+	VHead *v = headOf(h);
+	if (g->asleep || g->stopped) return kVPlugLater;
+	v->plugSeen = g->plugGen;
+	const bool away = monitorAway(g, v->index);
+	uint8_t was[10];
+	memcpy(was, v->raw + 8, sizeof was);
+	if (away) {
+		if (v->away) return kVPlugSame;
+		v->away = true;
+		return kVPlugOut;
+	}
+	const uint32_t hadLen = h->edidLen;
+	uint8_t *old = IONew(uint8_t, sizeof h->edid);                 // (nothing may be lost when the host doesn't answer)
+	if (!old) return kVPlugSame;
+	memcpy(old, h->edid, sizeof h->edid);
+	readEdid(h);
+	const bool same = !v->away && (!h->edidLen || !memcmp(was, v->raw + 8, sizeof was));
+	// the same monitor still there: its window was resized. The mode is macOS's choice, the host shows it scaled
+	const bool made = !same && h->edidLen && makeModes(h, v->fbLen);
+	if (!made) { memcpy(h->edid, old, sizeof h->edid); h->edidLen = hadLen; }
+	IODelete(old, uint8_t, sizeof h->edid);
+	if (same) return kVPlugSame;
+	v->away = false;
+	if (made) {
+		// the mode that runs, under its new number; one the new monitor does not have ends here
+		uint32_t at = 0;
+		while (at < h->modeCount && (h->modes[at].srcW != v->modeW || h->modes[at].srcH != v->modeH)) at++;
+		if (at < h->modeCount) h->curMode = at;
+		else setMode(h, 0, true);
+	}
+	v->fullNext = true;
+	return kVPlugIn;
+}
+
 // modes, framebuffer memory and (blob) the output's resource, then the first mode on the scanout
 bool virtioStart(FBHW *h)
 {
 	VGPU *g = (VGPU *)h->virt;
 	VHead *v = headOf(h);
 	readEdid(h);
-	FBMode em[8], pref = {};
-	uint32_t n = h->edidLen ? edidModes(h->edid, h->edidLen, em, 8, &pref) : 0;
-	// mode 1 (the default): the host's preferred size from the EDID. QEMU builds that EDID from its window, which is
-	// still the firmware's 640x480 VGA screen when this runs (xres/yres only seed it), so anything smaller than
-	// 1024x768 means "not chosen yet" and the default is 1920x1080. The window then grows to the mode the guest sets.
-	// (Following the window as it changes needs the display-change event: not handled yet.)
-	if (pref.srcW && pref.srcH && pref.srcW * pref.srcH >= 1024u * 768 && pref.srcW <= 3840 && pref.srcH <= 2160)
-		syntheticTiming(h->native, pref.srcW, pref.srcH);
-	else
-		syntheticTiming(h->native, 1920, 1080);
-	h->native.preferred = 1;
-	// the framebuffer: as large as the default mode, which is also the largest one offered (a VM window shows a
-	// bigger mode scaled down; WindowServer picked 3840x2160 when it was offered)
-	uint64_t len = round_page((uint64_t)virtioStride(h->native.srcW) * h->native.srcH);
-	v->fbmem = vgDmaAlloc(len, &v->fbva, &v->fbpa);
+	if (!makeModes(h, 0)) return false;
+	// The framebuffer: as large as the default mode, the largest one offered. An output beside the first may get its monitor, or another
+	// one, while macOS runs, and its memory can't grow then: room for 3840x2160, if there is that much in one piece.
+	const uint64_t least = round_page((uint64_t)virtioStride(h->native.srcW) * h->native.srcH);
+	uint64_t len = least;
+	if (v->index && len < 3840ull * 2160 * 4) len = round_page(3840ull * 2160 * 4);
+	v->plugSeen = g->plugGen;
+	v->away = monitorAway(g, v->index);
+	if (len > least && !(v->fbmem = vgDmaAlloc(len, &v->fbva, &v->fbpa))) len = least;
+	if (!v->fbmem) v->fbmem = vgDmaAlloc(len, &v->fbva, &v->fbpa);
 	if (!v->fbmem) {
 		FB_LOG("virtio: output %u: no contiguous framebuffer memory (%llu KiB)", v->index, len >> 10);
 		return false;
@@ -1010,18 +1154,10 @@ bool virtioStart(FBHW *h)
 	h->surfOffset = 0;
 	h->stride = virtioStride(h->native.srcW);
 	createBlob(g, v);
-	h->modeCount = 0;
-	h->modes[h->modeCount++] = h->native;
-	for (uint32_t i = 0; i < n && h->modeCount < FB_MAX_MODES; i++) {
-		if (em[i].srcW == h->native.srcW && em[i].srcH == h->native.srcH) continue;
-		if (em[i].srcW > h->native.srcW || em[i].srcH > h->native.srcH) continue;
-		syntheticTiming(h->modes[h->modeCount++], em[i].srcW, em[i].srcH);
-	}
-	addStdModes(h, h->native, false, h->native.srcW, h->native.srcH, h->surfMax);
 	h->curMode = (uint32_t)-1;
 	if (!virtioSetMode(h, 0)) return false;
-	FB_LOG("virtio: output %u: EDID %u bytes, %u modes, %s, framebuffer %llu KiB at 0x%llx", v->index, h->edidLen,
-	       h->modeCount, v->blobRes ? "blob" : "2D", v->fbLen >> 10, (unsigned long long)v->fbpa);
+	FB_LOG("virtio: output %u: EDID %u bytes, %u modes, %s, framebuffer %llu KiB at 0x%llx%s", v->index, h->edidLen,
+	       h->modeCount, v->blobRes ? "blob" : "2D", v->fbLen >> 10, (unsigned long long)v->fbpa, v->away ? ", no monitor" : "");
 	// the pointer on the device's cursor plane, so WindowServer stops drawing it into the framebuffer (and every
 	// pointer move stops being a framebuffer update); anfb bit 4 keeps the software cursor
 	v->g = g;
@@ -1857,7 +1993,7 @@ static bool wakeHead(FBHW *h, bool retry)
 			anaPCIBackForget(g->back);
 			anaPCIBack(g->back, g->pci, g->regBar, true);
 		}
-		if (ok) v->wakes = 10;                           // for the mode below
+		if (ok) { v->wakes = 10; g->plugMissed = true; }  // for the mode below; a monitor may have come or gone meanwhile
 		else if (!v->wakes) v->wakes = 1;                // never the end: nobody else would bring the picture back
 		if (ok && g->virgl) vg3dDeviceUp(g);
 		// whether it is up or not: their contexts are gone, and nobody may wait for the memory for good

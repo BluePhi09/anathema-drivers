@@ -86,6 +86,7 @@ class AnathemaFB : public IOFramebuffer {
 	FBRefreshPace pace;
 	uint64_t lookAt;                // when the next look is due
 	static void refresh(OSObject *owner, IOTimerEventSource *t);
+	void virtioPlugged();
 	uint32_t *cursorTmp;           // virtio: the converted cursor image, up to kIOFBMaxCursorWidth square, and the
 	uint32_t *cursorPlane;         // 64x64 the plane gets, Intel's too (IOFramebuffer calls in holding a spin lock: no allocation)
 	bool virtioCursorImage(void *cursorImage, IOHardwareCursorInfo *info);
@@ -361,6 +362,9 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	else {
 		virtioRefresh(&fb->hw, &sent);
 		virtioCollect(&fb->hw);
+		if (virtioPlugLook(&fb->hw)) fb->virtioPlugged();
+		const uint32_t m = fb->hw.curMode;
+		if (m < FB_MAX_MODES) fb->pace.rate(fb->hw.modes[m].refreshMilliHz());
 	}
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -369,6 +373,25 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 	nanoseconds_to_absolutetime(us * 1000ull, &in);
 	fb->lookAt = mach_absolute_time() + in;
 	t->wakeAtTime(fb->lookAt);
+}
+
+// virtio: the host says that its displays changed; this output looks what that means for it
+void AnathemaFB::virtioPlugged()
+{
+	int r = kVPlugLater;
+	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
+		*(int *)res = virtioReplug(&((AnathemaFB *)o)->hw);
+		return kIOReturnSuccess;
+	};
+	// under IOFramebuffer's lock (its work loop's gate): a mode set must not run at the same time. No work loop: nobody has it open yet
+	if (IOWorkLoop *wl = getWorkLoop()) wl->runAction(look, this, &r);
+	else look(this, &r, nullptr, nullptr, nullptr);
+	if (r == kVPlugLater || r == kVPlugSame) return;
+	setProperty("AnathemaFBModes", hw.modeCount, 32);
+	setProperty("AnathemaFBMonitor", r == kVPlugIn);
+	FB_LOG("virtio: output %u: %s, %u modes, %ux%u first", hw.head, r == kVPlugIn ? "a monitor" : "the monitor is gone", hw.modeCount,
+	       hw.modes[0].srcW, hw.modes[0].srcH);
+	irqClient[1].call();
 }
 
 void AnathemaFB::stop(IOService *provider)
@@ -511,7 +534,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	if (i < 0 || !(irqSource || (i == 1 && (hw.kind == kFBSvga || plugTimer)))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
+	if (i < 0 || !(irqSource || (i == 1 && (hw.kind == kFBSvga || hw.kind == kFBVirtio || plugTimer)))) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
 	return kIOReturnSuccess;
@@ -1012,7 +1035,7 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 	switch (attribute) {
 	case kConnectionEnable:
 	case kConnectionCheckEnable:
-		if (value) *value = !(hw.intel && intelNoMonitor(&hw));
+		if (value) *value = !(hw.kind == kFBVirtio ? virtioNoMonitor(&hw) : hw.intel && intelNoMonitor(&hw));
 		return kIOReturnSuccess;
 	case kConnectionFlags:
 		if (value) *value = builtIn() ? kIOConnectionBuiltIn : 0;
@@ -1040,9 +1063,11 @@ IOReturn AnathemaFB::setAttributeForConnection(IOIndex index, IOSelect attribute
 IOReturn AnathemaFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)
 {
 	// block numbers start at 1
-	if (!data || !length || block < 1 || block > hw.edidLen / 128) return kIOReturnBadArgument;
+	if (!data || !length || block < 1) return kIOReturnBadArgument;
+	const uint8_t *b = block <= hw.edidLen / 128 ? hw.edid + (block - 1) * 128 : hw.kind == kFBVirtio ? virtioEdidBlock(&hw, block - 1) : nullptr;
+	if (!b) return kIOReturnBadArgument;
 	IOByteCount n = *length < 128 ? *length : 128;
-	memcpy(data, hw.edid + (block - 1) * 128, n);
+	memcpy(data, b, n);
 	*length = n;
 	return kIOReturnSuccess;
 }

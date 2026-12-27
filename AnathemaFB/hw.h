@@ -126,6 +126,11 @@ bool virtioStart(FBHW *h);
 bool virtioSetMode(FBHW *h, uint32_t idx);
 uint32_t virtioStride(uint32_t width);
 bool virtioFlush(FBHW *h);
+bool virtioNoMonitor(FBHW *h);
+const uint8_t *virtioEdidBlock(FBHW *h, uint32_t n);
+bool virtioPlugLook(FBHW *h);                                       // from the refresh: ask virtioReplug
+enum { kVPlugLater, kVPlugSame, kVPlugOut, kVPlugIn };
+int virtioReplug(FBHW *h);                                          // under IOFramebuffer's lock
 bool virtioRefresh(FBHW *h, bool *sent = nullptr);      // *sent: the framebuffer had changed and went out
 bool virtioOwnsConsole(FBHW *h, uint64_t consoleBase);
 IOMemoryDescriptor *virtioScanoutMemory(FBHW *h);                 // the output's framebuffer pages (not retained)
