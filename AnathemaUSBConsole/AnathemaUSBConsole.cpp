@@ -8,9 +8,9 @@
  * the adapter is slower than the log, or stalls, or is pulled out, text is dropped and counted (a marker line says
  * how much), and a failing adapter is retried with growing pauses.
  *
- * - Matching (Info.plist): as AnathemaAXEN, a personality on the IOUSBHostDevice puts Apple's
- *   AppleUSBHostCompositeDevice on it (configuration 1, interface nubs); ours matches interface 0 by vendor and
- *   product. probe() declines unless anusbcon=1, so with the boot-arg unset the adapter is left alone.
+ * - Matching (Info.plist): the whole adapter by vendor and product; take() says why not its interface. It has all
+ *   its ports then, also those which are not used. probe() declines unless anusbcon=1, so with the boot-arg unset
+ *   the adapter is left alone.
  * - Control requests (usbser_proto.h) are synchronous, issued once from start().
  * - The message buffer is xnu's `msgbufp` (bsd/sys/msgbuf.h, bsd/kern/subr_log.c). It is not in a KPI symbol set,
  *   but the kernel's symbol table has it and anathema-kc resolves kext imports against that table. It is checked
@@ -72,9 +72,10 @@ public:
     bool willTerminate(IOService *provider, IOOptionBits options) override;
 
 private:
+    IOUSBHostDevice *dev;
     IOUSBHostInterface *intf;
     IOUSBHostPipe *pipeOut;
-    bool intfOpen, active;
+    bool devOpen, intfOpen, active;
     IOWorkLoop *workLoop;
     IOTimerEventSource *timer;
     IOBufferMemoryDescriptor *txMd;
@@ -106,6 +107,8 @@ private:
     void tick(IOTimerEventSource *src);
     void handleCompletion();
     IOReturn shutDownGated();
+    bool take();
+    void giveBack();
     static void txComplete(void *owner, void *param, IOReturn status, uint32_t bytes);
 };
 
@@ -135,8 +138,7 @@ IOService *AnathemaUSBConsole::probe(IOService *provider, SInt32 *score) {
 }
 
 bool AnathemaUSBConsole::configure(uint16_t vid, uint16_t pid, uint8_t ifnum) {
-    IOUSBHostDevice *dev = intf->getDevice();
-    const StandardUSB::DeviceDescriptor *dd = dev ? dev->getDeviceDescriptor() : NULL;
+    const StandardUSB::DeviceDescriptor *dd = dev->getDeviceDescriptor();
     uint16_t bcd = dd ? OSSwapLittleToHostInt16(dd->bcdDevice) : 0;
     kind = vid == 0x10c4 ? USBSER_CP210X : vid == 0x0403 ? usbser_ftdi_kind(bcd) : USBSER_NONE;
     if (kind == USBSER_NONE) {
@@ -178,25 +180,56 @@ bool AnathemaUSBConsole::configure(uint16_t vid, uint16_t pid, uint8_t ifnum) {
     return true;
 }
 
+/* The whole adapter is ours, not only its interface. On an interface macOS prefers its own USB serial driver as soon as
+ * it knows it (from about 20 s after the start, so for every adapter plugged in later and after each sleep), asks for a
+ * kext which 27.3 does not have for PCs (com.apple.driver.driverkit.serial), and offers the interface to nobody else. */
+bool AnathemaUSBConsole::take() {
+    if (!dev->open(this)) { LOG("the adapter is taken already"); return false; }
+    devOpen = true;
+    const StandardUSB::ConfigurationDescriptor *cd = dev->getConfigurationDescriptor(0);
+    /* false: nobody is offered the interfaces */
+    IOReturn r = cd ? dev->setConfiguration(cd->bConfigurationValue, false) : kIOReturnNoResources;
+    if (r != kIOReturnSuccess) { LOG("the adapter does not take its configuration: 0x%x", r); return false; }
+    OSIterator *it = dev->getChildIterator(gIOServicePlane);
+    while (OSObject *o = it ? it->getNextObject() : NULL) {
+        IOUSBHostInterface *i = OSDynamicCast(IOUSBHostInterface, o);
+        const StandardUSB::InterfaceDescriptor *id = i ? i->getInterfaceDescriptor() : NULL;
+        if (id && id->bInterfaceNumber == 0) { i->retain(); intf = i; break; }
+    }
+    OSSafeReleaseNULL(it);
+    if (!intf) { LOG("the adapter has no first interface"); return false; }
+    if (!intf->open(this)) { LOG("cannot open the USB interface"); return false; }
+    intfOpen = true;
+    return true;
+}
+
+/* Unloaded, or a start that failed: the adapter goes back unconfigured, as it came, for whoever is next. If it was
+ * pulled, shutDownGated() has closed it and there is nothing to set. */
+void AnathemaUSBConsole::giveBack() {
+    if (intfOpen) { intf->close(this); intfOpen = false; }      /* aborts the transfer in flight */
+    OSSafeReleaseNULL(pipeOut);
+    OSSafeReleaseNULL(intf);
+    if (devOpen) { dev->setConfiguration(0, false); dev->close(this); devOpen = false; }
+}
+
 bool AnathemaUSBConsole::start(IOService *provider) {
-    intf = OSDynamicCast(IOUSBHostInterface, provider);
-    if (!intf) return false;
+    IOUSBHostDevice *d = OSDynamicCast(IOUSBHostDevice, provider);
+    if (!d) return false;
     if (!OSCompareAndSwap(0, 1, &gActive)) {
         LOG("another adapter already carries the kernel log; leaving this one alone");
         return false;
     }
     active = true;
-    intf->retain();
+    d->retain();
+    dev = d;
     if (!super::start(provider)) { LOG("the start was refused"); goto fail; }
-    if (!intf->open(this)) { LOG("cannot open the USB interface"); goto fail; }
-    intfOpen = true;
+    if (!take()) goto fail;
 
     mb = kernelMsgBuf();
     if (!mb) { LOG("the kernel's message buffer is not where xnu keeps it; not mirroring"); goto fail; }
 
     {
-        IOUSBHostDevice *dev = intf->getDevice();
-        const StandardUSB::DeviceDescriptor *dd = dev ? dev->getDeviceDescriptor() : NULL;
+        const StandardUSB::DeviceDescriptor *dd = dev->getDeviceDescriptor();
         const StandardUSB::InterfaceDescriptor *id = intf->getInterfaceDescriptor();
         const StandardUSB::ConfigurationDescriptor *cd = intf->getConfigurationDescriptor();
         if (!dd || !id || !cd) { LOG("no descriptors"); goto fail; }
@@ -327,12 +360,13 @@ void AnathemaUSBConsole::tick(IOTimerEventSource *src) {
     timer->setTimeoutMS(inflight || ring.len ? kTickBusyMs : kTickIdleMs);
 }
 
-/* the adapter is going away (unplugged, or its device reset): IOUSBHostInterface.h asks for close() here, which aborts
+/* the adapter is going away (unplugged, or its device reset): IOUSBHostDevice.h asks for close() here, which aborts
  * our transfer; termination of the device, and matching of the next one on that port, wait until we have closed */
 IOReturn AnathemaUSBConsole::shutDownGated() {
     running = false;
     if (timer) timer->cancelTimeout();
-    if (intf && intfOpen) { intf->close(this); intfOpen = false; }
+    if (intfOpen) { intf->close(this); intfOpen = false; }
+    if (devOpen) { dev->close(this); devOpen = false; }
     return kIOReturnSuccess;
 }
 
@@ -350,10 +384,11 @@ void AnathemaUSBConsole::stop(IOService *provider) {
         if (workLoop) workLoop->removeEventSource(timer);
         OSSafeReleaseNULL(timer);
     }
-    if (intf && intfOpen) { intf->close(this); intfOpen = false; }   /* aborts the transfer in flight */
-    OSSafeReleaseNULL(pipeOut);
+    giveBack();
     if (sentTotal || ring.droppedTotal)
         LOG("stopped: %llu bytes sent, %llu dropped", sentTotal, ring.droppedTotal);
+    /* here and not in free(): something may hold this object until the adapter is gone */
+    if (active) { active = false; OSCompareAndSwap(1, 0, &gActive); }
     super::stop(provider);
 }
 
@@ -363,6 +398,6 @@ void AnathemaUSBConsole::free() {
     OSSafeReleaseNULL(txMd);
     if (ring.buf) { IOFreeData(ring.buf, ring.cap); ring.buf = NULL; }
     OSSafeReleaseNULL(intf);
-    if (active) OSCompareAndSwap(1, 0, &gActive);
+    OSSafeReleaseNULL(dev);
     super::free();
 }
