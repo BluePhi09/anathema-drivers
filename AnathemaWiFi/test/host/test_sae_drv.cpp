@@ -114,6 +114,7 @@ static void bad_(const FakeCard &c, bool h, int how, int want, const char *what,
 	kitAllLog[0] = 0;
 	int r = a.go(pw);
 	T(r == want && !a.joined(), "%s: %d, not %d (%s)", what, r, want, kitLastLog);
+	T(a.cl.reason == (want > 0 ? want : want == kWiFiErrInval ? a.cl.reason : 1), "%s: macOS hears %d", what, a.cl.reason);
 	T(!(how & kTokens) || (a.count(0xb0) == 3 && strstr(kitAllLog, "token again and again")), "%s: %u commits, and the log says: %s", what, a.count(0xb0), kitAllLog);
 	T(nowMs() - a.t0 < 8000, "%s: %llu ms", what, (unsigned long long)(nowMs() - a.t0));
 	T(a.count(0xb0) <= 6 && !a.count(0x00), "%s: %u authentication frames", what, a.count(0xb0));
@@ -146,6 +147,15 @@ static void nonsense(const FakeCard &c, bool h)
 	odd(kOdd, 16, "half a commit", [](Bytes &x) { x.resize(60); });
 	odd(kOddConfirm, kWiFiErrTimeout, "half a confirm", [](Bytes &x) { x.resize(20); });
 	odd(kOddConfirm, kWiFiErrAuth, "a wrong confirm", [](Bytes &) {});
+	for (int st = 0; st < 2; st++) {        /* the machine goes to sleep in the middle: powerOff() waits 6 s for the join to end */
+		Wpa3 a(c, h, st ? kNoConfirm : kNoCommit); a.in(300, [&a] { a.b->up = false; }); int g = a.go();
+		T(g == kWiFiErrNotUp && nowMs() - a.t0 < 1100 && !a.joined(), "sleep in the middle (%d): %d, %llu ms", st, g, (unsigned long long)(nowMs() - a.t0));
+		a.clean("sleep in the middle"); a.b->up = true; a.how = 0; a.there = false; T(a.go() == kWiFiOK, "the join after the sleep");
+	}
+	{       /* and while the keys are made: the access point says nothing after the association */
+		Wpa3 a(c, h, 0); a.mute = true; a.in(400, [&a] { a.b->up = false; }); int g = a.go();
+		T(g == kWiFiErrNotUp && nowMs() - a.t0 < 1500 && !a.joined(), "sleep in the handshake: %d, %llu ms", g, (unsigned long long)(nowMs() - a.t0)); a.clean("sleep in the handshake");
+	}
 	for (int st = 0; st < 2; st++) {        /* it throws us out in the middle, before and after the commits */
 		Wpa3 a(c, h, st ? kNoConfirm : kNoCommit); a.in(300, [&a] { a.clear(0xc0, kReason7); }); int g = a.go();
 		T(g == (st ? (int)kWiFiErrAuth : 16) && nowMs() - a.t0 < 1000 && !a.joined(), "goodbye in the middle (%d): %d, %llu ms", st, g, (unsigned long long)(nowMs() - a.t0));

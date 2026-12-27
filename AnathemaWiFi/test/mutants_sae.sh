@@ -66,9 +66,14 @@ try $B 'quitting' 'if (got & (EV_DEAUTH | EV_QUIT))' 'if (false)'
 try $B 'a goodbye in the middle' 'if (got & (EV_DEAUTH | EV_QUIT))' 'if (got & EV_QUIT)'
 try $B 'a refusal does not end it' '					return sae.status == 15 || sae.status == 1 ? (int)kWiFiErrAuth : sae.status;' '					break;'
 try $B 'a refusal taken for a wrong password' '(int)kWiFiErrAuth : sae.status;' '(int)kWiFiErrAuth : (int)kWiFiErrAuth;'
+try $B 'the front end hears of a wrong password' 'doDisconnect(r > 0 ? (uint16_t)r : 1, false);' 'doDisconnect(1, false);'
 try $B 'silence taken for a wrong password' 'return confirms ? kWiFiErrTimeout : 16;' 'return kWiFiErrTimeout;'
 try $B 'a goodbye taken for a wrong password' 'confirms ? kWiFiErrAuth : 16;' 'kWiFiErrAuth;'
 try $B 'the log does not name the tokens' 'sae.status == 76 ?' 'false ?'
+try $B 'the exchange goes on as the machine goes to sleep' '			if (!up)
+				return kWiFiErrNotUp;   /*' '			if (false)
+				return kWiFiErrNotUp;   /*'
+try $B 'the handshake goes on as the machine goes to sleep' '		if (!up) {                              /* powerOff() waits' '		if (false) {                              /* powerOff() waits'
 try $B 'a wrong password is not named' '	if (wrong) {' '	if (false) {'
 wait
 r=0; for i in $(seq 1 $n); do [ -f "$d/$i.bad" ] && { r=1; echo "mutants_sae: $(cat "$d/$i.bad")"; }; done

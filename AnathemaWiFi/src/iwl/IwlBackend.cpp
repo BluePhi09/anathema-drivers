@@ -3066,6 +3066,8 @@ int IwlBackend::saeAuth()
 		const uint64_t until = nowMs() + (first ? 700 : 400);
 		for (bool send = false; !send && nowMs() < until;) {
 			const uint32_t got = waitEvents(EV_AUTH | EV_DEAUTH | EV_QUIT, (uint32_t)(until - nowMs()) + 1);
+			if (!up)
+				return kWiFiErrNotUp;   /* powerOff() is waiting for us: the machine goes to sleep, or Wi-Fi off */
 			if (got & (EV_DEAUTH | EV_QUIT))
 				return got & EV_QUIT ? kWiFiErrNotUp : confirms ? kWiFiErrAuth : 16;
 			if (!(got & EV_AUTH))
@@ -3358,7 +3360,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 		if (r) {
 			if (r == kWiFiErrTimeout || r == 16)
 				forgetBss(cur.r.bssid);
-			doDisconnect(1, false);
+			doDisconnect(r > 0 ? (uint16_t)r : 1, false);   /* this one the front end hears, not what we return */
 			return r;
 		}
 		ok = true;
@@ -3409,7 +3411,7 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 				LOG("the access point still holds our last association: again in %u ms", later);
 				comebacks++;
 				attempt = -1;
-				if (waitEvents(EV_QUIT, later) & EV_QUIT) {
+				if ((waitEvents(EV_QUIT, later) & EV_QUIT) || !up) {
 					doDisconnect(3, false);
 					return kWiFiErrNotUp;
 				}
@@ -3480,6 +3482,10 @@ int IwlBackend::doJoin(const WiFiJoinParams &p)
 	uint64_t deadline = nowMs() + 5000;
 	while (nowMs() < deadline && !wpa.done) {
 		uint32_t got = waitEvents(EV_EAPOL | EV_DEAUTH | EV_QUIT, 500);
+		if (!up) {                              /* powerOff() waits, and not for ever */
+			doDisconnect(3 /* leaving */, true);
+			return kWiFiErrNotUp;
+		}
 		if (got & (EV_DEAUTH | EV_QUIT)) {
 			doDisconnect(deauthReason, false);
 			return kWiFiErrAuth;

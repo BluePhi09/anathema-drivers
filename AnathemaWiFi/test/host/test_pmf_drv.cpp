@@ -43,7 +43,7 @@ struct Ap {
 	unsigned kid = 0, refuse = 0, refuseSt = 30;    /* refuse: so many associations */
 	Bytes refuseIes;
 	uint32_t from = 0;
-	bool busy = false, answers = true, up = false, refuseIgtk = false;
+	bool busy = false, answers = true, up = false, refuseIgtk = false, mute = false;     /* mute: no word about keys */
 	int akm = 2;                                    /* 8: WPA3 (test_sae_drv.cpp), with this RSN extension element */
 	Bytes xe, xe3;
 	std::function<bool(uint8_t, const uint8_t *, uint32_t)> first;          /* hears a frame before the access point; true: it was for him */
@@ -101,6 +101,7 @@ struct Ap {
 	static Bytes kde(int type, const Bytes &d) { return B({ 0xdd, (int)d.size() + 4, 0, 0x0f, 0xac, type }) + d; }
 	void eapol(uint16_t info, bool nonce, Bytes kd)
 	{
+		if (mute) return;
 		uint8_t p[512] = { 2, 3 }, d[20];
 		size_t n = 0;
 		if (!kd.empty()) {
