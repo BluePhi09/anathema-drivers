@@ -24,9 +24,11 @@
 #include "rtw89_sta.h"
 #include "../../../shared/dma_low.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm_wifi.h"
 #include "../../../shared/pci_quiet.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+extern "C" uint64_t rtw_os_now_ns(void);
 
 /* IOKit's event sources want an OSObject */
 class AnxRtw89Target : public OSObject {
@@ -52,6 +54,7 @@ struct Os {
 	volatile bool polling;
 	bool irqDead;
 	uint32_t irqs, polled;
+	AnaStorm storm;
 } card;
 
 volatile UInt32 taken;
@@ -60,25 +63,31 @@ enum { kPollMs = 100, kPollOnlyMs = 5 };
 
 struct DmaMem { IOBufferMemoryDescriptor *md; IODMACommand *cmd; };
 
-/* the interrupt thread. HARD: there is or may be an interrupt to look at */
-bool work(bool hard)
+/* the interrupt thread. HARD: there is or may be an interrupt to look at. How much there was to do */
+uint32_t work(bool hard)
 {
-	int r, all = 0;
+	uint32_t r, all = 0;
 	do {
 		IOLockLock(card.lock);
 		r = rtw_lnx_interrupt(hard);
 		IOLockUnlock(card.lock);
 		hard = false;
-		all |= r;
+		all += r >> 8;
 		card.service(card.ctx);
 	} while (r & RTW_LNX_MORE);
-	return all & RTW_LNX_WORK;
+	return all;
 }
 
-void onIrq(OSObject *, IOInterruptEventSource *, int)
+/* COUNT: macOS makes one call of the interrupts that came since the last one */
+void onIrq(OSObject *, IOInterruptEventSource *, int count)
 {
 	card.irqs++;
-	work(true);
+	uint32_t found = work(true);
+	if (card.polling && anaStormCount(&card.storm, rtw_os_now_ns(), count, found, card.pci, card.irq)) {
+		card.poller->setTimeoutMS(1);
+		if (card.storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+	}
 }
 
 /* rtw_os_kick(): the driver scheduled its poll function from another thread; rtw_xnu_kick(): there are events */
@@ -87,13 +96,15 @@ void onSoft(OSObject *, IOInterruptEventSource *, int) { work(false); }
 /* a backstop for a lost interrupt, and the only way without one */
 void onTimer(OSObject *, IOTimerEventSource *)
 {
+	/* a card that was kept from interrupting may do so again before the look, or what comes in between is lost */
+	bool storming = anaStormTick(&card.storm, rtw_os_now_ns(), card.pci, card.irq);
 	if (work(true) && ++card.polled >= 20 && card.irq && !card.irqDead && !card.irqs) {
 		/* (an interrupt that never comes must not go unnoticed behind this) */
 		card.irqDead = true;
 		LOG("the card has had work %u times and never interrupted: polling only", card.polled);
 	}
 	if (card.polling)
-		card.poller->setTimeoutMS(card.irq && !card.irqDead ? kPollMs : kPollOnlyMs);
+		card.poller->setTimeoutMS(storming ? 1 : card.irq && !card.irqDead ? kPollMs : kPollOnlyMs);
 }
 
 void worker(void *which, wait_result_t)
@@ -230,6 +241,7 @@ void rtw_xnu_run(bool on)
 void rtw_xnu_detach(void)
 {
 	rtw_xnu_run(false);
+	anaStormOver(&card.storm, card.pci, nullptr);   /* (as macOS left it, for the next driver) */
 	if (card.irq) { card.irq->disable(); card.wl->removeEventSource(card.irq); OSSafeReleaseNULL(card.irq); }
 	if (card.poller) { card.wl->removeEventSource(card.poller); OSSafeReleaseNULL(card.poller); }
 	if (card.soft) { card.soft->disable(); card.wl->removeEventSource(card.soft); }

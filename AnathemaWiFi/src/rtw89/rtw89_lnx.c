@@ -749,8 +749,9 @@ int rtw_lnx_interrupt(int hard)
 		if (!n->on || !n->scheduled)
 			continue;
 		n->running = 1;
-		if (n->poll(n, NAPI_POLL_WEIGHT))
-			r |= RTW_LNX_WORK;
+		int found = n->poll(n, NAPI_POLL_WEIGHT);
+		if (found)
+			r = (r | RTW_LNX_WORK) + (found << 8);
 		n->running = 0;
 		rtw_os_wake(n);
 		if (i < nnapi && n->on && n->scheduled)

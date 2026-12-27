@@ -99,6 +99,11 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2}.c src/wpa/wpa.c src/mt
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# and a "filled" word of the receive rings that never arrives
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_hole.cpp $O -o "$t/test_hole"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_hole"
+OBJS=$O INC=$t/rekey bash test/mutants_hole.sh
+OBJS_MT=$O
 # the same source when macOS has only small pieces of memory left, as with firmware that comes long after the start
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_pieces.cpp $O -o "$t/test_pieces"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_pieces"
@@ -116,6 +121,10 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
 # an access point that loses its answers: asked again before it is given up, in all four makers' drivers
 bash test/join_tries.sh
+# a card that interrupts without end (test/host/storm.h: test_hole, test_lost_qwx, test_storm_rtw)
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" test/host/test_storm_rtw.cpp -o "$t/test_storm_rtw"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_storm_rtw"
+OBJS_MT=$OBJS_MT OBJS_QWX=$O INC=$t/rekey bash test/mutants_storm.sh
 # a slot that lost its power: what is kept and when it is written back
 bash test/card_back.sh
 # all four makers' own sources there: when the card may use the bus
@@ -125,6 +134,10 @@ for m in "INTEL iwl $OI" "MEDIATEK mt76 $OM" "QUALCOMM qwx $OQ" "REALTEK rtw89";
 	set -- $m; def=$1 dir=$2; shift 2
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_master.cpp "$@" -o "$t/test_master"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_master"
+	case $def in MEDIATEK | QUALCOMM)			# deleted while its thread waits for a silent card; Intel has the same wait to come
+		clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/$dir test/host/test_thread_end.cpp "$@" -o "$t/test_thread_end"
+		ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/test_thread_end" ;;
+	esac
 	[ $def = REALTEK ] && continue				# which key a received frame was under: test/rtw89 has Realtek's
 	clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -D$def -I"$t/rekey" -Isrc/crypto -Isrc/iwl -Isrc/$dir test/host/test_keynum.cpp "$@" -o "$t/test_keynum"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_keynum"
@@ -138,6 +151,15 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
 clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_fuse_qwx.c \
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
+# and the places in the rings that the card names, right and wrong ones
+for x in ring mhi; do
+	clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_${x}_qwx.c \
+		-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_${x}_qwx"
+	ASAN_OPTIONS=detect_leaks=0 "$t/test_${x}_qwx"
+done
+NOINC=$t/noinc bash test/mutants_ring.sh
+# no memory for the Qualcomm card's rings and buffers: each request refused once (qwx_xnu.c: its packets and its memory)
+NOINC=$t/noinc bash test/nomem_qwx.sh
 OI=$OI OM=$OM OQ=$OQ OR= INC=$t/rekey bash test/mutants_master.sh
 # the Bz transport (BE200, BE201) on a made-up chip: start, stop, power loss, no answer, all ones
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_bz.cpp $OI -o "$t/test_bz"

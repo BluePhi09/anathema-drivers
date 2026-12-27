@@ -22,10 +22,10 @@ const struct anx_fw_pin anx_fw_pins[1] = {}; int anx_fw_pin_index(const char *) 
 #include "test_lost_qwx.cpp"
 #undef main
 extern "C" {
-int qwx_card_scan(qwx_softc *, const uint8_t *, uint8_t, const uint8_t *, int, int) { return 1; } void qwx_card_reg_update(qwx_softc *) {}
+int (*cardScan)(); int qwx_card_scan(qwx_softc *, const uint8_t *, uint8_t, const uint8_t *, int, int) { return cardScan ? cardScan() : 1; } void qwx_card_reg_update(qwx_softc *) {}
 int qwx_card_switch(qwx_softc *, uint8_t) { return 1; } int qwx_card_bss(qwx_softc *, const qwx_bss_params *) { return 1; } void qwx_card_dead(qwx_softc *) {}
 int qwx_card_auth(qwx_softc *, const qwx_join *) { return 1; } int qwx_card_assoc(qwx_softc *) { return 1; } int qwx_card_run(qwx_softc *, uint16_t) { return 1; }
-int qwx_card_channel_ok(qwx_softc *, uint8_t) { return 0; }
+int qwx_card_channel_ok(qwx_softc *, uint8_t) { return cardScan != nullptr; }
 }
 #else
 #define PAGE_SIZE 4096
@@ -138,7 +138,10 @@ template <class B> static void downsDuring(B *b)
 }
 #endif
 
-int main()
+#ifndef MASTER_MAIN
+#define MASTER_MAIN main                /* (test_thread_end.cpp has its own) */
+#endif
+int MASTER_MAIN()
 {
 	kitQuiet = true;
 	kitOnMsi = [] { msis++; NEED(stopped, "the interrupt is registered with the card not stopped"); };

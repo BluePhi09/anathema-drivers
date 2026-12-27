@@ -949,11 +949,25 @@ qwx_pci_init_cmd_ring(struct qwx_softc *sc, struct qwx_pci_cmd_ring *ring)
 	return 0;
 }
 
+/*
+ * Some offsets are the card's own word (qwx_mhi_offset), and a card that
+ * loses its power or its contact names any: outside of BAR0 is somebody
+ * else's memory.
+ */
+static inline int
+qwx_pci_inside(struct qwx_pci_softc *psc, uint32_t addr)
+{
+	return psc->sc_mapsize >= 4 && addr <= psc->sc_mapsize - 4 &&
+	    (addr & 3) == 0;
+}
+
 uint32_t
 qwx_pci_read(struct qwx_softc *sc, uint32_t addr)
 {
 	struct qwx_pci_softc *psc = (struct qwx_pci_softc *)sc;
 
+	if (!qwx_pci_inside(psc, addr))
+		return 0xffffffff;	/* as a card that is gone */
 	return *(volatile uint32_t *)(psc->sc_regs + addr);
 }
 
@@ -962,6 +976,8 @@ qwx_pci_write(struct qwx_softc *sc, uint32_t addr, uint32_t val)
 {
 	struct qwx_pci_softc *psc = (struct qwx_pci_softc *)sc;
 
+	if (!qwx_pci_inside(psc, addr))
+		return;
 	__asm__ volatile("" ::: "memory");	/* rings before doorbells (x86 keeps stores in order) */
 	*(volatile uint32_t *)(psc->sc_regs + addr) = val;
 }
@@ -1892,6 +1908,28 @@ qwx_pci_power_down(struct qwx_softc *sc)
 	qwx_pci_sw_reset(sc, false);
 }
 
+/*
+ * Where the card says that a group of its registers begins. The largest
+ * group are the 128 doorbells of the channels. A place that cannot be is
+ * one where nothing answers, whatever is added to it (qwx_pci_inside).
+ */
+#define QWX_MHI_NOWHERE		0x80000000
+#define QWX_MHI_GROUP		(128 * 8)
+
+static uint32_t
+qwx_mhi_offset(struct qwx_softc *sc, uint32_t reg)
+{
+	struct qwx_pci_softc *psc = (struct qwx_pci_softc *)sc;
+	uint32_t off = qwx_pci_read(sc, reg);
+
+	if (qwx_pci_inside(psc, off) &&
+	    psc->sc_mapsize - off >= QWX_MHI_GROUP)
+		return off;
+	printf("%s: the card names 0x%x as a place of its registers\n",
+	    sc->sc_dev.dv_xname, off);
+	return QWX_MHI_NOWHERE;
+}
+
 void
 qwx_mhi_ring_doorbell(struct qwx_softc *sc, uint64_t db_addr, uint64_t val)
 {
@@ -2337,10 +2375,10 @@ qwx_mhi_start(struct qwx_pci_softc *psc)
 
 	qwx_mhi_init_dev_ctxt(psc);
 
-	psc->bhi_off = qwx_pci_read(sc, MHI_BHI_OFFSET);
+	psc->bhi_off = qwx_mhi_offset(sc, MHI_BHI_OFFSET);
 	DNPRINTF(QWX_D_MHI, "%s: BHI offset 0x%x\n", __func__, psc->bhi_off);
 
-	psc->bhie_off = qwx_pci_read(sc, MHI_BHIE_OFFSET);
+	psc->bhie_off = qwx_mhi_offset(sc, MHI_BHIE_OFFSET);
 	DNPRINTF(QWX_D_MHI, "%s: BHIE offset 0x%x\n", __func__, psc->bhie_off);
 
 	/* Clean BHIE RX registers */
@@ -2457,7 +2495,7 @@ qwx_mhi_reset_device(struct qwx_softc *sc, int force)
 			return ret;
 
 		if (psc->bhi_off == 0)
-			psc->bhi_off = qwx_pci_read(sc, MHI_BHI_OFFSET);
+			psc->bhi_off = qwx_mhi_offset(sc, MHI_BHI_OFFSET);
 
 		/* Device clear BHI INTVEC so re-program it. */
 		qwx_pci_write(sc, psc->bhi_off + MHI_BHI_INTVEC, 0x00);
@@ -2682,7 +2720,7 @@ qwx_mhi_init_mmio(struct qwx_pci_softc *psc)
 	uint32_t reg;
 	int i;
 
-	reg = qwx_pci_read(sc, MHI_CHDBOFF);
+	reg = qwx_mhi_offset(sc, MHI_CHDBOFF);
 
 	/* Set device wake doorbell address. */
 	psc->wake_db = reg + 8 * MHI_DEV_WAKE_DB;
@@ -2693,7 +2731,7 @@ qwx_mhi_init_mmio(struct qwx_pci_softc *psc)
 		ring->db_addr = reg + (8 * ring->mhi_chan_id);
 	}
 
-	reg = qwx_pci_read(sc, MHI_ERDBOFF);
+	reg = qwx_mhi_offset(sc, MHI_ERDBOFF);
 	/* Set doorbell address for each event ring. */
 	for (i = 0; i < nitems(psc->event_rings); i++) {
 		struct qwx_pci_event_ring *ring = &psc->event_rings[i];
@@ -3163,6 +3201,8 @@ qwx_pci_intr_ctrl_event(struct qwx_pci_softc *psc,
 	base = QWX_DMA_DVA(ring->dmamem);
 	if (ring->rp == rp || rp < base || rp >= base + ring->size)
 		return 0;
+	if ((rp - base) % sizeof(*e))	/* the walk below would pass it, for ever */
+		return 0;
 	if (wp < base || wp >= base + ring->size)
 		return 0;
 
@@ -3256,7 +3296,8 @@ qwx_pci_intr_data_event_tx(struct qwx_pci_softc *psc, struct qwx_mhi_ring_elemen
 		/* PTR contains the entry that was last written */
 		evrp = letoh64(e->ptr);
 		rp = evrp;
-		if (rp < base || rp >= base + ring->size) {
+		if (rp < base || rp >= base + ring->size ||
+		    (rp - base) % sizeof(*e)) {
 			printf("%s: invalid ptr 0x%llx\n",
 			    __func__, rp);
 			break;
@@ -3273,6 +3314,12 @@ qwx_pci_intr_data_event_tx(struct qwx_pci_softc *psc, struct qwx_mhi_ring_elemen
 			    __LINE__, ring->rp, ring->wp, rp);
 			e = qwx_pci_xfer_ring_get_elem(ring, ring->rp);
 			xfer = qwx_pci_xfer_ring_get_data(ring, ring->rp);
+			if (xfer->m == NULL) {
+				/* Never sent: the card named a place ahead */
+				printf("%s: channel %u: nothing at 0x%llx\n",
+				    __func__, chid, ring->rp);
+				break;
+			}
 
 			if (ring->rp == evrp)
 				len = evlen;
@@ -3388,6 +3435,8 @@ qwx_pci_intr_data_event(struct qwx_pci_softc *psc,
 	base = QWX_DMA_DVA(ring->dmamem);
 	if (ring->rp == rp || rp < base || rp >= base + ring->size)
 		return 0;
+	if ((rp - base) % sizeof(*e))	/* the walk below would pass it, for ever */
+		return 0;
 
 	bus_dmamap_sync(sc->sc_dmat, QWX_DMA_MAP(ring->dmamem),
 	    0, QWX_DMA_LEN(ring->dmamem), BUS_DMASYNC_POSTREAD);
@@ -3474,7 +3523,7 @@ qwx_pci_intr(void *arg)
 	 * is still active after a warm reboot.
 	 */
 	if (psc->bhi_off == 0)
-		psc->bhi_off = qwx_pci_read(sc, MHI_BHI_OFFSET);
+		psc->bhi_off = qwx_mhi_offset(sc, MHI_BHI_OFFSET);
 
 	ee = qwx_pci_read(sc, psc->bhi_off + MHI_BHI_EXECENV);
 	state = qwx_pci_read(sc, MHI_STATUS);

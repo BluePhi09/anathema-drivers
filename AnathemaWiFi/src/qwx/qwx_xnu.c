@@ -46,6 +46,7 @@ int	qwx_deauth(struct qwx_softc *);
 int	qwx_assoc(struct qwx_softc *);
 int	qwx_run(struct qwx_softc *);
 int	qwx_run_stop(struct qwx_softc *);
+void	qwx_dp_rx_refill_missing(struct qwx_softc *);
 int	qwx_dp_tx(struct qwx_softc *, struct qwx_vif *, uint8_t, struct ieee80211_node *, struct mbuf *);
 void	qwx_dp_tx_free_txbuf(struct qwx_softc *, int, struct dp_tx_ring *);
 int	qwx_wmi_send_peer_flush_tids_cmd(struct qwx_softc *, const uint8_t *, uint8_t, uint8_t, uint32_t);
@@ -344,6 +345,8 @@ qwx_card_timeouts(struct qwx_softc *sc, uint64_t now)
 			to->to_func(to->to_arg);
 		}
 	}
+	if (sc->sc_running)
+		qwx_dp_rx_refill_missing(sc);
 	/*
 	 * The transmit watchdog: frames are waiting and the chip has finished none for five seconds (what Linux gives it
 	 * to empty its queues), or ten while it is away from the channel for a scan. A frame nobody acknowledges is

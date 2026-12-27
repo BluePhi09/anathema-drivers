@@ -49,7 +49,9 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "mt76_fw.h"
 #include "mt76_fw_images.h"
 #include "../../../shared/fw_file.h"
+#include "../../../shared/irq_storm_wifi.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/thread_end.h"
 #include "mt76_air.h"
 #include "mt76_clear.h"
 #include "../mlme/tx_meter.h"
@@ -128,6 +130,8 @@ struct RxRing {
 	uint32_t reg;
 	bool skip;                  /* in a packet longer than a buffer: up to its last one */
 	bool busy;                  /* being read */
+	uint32_t holeAt;            /* the place the card went past without a word (r.n: none), and since when */
+	uint64_t holeSince;
 };
 
 struct Bss {
@@ -220,6 +224,7 @@ public:
 	IOWorkLoop *wl = nullptr;
 	IOInterruptEventSource *irq = nullptr;
 	IOTimerEventSource *poller = nullptr;
+	AnaStorm storm = {};
 	AnxMt76Target *target = nullptr;
 	int irqIndex = -1;
 	volatile bool up = false;
@@ -257,6 +262,7 @@ public:
 	bool dmaOn = false;
 	/* a dead interrupt would only make everything slower, for the poll beside it finds the work: count both */
 	uint32_t irqCount = 0, irqSeen = 0, pollFound = 0, pollOnly = 0;
+	uint32_t rxHoles = 0;
 	bool irqDead = false;
 
 	/* commands */
@@ -274,7 +280,8 @@ public:
 
 	/* control thread */
 	thread_t ctlThread = nullptr;
-	volatile bool quitting = false;
+	volatile bool quitting = false, ctlRunning = false;
+	bool givesUp() const { return anaThreadGivesUp(ctlThread, quitting); }
 	Req req = REQ_NONE;
 	WiFiScanRequest scanReq{};
 	WiFiJoinParams joinReq{};
@@ -363,10 +370,12 @@ public:
 	bool dmaDisable();
 	void dmaEnable();
 	void resetRings();
-	void interrupt();
+	void interrupt(int count = 1);
+	uint32_t look();
 	void pollTick(IOTimerEventSource *t);
 	uint32_t rxPass();
 	uint32_t rxRing(RxRing &r);
+	void rxHole(RxRing &r);
 	void logNoAnswer();
 	mt76_diag seen = {};                    /* the last packets received, for logNoAnswer() */
 	void checkTx();
@@ -666,7 +675,7 @@ bool Mt76Backend::attach()
 	}
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxMt76Target *)o)->be->interrupt(); }, pci, irqIndex);
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxMt76Target *)o)->be->interrupt(n); }, pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
 			OSSafeReleaseNULL(irq);
@@ -677,8 +686,12 @@ bool Mt76Backend::attach()
 	    [](OSObject *o, IOTimerEventSource *t) { ((AnxMt76Target *)o)->be->pollTick(t); });
 	if (!poller || wl->addEventSource(poller) != kIOReturnSuccess)
 		return false;
-	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS)
+	ctlRunning = true;
+	if (kernel_thread_start(&Mt76Backend::ctlMain, this, &ctlThread) != KERN_SUCCESS) {
+		ctlRunning = false;
+		ctlThread = nullptr;
 		return false;
+	}
 	sleepWake = registerPrioritySleepWakeInterest(onSleepWake, this);
 	if (!sleepWake)
 		LOG("no news of sleep and shutdown: the card stays on then");
@@ -726,14 +739,14 @@ Mt76Backend::~Mt76Backend()
 		sleepWake->remove();
 	asleep = true;
 	__sync_synchronize();
+	quitting = true;
 	gate.drain();
 	if (ctlThread) {
-		quitting = true;
 		post(EV_QUIT);
-		for (int i = 0; i < 200 && ctlThread; i++)
-			IOSleep(10);
+		anaThreadEnd(&ctlThread, &ctlRunning, "AnathemaWiFi: MediaTek");
 	}
 	stopCard();
+	anaStormOver(&storm, pci, nullptr);
 	if (poller) { poller->cancelTimeout(); wl->removeEventSource(poller); OSSafeReleaseNULL(poller); }
 	if (irq) { irq->disable(); wl->removeEventSource(irq); OSSafeReleaseNULL(irq); }
 	anaPCIQuiet(pci);
@@ -839,6 +852,7 @@ void Mt76Backend::resetRings()
 		}
 		r.tail = 0;
 		r.skip = false;
+		r.holeAt = r.n;
 		ringRegs(this, r.reg, r.desc, r.n, r.n - 1);
 	}
 }
@@ -878,11 +892,21 @@ void Mt76Backend::dmaEnable()
 
 /* ---- interrupt and receive ---------------------------------------------------------------------------------- */
 
-void Mt76Backend::interrupt()
+void Mt76Backend::interrupt(int count)
 {
 	if (!dmaOn)
 		return;
 	irqCount++;
+	if (anaStormCount(&storm, nowMs() * 1000000, count, look(), pci, irq)) {
+		poller->setTimeoutMS(1);
+		if (storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+	}
+}
+
+/* what the card reports is cleared and its rings are read: how much there was */
+uint32_t Mt76Backend::look()
+{
 	/* quiet while we work: the enable afterwards interrupts again for anything that came meanwhile */
 	wr(MT_WFDMA0_HOST_INT_ENA, 0);
 	uint32_t sta = rd(MT_WFDMA0_HOST_INT_STA) & irqMask;
@@ -891,16 +915,24 @@ void Mt76Backend::interrupt()
 		uint32_t c = rd(MT_MCU_CMD);
 		wr(MT_MCU_CMD, c);
 	}
-	rxPass();
+	uint32_t n = rxPass() + !!(sta & MT_INT_MCU_CMD);
 	if (dmaOn)
 		wr(MT_WFDMA0_HOST_INT_ENA, irqMask);
+	return n;
 }
 
 void Mt76Backend::pollTick(IOTimerEventSource *t)
 {
 	if (!dmaOn)
 		return;
-	if (rxPass()) {
+	/* a card that was kept from interrupting may do so again before the look, or what comes in between is lost */
+	bool quiet = storm.end, storming = anaStormTick(&storm, nowMs() * 1000000, pci, irq);
+	for (auto &r : rx)
+		rxHole(r);
+	if (quiet) {
+		look();
+		pollOnly = 0;
+	} else if (rxPass()) {
 		pollFound++;
 		/* work, and no interrupt since the last look; once proves nothing (it may be on its way), 20 in a row do */
 		pollOnly = irqCount == irqSeen ? pollOnly + 1 : 0;
@@ -914,7 +946,40 @@ void Mt76Backend::pollTick(IOTimerEventSource *t)
 		LOG("the card's interrupt arrives again");
 	}
 	irqSeen = irqCount;
-	t->setTimeoutMS(irq && !irqDead ? 100 : 5);
+	t->setTimeoutMS(storming ? 1 : irq && !irqDead ? 100 : 5);
+}
+
+/* The card says "filled" in the descriptor itself. If that one word is lost or damaged on its way, the card goes on and
+ * we wait there for ever: once the ring is full nothing comes in any more, no beacon and no scan result, while commands
+ * still work. The card's own index tells: past our place for 200 ms (two looks, the read between them brings in whatever
+ * was under way) = that word never comes. The place is given back, and what follows up to the end of a packet is dropped:
+ * it may be the rest of the lost one */
+void Mt76Backend::rxHole(RxRing &r)
+{
+	MtDesc *d = (MtDesc *)r.desc.va;
+	uint32_t at = rd(r.reg + 12);
+
+	if (at >= r.n || at == r.tail || (d[r.tail].ctrl & MT_DMA_CTL_DMA_DONE)) {
+		r.holeAt = r.n;
+		return;
+	}
+	if (r.holeAt != r.tail) {
+		r.holeAt = r.tail;
+		r.holeSince = nowMs();
+		return;
+	}
+	if (nowMs() - r.holeSince < 200)
+		return;
+	rxHoles++;
+	if (!(rxHoles & (rxHoles - 1)))
+		LOG("receive ring %u: the card went past place %u without saying so: skipped (%u so far)", (unsigned)(&r - rx), r.tail, rxHoles);
+	stats.rxErrors++;
+	d[r.tail].ctrl = MT_PREP(MT_DMA_CTL_SD_LEN0, kRxBuf);
+	r.skip = true;
+	r.tail = (r.tail + 1) % r.n;
+	r.holeAt = r.n;
+	__sync_synchronize();
+	wr(r.reg + 8, (r.tail + r.n - 1) % r.n);
 }
 
 uint32_t Mt76Backend::rxPass()
@@ -976,10 +1041,10 @@ uint32_t Mt76Backend::waitEvents(uint32_t mask, uint32_t ms)
 	uint64_t deadline;
 	clock_interval_to_deadline(ms, kMillisecondScale, &deadline);
 	IOLockLock(evLock);
-	while (!(events & mask))
+	while (!(events & mask) && !givesUp())
 		if (IOLockSleepDeadline(evLock, &events, deadline, THREAD_UNINT) == THREAD_TIMED_OUT)
 			break;
-	uint32_t got = events & mask;
+	uint32_t got = givesUp() ? mask & EV_QUIT : events & mask;
 	events &= ~got;
 	IOLockUnlock(evLock);
 	return got;
@@ -1023,6 +1088,8 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 		return kWiFiErrNotUp;
 	if (hdr + len > kMcuBuf)
 		return kWiFiErrInval;
+	if (givesUp())
+		return kWiFiErrTimeout;
 	IOLockLock(mcuLock);
 	/* the next descriptor must be the device's no more; a command the caller does not wait for is not left queued
 	 * behind the next either, so a burst (the power tables) reaches the firmware one at a time */
@@ -1094,6 +1161,7 @@ int Mt76Backend::mcu(uint32_t cmd, const void *data, uint32_t len, bool wait, vo
 
 	if (wait) {
 		if (!(waitEvents(EV_MCU_DONE, ms) & EV_MCU_DONE)) {
+			quiet |= givesUp();
 			if (!quiet)
 				LOG("firmware command 0x%05x (seq %u) timed out", cmd, mcuSeq);
 			if (!quiet)
@@ -1608,6 +1676,7 @@ int Mt76Backend::start()
 	resetRings();
 	anaPCIMaster(pci, !gate.late());
 	wr(MT_WFDMA0_TX_RING_EXT_CTRL(0), 0x4);
+	anaStormOver(&storm, pci, irq);
 	if (irq)
 		irq->enable();
 	dmaEnable();
@@ -3422,8 +3491,7 @@ void Mt76Backend::groupRekey()
 void Mt76Backend::ctlMain(void *arg, wait_result_t)
 {
 	((Mt76Backend *)arg)->ctlLoop();
-	((Mt76Backend *)arg)->ctlThread = nullptr;
-	thread_terminate(current_thread());
+	anaThreadOver(&((Mt76Backend *)arg)->ctlRunning);
 }
 
 void Mt76Backend::ctlLoop()
