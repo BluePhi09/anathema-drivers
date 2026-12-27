@@ -773,7 +773,8 @@ IOReturn AnathemaFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayM
 	info->nominalHeight = m.srcH;
 	info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz() << 16) / 1000);
 	info->maxDepthIndex = 0;
-	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((uint32_t)id == hw.defMode + 1 ? kDisplayModeDefaultFlag : 0);
+	info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((uint32_t)id == hw.defMode + 1 ? kDisplayModeDefaultFlag : 0) |
+	              (m.sharp ? kDisplayModeValidForHiResFlag : 0);     // "looks like" half the size, drawn sharp
 	MODE_QUERY_LOG("getInformationForDisplayMode", "mode %d: %ux%u, refresh 0x%x, flags 0x%x", (int)id,
 	               info->nominalWidth, info->nominalHeight, (unsigned)info->refreshRate, (unsigned)info->flags);
 	return kIOReturnSuccess;

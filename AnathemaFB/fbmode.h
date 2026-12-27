@@ -13,6 +13,7 @@ struct FBMode {
 	uint8_t  hSyncPos, vSyncPos;   // sync polarity, 1 = positive
 	uint8_t  scaled;               // 1: src != active, needs the pipe scaler
 	uint8_t  preferred;            // 1: EDID preferred / boot mode
+	uint8_t  sharp;                // 1: macOS draws everything at twice the size on it (kDisplayModeValidForHiResFlag)
 	uint32_t refreshMilliHz() const {
 		uint64_t t = (uint64_t)(hActive + hBlank) * (vActive + vBlank);
 		return t ? (uint32_t)((uint64_t)pclkKHz * 1000000ULL / t) : 60000;

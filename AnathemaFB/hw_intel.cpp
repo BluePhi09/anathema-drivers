@@ -309,12 +309,50 @@ static uint32_t smallest(const FBHW *h)
 	return s;
 }
 
+// Sizes for text drawn sharp, at twice the size ("looks like" 1920x1080 on a 4K monitor): macOS makes none itself. Entries of their
+// own, because macOS no longer gives programs an entry with this flag at one to one: System Settings still has the monitor's 1:1
+// size then, a program's list of screen modes doesn't, so only where the sharp size is a desktop (900 lines). The monitor's largest
+// size, and two below it: with a timing of the monitor's own where there's one as fast, else scaled up to the largest timing. None
+// above it: Haswell's scaler can't make a picture that much smaller. all has room for SHARP_SIZES more
+enum { SHARP_SIZES = 3 };
+static uint32_t sharpSizes(const IDisp *d, FBMode *all, uint32_t n)
+{
+	const FBMode *big = nullptr;
+	const auto better = [](const FBMode &x, const FBMode *y) {      // larger, or as large and faster
+		const uint64_t a = screenBytes(x), b = y ? screenBytes(*y) : 0;
+		return a > b || (a == b && x.refreshMilliHz() > y->refreshMilliHz());
+	};
+	for (uint32_t i = 0; i < n; i++) {
+		if (all[i].hActive == 4096 && all[i].vActive == 2160) continue;      // cinema's size: the TVs that list it have 3840 pixels
+		if (idModeOK(d, all[i]) && better(all[i], big)) big = &all[i];
+	}
+	uint32_t k = n;
+	static const uint8_t part[SHARP_SIZES][2] = {{1, 1}, {7, 8}, {5, 6}};
+	for (auto &p : part) {
+		if (!big) break;
+		FBMode m = *big;
+		m.srcW = (big->hActive * p[0] / p[1] + 4) & ~7u;
+		m.srcH = (big->vActive * p[0] / p[1] + 1) & ~1u;
+		if (p[0] == p[1]) { m.srcW = big->hActive; m.srcH = big->vActive; }
+		if (m.srcH < 1800) break;
+		for (uint32_t i = 0; i < n; i++)
+			if (all[i].srcW == m.srcW && all[i].srcH == m.srcH && all[i].refreshMilliHz() >= m.refreshMilliHz() && idModeOK(d, all[i])) m = all[i];
+		m.scaled = m.srcW != m.hActive || m.srcH != m.vActive;
+		if (!idModeOK(d, m)) continue;
+		m.sharp = 1;
+		m.preferred = 0;
+		all[k++] = m;
+	}
+	return k;
+}
+
 // the monitor's modes that this output can make, the preferred one first, and where the firmware's is among them
 static void listModes(FBHW *h)
 {
 	Intel *in = I(h);
 	const FBMode *all = in->all;
-	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, in->all, sizeof(in->all) / sizeof(in->all[0]), &in->edidWork);
+	uint32_t n = idEdidModes(in->d.sink.edid, in->d.sink.edidLen, in->all, sizeof(in->all) / sizeof(in->all[0]) - SHARP_SIZES, &in->edidWork);
+	n = sharpSizes(&in->d, in->all, n);
 	FBMode fw = h->native;
 	if (in->d.fwMode.pclkKHz) fw.pclkKHz = in->d.fwMode.pclkKHz;      // intelProbe had to take 60 Hz for granted
 	uint32_t near = 500;
@@ -334,7 +372,7 @@ static void listModes(FBHW *h)
 		} else h->modeCount++;
 		h->modes[at] = all[i];
 		const uint32_t apart = rateApart(all[i], fw);     // 59.94 and 60 are both there: the nearer one
-		if (!fw.scaled && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && apart < near && !in->d.cold) {
+		if (!fw.scaled && !all[i].sharp && all[i].hActive == fw.hActive && all[i].vActive == fw.vActive && apart < near && !in->d.cold) {
 			in->fwMode = at;
 			near = apart;
 		}

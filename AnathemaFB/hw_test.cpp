@@ -957,6 +957,36 @@ static void testManyModes()
 	intelFree(&h);
 }
 
+// "looks like" sizes for a large monitor: entries of their own behind the monitor's, which all stay as they are
+static void testSharp()
+{
+	struct { uint32_t w, h, n; uint32_t src[4]; } T[] = {
+		{3840, 2160, 3, {3840, 3360, 3200, 0}}, {2880, 1800, 1, {2880, 0, 0, 0}}, {2560, 1440, 0, {}}, {3440, 1440, 0, {}}, {1920, 1080, 0, {}}};
+	for (auto &t : T) {
+		FBHW h;
+		sockets(2, 1, 0, 0);
+		pipeAtStart = true;
+		firmware(&h, t.w, t.h, t.w * 4);
+		offered[0] = rate(t.w, t.h, 30000);
+		offered[1] = rate(t.w, t.h, 60000);
+		offered[2] = rate(1280, 720, 60000);
+		offered[3] = rate(4096, 2160, 24000);           // cinema's size: larger, and nothing is made from it
+		offeredN = 4;
+		CHECK(intelProbe(&h));
+		I(&h)->d.fwMode = offered[1];
+		CHECK(intelStart(&h) && I(&h)->fwMode == 1 && !h.modes[h.curMode].sharp && h.modeCount == 4 + t.n);
+		for (uint32_t i = 0; i < 4; i++) CHECK(!h.modes[i].sharp && !h.modes[i].scaled && h.modes[i].srcW == offered[i].srcW);
+		for (uint32_t i = 0; i < t.n; i++) {
+			const FBMode &m = h.modes[4 + i];
+			CHECK(m.sharp && !m.preferred && m.srcW == t.src[i] && m.srcH == (t.src[i] * t.h + t.w / 2) / t.w && m.hActive == t.w && m.vActive == t.h);
+			CHECK(m.scaled == (i > 0) && m.refreshMilliHz() / 10 == 6000 && !(m.srcW & 7) && !(m.srcH & 1));
+			CHECK(intelSetMode(&h, 4 + i) && h.stride >= m.srcW * 4);
+		}
+		intelStop(&h);
+		intelFree(&h);
+	}
+}
+
 // Metal's screens: three while the monitor's modes leave room for them, two for 4K, none that is smaller than a mode
 static void testFlipRoom()
 {
@@ -998,6 +1028,7 @@ int main(int argc, char **argv)
 	if (!only || only == 17) testLastGood();
 	if (!only || only == 18) testNearRates();
 	if (!only || only == 19) testManyModes();
+	if (!only || only == 21) testSharp();
 	if (!only || only == 20) testFlipRoom();
 	printf("hw: ok\n");
 }

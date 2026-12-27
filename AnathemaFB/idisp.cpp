@@ -913,6 +913,8 @@ bool idModeOK(const IDisp *d, const FBMode &m)
 	// a pixel per display clock: i915 intel_cdclk.c intel_pixel_rate_to_cdclk() (MIT; the 95 % there are Broadwell's), Skylake PRM
 	// vol. 12 "Pipe maximum pixel rate". 4K60 (533.25 MHz) over DisplayPort at 540 MHz is what Intel promises for both
 	if (m.pclkKHz > d->cdclkKHz) return false;
+	// the scaler takes and makes at most 4096 pixels a line: i915 skl_scaler.c skl_scaler_max_src_size(), _max_dst_size() (MIT)
+	if ((m.srcW != m.hActive || m.srcH != m.vActive) && (m.srcW > 4096 || m.hActive > 4096)) return false;
 	if (d->link == kIDDP) {
 		IDDpLink l;
 		return idDpPick(m.pclkKHz, d->sink.dpcd[1] * 27000u, d->sink.dpcd[2] & 0x1f, 0, &l);
@@ -1027,7 +1029,7 @@ bool idSetMode(IDisp *d, IDState *s)
 	}
 	if (ok) *s = d->cur;
 	else if (!d->dead) {
-		LOG(d, "the mode didn't come up, back to the firmware's");
+		LOG(d, "the mode didn't come up, %s", d->cold || d->gen == kIDGen9 ? "the output goes off" : "back to the firmware's");
 		idRestoreFirmware(d);
 	}
 	if (irq) idIrqEnable(d, irq & ~(DE_MASTER | DE_PCH), hpd);

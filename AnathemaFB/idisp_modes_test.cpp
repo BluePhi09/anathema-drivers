@@ -269,6 +269,16 @@ static void testLimits()
 		CHECK(idModeOK(&d, timing(200000, 4096, 160, 1440, 41)) && !idModeOK(&d, timing(200000, 5128, 160, 1440, 41)), "wide");
 		CHECK(idModeOK(&d, timing(200000, 1440, 160, 4096, 41)) && !idModeOK(&d, timing(200000, 1440, 160, 4097, 41)), "high");
 		CHECK(!idModeOK(&d, timing(200000, 4096, 4100, 1440, 41)) && !idModeOK(&d, timing(200000, 1920, 24, 1080, 41)) && !idModeOK(&d, timing(200000, 1920, 160, 1080, 4)), "blanks");
+		// scaled: 4096 pixels a line are the most, going in and coming out
+		FBMode sc = uhd30;
+		sc.srcW = 3360; sc.srcH = 1890;
+		CHECK(idModeOK(&d, sc), "scaled up to 4K");
+		sc = timing(200000, 4096, 160, 1440, 41);
+		sc.srcW = 3584; sc.srcH = 1260;
+		CHECK(idModeOK(&d, sc), "scaled up to 4096");
+		sc = timing(200000, 5120, 160, 1440, 41);
+		sc.srcW = 3840; sc.srcH = 1080;
+		CHECK(!idModeOK(&d, sc), "scaled up to 5120");
 		FBMode x = timing(148500, 1920, 280, 1080, 45);
 		x.hSyncOff = 0;
 		CHECK(!idModeOK(&d, x), "a sync pulse that begins with the blank");
