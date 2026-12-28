@@ -33,5 +33,9 @@ levels[i] < least) continue; => false) continue;
         if (asleep) return; =>
         if (state && asleep) fresh = true; =>
         fresh = true;\n => 
+if (v > kBrightnessRange) return kIOReturnBadArgument; =>
+if (chosen) return kIOReturnBusy; =>
+v < kBrightnessAtLogin ? (uint32_t)kBrightnessAtLogin : v => v
+        messageClients(kIOMessageServicePropertyChange); =>
 M
 echo "every mistake noticed"

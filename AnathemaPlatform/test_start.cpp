@@ -58,10 +58,12 @@ struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { retur
 struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused("number")) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint64_t unsigned64BitValue() { return v; } uint32_t unsigned32BitValue() { return (uint32_t)v; } };
 struct OSData : OSObject { std::vector<uint8_t> b; const void *getBytesNoCopy() { return b.data(); } unsigned getLength() { return (unsigned)b.size(); } };
 struct OSArray : OSObject { std::vector<OSObject *> a; unsigned getCount() { return (unsigned)a.size(); } OSObject *getObject(unsigned i) { return a[i]; } void free() override { for (auto *o : a) o->release(); OSObject::free(); } };
+static int told; static OSObject *given;      // changes the driver told of; the level handed to it
+enum { kIOMessageServicePropertyChange = 0x130, kIOReturnBadArgument = 0x2c2, kIOReturnBusy = 0x2d5 };
 static OSObject *facp, *acpiTables;
 struct OSDictionary : OSObject {
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; } static OSDictionary *withDictionary(OSDictionary *) { return new OSDictionary; }
-    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K k) { if constexpr (std::is_convertible_v<K, const char *>) return strcmp(k, "FACP") ? nullptr : facp; return nullptr; }
+    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K k) { if constexpr (std::is_convertible_v<K, const char *>) return !strcmp(k, "FACP") ? facp : !strcmp(k, "AnathemaBrightnessLevel") ? given : nullptr; return nullptr; }
 };
 struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
 struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
@@ -102,7 +104,7 @@ struct IOService : IORegistryEntry {
     static IOPMrootDomain *getPMRootDomain() { return nullptr; }
     static OSDictionary *serviceMatching(const char *) { return nullptr; } static OSIterator *getMatchingServices(OSDictionary *) { return nullptr; }
     static IOService *copyMatchingService(OSDictionary *) { return nullptr; }
-    template <class A, class B> static void publishResource(A, B) {} template <class... A> IOReturn messageClient(A...) { return 0; } template <class... A> IOReturn messageClients(A...) { return 0; }
+    template <class A, class B> static void publishResource(A, B) {} template <class... A> IOReturn messageClient(A...) { return 0; } template <class... A> IOReturn messageClients(A...) { told++; return 0; }
     void free() override { if (powerTree.count(this)) { puts("  FAILED: freed while in the power tree"); exit(1); } OSObject::free(); }
 };
 struct IOPMrootDomain : IOService { IOReturn receivePowerNotification(UInt32) { return 0; } };
@@ -226,6 +228,19 @@ int main()
         slider(1024); level = -1; UInt32 down = 0x87; AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("a key, macOS sets the light", -1);
         l->macSets = false; for (int i = 0; i < 20; i++) AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("20 times the key, nobody else sets it", low);
     }
+    // the level of the last session, handed over by the helper: only before anybody chose one, and never a dark login window
+    panel->says["_BCL"] = []() -> OSObject * { auto *a = new OSArray; for (int v = 0; v < 103; v++) { auto *n = new OSNumber; n->v = v < 2 ? 100 : v - 2; a->a.push_back(n); } return a; };
+    panel->says["_BQC"] = number(80);
+    auto kept = [&](uint32_t give, bool chosen, IOReturn say, int want, unsigned shown) {
+        auto *l = new AnathemaBacklight; auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); panel->retain(); l->init(); told = 0;
+        l->startPanel(panel, panel); l->setDisplay(d); if (told != 1) { puts("  FAILED: kept level: a new display is not told of"); bad++; } told = 0; l->doUpdate(); auto &level = IOACPIPlatformDevice::level;
+        if (l->value != 819 || told) { printf("  FAILED: kept level: starts at %u, told %d\n", l->value, told); bad++; }
+        if (chosen) l->doIntegerSet(nullptr, l->linearKey, 512);
+        level = -1; auto *n = new OSNumber; n->v = give; given = n; IOReturn got = l->setProperties(new OSDictionary); given = nullptr;
+        if (got != say || level != want || offered["linear-brightness"] != (int)shown || (want >= 0 && !told)) { printf("  FAILED: kept level %u: %x, panel %d, shown %d, told %d\n", give, got, level, offered["linear-brightness"], told); bad++; }
+    };
+    kept(410, false, 0, 40, 410); kept(1024, false, 0, 100, 1024); kept(0, false, 0, 20, 204); kept(30, false, 0, 20, 204);
+    kept(1025, false, kIOReturnBadArgument, -1, 819); kept(0xffffffff, false, kIOReturnBadArgument, -1, 819); kept(410, true, kIOReturnBusy, -1, 512);
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;
 }
