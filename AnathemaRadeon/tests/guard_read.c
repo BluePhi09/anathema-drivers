@@ -16,6 +16,13 @@ int main(void)
 {
 	uint32_t dw = 19, out[8] = {0}, offsets[] = {0,1,2,3,4,5,6,7};
 	int gpu_a = 0, gpu_b = 0;
+	/* A failed read of either control makes the blank/active decision unsafe. */
+	assert(!xkpi_guard_pipe_controls(UINT32_MAX, UINT32_MAX));
+	assert(!xkpi_guard_pipe_controls(UINT32_MAX, 1));
+	assert(!xkpi_guard_pipe_controls(0, UINT32_MAX));
+	for (unsigned blank=0;blank<2;++blank)
+		for (unsigned enabled=0;enabled<2;++enabled)
+			assert(xkpi_guard_pipe_controls(blank, enabled));
 	assert(!xkpi_guard_same_bar(&gpu_a,1,512<<10,&gpu_b,1,512<<10));
 	assert(!xkpi_guard_same_bar(&gpu_a,1,512<<10,&gpu_a,2,512<<10));
 	assert(!xkpi_guard_same_bar(&gpu_a,1,512<<10,&gpu_a,1,1024<<10));

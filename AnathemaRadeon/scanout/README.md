@@ -38,3 +38,44 @@ headers and MMHUB offset headers are used. The checks cover four candidate
 DCN revisions and two MMHUB layouts. These are layout comparisons only.
 They cannot select the correct revision or establish a safe live display
 route. No register headers are redistributed here.
+
+## XTX boot framebuffer handoff
+
+Use `planBootCopy` only after discovery and independent confirmation of the
+active linear surface. Record the GOP address and BAR0 together before PCI
+reconfiguration. Resolve the firmware display path to a unique adapter
+cookie and keep the cookie stable through relocation. An absent GOP,
+ambiguous path, modeset or reset invalidates the snapshot. Never substitute
+the virtual VGA framebuffer or infer the owner from an address alone.
+
+`BootSurface` uses byte counts, including pitch. `PinnedSurface.offset` is the
+start of an exclusive VRAM reservation relative to VRAM zero. Its GPU mapping
+must start at that same offset and stay pinned through completion. The planner
+checks the full framebuffer against both BAR windows and the reservation.
+It preserves the offset when PCI moves BAR0 and emits copies into the
+independently bound GPU virtual mapping. Return value is a dword count.
+Zero leaves the packet buffer untouched. No ring or doorbell is accessed.
+
+The test uses the two BAR0 addresses observed in a Q35 passthrough boot
+and a synthetic padded surface. It interprets the emitted copies in host
+memory to check pixel contents and untouched padding. It does not establish
+an active physical display or GPU fence completion.
+
+### Offscreen discovery replay for 1002:744c
+
+Run `bash tests/run_scanout.sh` from AnathemaRadeon. The default run
+generates synthetic discovery records for both desktop adapters. The XTX
+replay must accept the discrete fixture and reject the APU fixture.
+
+To check a locally supplied AMD IP discovery table from a known 1002:744c
+device, pipe its binary bytes to `bash tests/run_scanout.sh --xtx-stdin`.
+This test assumes the PCI identity and accepts up to 10 KiB. It does not
+access a device, read a ROM, or save the input. Keep raw tables private.
+The synthetic runs print first, followed by the supplied record.
+
+The test plans linear BGRA transfers at 1280×800 and 3840×2160 using
+fictional GPU virtual mappings. It checks each packet and the total byte
+range on the CPU. It requires no GOP or monitor. A pass establishes
+compatibility with the planner only. Hardware execution still requires
+real pinned mappings, a working queue, a completion fence and independent
+readback of the destination.

@@ -29,3 +29,28 @@ Build: `XNU=... IOKIT_HEADERS=... probe/build.sh`. Tests: `host-tests/run.sh` (A
 data). Linux comparison on the same machine: `sudo linux-ref.sh` (do not commit its output).
 `amd/discovery.h` and `amd/soc15_hw_ip.h` are AMD's, unchanged (MIT); `hwnames.h` and `fwtable.h` carry names from
 drm-kmod's amdgpu (MIT). No firmware in the repo.
+
+### Optional Navi 31 firmware status
+
+With `radeonprobe=mp0`, a successful BAR0 discovery can also report
+`MP0C2PMSG35` and `MP0C2PMSG81`. The first is the boot loader mailbox
+(bit 31 indicates readiness). The second is a single secure OS progress
+sample. Zero is a valid observation. A single nonzero sample cannot prove
+that firmware is running or that a graphics engine can accept work.
+
+This path requires 1002:744c, one die, v3 discovery, one MP0 13.0.0
+record at segment zero base 0x16000 in dwords, and enough space in BAR5.
+The probe samples C2PMSG_33 before and after the two reads. A change,
+a missing readiness bit or an all-ones read suppresses both properties.
+It does not send a mailbox command, program an index or load firmware.
+The ordinary probe remains unchanged without the boot argument.
+These checks are covered with synthetic MMIO in both host test builds.
+A host build of the same C routine also ran against the physical 744c
+through QEMU's monitor in a firmware-only VFIO guest with the option ROM
+disabled. The two readiness reads and C2PMSG_35 returned 0x80000000.
+C2PMSG_81 returned zero. This exercises the C routine and real register
+reads, with no kext loaded or GPU work submitted.
+
+Register references are tinygrad's MIT
+[MP register table](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/autogen/am/regs.py)
+and [PSP status reads](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/support/am/ip.py).

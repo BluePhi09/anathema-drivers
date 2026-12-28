@@ -4,13 +4,19 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 tmp=$(mktemp -d)
 mkdir "$tmp/IOKit" "$tmp/sys"
-trap 'rm -f "$tmp/test" "$tmp/probe.o" "$tmp/IOKit/IOReturn.h" "$tmp/sys/param.h" "$tmp/sys/systm.h"; rmdir "$tmp/IOKit" "$tmp/sys" "$tmp"' EXIT
+trap 'rm -f "$tmp/replay" "$tmp/test" "$tmp/probe.o" "$tmp/IOKit/IOReturn.h" "$tmp/sys/param.h" "$tmp/sys/systm.h"; rmdir "$tmp/IOKit" "$tmp/sys" "$tmp"' EXIT
 echo 'typedef int IOReturn;' > "$tmp/IOKit/IOReturn.h"
 flags=(-Wall -Wextra -Werror -I"$tmp")
 "${CC:-cc}" -std=gnu11 "${flags[@]}" -c probe/radeon_probe.c -o "$tmp/probe.o"
-for test in sdma scanout mapped radeon_copy; do
+for test in sdma scanout mapped radeon_copy present_pages; do
     "${CXX:-c++}" -std=gnu++17 -fno-rtti -fno-exceptions "${flags[@]}" "tests/${test}_test.cpp" "$tmp/probe.o" -o "$tmp/test"
     "$tmp/test"
+    if [[ $test == radeon_copy ]]; then
+        "${CXX:-c++}" -std=gnu++17 "${flags[@]}" tests/xtx_replay.cpp "$tmp/probe.o" -o "$tmp/replay"
+        "$tmp/test" --emit-xtx | "$tmp/replay"
+        if "$tmp/test" --emit-apu | "$tmp/replay" 2>/dev/null; then exit 1; fi
+        if [[ ${1:-} == --xtx-stdin ]]; then "$tmp/replay"; fi
+    fi
 done
 # Only standard C types, formatting and page rounding are needed by the planner.
 cat > "$tmp/sys/param.h" <<'STUB'
@@ -23,4 +29,6 @@ printf '%s\n' '// SPDX-License-Identifier: MIT' '#include <stdio.h>' '#include <
 "${CC:-cc}" -std=gnu11 "${flags[@]}" tests/desktop_guard.c lkpi/fbguard.c -o "$tmp/test"
 "$tmp/test"
 "${CC:-cc}" -std=gnu11 "${flags[@]}" tests/guard_read.c -o "$tmp/test"
+"$tmp/test"
+"${CXX:-c++}" -std=gnu++17 -fno-rtti -fno-exceptions "${flags[@]}" tests/boot_surface_test.cpp "$tmp/probe.o" -o "$tmp/test"
 "$tmp/test"

@@ -14,18 +14,25 @@ static uint16_t sum(const uint8_t *p, size_t n)
 }
 
 // Two synthetic P0 records followed through to the actual display frame ABI.
-static void run(bool discrete)
+static void run(bool discrete, bool emit=false)
 {
     const uint16_t id=discrete ? 0x744c : 0x13c0;
     uint8_t buf[204]={};
     uint8_t *t=buf+96, *die=t+80, *gc=die+4, *dma=gc+12;
     put(buf,0x1407); put(buf+2,0x2821); put(buf+4,1); put(buf+10,sizeof(buf));
     put(buf+12,96); put(buf+16,sizeof(buf)-96);
-    put(t,0x5049); put(t+2,0x5344); put(t+4,discrete?4:3);
+    put(t,0x5049); put(t+2,0x5344); put(t+4,discrete && !emit ? 4 : 3);
     put(t+6,sizeof(buf)-96); put(t+12,1); put(t+16,176); put(die+2,2);
     put(gc,11); gc[3]=1; gc[4]=discrete?11:10; gc[5]=discrete?0:3; gc[9]=1;
     put(dma,42); dma[3]=1; dma[4]=discrete?6:5; dma[5]=discrete?0:2; dma[9]=2;
     put(buf+14,sum(t,sizeof(buf)-96)); put(buf+8,sum(buf+10,sizeof(buf)-10));
+    // The live 744c discovery table uses v3. Exercise both versions without
+    // including firmware or hardware dumps in the test suite.
+    if (emit) {
+        const size_t written=fwrite(buf,1,sizeof buf,stdout);
+        assert(written==sizeof buf);
+        return;
+    }
     rp_result table{};
     auto ip=discover(0x1002,id,buf,sizeof(buf),table);
     assert(ip.engine==(discrete ? Engine::V60 : Engine::V52));
@@ -94,8 +101,10 @@ static void run(bool discrete)
     assert(discover(0x1002,id,buf,sizeof(buf),table).engine==Engine::Unknown);
     assert(!table.count && !plan());
 }
-int main()
+int main(int argc, char **argv)
 {
+    if (argc==2 && !strcmp(argv[1],"--emit-xtx")) {run(true,true); return 0;}
+    if (argc==2 && !strcmp(argv[1],"--emit-apu")) {run(false,true); return 0;}
     run(false); run(true);
     puts("P0 discovery to 4K mapped scanout passed for both desktop Radeon fixtures");
 }

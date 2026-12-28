@@ -270,3 +270,34 @@ int rp_read_discovery(const struct rp_mmio *m, uint8_t *buf, size_t len, uint32_
 	return RP_SRC_MM_INDEX;
 #endif
 }
+
+// MP 13.0.0, segment zero, dword units. C2PMSG_35 is the boot loader
+// mailbox and C2PMSG_81 holds the secure OS counter. Sample without
+// sending a message, programming an index register or polling for a change.
+int rp_xtx_mp0(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
+               const struct rp_result *r, struct rp_mp0 *out)
+{
+	if (!out) return -22;
+	out->boot = out->counter = 0;
+	if (!m || !m->rd || m->allow_index || !r || vendor != 0x1002 || device != 0x744c ||
+	    r->ip_version != 3 || r->num_dies != 1 || r->count < 1 || r->count >= RP_MAX_BLOCKS)
+		return -22;
+	const struct rp_block *mp = 0;
+	for (int i = 0; i < r->count; ++i) {
+		const struct rp_block *b = &r->block[i];
+		if (b->hw_id != MP0_HWID) continue;
+		if (mp || b->die || b->instance || b->harvest || !b->num_base || b->base0 != 0x16000 ||
+		    b->major != 13 || b->minor || b->revision) return -22;
+		mp = b;
+	}
+	if (!mp || dwords <= mp->base0 + 0x91) return -22;
+	uint32_t ready = m->rd(m->ctx, RP_mmMP0_SMN_C2PMSG_33);
+	if (ready == ~0u || !(ready & 0x80000000u)) return -5;
+	uint32_t boot = m->rd(m->ctx, mp->base0 + 0x63);
+	if (boot == ~0u) return -5;
+	uint32_t counter = m->rd(m->ctx, mp->base0 + 0x91);
+	if (counter == ~0u || m->rd(m->ctx, RP_mmMP0_SMN_C2PMSG_33) != ready) return -5;
+	out->boot = boot;
+	out->counter = counter;
+	return 0;
+}

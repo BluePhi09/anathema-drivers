@@ -170,10 +170,18 @@ bool AnathemaRadeonP0::start(IOService *provider)
 	if (!bin || !res) snprintf(err, sizeof(err), "discovery allocation failed");
 	int src = bin && res ? rp_read_discovery(&ops, bin, RP_DISCOVERY_TMR_SIZE, &mb, &msg, err, sizeof(err)) : -12;
 	uint32_t discv = rd(&regs, RP_mmIP_DISCOVERY_VERSION);
+	int r = src > 0 ? rp_parse_discovery(bin, RP_DISCOVERY_TMR_SIZE, res, err, sizeof(err)) : src;
+	rp_mp0 mp{};
+	bool sample = !r && src == RP_SRC_APERTURE && !bar2 && !strncmp(arg, "mp0", sizeof(arg));
+	int status = sample ? rp_xtx_mp0(&ops, regs.dwords, vendor, device, res, &mp) : -22;
 	mmio->release();  // nothing below touches the GPU
+	if (sample && !status) {
+		setProperty("MP0C2PMSG35", mp.boot, 32);
+		setProperty("MP0C2PMSG81", mp.counter, 32);
+		LOG("MP0 C2PMSG_35 0x%08x, C2PMSG_81 0x%08x", mp.boot, mp.counter);
+	} else if (sample) LOG("MP0 snapshot unavailable (%d)", status);
 	LOG("VRAM %u MiB (RCC_CONFIG_MEMSIZE), C2PMSG_33 0x%08x, IP_DISCOVERY_VERSION 0x%08x", mb, msg, discv);
 	setProperty("VRAMMiB", mb, 32);
-	int r = src > 0 ? rp_parse_discovery(bin, RP_DISCOVERY_TMR_SIZE, res, err, sizeof(err)) : src;
 	if (src <= 0) LOG("discovery table not read (%d): %s", src, err);
 	else if (r) LOG("discovery table via %s rejected (%d): %s", src == RP_SRC_APERTURE ? "BAR0" : "MM_INDEX", r, err);
 	else {
