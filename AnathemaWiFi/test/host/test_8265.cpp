@@ -151,18 +151,6 @@ static void longFrame()
 	T(c.scan() != kWiFiOK && c.b->fwDead, "believed");
 	c.rules();
 }
-static void noMemory()
-{
-	what = "no memory";
-	long calls, early;                              /* early: asked for at attach, and again at the start if they were missing */
-	{ kitDmaCalls = 0; Card c; early = kitDmaCalls; if (c.b) c.b->powerOn(); calls = kitDmaCalls; }
-	T(calls > 20, "%ld allocations", calls);
-	for (long i = 1; i <= calls; i++) {
-		const long dma = kitDmaLive, heap = kitMallocLive;
-		{ kitDmaCalls = 0; kitDmaFail = i; Card c; if (c.b) { T((c.b->powerOn() == kWiFiOK) == (i <= early), "allocation %ld of %ld (%ld at attach)", i, calls, early); } kitDmaFail = 0; c.rules(); }
-		T(kitDmaLive == dma && kitMallocLive == heap, "allocation %ld: something isn't given back", i);
-	}
-}
 
 /* ccmp_soft.h against fake_wpa2.h's CCMP, which knows nothing of it: with and without QoS, every length up to six blocks */
 static void softCcmp()

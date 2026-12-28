@@ -286,6 +286,18 @@ static void goneAtStart()
 	Card c CARD; if (!c.b) { T(false, "no card"); return; }
 	c.hw.setRfKill(true); int r = c.b->powerOn(); T(r == kWiFiErrRadioOff && c.b->blocked == kRadioSwitchedOff, "the switch: %d", r);
 }
+static void noMemory()
+{
+	what = "no memory";
+	long calls, early;                              /* early: asked for at attach, and again at the start if they were missing */
+	{ kitDmaCalls = 0; Card c CARD; early = kitDmaCalls; if (c.b) c.b->powerOn(); calls = kitDmaCalls; }
+	T(calls > 20, "%ld allocations", calls);
+	for (long i = 1; i <= calls; i++) {
+		const long dma = kitDmaLive, heap = kitMallocLive;
+		{ kitDmaCalls = 0; kitDmaFail = i; Card c CARD; if (c.b) { T((c.b->powerOn() == kWiFiOK) == (i <= early), "allocation %ld of %ld (%ld at attach)", i, calls, early); } kitDmaFail = 0; c.rules(); }
+		T(kitDmaLive == dma && kitMallocLive == heap, "allocation %ld: something isn't given back", i);
+	}
+}
 static void groupRefused()
 {
 	what = "the card refuses the group keys";

@@ -376,7 +376,7 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
-		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
+		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
 		{ "groupCard", each<groupCard> }, { "groupLeft", each<groupLeft> }, { "groupSoft", each<groupSoft> },
 		{ "msg1Twice", each<msg1Twice> }, { "msg4Lost", each<msg4Lost> }, { "msg3Again", each<msg3Again> }, { "msg3Clear", each<msg3Clear> },
 	};
