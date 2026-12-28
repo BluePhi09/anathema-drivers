@@ -164,8 +164,13 @@ int main(void)
 	uint8_t got[RP_DISCOVERY_TMR_SIZE]; uint32_t mb, msg;
 	struct rp_mmio m = { NULL, mrd, mwr, aper, msleep, 1 };
 	c2p = 0x80000000u; ready_after = 3; idx = 0x1234; idxhi = 0;
+#ifdef RADEON_P0_APERTURE_ONLY
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -1);
+	assert(mb == 2048 && slept == 3 && !writes);
+#else
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_MM_INDEX);
 	assert(mb == 2048 && slept == 3 && !memcmp(got, bin, sizeof(got)) && idx == 0x1234 && idxhi == 0);  // window restored
+#endif
 	assert(idx == 0x1234);
 	memset(got, 0, sizeof(got)); aperture_bytes = (uint64_t)memsize_mb << 20; writes = 0;
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_APERTURE && !writes && !memcmp(got, bin, sizeof(got)));
@@ -176,16 +181,27 @@ int main(void)
 	// Exercise the high address bits with a fake index window only.
 	table_pos = last_pos; idxhi = 7; m.allow_index = 1; attempts = 0;
 	memset(got, 0, sizeof(got));
+#ifdef RADEON_P0_APERTURE_ONLY
+	// Even a caller supplying both permission and a writer cannot select MM_INDEX.
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -1);
+	assert(attempts == 1 && !writes && idx == 0x1234 && idxhi == 7);
+	assert(strstr(err, "aperture-only"));
+#else
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_MM_INDEX);
 	assert(attempts == 1 && writes && idx == 0x1234 && idxhi == 7 && !memcmp(got, bin, sizeof(got)));
 	assert(!rp_parse_discovery(got, sizeof(got), &r, err, sizeof(err)) && r.count == n);
+#endif
 	writes = attempts = 0;
 	const size_t invalid[] = {0, 3, sizeof(got) + 4};
 	for (unsigned i = 0; i < sizeof(invalid)/sizeof(invalid[0]); i++)
 		assert(rp_read_discovery(&m, got, invalid[i], &mb, &msg, err, sizeof(err)) == -22);
 	assert(!attempts && !writes);
 	m.wr = NULL;
+#ifdef RADEON_P0_APERTURE_ONLY
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -1 && !writes);
+#else
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -22 && !writes);
+#endif
 	m.wr = mwr;
 	// Synthetic UMA case. A zero memory-size register must not select a BAR offset.
 	memsize_mb = 0; attempts = 0;

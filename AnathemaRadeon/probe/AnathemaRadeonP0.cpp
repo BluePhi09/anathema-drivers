@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: MIT
 // AnathemaRadeonP0: first step towards an AMD Radeon driver (P0). Matches every AMD display-class
 // PCI function, reads what amdgpu reads before it initialises anything, logs it and publishes it as properties:
 // PCI ids, BARs, VRAM size, the IP discovery table (block versions), the firmware files amdgpu would request and the
@@ -20,8 +21,10 @@
 
 extern "C" {
 #include "radeon_probe.h"
+#ifndef RADEON_P0_APERTURE_ONLY
 // ACPICA inside AppleACPIPlatform (exported); the pointer stays owned by ACPICA
 uint32_t AcpiGetTable(char *signature, uint32_t instance, void **table);
+#endif
 }
 
 #define LOG(fmt, ...) IOLog("AnathemaRadeonP0: " fmt "\n", ##__VA_ARGS__)
@@ -55,21 +58,26 @@ uint32_t rd(void *c, uint32_t reg)
 	return reg < r->dwords ? r->base[reg] : ~0u;
 }
 
+#ifndef RADEON_P0_APERTURE_ONLY
 void wr(void *c, uint32_t reg, uint32_t v)
 {
 	Regs *r = (Regs *)c;
 	if (reg < r->dwords) r->base[reg] = v;
 }
+#endif
 
 void sleepms(void *, unsigned ms) { IOSleep(ms); }
 
 int aper(void *c, uint64_t pos, uint8_t *buf, size_t len)
 {
 	Regs *r = (Regs *)c;
-	if (!r->bar0mem || pos + len > r->bar0mem->getLength()) return -1;
+	if (!r->bar0mem) return -1;
+	const uint64_t size = r->bar0mem->getLength();
+	if (pos > size || len > size - pos) return -1;
 	IOMemoryMap *m = r->bar0mem->createMappingInTask(kernel_task, 0, kIOMapAnywhere | kIOMapInhibitCache | kIOMapReadOnly, pos, len);
 	if (!m) return -1;
 	volatile UInt32 *p = (volatile UInt32 *)m->getVirtualAddress();
+	if (!p || m->getLength() < len) { m->release(); return -1; }
 	for (size_t i = 0; i < len / 4; i++) {
 		UInt32 v = p[i];
 		memcpy(buf + 4 * i, &v, 4);
@@ -94,10 +102,16 @@ void fwOne(void *c, const char *block, const char *file)
 	FwCtx *f = (FwCtx *)c;
 	char s[64];
 	snprintf(s, sizeof(s), "amdgpu/%s.bin", file);
-	if (OSString *o = OSString::withCString(s)) { f->list->setObject(o); o->release(); }
+	if (f->list) {
+		if (OSString *o = OSString::withCString(s)) { f->list->setObject(o); o->release(); }
+	}
 	int n = snprintf(f->line + f->at, sizeof(f->line) - f->at, " %s", file);
 	if (n > 0 && f->at + n < sizeof(f->line) - 1) f->at += n;
-	else { LOG("  fw%s", f->line); f->at = 0; f->line[0] = 0; n = snprintf(f->line, sizeof(f->line), " %s", file); f->at = n > 0 ? n : 0; }
+	else {
+		LOG("  fw%s", f->line);
+		n = snprintf(f->line, sizeof(f->line), " %s", file);
+		f->at = n > 0 && (size_t)n < sizeof(f->line) ? (size_t)n : 0;
+	}
 	(void)block;
 }
 } // namespace
@@ -108,9 +122,15 @@ bool AnathemaRadeonP0::start(IOService *provider)
 	char arg[16] = "";
 	PE_parse_boot_argn("radeonprobe", arg, sizeof(arg));
 	if (!strncmp(arg, "off", sizeof(arg))) return false;
+#ifdef RADEON_P0_APERTURE_ONLY
+	constexpr bool allowIndex = false, bar2 = false;
+	constexpr auto writeReg = nullptr;
+#else
 	bool allowIndex = !strncmp(arg, "mmindex", sizeof(arg));
 	// bar2: registers from BAR2 (amdgpu's layout before Bonaire); only so QEMU's ati-vga runs the read path, read-only
 	bool bar2 = !strncmp(arg, "bar2", sizeof(arg));
+	auto writeReg = allowIndex ? wr : nullptr;
+#endif
 
 	UInt32 vendor = prop32(provider, "vendor-id") & 0xffff, device = prop32(provider, "device-id") & 0xffff;
 	UInt32 rev = prop32(provider, "revision-id") & 0xff, cls = prop32(provider, "class-code");
@@ -140,12 +160,14 @@ bool AnathemaRadeonP0::start(IOService *provider)
 		return false;
 	}
 	Regs regs = { (volatile UInt32 *)mmio->getVirtualAddress(), (UInt32)(mmio->getLength() / 4), barMemory(provider, 0x10) };
-	rp_mmio ops = { &regs, rd, allowIndex ? wr : nullptr, aper, sleepms, allowIndex };
+	if (!regs.base || !regs.dwords) { mmio->release(); return false; }
+	rp_mmio ops = { &regs, rd, writeReg, aper, sleepms, allowIndex };
 
 	uint8_t *bin = (uint8_t *)IOMalloc(RP_DISCOVERY_TMR_SIZE);
 	rp_result *res = (rp_result *)IOMalloc(sizeof(rp_result));
 	uint32_t mb = 0, msg = 0;
 	char err[120] = "";
+	if (!bin || !res) snprintf(err, sizeof(err), "discovery allocation failed");
 	int src = bin && res ? rp_read_discovery(&ops, bin, RP_DISCOVERY_TMR_SIZE, &mb, &msg, err, sizeof(err)) : -12;
 	uint32_t discv = rd(&regs, RP_mmIP_DISCOVERY_VERSION);
 	mmio->release();  // nothing below touches the GPU
@@ -163,15 +185,21 @@ bool AnathemaRadeonP0::start(IOService *provider)
 			snprintf(s, sizeof(s), "%s(%u) die%u #%u %u.%u.%u var %u sub %u harvest %u base 0x%x/%u", rp_hw_name(b->hw_id), b->hw_id,
 			         b->die, b->instance, b->major, b->minor, b->revision, b->variant, b->subrev, b->harvest, b->base0, b->num_base);
 			LOG("  %s", s);
-			if (OSString *o = OSString::withCString(s)) { ips->setObject(o); o->release(); }
+			if (ips) {
+				if (OSString *o = OSString::withCString(s)) { ips->setObject(o); o->release(); }
+			}
 		}
-		setProperty("IPDiscovery", ips); ips->release();
+		if (ips) { setProperty("IPDiscovery", ips); ips->release(); }
 		static const struct { unsigned id; const char *n; } key[] = { {11, "GC"}, {271, "DCN"}, {255, "PSP"}, {1, "SMU"},
 		                                                              {42, "SDMA"}, {12, "VCN"}, {21, "VPE"}, {108, "NBIF"} };
 		int at = 0;
+		s[0] = 0;
 		for (auto &k : key) {
 			int v = rp_version(res, k.id);
-			if (v >= 0) at += snprintf(s + at, sizeof(s) - at, "%s %d.%d.%d ", k.n, v >> 16, (v >> 8) & 0xff, v & 0xff);
+			if (v < 0) continue;
+			int written = snprintf(s + at, sizeof(s) - at, "%s %d.%d.%d ", k.n, v >> 16, (v >> 8) & 0xff, v & 0xff);
+			if (written < 0 || (size_t)written >= sizeof(s) - at) break;
+			at += written;
 		}
 		LOG("versions: %s", s);
 		setProperty("Versions", s);
@@ -179,9 +207,12 @@ bool AnathemaRadeonP0::start(IOService *provider)
 		int n = rp_firmware(res, fwOne, &f);
 		if (f.at) LOG("  fw%s", f.line);
 		LOG("firmware: %d files amdgpu would request (gc/psp/smu/sdma/vcn/vpe by IP version, dcn by DMUB table)", n);
-		setProperty("Firmware", f.list); f.list->release();
+		if (f.list) { setProperty("Firmware", f.list); f.list->release(); }
 	}
 
+#ifdef RADEON_P0_APERTURE_ONLY
+	setProperty("ProbeMode", "aperture-only");
+#else
 	// VBIOS: ACPI VFCT through ACPICA in AppleACPIPlatform, the same call as amdgpu_acpi_vfct_bios (acpi_get_table)
 	void *vfct = nullptr;
 	uint32_t st = AcpiGetTable((char *)"VFCT", 1, &vfct);
@@ -197,6 +228,7 @@ bool AnathemaRadeonP0::start(IOService *provider)
 			setProperty("VBIOS", s);
 		}
 	}
+#endif
 	if (bin) IOFree(bin, RP_DISCOVERY_TMR_SIZE);
 	if (res) IOFree(res, sizeof(rp_result));
 	setProperty("Result", src > 0 && !r ? "ok" : err);

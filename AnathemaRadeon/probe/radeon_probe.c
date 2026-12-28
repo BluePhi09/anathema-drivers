@@ -234,6 +234,10 @@ int rp_read_discovery(const struct rp_mmio *m, uint8_t *buf, size_t len, uint32_
 	}
 	uint64_t pos = ((uint64_t)mb << 20) - RP_DISCOVERY_TMR_OFFSET;
 	if (m->aper && m->aper(m->ctx, pos, buf, len) == 0) return RP_SRC_APERTURE;
+#ifdef RADEON_P0_APERTURE_ONLY
+	say(err, errlen, "discovery unavailable through BAR0 (aperture-only build)");
+	return -1;
+#else
 	if (!m->allow_index) { say(err, errlen, "table beyond the BAR0 aperture, MM_INDEX not allowed (boot-arg radeonprobe=mmindex)"); return -1; }
 	if (!m->wr) { say(err, errlen, "MM_INDEX writer unavailable"); return -22; }
 	// amdgpu_device_mm_access, read direction; afterwards the window points back where it was
@@ -248,4 +252,5 @@ int rp_read_discovery(const struct rp_mmio *m, uint8_t *buf, size_t len, uint32_
 	m->wr(m->ctx, RP_mmMM_INDEX_HI, oldhi);
 	m->wr(m->ctx, RP_mmMM_INDEX, old);
 	return RP_SRC_MM_INDEX;
+#endif
 }
