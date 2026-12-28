@@ -46,16 +46,28 @@ usb map 73:00.0: MaxPorts 4, protocols [usb2 1+2, usb3 3+2]
 usb map 73:00.0: ports in use: 2-3
 usb map 73:00.0: unrelated private string
 usb map 74:00.0: no usable bar0 (bar 0x0, command 0x0000), skipped
+usb handoff: usb 73:00.0 1b21:2426: firmware kept ownership for 1000 ms, forced bios-owned clear
+usb handoff: usb 73:00.0 1b21:2426: after: legacy support 0x01000801 control 0x00000000
+usb handoff: usb 74:00.0 1b21:2425: prog-if 0x40, left alone
+usb handoff: usb 73:00.0 1022:43fc: firmware released ownership after 1 ms
 LOG
 open my $lf,'<',\$log or die $!;
 my $boot=boot_maps($lf);
 my $joined=check($s,$p,$boot);
 die $joined unless $joined =~ /loader=max-ports=4 protocols=2 in-use=2-3 /;
 die $joined if $joined =~ /private|max-ports=16|bar0-unavailable/;
+die $joined unless $joined =~ /handoff=forced-clear bios-owned=0 os-owned=1 .*observation=loader-ports-only/;
+die $joined unless $joined =~ /USB4 .*handoff=left-alone/;
+die if check($s,$p,{'73:00.0'=>'max-ports=255 protocols=2'}) =~ /loader-ports-only/;
 die unless $boot->{'74:00.0'} eq 'bar0-unavailable';
+my $bad=$log."usb handoff: usb 73:00.0 1b21:2426: after: legacy support 0xffffffff control 0xffffffff\n";
+open my $bf,'<',\$bad or die $!;
+my $invalid=check($s,$p,boot_maps($bf));
+die $invalid unless $invalid =~ /ownership=unreadable/ && $invalid !~ /bios-owned|os-owned/;
 die unless check($s,$p,{}) =~ /loader=unknown/;
 $s =~ s/^\+-o other/    +-o port <class AppleUSB30XHCIPort, id 0xf, active>\n+-o other/m;
 die unless check($s,$p) =~ /root-ports=1 linked-ports=1/;
+die if check($s,$p,$boot) =~ /loader-ports-only/;
 die unless check($s,'') =~ /power-parent=missing root-ports=1 linked-ports=0/;
 $p =~ s/id 0xa,/id 0xe,/;
 die unless check($s,$p) =~ /power-parent=different/;

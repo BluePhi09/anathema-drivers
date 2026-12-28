@@ -22,3 +22,7 @@ a transient mismatch.
 - A missing USB4 child alone cannot explain why a USB 3 device failed.
   Use the BDF to look up the matching controller in the same boot log.
   Repeat with a direct device before attributing a failure to an MST dock.
+- The optional log shows the loader's xHCI ownership result. A forced clear
+  can also occur on functioning controllers. Compare the final BIOS and OS
+  ownership bits and look for loader-ports-only before investigating why
+  the driver has no port children. The log predates the final reset.

@@ -42,6 +42,19 @@ sub boot_maps {
     my ($fh)=@_;
     my %maps;
     while (<$fh>) {
+        if (/usb handoff: usb ([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]) 1b21:(242[56]): (.*)/i) {
+            my ($key,$msg)=(lc("$1/$2"),$3);
+            $maps{$key}='left-alone' if $msg =~ /^prog-if 0x40, left alone/;
+            $maps{$key}='released' if $msg =~ /^firmware released ownership after /;
+            $maps{$key}='forced-clear' if $msg =~ /^firmware kept ownership for \d+ ms, forced bios-owned clear/;
+            if ($msg =~ /^after: legacy support 0x([0-9a-f]{8}) /i) {
+                my $bits=hex $1;
+                my ($result)=split / /,($maps{$key}//'unknown');
+                $maps{$key}=$result.($bits==0xffffffff ? ' ownership=unreadable' :
+                    sprintf(' bios-owned=%d os-owned=%d',($bits>>16)&1,($bits>>24)&1));
+            }
+            next;
+        }
         next unless /usb map ([0-9a-f]{2}:[0-9a-f]{2}\.[0-7]): (.*)/i;
         my ($bdf,$msg)=(lc $1,$2);
         if ($msg =~ /^no usable bar0 /i) {
@@ -73,6 +86,10 @@ sub report {
         my $line=sprintf('%s 1b21:%04x %s pci-power=%s proxy=%s in-power-plane=%s children=%d',
             $bdf,$dev,$xhci?'xHCI':'USB4',state($pci),$pci->{ChildProxyPowerState}//'?',
             exists $power->{$id}?'yes':'no',scalar @kids);
+        if ($boot) {
+            my $key=sprintf('%s/%04x',$bdf,$dev);
+            $line.=' handoff='.($boot->{$key}//'unknown');
+        }
         if ($xhci) {
             $line.=' loader='.($boot->{$bdf}//'unknown') if $boot;
             $line.=' mapped-ports='.($pci->{map}//'unreported');
@@ -86,6 +103,10 @@ sub report {
                 my @linked=grep { exists $power->{$_->{id}} && $power->{$_->{id}}{parent} eq $did } @ports;
                 $line.=sprintf(' driver-power=%s power-parent=%s root-ports=%d linked-ports=%d',
                               state($driver),$edge,scalar @ports,scalar @linked);
+                if ($boot && ($boot->{$bdf}//'') =~ /^max-ports=(\d+) protocols=(\d+)/) {
+                    my ($max,$protocols)=($1,$2);
+                    $line.=' observation=loader-ports-only' if $max && $max<255 && $protocols && !@ports;
+                }
             }
         }
         push @lines,$line;
