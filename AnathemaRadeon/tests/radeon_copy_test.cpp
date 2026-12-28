@@ -55,6 +55,27 @@ static void run(bool discrete)
     }
     assert(total==f.need);
     memset(packets,0xff,sizeof(packets));
+    // Include the P0 harvest table in a full-sized synthetic discovery window.
+    // GC and SDMA instance 0 are required, other instances are independent.
+    uint8_t window[RP_DISCOVERY_TMR_SIZE]={};
+    memcpy(window,buf,sizeof(buf));
+    uint8_t *harvest=window+sizeof(buf);
+    put(window+10,sizeof(buf)+136);
+    put(window+28,sizeof(buf)); put(window+32,136);
+    put(harvest,0x4148); put(harvest+2,0x5652); put(harvest+4,1);
+    auto sample=[&](unsigned hw,unsigned instance) {
+        put(harvest+8,hw); harvest[10]=uint8_t(instance);
+        put(window+30,sum(harvest,136));
+        put(window+8,sum(window+10,sizeof(buf)+136-10));
+        return discover(0x1002,id,window,sizeof(window),table);
+    };
+    assert(sample(42,0).engine==Engine::Unknown && !plan());
+    assert(sample(11,0).engine==Engine::Unknown && !plan());
+    assert(sample(42,1).engine==ip.engine);
+    assert(sample(12,0).engine==ip.engine);
+    harvest[8]^=1;
+    assert(discover(0x1002,id,window,sizeof(window),table).engine==Engine::Unknown && !plan());
+    assert(discover(0x1002,id,buf,sizeof(buf),table).engine==ip.engine);
     table.block[2]=table.block[1]; table.count=3; assert(!plan());
     table.count=RP_MAX_BLOCKS; assert(!plan());
     table.count=2;
