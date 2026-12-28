@@ -415,6 +415,38 @@ uint32_t parseSecurity(const uint8_t *ies, uint32_t n, uint16_t cap)
 	return sec;
 }
 
+/* why a WPA2 password doesn't open this network with these cards, or null. Asked before anything is sent: the access point would
+ * only say no, and that looks like a wrong password */
+static const char *cantJoin(const uint8_t *ies, uint32_t n)
+{
+	for (uint32_t i = 0; i + 2 <= n && i + 2 + ies[i + 1] <= n; i += 2 + ies[i + 1]) {
+		const uint8_t *e = ies + i;
+		if (e[0] != 48)
+			continue;
+		uint32_t o = 2 + 2 + 4, l = e[1] + 2;
+		bool psk = false, sae = false;
+		for (int list = 0; list < 2; list++) {          /* the pairwise ciphers, then the kinds of key */
+			if (o + 2 > l)
+				return nullptr;         /* it ends early: what is missing is as usual */
+			uint32_t k = le16(e + o);
+			o += 2;
+			if (4 * k > l - o)
+				return nullptr;
+			for (; k; k--, o += 4)
+				if (list && e[o] == 0x00 && e[o + 1] == 0x0f && e[o + 2] == 0xac) {
+					psk |= e[o + 3] == 2;
+					sae |= e[o + 3] == 8;
+				}
+		}
+		if (!psk)
+			return sae ? "it takes WPA3 only, which this card can't do" : "its kind of login is not supported";
+		if (o + 2 <= l && (e[o] & 0x40))
+			return "it requires protected management frames, which this card can't do";
+		return nullptr;
+	}
+	return nullptr;
+}
+
 void Rtw89Backend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint8_t channel)
 {
 	uint8_t sub = f[0] & 0xf0;
@@ -1038,6 +1070,10 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 	if (!b) {
 		LOG("join: network not found");
 		return kWiFiErrNotFound;
+	}
+	if (const char *why = p.security == kWiFiSecWPA2PSK ? cantJoin(b->ies, b->r.iesLen) : nullptr) {
+		LOG("this network can't be joined: %s", why);
+		return kWiFiErrUnsupported;
 	}
 	*cur = *b;
 	cur->r.ies = cur->ies;
