@@ -57,6 +57,7 @@ static void wholeWay()
 
 /* ---- WPA2: the access point and the card's CCMP are fake_wpa2.h's and fake_8265.h's ---- */
 
+#include "storm.h"
 struct Locked : Card {
 	std::string log; uint64_t bcnAt = 0;            /* what the driver said; the access point's next beacon */
 	int eapol = 0;                                  /* handshake frames under the pairwise key */
@@ -297,6 +298,28 @@ static void noMemory()
 		{ kitDmaCalls = 0; kitDmaFail = i; Card c CARD; if (c.b) { T((c.b->powerOn() == kWiFiOK) == (i <= early), "allocation %ld of %ld (%ld at attach)", i, calls, early); } kitDmaFail = 0; c.rules(); }
 		T(kitDmaLive == dma && kitMallocLive == heap, "allocation %ld: something isn't given back", i);
 	}
+}
+/* a card that interrupts without end */
+static void storm()
+{
+	what = "a storm of interrupts";
+	Locked c CARD; if (!c.on() || c.join2()) { T(false, "no link"); return; }
+	c.hw.onIrq = nullptr;                           /* storm.h sends the messages */
+	auto feed = [](int n) { auto &h = Card::it()->hw; while (n--) { h.notify(0xfe, std::vector<uint8_t>(16)); h.step(); } };   /* a buffer each */
+	auto left = [] { auto &h = Card::it()->hw; return (int)h.rxq.size() + !!(h.intStatus & h.intMask); };
+	static decltype(c.b->irq->act) irqAct; static decltype(c.b->poller->act) tickAct;      /* in the work loop, as macOS does it */
+	irqAct = c.b->irq->act; tickAct = c.b->poller->act;
+	c.b->irq->act = [](OSObject *o, IOInterruptEventSource *s, int n) { auto *w = Card::it()->b->wl; w->closeGate(); irqAct(o, s, n); w->openGate(); };
+	c.b->poller->act = [](OSObject *o, IOTimerEventSource *s) { auto *w = Card::it()->b->wl; w->closeGate(); tickAct(o, s); w->openGate(); };
+	int f = stormTest(std::string(what).c_str(), feed, left, c.pci, c.b->irq, c.b->poller, &c.b->storm); T(!f, "%d rules broken", f);
+	T(c.log.find("interrupts without end") != std::string::npos, "nothing said");
+	/* switched off in the middle of one: the card may send messages again, for whoever comes next */
+	c.pci->configWrite16(0x52, 0x81);
+	auto quiet = [&] { return !(c.pci->cfg[0x52] & 1); };
+	for (int i = 0; i < 1000 && !quiet(); i++) { kitNs += 1000000; c.b->irq->act(c.b->irq->owner, c.b->irq, 20); }
+	T(quiet(), "not quiet in a storm");
+	c.b->powerOff(); T(!quiet() && !c.b->storm.end, "off, and the card still kept quiet");
+	c.rules();
 }
 static void groupRefused()
 {

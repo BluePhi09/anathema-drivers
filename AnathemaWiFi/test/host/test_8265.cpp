@@ -71,7 +71,7 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false, noTimer = false; IwlBackend *b = nullptr;
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false, noTimer = false; IwlGen1Backend *b = nullptr;
 	explicit Card(uint16_t id = 0x24fd, uint32_t hwRev = 0, uint32_t aux = 0)
 	{
 		it() = this;
@@ -83,7 +83,7 @@ struct Card {
 		pci = new IOPCIDevice;
 		pci->configWrite16(kIOPCIConfigVendorID, 0x8086); pci->configWrite16(kIOPCIConfigDeviceID, id);
 		hw.bus = pci; hw.onIrq = [] { it()->irq(); };
-		b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+		b = (IwlGen1Backend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 		if (b) b->ctlThread = current_thread();         /* the test asks as the driver's own thread does */
 	}
 	~Card() { if (b) b->ctlThread = nullptr; delete b; it() = nullptr; }
@@ -259,7 +259,7 @@ static void realFiles()
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
-		{ "wholeWay", wholeWay }, { "noMessages", noMessages }, { "goneAtStart", goneAtStart }, { "pairRefused", pairRefused }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
+		{ "wholeWay", wholeWay }, { "noMessages", noMessages }, { "goneAtStart", goneAtStart }, { "beaconFirst", beaconFirst }, { "groupRefused", groupRefused }, { "storm", storm }, { "pairRefused", pairRefused }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
 		{ "fwError", fwError }, { "radioSwitch", radioSwitch }, { "longFrame", longFrame }, { "noMemory", noMemory },
 		{ "softCcmp", softCcmp }, { "theLoop", theLoop }, { "groupCard", groupCard }, { "groupLeft", groupLeft }, { "groupSoft", groupSoft },
 		{ "wpa2", wpa2 }, { "wpa2Stripped", wpa2Stripped }, { "wrongPassword", wrongPassword }, { "msg1Twice", msg1Twice },
