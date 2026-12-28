@@ -5,7 +5,7 @@ static void newMachine()
 	memset(bad_regs, 0, sizeof bad_regs); corbDone = 0; said.clear(); answers = -1; thereAfter = 0; nonsense = 0;
 	badPCI = new IOPCIDevice; badPCI->bar = bad_regs; badPCI->configWrite16(0, 0x8086);
 	*(UInt16 *)(bad_regs + HDA_GCAP) = 0x4401; *(UInt16 *)(bad_regs + HDA_STATESTS) = 1; bad_regs[HDA_CORBSIZE] = bad_regs[HDA_RIRBSIZE] = 0x42;
-	dev = new AnathemaHDADevice;
+	coefsAtPowerOn(); dev = new AnathemaHDADevice;
 }
 static void gone(const char *when)	// nothing of it may write into memory now
 {
@@ -170,7 +170,7 @@ static void allFaults()
 			for (auto *s : shown) if (s == e[kAnaHDAOutput] || s == e[kAnaHDADigital]) outs.push_back(s);
 			if (outs.size() == 2) { both += !round; ok(outs[round ? 1 : 0] == e[kAnaHDAOutput], "%x, start %d: S/PDIF comes %s the built-in output", c.vid, round, round ? "after" : "before"); }
 			for (int i = 0; i < ANA_HDA_ENGINES; i++) if (e[i]) { ok(!round || was[i] == e[i]->index_, "%x, start %d: engine %d has number %d, not %d", c.vid, round, i, e[i]->index_, was[i]); was[i] = e[i]->index_; }
-			dev->stop(badPCI); dev->release(); gone("loaded anew"); if (round < 2) dev = new AnathemaHDADevice;
+			dev->stop(badPCI); dev->release(); gone("loaded anew"); if (round < 2) coefsAtPowerOn(); dev = new AnathemaHDADevice;
 		}
 	}
 	ok(both > 0, "no machine has S/PDIF"); if (only) printf("loaded anew: %d of %d machines have S/PDIF too\n", both, (int)everyChip.size());

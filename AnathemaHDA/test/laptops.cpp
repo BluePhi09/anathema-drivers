@@ -22,6 +22,8 @@ int gpuArg;
 static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vector<uint32_t> *spoken;	// the display codec (screens.h); verbs that went to the analog one
 uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
+static uint16_t coefs[256]; static int coefAt;	// the ALC269VC's number 4 has bit 15 set at power-on: EAPD without effect
+static void coefsAtPowerOn() { memset(coefs, 0, sizeof coefs); if (chip.vid == 0x10ec0269) coefs[4] = 0x8123; }
 static int deaf;	// a pin that doesn't answer what is in it
 static int dead;	// a part of the codec that answers nothing
 static int nonsense; static std::vector<Codec> everyChip;	// one answer in this many is anything at all
@@ -30,8 +32,13 @@ static uint32_t verb(uint32_t v)
 	if (nonsense && !(rand() % nonsense)) return rand() & 1 ? 0xffffffffu : (uint32_t)rand() * 3u >> rand() % 32;
 	int nid = v >> 20 & 0x7f; uint32_t id = v >> 8 & 0xfff, p = v & 0xff, x = 0;
 	if ((id >> 8) != 7 && (id >> 8) != 0xf) { p = v & 0xffff; id = (v >> 16 & 0xf) << 8; }
-	if (id == 0xf00 && nid == 0) return p == 0 ? chip.vid : p == 4 ? 0x10001 : 0;
+	if (id == 0xf00 && nid == 0) return p == 0 ? chip.vid : p == 2 ? 0x100203 : p == 4 ? 0x10001 : 0;
 	if (nid == 1) return id != 0xf00 ? 0 : p == 4 ? 0x20000 | (chip.n.rbegin()->first - 1) : p == 5 ? 1 : p == 0xa ? 0xe05f0 : p == 0xb;
+	if (nid == 0x20 && ((id >= 0x400 && id <= 0x500) || id >= 0xc00 && id <= 0xd00)) {	// the vendor widget's coefficients
+		uint16_t &at = coefs[coefAt & 0xff];
+		if (id == 0x500) coefAt = p; else if (id == 0xd00) return coefAt; else { coefAt++; if (id == 0x400) at = p; else return at; }
+		return 0;
+	}
 	if (!chip.n.count(nid)) { if (id == 0xf00 && p == 9) return 0xf00000; if (id != 0xf00) unanswered++; return 0; }
 	Node &w = chip.n[nid];
 	switch (id) {
@@ -104,7 +111,7 @@ static int heardAt(int nid, int depth = 0)
 	else if (type == 2) { for (size_t i = 0; i < w.c.size(); i++) { int g = heardAt(w.c[i], depth + 1), a = amp(w.in[i][0], w.ai); if (g != kSilent && a != kSilent) best = IOMax(best, g + a); } }
 	else if (w.sel < w.c.size()) best = heardAt(w.c[w.sel], depth + 1);
 	if (best == kSilent) return best;
-	if (type == 4 && (!(w.ctl & 0x40) || ((w.pin & 0x10000) && !(w.eapd & 2)))) return kSilent;
+	if (type == 4 && (!(w.ctl & 0x40) || ((w.pin & 0x10000) && (!(w.eapd & 2) || (coefs[4] & 0x8000))))) return kSilent;
 	if (w.w & 4) { int l = amp(w.out[0], w.ao), r = w.w & 1 ? amp(w.out[1], w.ao) : l; if (l == kSilent || r == kSilent) return kSilent; best += IOMin(l, r); }
 	return best;
 }
@@ -173,7 +180,7 @@ static void machine(uint32_t sub)
 	IOPCIDevice *pci = new IOPCIDevice; pci->bar = regs; pci->configWrite16(0, 0x1022); pci->configWrite16(2, 0x15e3);
 	pci->cfg[0x42] = 0x51; pci->cfg[0x44] = 0x07; pci->configWrite16(0x2c, sub >> 16); pci->configWrite16(0x2e, sub);
 	*(UInt16 *)(regs + HDA_GCAP) = 0x4401; *(UInt16 *)(regs + HDA_STATESTS) = 1; regs[HDA_CORBSIZE] = regs[HDA_RIRBSIZE] = 0x42;
-	dev = new AnathemaHDADevice;
+	coefsAtPowerOn(); dev = new AnathemaHDADevice;
 	if (!ok(dev->initHardware(pci), "the driver does not start")) { if (quiet) fputs(said.c_str(), stdout); return; }
 
 	ok(pci->cfg[0x42] == 0x52 && !(pci->cfg[0x44] & 7), "the AMD controller does not snoop");

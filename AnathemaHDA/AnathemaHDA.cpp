@@ -577,28 +577,48 @@ bool AnathemaHDADevice::openCodec()
 	return false;
 }
 
-// Some Realtek codecs can have the external amplifier's power (EAPD) taken out of the pin verb's hands by bit 1 of
-// processing coefficient 7, in the vendor widget 0x20: azalia turns EAPD on, and the jack stays silent. Clear, the
-// verb controls it. Which bit it is, and for which codecs (ALC898, ALC1150, ALC1200, ALC1220 under both its ids), is
-// known from Linux only, sound/hda/codecs/realtek/realtek.c (alc_fill_eapd_coef); OpenBSD does not touch it. That fact
-// is all that was taken: this code is ours. Wanted after every reset of the codec.
+// Some Realtek codecs can have the external amplifier's power (EAPD) taken out of the pin verb's hands by a bit of a
+// processing coefficient, in the vendor widget 0x20: azalia turns EAPD on, and speakers and jack stay silent. Clear, the
+// verb controls it. Bit 1 of coefficient 7 of the ALC898, ALC1150, ALC1200, ALC1220 (under both its ids) is known from
+// Linux only, sound/hda/codecs/realtek/realtek.c (alc_fill_eapd_coef); OpenBSD does not touch it. That fact is all that
+// was taken: this code is ours. Bit 15 of coefficient 4 of the ALC269VC comes from the description of our simulated one;
+// what older revisions under the same id keep there is not known, they are left alone. Wanted after every reset.
 void AnathemaHDADevice::eapdToVerb()
 {
-	static const uint32_t known[] = { 0x10ec0899, 0x10ec0900, 0x10ec0b00, 0x10ec1168, 0x10ec1220 };
+	static const struct { uint32_t vid, index, taken; } known[] = {
+		{ 0x10ec0269, 4, 0x8000 }, { 0x10ec0899, 7, 2 }, { 0x10ec0900, 7, 2 }, { 0x10ec0b00, 7, 2 },
+		{ 0x10ec1168, 7, 2 }, { 0x10ec1220, 7, 2 }
+	};
 	const nid_t vendor = 0x20;
-	const uint32_t index = 7, taken = 0x0002;
-	uint32_t v = 0;
-	bool ours = false;
 
-	for (uint32_t id : known)
-		ours |= codec.vid == id;
-	if (!ours || azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, index, nullptr) ||
-	    azalia_comresp(&codec, vendor, CORB_GET_PROCESSING_COEFFICIENT, 0, &v) || !(v & taken))
+	for (auto &k : known) {
+		if (codec.vid != k.vid)
+			continue;
+		uint32_t rev = 0;
+		if (k.vid == 0x10ec0269 && (azalia_comresp(&codec, CORB_NID_ROOT, CORB_GET_PARAMETER, COP_REVISION_ID, &rev) ||
+		    COP_RID_REVISION(rev) != 2))
+			return;
+		// written from what was read, so only from an answer that came twice, and looked at again afterwards.
+		// The index moves on with every access
+		uint32_t last = ~0u, v = 0;
+		bool told = false;
+		for (int i = 0; i < 8; i++, last = v) {
+			if (azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, k.index, nullptr) ||
+			    azalia_comresp(&codec, vendor, CORB_GET_PROCESSING_COEFFICIENT, 0, &v))
+				return;
+			if (v > 0xffff || v != last)
+				continue;
+			if (!(v & k.taken))
+				return;
+			azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, k.index, nullptr);
+			azalia_comresp(&codec, vendor, CORB_SET_PROCESSING_COEFFICIENT, v & ~k.taken, nullptr);
+			if (!told)
+				LOG("coefficient %u was %04x: EAPD given back to the pins", k.index, v);
+			told = true;
+			v = ~0u;
+		}
 		return;
-	// the index moves on with every access
-	azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, index, nullptr);
-	azalia_comresp(&codec, vendor, CORB_SET_PROCESSING_COEFFICIENT, v & 0xffff & ~taken, nullptr);
-	LOG("coefficient 7 was %04x: EAPD given back to the pins", v & 0xffff);
+	}
 }
 
 void AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
