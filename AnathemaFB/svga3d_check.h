@@ -36,6 +36,34 @@ struct S3Ctx {
 struct S3Undo { S3Slot *s; S3Slot was; };
 struct S3Error { uint32_t at, cmd, why; };
 
+// What THIS card allows, as it reports at start (devcaps, registers). The numbers in the headers only size our arrays: they cap a report,
+// they never stand in for one. VMware Workstation 26 says 16 vertex buffers and 15 constant buffers, not the headers' 32 and 16.
+struct S3Report { uint32_t caps2, mobMax, memoryKB, suggestedKB; };   // registers 59, 57, 76, 51
+struct S3Limits { uint32_t caps2, vb, cb, rt, tex, volume, contexts, surfaces; uint64_t surface, memory; };
+// cap(i): devcap i. false: the card is gone (all ones) or doesn't say what it can: no 3D.
+template <class Cap> static inline bool s3Limits(const S3Report &r, Cap cap, S3Limits *l)
+{
+	auto top = [&cap](uint32_t i, uint32_t most) { const uint32_t v = cap(i); return v == ~0u ? 0 : v < most ? v : most; };
+	*l = {};
+	if (r.caps2 == ~0u || !r.mobMax || r.mobMax == ~0u || top(SVGA3D_DEVCAP_3D, 1) != 1 || top(SVGA3D_DEVCAP_DXCONTEXT, 1) != 1) return false;
+	const uint32_t kb = r.memoryKB && r.memoryKB != ~0u ? r.memoryKB : r.suggestedKB;
+	if (!kb || kb == ~0u) return false;
+	const uint32_t w = top(SVGA3D_DEVCAP_MAX_TEXTURE_WIDTH, 16384), h = top(SVGA3D_DEVCAP_MAX_TEXTURE_HEIGHT, 16384);
+	l->caps2 = r.caps2;
+	l->vb = top(SVGA3D_DEVCAP_DX_MAX_VERTEXBUFFERS, SVGA3D_DX_MAX_VERTEXBUFFERS);
+	l->cb = top(SVGA3D_DEVCAP_DX_MAX_CONSTANT_BUFFERS, SVGA3D_DX_MAX_CONSTBUFFERS);
+	l->rt = top(SVGA3D_DEVCAP_MAX_SIMULTANEOUS_RENDER_TARGETS, SVGA3D_DX_MAX_RENDER_TARGETS);
+	l->tex = w < h ? w : h;
+	l->volume = top(SVGA3D_DEVCAP_MAX_VOLUME_EXTENT, 2048);
+	l->contexts = top(SVGA3D_DEVCAP_MAX_CONTEXT_IDS, 65536);
+	l->surfaces = top(SVGA3D_DEVCAP_MAX_SURFACE_IDS, 65536);
+	l->memory = (uint64_t)kb << 10;
+	// Measured on the real card: a surface has to be SMALLER than half the graphics memory (256 MB: 64 MB works, 128 MB reads as empty
+	// and nothing reports an error; 1 GB: 256 MB works, 512 MB does not). So it is refused here, the card would not say it.
+	l->surface = l->memory / 2 - 1 < r.mobMax ? l->memory / 2 - 1 : r.mobMax;
+	return l->vb && l->cb && l->rt && l->tex && l->volume && l->contexts && l->surfaces;
+}
+
 // Bytes of a surface in memory, 0: not allowed. All sums in 64 bits; the largest result is far below 2^63 (16384^2 * 2048 * 16 * 8 * 2).
 static inline const SVGA3dSurfaceDesc *s3Format(uint32_t f)
 {
@@ -49,7 +77,7 @@ static const uint64_t kS3Flags = SVGA3D_SURFACE_CUBEMAP | SVGA3D_SURFACE_HINT_ST
 	SVGA3D_SURFACE_BIND_RENDER_TARGET | SVGA3D_SURFACE_BIND_DEPTH_STENCIL | SVGA3D_SURFACE_BIND_UAVIEW | SVGA3D_SURFACE_BIND_RAW_VIEWS |
 	SVGA3D_SURFACE_BUFFER_STRUCTURED | SVGA3D_SURFACE_DRAWINDIRECT_ARGS | SVGA3D_SURFACE_RESOURCE_CLAMP | SVGA3D_SURFACE_ARRAY |
 	SVGA3D_SURFACE_MULTISAMPLE | SVGA3D_SURFACE_1D | SVGA3D_SURFACE_VOLUME;
-static inline uint64_t s3SurfaceBytes(const ansvga_surface_create &c, uint64_t maxBytes)
+static inline uint64_t s3SurfaceBytes(const ansvga_surface_create &c, const S3Limits &lim)
 {
 	const SVGA3dSurfaceDesc *f = s3Format(c.format);
 	if (!f || (c.flags & ~kS3Flags) || c.pad || !c.width || !c.height || !c.depth || !c.mip_levels || !c.array_size) return 0;
@@ -57,9 +85,9 @@ static inline uint64_t s3SurfaceBytes(const ansvga_surface_create &c, uint64_t m
 	if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return 0;
 	if (c.format == SVGA3D_BUFFER) {
 		if (c.height != 1 || c.depth != 1 || c.mip_levels != 1 || c.array_size != 1 || samples != 1 || c.byte_stride > 2048 || (c.byte_stride & 3)) return 0;
-		return c.width <= maxBytes ? c.width : 0;
+		return c.width <= lim.surface ? c.width : 0;
 	}
-	if (c.width > 16384 || c.height > 16384 || c.depth > 2048 || c.array_size > 2048 || c.mip_levels > 15 || c.byte_stride) return 0;
+	if (c.width > lim.tex || c.height > lim.tex || c.depth > lim.volume || c.array_size > 2048 || c.mip_levels > 15 || c.byte_stride) return 0;
 	if ((c.depth > 1 && c.array_size > 1) || (samples > 1 && c.mip_levels > 1) || ((c.flags & SVGA3D_SURFACE_CUBEMAP) && c.array_size % 6)) return 0;
 	const uint32_t most = c.width > c.height ? (c.width > c.depth ? c.width : c.depth) : (c.height > c.depth ? c.height : c.depth);
 	if (!(most >> (c.mip_levels - 1))) return 0;
@@ -69,7 +97,7 @@ static inline uint64_t s3SurfaceBytes(const ansvga_surface_create &c, uint64_t m
 		sum += (s3Level(c.width, m) + bw - 1) / bw * ((s3Level(c.height, m) + bh - 1) / bh) * ((s3Level(c.depth, m) + bd - 1) / bd) * f->bytesPerBlock;
 	}
 	sum *= (uint64_t)c.array_size * samples;
-	return sum <= maxBytes ? sum : 0;
+	return sum <= lim.surface ? sum : 0;
 }
 
 // seq is set also by a stream that is refused afterwards: wait for the smaller of it and the last number really sent.
@@ -79,10 +107,11 @@ template <class Host> struct S3Check {
 	Host &host;
 	S3Ctx *x = nullptr;
 	S3Undo *undo;                        // S3_JOURNAL places, one stream at a time
-	uint32_t undos = 0, why = 0, caps2;
+	const S3Limits lim;
+	uint32_t undos = 0, why = 0;
 	uint64_t seq = 0;
 	S3Obj mark;                          // what stands in a slot that is defined and has no object
-	S3Check(Host &h, S3Undo *u, uint32_t c2) : host(h), undo(u), caps2(c2), mark() { mark.refs = 1; mark.kind = S3_MARK; }
+	S3Check(Host &h, S3Undo *u, const S3Limits &l) : host(h), undo(u), lim(l), mark() { mark.refs = 1; mark.kind = S3_MARK; }
 
 	void ref(S3Obj *o) { if (o && o != &mark) o->refs++; }
 	void unref(S3Obj *o)
@@ -112,13 +141,13 @@ template <class Host> struct S3Check {
 	bool useOrNone(uint32_t kind, uint32_t &handle, S3Obj **o) { *o = nullptr; return handle == ANSVGA_INVALID || (*o = use(kind, handle)); }
 	S3Slot *at(uint32_t t, uint32_t id) { return id < s3Limit(t) && x->page[t][id / S3_PAGE] ? &x->page[t][id / S3_PAGE][id % S3_PAGE] : nullptr; }
 	S3Slot *known(uint32_t t, uint32_t id) { S3Slot *s = at(t, id); if (s && s->o) return s; no(ANSVGA_WHY_ID); return nullptr; }
+	// an id that exists is replaced, as on the card; places that have the old view keep its surface
 	bool define(uint32_t t, uint32_t id, S3Obj *o, uint32_t a = 0, uint32_t b = 0)
 	{
 		if (id >= s3Limit(t)) return no(ANSVGA_WHY_ID);
 		S3Slot *&p = x->page[t][id / S3_PAGE];
 		if (!p && !(p = (S3Slot *)host.alloc(S3_PAGE * sizeof(S3Slot)))) return no(ANSVGA_WHY_LIMIT);
 		S3Slot *s = &p[id % S3_PAGE];
-		if (s->o) return no(ANSVGA_WHY_ID);
 		if (id >= x->need[t]) x->need[t] = id + 1;
 		return set(s, o, a, b);
 	}
@@ -181,7 +210,7 @@ template <class Host> struct S3Check {
 	{
 		auto *c = body<SVGA3dCmdDXSetConstantBufferOffset>(p, len);
 		if (!c) return false;
-		if (c->slot >= SVGA3D_DX_MAX_CONSTBUFFERS) return no(ANSVGA_WHY_SLOT);
+		if (c->slot >= lim.cb) return no(ANSVGA_WHY_SLOT);
 		S3Slot *s = &x->cb[st - 1][c->slot];
 		if (!s->o) return no(ANSVGA_WHY_OBJECT);
 		s->o->seq = seq;
@@ -213,14 +242,14 @@ template <class Host> struct S3Check {
 		case SVGA_3D_CMD_READBACK_GB_SURFACE:
 		case SVGA_3D_CMD_INVALIDATE_GB_SURFACE: { BODY(SVGA3dCmdUpdateGBSurface); return use(S3_SURFACE, c->sid); }
 		case SVGA_3D_CMD_INTRA_SURFACE_COPY: { BODY(SVGA3dCmdIntraSurfaceCopy);
-			if (!(caps2 & SVGA_CAP2_INTRA_SURFACE_COPY)) return no(ANSVGA_WHY_COMMAND);
+			if (!(lim.caps2 & SVGA_CAP2_INTRA_SURFACE_COPY)) return no(ANSVGA_WHY_COMMAND);
 			return (o = use(S3_SURFACE, c->surface.sid)) && image(o, c->surface.mipmap, c->surface.face) &&
 			       box(o, c->surface.mipmap, c->box.x, c->box.y, c->box.z, c->box.w, c->box.h, c->box.d) &&
 			       box(o, c->surface.mipmap, c->box.srcx, c->box.srcy, c->box.srcz, c->box.w, c->box.h, c->box.d); }
 
 		case SVGA_3D_CMD_DX_SET_SINGLE_CONSTANT_BUFFER: { BODY(SVGA3dCmdDXSetSingleConstantBuffer);
 			if (!stage(word(&c->type))) return false;
-			if (c->slot >= SVGA3D_DX_MAX_CONSTBUFFERS) return no(ANSVGA_WHY_SLOT);
+			if (c->slot >= lim.cb) return no(ANSVGA_WHY_SLOT);
 			if (!useOrNone(S3_SURFACE, c->sid, &o)) return false;
 			if (o && (!buffer(o) || !range(o, c->offsetInBytes, c->sizeInBytes))) return false;
 			if (c->sizeInBytes > SVGA3D_DX_MAX_CONSTBUF_BINDING_SIZE) return no(ANSVGA_WHY_VALUE);
@@ -254,13 +283,13 @@ template <class Host> struct S3Check {
 		case SVGA_3D_CMD_DX_SET_TOPOLOGY: { BODY(SVGA3dCmdDXSetTopology); return word(&c->topology) < SVGA3D_PRIMITIVE_MAX || no(ANSVGA_WHY_VALUE); }
 		case SVGA_3D_CMD_DX_SET_VERTEX_BUFFERS: { OPEN(SVGA3dCmdDXSetVertexBuffers, sizeof(SVGA3dVertexBuffer));
 			auto *v = (SVGA3dVertexBuffer *)(c + 1);
-			if (c->startBuffer > SVGA3D_DX_MAX_VERTEXBUFFERS || n > SVGA3D_DX_MAX_VERTEXBUFFERS - c->startBuffer) return no(ANSVGA_WHY_SLOT);
+			if (c->startBuffer > lim.vb || n > lim.vb - c->startBuffer) return no(ANSVGA_WHY_SLOT);
 			for (uint32_t i = 0; i < n; i++)
 				if (!useOrNone(S3_SURFACE, v[i].sid, &o) || (o && (!buffer(o) || !range(o, v[i].offset, 0))) || !set(&x->vb[c->startBuffer + i], o)) return false;
 			return true; }
 		case SVGA_3D_CMD_DX_SET_VERTEX_BUFFERS_OFFSET_AND_SIZE: { OPEN(SVGA3dCmdDXSetVertexBuffersOffsetAndSize, sizeof(SVGA3dVertexBufferOffsetAndSize));
 			auto *v = (SVGA3dVertexBufferOffsetAndSize *)(c + 1);
-			if (c->startBuffer > SVGA3D_DX_MAX_VERTEXBUFFERS || n > SVGA3D_DX_MAX_VERTEXBUFFERS - c->startBuffer) return no(ANSVGA_WHY_SLOT);
+			if (c->startBuffer > lim.vb || n > lim.vb - c->startBuffer) return no(ANSVGA_WHY_SLOT);
 			for (uint32_t i = 0; i < n; i++) {
 				if (!(o = x->vb[c->startBuffer + i].o)) { if (v[i].offset || v[i].sizeInBytes) return no(ANSVGA_WHY_OBJECT); continue; }
 				o->seq = seq;
@@ -275,7 +304,7 @@ template <class Host> struct S3Check {
 			return range(o, c->offset, c->sizeInBytes); }
 		case SVGA_3D_CMD_DX_SET_RENDERTARGETS: { OPEN(SVGA3dCmdDXSetRenderTargets, 4);
 			return views(T_DSV, &x->dsv, 1, 0, (uint32_t *)&c->depthStencilViewId, 1) &&
-			       views(T_RTV, x->rtv, SVGA3D_DX_MAX_RENDER_TARGETS, 0, (uint32_t *)(c + 1), n); }
+			       views(T_RTV, x->rtv, lim.rt, 0, (uint32_t *)(c + 1), n); }
 		case SVGA_3D_CMD_DX_SET_UA_VIEWS: { OPEN(SVGA3dCmdDXSetUAViews, 4);
 			if (c->uavSpliceIndex > SVGA3D_DX11_1_MAX_UAVIEWS) return no(ANSVGA_WHY_SLOT);
 			return views(T_UAV, x->uav, SVGA3D_DX11_1_MAX_UAVIEWS, 0, (uint32_t *)(c + 1), n); }
@@ -333,7 +362,7 @@ template <class Host> struct S3Check {
 			auto *e = (SVGA3dInputElementDesc *)(c + 1);
 			if (n > SVGA3D_DX_MAX_VERTEXINPUTREGISTERS * 2) return no(ANSVGA_WHY_SLOT);
 			for (uint32_t i = 0; i < n; i++) {
-				if (e[i].inputSlot >= SVGA3D_DX_MAX_VERTEXBUFFERS || e[i].inputRegister >= SVGA3D_DX_MAX_VERTEXINPUTREGISTERS * 2) return no(ANSVGA_WHY_SLOT);
+				if (e[i].inputSlot >= lim.vb || e[i].inputRegister >= SVGA3D_DX_MAX_VERTEXINPUTREGISTERS * 2) return no(ANSVGA_WHY_SLOT);
 				if (!s3Format(word(&e[i].format))) return no(ANSVGA_WHY_VALUE);
 			}
 			return define(T_LAYOUT, c->elementLayoutId, &mark); }

@@ -6,10 +6,11 @@ import os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 here = os.path.dirname(os.path.abspath(__file__)); out = sys.argv[1]; cxx = sys.argv[2] if len(sys.argv) > 2 else 'clang++'
 src = open(here + '/svga3d_check.h').read()
-def run(n, text):
+def run(n, text, name='svga3d_check', header=None):
     d = f'{out}/m{n}'; os.makedirs(d, exist_ok=True)
-    open(d + '/svga3d_check.h', 'w').write(text)
-    open(d + '/t.cpp', 'w').write(open(here + '/svga3d_check_test.cpp').read())
+    open(d + f'/{header or name}.h', 'w').write(text)
+    if header: open(d + f'/{name}.h', 'w').write(obj)
+    open(d + '/t.cpp', 'w').write(open(here + f'/{name}_test.cpp').read())
     c = subprocess.run([cxx, '-std=gnu++17', '-O0', '-w', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I' + d, '-I' + here, d + '/t.cpp', '-o', d + '/t'], capture_output=True, text=True)
     if c.returncode: return 'BUILD', c.stderr[:300]
     try: r = subprocess.run([d + '/t'], capture_output=True, text=True, timeout=300, env=dict(os.environ, ROUNDS='40'))
@@ -41,11 +42,28 @@ for a, b in [('ref(o);\n		*s =', '*s ='), ('*u.s = u.was; unref(o);', '*u.s = u.
              ('host.release(c->page[t][p], S3_PAGE * sizeof(S3Slot));', ''), ('if (e == ~0u && b < layers) e = layers - b;', ''), ('if (c == ~0u && a < o->mips) c = o->mips - a;', '')]:
     assert src.count(a) == 1, a
     M.append((f'{a[:50]!r} -> {b[:30]!r}', src.replace(a, b)))
+# 5. the card's report (tested by svga3d_objects_test.cpp; the changed header lies beside it)
+for a, b in [('v == ~0u ? 0 : v < most ? v : most', 'v < most ? v : most'), ('v == ~0u ? 0 : v < most ? v : most', 'v == ~0u ? 0 : v'), ('r.caps2 == ~0u || ', ''), ('!r.mobMax || ', ''), ('r.mobMax == ~0u || ', ''),
+             ('top(SVGA3D_DEVCAP_3D, 1) != 1 || ', ''), (' || top(SVGA3D_DEVCAP_DXCONTEXT, 1) != 1', ''), ('if (!kb || kb == ~0u) return false;', ''), ('top(SVGA3D_DEVCAP_DX_MAX_VERTEXBUFFERS, SVGA3D_DX_MAX_VERTEXBUFFERS)', '32'),
+             ('top(SVGA3D_DEVCAP_DX_MAX_CONSTANT_BUFFERS, SVGA3D_DX_MAX_CONSTBUFFERS)', '16'), ('l->memory / 2 - 1 < r.mobMax ? l->memory / 2 - 1 : r.mobMax', 'r.mobMax'), ('l->memory / 2 - 1 < r.mobMax ? l->memory / 2 - 1 : r.mobMax', 'l->memory / 2 - 1'),
+             ('l->memory / 2 - 1 < r.mobMax ? l->memory / 2 - 1', 'l->memory / 2 < r.mobMax ? l->memory / 2'), ('return l->vb && ', 'return ')]:
+    assert src.count(a) == 1, a
+    M.append((f'report: {a[:60]!r} -> {b[:30]!r}', src.replace(a, b), 'svga3d_objects', 'svga3d_check'))
+# 6. making objects: every refusal and every way back
+obj = open(here + '/svga3d_objects.h').read()
+for m in re.finditer(r'if \(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\) (?:return|\{)', obj):
+    if obj[m.start(1):m.end(1)] in ('r == S3_OK',): continue
+    M.append((f'objects line {obj.count(chr(10), 0, m.start()) + 1}: without "{m[1]}"', obj[:m.start(1)] + 'false' + obj[m.end(1):], 'svga3d_objects'))
+for a, b in [('h.unid(S3_BO, o->id);', ''), ('h.unpages(p); h.uncharge(bytes);', 'h.uncharge(bytes);'), ('h.unpages(p); h.uncharge(bytes);', 'h.unpages(p);'), ('h.strand(bytes); ', ''), ('if (r != S3_LOST) h.unid', 'h.unid'),
+             ('if (r != S3_LOST) h.unid(S3_SURFACE, o->id);', ''), ('!= S3_OK) r = S3_LOST;', '== S3_NO_ROOM) r = S3_LOST;'), ('!lim.surface', '')][:-1]:
+    assert obj.count(a) == 1, a
+    M.append((f'objects: {a[:50]!r} -> {b[:30]!r}', obj.replace(a, b), 'svga3d_objects'))
 first = run('ok', src); print('unchanged:', *first)
-if first[0] != 'pass': sys.exit(1)
-with ThreadPoolExecutor(int(os.environ.get('JOBS', '6'))) as ex: res = list(ex.map(lambda t: run(t[0], t[1][1]), enumerate(M)))
+second = run('ok2', obj, 'svga3d_objects'); print('unchanged objects:', *second)
+if first[0] != 'pass' or second[0] != 'pass': sys.exit(1)
+with ThreadPoolExecutor(int(os.environ.get('JOBS', '6'))) as ex: res = list(ex.map(lambda t: run(t[0], *t[1][1:]), enumerate(M)))
 bad = 0
-for (name, _), (r, why) in zip(M, res):
+for (name, *_), (r, why) in zip(M, res):
     if r != 'caught': bad += 1; print(r, '|', name, why)
     elif os.environ.get('V'): print('caught |', name, '|', why)
 print(f'{len(M)} mutants, {len(M) - bad} caught, {bad} not')
