@@ -45,7 +45,11 @@ a missing readiness bit or an all-ones read suppresses both properties.
 It does not send a mailbox command, program an index or load firmware.
 The ordinary probe remains unchanged without the boot argument.
 These checks are covered with synthetic MMIO in both host test builds.
-The new reads have not yet been verified on a physical card.
+A host build of the same C routine also ran against the physical 744c
+through QEMU's monitor in a firmware-only VFIO guest with the option ROM
+disabled. The two readiness reads and C2PMSG_35 returned 0x80000000.
+C2PMSG_81 returned zero. This exercises the C routine and real register
+reads, with no kext loaded or GPU work submitted.
 
 Register references are tinygrad's MIT
 [MP register table](https://github.com/tinygrad/tinygrad/blob/a65049c/tinygrad/runtime/autogen/am/regs.py)
