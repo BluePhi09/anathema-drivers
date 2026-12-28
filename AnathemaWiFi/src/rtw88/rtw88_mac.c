@@ -295,7 +295,7 @@ struct ieee80211_hw *rtw88_alloc_hw(size_t priv, const struct rtw88_mac_ops *ops
 		.add_interface = ops->add_interface, .remove_interface = ops->remove_interface, .configure_filter = ops->configure_filter,
 		.vif_cfg_changed = op_vif_cfg_changed, .link_info_changed = op_link_info_changed, .conf_tx = ops->conf_tx,
 		.sta_state = op_sta_state, .set_key = ops->set_key, .ampdu_action = ops->ampdu_action, .sta_statistics = ops->sta_statistics,
-		.flush = ops->flush, .set_rts_threshold = ops->set_rts_threshold, .hw_scan = op_hw_scan, .cancel_hw_scan = op_cancel_hw_scan,
+		.flush = ops->flush, .rfkill_poll = ops->rfkill_poll, .set_rts_threshold = ops->set_rts_threshold, .hw_scan = op_hw_scan, .cancel_hw_scan = op_cancel_hw_scan,
 		.add_chanctx = op_add_chanctx, .remove_chanctx = op_remove_chanctx, .change_chanctx = op_change_chanctx,
 		.assign_vif_chanctx = op_assign_chanctx, .unassign_vif_chanctx = op_unassign_chanctx,
 	};

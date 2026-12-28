@@ -260,6 +260,10 @@ static int __rtw8723x_read_efuse(struct rtw_dev *rtwdev, u8 *log_map, u8 *phy_ma
 
 	map = (struct rtw8723x_efuse *)log_map;
 	efuse_debug_dump(rtwdev, map);
+	/* Anathema: seen on the RTL8723BE; blank fields get the defaults below */
+	if (rtwdev->chip->id == RTW_CHIP_TYPE_8723B && le16_to_cpu(map->rtl_id) != 0x8129)
+		rtw_warn(rtwdev, "the card's own settings are %s (%04x): it runs with general ones and may be weak or deaf\n",
+			 le16_to_cpu(map->rtl_id) == 0xffff ? "blank" : "damaged", le16_to_cpu(map->rtl_id));
 
 	efuse->rfe_option = 0;
 	efuse->rf_board_option = map->rf_board_option;

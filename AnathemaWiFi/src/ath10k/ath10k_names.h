@@ -61,6 +61,7 @@
 #define rtw_os_log a10_rtw_os_log
 #define rtw_os_now_ns a10_rtw_os_now_ns
 #define rtw_os_random a10_rtw_os_random
+#define rtw_os_machine a10_rtw_os_machine
 #define rtw_os_self a10_rtw_os_self
 #define rtw_os_sleep_us a10_rtw_os_sleep_us
 #define rtw_os_unlock a10_rtw_os_unlock

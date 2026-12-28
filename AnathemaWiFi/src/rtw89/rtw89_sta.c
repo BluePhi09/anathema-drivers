@@ -279,7 +279,8 @@ static void mlme_worker(struct wiphy *w, struct wiphy_work *x);
 static void scan_worker(struct wiphy *w, struct wiphy_work *x);
 
 /* A card whose memory is blank or damaged names no address of one station (all ones, all zeros, a group's): with it a network is
- * joined, but answers never arrive or go to everybody. It gets a made-up one, the same until the kext is loaded again */
+ * joined, but answers never arrive or go to everybody. It gets a made-up one, always the same on this machine (without a name of the
+ * machine: until the kext is loaded again) */
 static void station_address(u8 *a)
 {
 	static u8 made_up[6];
@@ -287,7 +288,8 @@ static void station_address(u8 *a)
 		return;
 	if (is_zero_ether_addr(made_up)) {
 		u32 r[2] = { get_random_u32(), get_random_u32() };
-		memcpy(made_up, r, 6);
+		if (!rtw_os_machine(made_up, 6))
+			memcpy(made_up, r, 6);
 		made_up[0] = (u8)((made_up[0] & 0xfc) | 2);	/* one station's, given locally */
 	}
 	rtw_os_log("AnathemaWiFi: the card's own address is unusable (%02x:%02x:%02x:%02x:%02x:%02x), it gets a made-up one\n",

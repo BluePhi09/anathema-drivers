@@ -4,6 +4,7 @@
  * it. Finds the card, starts it, scans, joins the open network NET (default anathema-open) and pings the gateway. Seconds instead of
  * a macOS start. on_model.sh builds and runs it.
  * QEMU_TEST=PROGRAM, DEV="rtl8723be,...", ID=0xb723, RAM=file, PINGS=number, LOUD=1 for the driver's lines
+ * NO_TICK=1: without the kext's look at the card every 100 ms
  * LIKE_SOURCES=1: 0x608 bits 11 and 13 are added on the way, for a model that wants them (the licensed drivers let 0x6a0 and 0x6a4 decide)
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
@@ -89,11 +90,13 @@ static u32 irqs; static volatile u32 beacons, answers, bad_answers, ended, died,
 static u8 reply[512]; static volatile size_t reply_len; static u8 bss_frame[1024]; static volatile size_t bss_len; static int bss_ch; static const char *net;
 static void *irq_thread(void *x)
 {
+	u64 next = 0; bool tick = !getenv("NO_TICK");		/* the kext looks every 100 ms, interrupt or not */
 	for (;; usleep(200)) {
 		rtw_os_lock(); follow();
+		bool due = tick && rtw_os_now_ns() >= next; if (due) next = rtw_os_now_ns() + 100000000;
 		bool line = *(volatile u32 *)(ram + MSI_AT);
 		*(volatile u32 *)(ram + MSI_AT) = 0;
-		if (line || host_kicked) { host_kicked = 0; irqs += line; int r = rtw_lnx_interrupt(line); while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); } }
+		if (line || due || host_kicked) { host_kicked = 0; irqs += line; int r = rtw_lnx_interrupt(line || due); while (r & RTW_LNX_MORE) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); } }
 		rtw_os_unlock();
 	}
 	return NULL;
@@ -140,6 +143,7 @@ int main(void)
 	rtw_lnx_start(); host_threads(); pthread_create(&t, NULL, irq_thread, NULL);
 	r = rtw_sta_probe(NULL, 0x10ec, id, 0x10ec, id, &ev, NULL); if (r) stop("find the card", r);
 	rtw_sta_info(mac, fw, &bands); printf("ok   found: firmware %s, address %02x:%02x:%02x:%02x:%02x:%02x, %u accesses\n", fw, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], accesses);
+	if (rtw_sta_radio_off()) stop("the radio is switched off", 0);
 	r = rtw_sta_start(NULL); if (r) stop("start", r);
 	printf("ok   started, %u accesses\n", accesses);
 	for (int round = 0; round < 2; round++) {

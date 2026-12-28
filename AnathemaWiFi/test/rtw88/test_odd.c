@@ -141,6 +141,35 @@ static void odd_starts(void)
 	printf("  found %u of 60 times, started %u times; deaf afterwards %u times\n", found, up, deaf);
 }
 
+/* a card whose own settings are blank, damaged or name no address works, says so, and has the same address each time; the radio switch */
+static void odd_settings(void)
+{
+	static const u8 none[6], group[6] = { 0x01, 0, 0x5e, 1, 2, 3 }; u8 a[6], first[6]; char fw[32]; unsigned bands; u32 o;
+	begin("settings");
+	for (int k = 0; k < 4; k++) {
+		on_again(); rtw_sta_remove(); gone(__LINE__); o = 0;
+		if (k < 3) memset(efuse, 0xff, sizeof efuse);
+		if (k < 3 && !C->old) efuse_put(&o, C->rfe_at, &C->rfe, 1);	/* they refuse an unknown kind of board, rightly */
+		if (k == 1) { efuse_put(&o, 0, (const u8[]){ 0x29, 0x81 }, 2); efuse_put(&o, C->mac_at, none, 6); }
+		if (k == 2) { efuse_put(&o, 0, (const u8[]){ 0x12, 0x34 }, 2); efuse_put(&o, C->mac_at, group, 6); }
+		if (k == 3) make_efuse();
+		host_awaits = "own settings are"; host_heard = 0;
+		OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); rtw_sta_info(a, fw, &bands);
+		OK((host_heard > 0) == (C->linked && (k == 0 || k == 2)));
+		host_awaits = NULL;
+		if (!k) memcpy(first, a, 6);
+		if (k < 3) OK(!memcmp(a, first, 6) && (a[0] & 3) == 2); else OK(!memcmp(a, mymac, 6));
+		well();
+	}
+	if (!C->linked) { OK(!rtw_sta_radio_off()); return; }
+	switch_lie = 1; rtw_sta_poll(); OK(!rtw_sta_radio_off());
+	switch_off = true; rtw_sta_poll(); OK(rtw_sta_radio_off());
+	switch_lie = 1; rtw_sta_poll(); OK(rtw_sta_radio_off());
+	switch_off = false; rtw_sta_poll(); OK(!rtw_sta_radio_off());
+	on_again(); rtw_sta_remove(); gone(__LINE__); switch_off = true; OK(probe() == 0); OK(rtw_sta_radio_off());
+	switch_off = false; rtw_sta_poll(); OK(!rtw_sta_radio_off()); OK(rtw_sta_start(NULL) == 0); well();
+}
+
 /* a wrong answer while it was found says there are two radios: a chip with one has no table for the second.
  * RTL8822C, 2.4 GHz: which antenna and width the receiver uses is read back and picks a place in a table (the address sanitizer looks) */
 static void odd_paths(void)
@@ -342,7 +371,7 @@ static void odd_short(void)
 int main(void)
 {
 	static const struct { const char *name; void (*run)(void); } parts[] = { { "messages", odd_messages }, { "frames", odd_frames }, { "indexes", odd_indexes },
-		{ "registers", odd_registers }, { "starts", odd_starts }, { "paths", odd_paths }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
+		{ "registers", odd_registers }, { "starts", odd_starts }, { "paths", odd_paths }, { "settings", odd_settings }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
 	const char *want = getenv("CHIP"), *only = getenv("ODD"); unsigned long t;
 	host_fw_dir = getenv("RTW88_FW");
 	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 2; }

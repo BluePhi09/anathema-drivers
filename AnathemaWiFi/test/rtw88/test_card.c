@@ -450,6 +450,7 @@ static void *slow_air(void *x)
 }
 
 static u32 polled_at, polls, lies, lie, ring_lies; static bool deaf_reg, two_radios;
+static bool switch_off; static int switch_lie;		/* the RTL8723BE's pin with the machine's radio switch; so many wrong answers about it */
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -467,6 +468,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 		return 0x5bd1e995;
 	if (deaf_reg && a == RXBASE)
 		return 0;
+	if (C->linked && a == 0x60 && size == 1) return (u32)(switch_lie > 0 && switch_lie-- ? switch_off : !switch_off) << 1;
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if (!on && !pcie(a))
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
@@ -595,6 +597,7 @@ static void make_efuse(void)
 {
 	u32 o = 0;
 	memset(efuse, 0xff, sizeof efuse);
+	if (C->linked) efuse_put(&o, 0, (const u8[]){ 0x29, 0x81 }, 2);
 	efuse_put(&o, C->rfe_at, &C->rfe, 1);
 	efuse_put(&o, C->mac_at, mymac, 6);
 }

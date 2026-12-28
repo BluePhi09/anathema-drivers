@@ -128,7 +128,7 @@ struct rtw88_mac_ops {
 	RTW88_SAME(remove_interface); RTW88_SAME(change_interface); RTW88_SAME(configure_filter); RTW88_SAME(start_ap); RTW88_SAME(stop_ap);
 	RTW88_SAME(conf_tx); RTW88_SAME(set_tim); RTW88_SAME(set_key); RTW88_SAME(ampdu_action); RTW88_SAME(sw_scan_start); RTW88_SAME(sw_scan_complete);
 	RTW88_SAME(set_rts_threshold); RTW88_SAME(sta_statistics); RTW88_SAME(flush); RTW88_SAME(set_bitrate_mask); RTW88_SAME(set_antenna);
-	RTW88_SAME(get_antenna); RTW88_SAME(reconfig_complete); RTW88_SAME(hw_scan); RTW88_SAME(cancel_hw_scan); RTW88_SAME(link_sta_rc_update);
+	RTW88_SAME(get_antenna); RTW88_SAME(reconfig_complete); RTW88_SAME(hw_scan); RTW88_SAME(rfkill_poll); RTW88_SAME(cancel_hw_scan); RTW88_SAME(link_sta_rc_update);
 	RTW88_SAME(set_sar_specs);
 	void (*bss_info_changed)(struct ieee80211_hw *, struct ieee80211_vif *, struct ieee80211_bss_conf *, u64 changed);
 	int (*sta_add)(struct ieee80211_hw *, struct ieee80211_vif *, struct ieee80211_sta *);

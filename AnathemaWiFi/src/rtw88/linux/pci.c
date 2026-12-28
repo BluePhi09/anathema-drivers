@@ -2036,6 +2036,7 @@ int rtw_pci_probe(struct pci_dev *pdev,
 		ieee80211_unregister_hw(hw);
 		goto err_destroy_pci;
 	}
+	rtw88_radio_switch(hw);	/* ANX: before the first start */
 
 	return 0;
 

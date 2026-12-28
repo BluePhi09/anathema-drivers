@@ -62,6 +62,8 @@ uint64_t rtw_os_now_ns(void)
 	return (uint64_t)t.tv_sec * 1000000000 + (uint64_t)t.tv_nsec + __atomic_load_n(&skipped, __ATOMIC_RELAXED);
 }
 uint32_t rtw_os_random(void) { return (uint32_t)random(); }
+bool host_nameless;
+bool rtw_os_machine(uint8_t *out, size_t n) { for (size_t i = 0; i < n; i++) out[i] = (uint8_t)(0x35 + 7 * i); return !host_nameless; }
 void rtw_os_delay_us(uint32_t us) { __atomic_add_fetch(&skipped, us * 1000ull, __ATOMIC_RELAXED); }
 void rtw_os_sleep_us(uint64_t us)
 {
