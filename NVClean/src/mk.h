@@ -315,6 +315,7 @@ uint32_t nvc_head_serial(int head);
 int nvc_head_seen(int head);                /* a monitor is lit and still there */
 int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz);    /* 1: there is a monitor to light, with this mode and EDID; 2: there is one for a screen without memory: nvc_head_start; any_size=0: the picture keeps its size, scaled if need be */
 int nvc_head_light(int head, nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
+int nvc_head_chosen(int head, uint32_t *w, uint32_t *h, uint32_t *mhz);    /* the size and rate chosen last for the monitor that is lit now. 0: none remembered */
 /* The modes of the lit monitor that the picture d shows can change to: so far the other rates at its size. The caller keeps l (zeroed at first) for as long as the
  * machine runs, for the numbers. Returns how many, 0: d is not what the card shows any more. */
 int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d);

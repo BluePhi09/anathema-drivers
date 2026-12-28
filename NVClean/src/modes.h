@@ -3,7 +3,8 @@
  *
  * A mode is a picture's size and the monitor's timing. The two sizes differ when the monitor has no mode of the picture's size and the card scales it.
  * macOS knows a mode by its number, also in what it wrote down before a restart: the same mode keeps its number as long as the machine runs, a monitor's modes
- * are numbered in the same order at every start, and a number is never given to another mode.
+ * are numbered in the same order at every start, and a number is never given to another mode. After another monitor came macOS goes on asking about numbers
+ * of the one before until it has read the new list: modes_past() still knows what they were.
  *
  * SPDX-License-Identifier: MIT
  */
@@ -29,7 +30,7 @@ typedef struct {
     nvc_listed m[MODES_MAX];
     int32_t next;                               /* the next number nobody had; 0: none given yet */
     uint32_t known;
-    struct { int32_t id; uint32_t w, h, mhz; } had[MODES_KNOWN];
+    nvc_listed had[MODES_KNOWN];                /* each as it was offered last; pitch 0: its list still stands */
 } nvc_modelist;
 
 static inline uint32_t modes_apart(uint32_t a, uint32_t b) { return a > b ? a - b : b - a; }
@@ -63,7 +64,12 @@ static inline int modes_why(char *out, uint32_t size, const char *said)
     return 0;
 }
 
-static inline void modes_clear(nvc_modelist *l, uint32_t serial) { l->n = l->lit_w = l->lit_h = 0; l->serial = serial; }
+static inline void modes_clear(nvc_modelist *l, uint32_t serial)
+{
+    uint32_t i, k;
+    for (i = 0; i < l->n; i++) for (k = 0; k < l->known; k++) if (l->had[k].id == l->m[i].id) { l->had[k] = l->m[i]; l->had[k].preferred = 0; break; }
+    l->n = l->lit_w = l->lit_h = 0; l->serial = serial;
+}
 
 /* a before b: the one that is lit now, the monitor's own choice, then the larger ones, then the faster ones */
 static inline int modes_before(const nvc_modelist *l, const nvc_listed *a, const nvc_listed *b, uint32_t lit_mhz)
@@ -111,11 +117,11 @@ static inline void modes_number(nvc_modelist *l)
     if (!l->next) l->next = MODES_FIRST;
     for (i = 0; i < l->n; i++) {
         nvc_listed *m = &l->m[i];
-        for (k = 0; k < l->known; k++) if (l->had[k].w == m->w && l->had[k].h == m->h && l->had[k].mhz == m->t.mhz) break;
+        for (k = 0; k < l->known; k++) if (l->had[k].w == m->w && l->had[k].h == m->h && l->had[k].t.mhz == m->t.mhz) break;
         if (k < l->known) { m->id = l->had[k].id; continue; }
         m->id = l->next++;
         if (k == MODES_KNOWN) continue;
-        l->had[k].id = m->id; l->had[k].w = m->w; l->had[k].h = m->h; l->had[k].mhz = m->t.mhz;
+        l->had[k] = *m;
         l->known++;
     }
 }
@@ -124,6 +130,15 @@ static inline const nvc_listed *modes_find(const nvc_modelist *l, int32_t id)
 {
     uint32_t i;
     for (i = 0; i < l->n; i++) if (l->m[i].id == id) return &l->m[i];
+    return 0;
+}
+
+/* one that an earlier list had and this one has not: it can be told about, not chosen */
+static inline const nvc_listed *modes_past(const nvc_modelist *l, int32_t id)
+{
+    uint32_t i;
+    if (modes_find(l, id)) return 0;
+    for (i = 0; i < l->known; i++) if (l->had[i].id == id) return l->had[i].pitch ? &l->had[i] : 0;
     return 0;
 }
 

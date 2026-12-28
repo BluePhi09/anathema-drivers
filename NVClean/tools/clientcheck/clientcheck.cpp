@@ -1864,6 +1864,10 @@ static void solidEnds(int)
     }
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
 }
+// The driver has to look three times, 5 ms apart, within the second the end takes. This one keeps the same time: where it didn't get
+// that far either, the computer was too busy (nice 19 beside a load of 40: 1 run in 90), and that nobody paid says nothing about the driver
+static std::atomic<int> ticks;
+static void *tick(void *) { for (;;) { usleep(5000); ticks++; } return nullptr; }
 // A program that only waits, with a small job of its own, pays for nobody and gets nothing it didn't ask for: beside one whose draw never
 // ends, whichever of the two ends first, and beside one with long jobs. The card shows the waiting one as the next, so it claims the engine too
 static void waits(int how)
@@ -1886,6 +1890,7 @@ static void waits(int how)
         onCard();
         for (Party *p : { &good, &ws }) { C = p->c; CHECK(!execN((uint32_t)p->ch, nullptr, 0, nullptr, 0, nullptr, 0)); }
         usleep(20000);
+        pthread_t t; CHECK(!pthread_create(&t, nullptr, tick, nullptr));
         if (how) CHECK(!IOServiceClose(good.c));                // its job still waits after the second it gets
         else CHECK(!IOServiceClose(bad.c));
         CHECK(turn(ws, 6000) < 6000);
@@ -1895,7 +1900,8 @@ static void waits(int how)
     CHECK(!charged[502] && !turns[502]);
     if (getenv("PART")) printf("clientcheck: charged: the culprit %llu ms\n", (unsigned long long)charged[501]);
     // the one that did it pays, where the card shows it or its limit ended it
-    if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
+    if (!how && shown() && !charged[501] && !turns[501] && ticks < 20) puts("clientcheck: the computer was too busy to tell whether the culprit pays");
+    else if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
     if (how != 1) CHECK(!IOServiceClose(good.c));
     CHECK(!IOServiceClose(ws.c));
 }

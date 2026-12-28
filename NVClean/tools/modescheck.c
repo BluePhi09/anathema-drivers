@@ -64,6 +64,16 @@ int main(void)
     }
     IS(l.known, MODES_KNOWN);
     modes_clear(&l, 999); add(&l, 1920, 1080, 60000, 0, 1, 60000); modes_number(&l); IS(l.m[0].id, 2);
+    /* another monitor: the numbers only the one before had are still known, with what they were; a number both have is the new list's */
+    { static nvc_modelist m; int32_t big, both; const nvc_listed *p;
+      modes_clear(&m, 1); add(&m, 3840, 2160, 60000, 0, 1, 60000); add(&m, 1920, 1080, 60000, 0, 0, 60000); modes_number(&m);
+      for (i = 0; i < m.n; i++) m.m[i].pitch = m.m[i].w * 4;
+      big = m.m[0].id; both = m.m[1].id; IS(modes_past(&m, big) == 0, 1); IS(modes_past(&m, 99) == 0, 1);
+      modes_clear(&m, 2); add(&m, 1920, 1080, 60000, 0, 1, 60000); modes_number(&m); m.m[0].pitch = 7680;
+      IS(m.n, 1); IS(m.m[0].id, both); IS(modes_find(&m, big) == 0, 1); IS(modes_past(&m, both) == 0, 1);
+      p = modes_past(&m, big); IS(p != 0, 1); if (p) { IS(p->w, 3840); IS(p->h, 2160); IS(p->pitch, 15360); IS(p->t.mhz, 60000); IS(p->preferred, 0); }
+      modes_clear(&m, 3); add(&m, 1280, 1024, 60000, 0, 1, 60000); modes_number(&m); IS(modes_past(&m, big) != 0, 1); IS(modes_past(&m, both) != 0, 1);      /* two monitors back */
+      modes_clear(&m, 1); add(&m, 3840, 2160, 60000, 0, 1, 60000); modes_number(&m); IS(m.m[0].id, big); IS(modes_past(&m, big) == 0, 1); }
     /* what macOS is told: exact when nothing is scaled, else the rate stays right */
     t = tm(3840, 2160, 59940, MODE_HPOS); t.pclk_hz = 533250001;
     modes_tell(&o, 3840, 2160, &t);

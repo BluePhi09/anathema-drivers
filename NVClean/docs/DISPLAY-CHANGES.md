@@ -1,6 +1,6 @@
 # Hot-plug, mode changes, sleep and wake: a design
 
-Nothing here is written yet. It comes from reading NVIDIA's open kernel modules 620.70.06 and Apple's published
+Written before the code, except for the last section. It comes from reading NVIDIA's open kernel modules 620.70.06 and Apple's published
 IOFramebuffer.cpp. Each section marks what those sources say, what is our choice, and what is a **guess** that only a test
 can settle. macOS 27.3's own IOGraphics may differ from the published source.
 
@@ -124,3 +124,19 @@ training, the GSP's suspend and return, the saving of video memory, or S3 on thi
 
 - Screen off is enough for now: step 1 of sleep and wake. No real sleep; `kIOPMPreventSystemSleep` stays.
 - An unplugged monitor is not reported to macOS as gone for now. The screen is kept.
+
+## Another monitor while macOS runs (written 28 December 2026)
+
+macOS learns of the new list only some seconds after the swap, longer when a second swap falls into the first one's fade. Until then it asks about the
+numbers of the monitor before, and WindowServer aborts over a refusal (CoreDisplay, MPRebuildDevice). So the driver keeps every number with its size
+and timing and goes on answering questions about it (`modes_past`); it is not in the list any more, and choosing it is refused.
+
+What `next_mode` in src/nvos/kms.c does; tested with tools/swapsim.c and, in macOS, on made-up monitors (`nvc_mock=1 nvc_mock_swap=1`), on no real card yet.
+
+- The memory for the picture is 4K large from the start (3840x2160, 32 MB), whatever is plugged in, and macOS is told all of it at once: it asks only once.
+- **The same monitor again** (sum of its EDID): the size and rate it had.
+- **Another one:** the size chosen for it earlier in this run (the last eight monitors), else its own native size and rate. macOS gets the connection
+  event and reads the EDID and the mode list again. Over restarts macOS itself keeps the choice, by the EDID.
+- **Larger than 4K:** the largest of its modes that fits; if that is smaller than what is shown now, the present size, scaled.
+- **An EDID that is missing or broken:** the present size, scaled. The driver asks again every two seconds, 15 times, in case it is only slow.
+- **A mode that fails twice:** the present size, scaled, so a monitor never stays dark because of the size chosen here.
