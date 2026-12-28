@@ -14,6 +14,7 @@
 #endif
 
 #include "../shared/intel_desk.h"
+#include "../shared/radeon_sleep.h"
 
 #pragma GCC diagnostic ignored "-Wunused-function"      // of the kit below
 
@@ -73,7 +74,7 @@ struct FBHW {
 	uint32_t head;
 	void *intel;
 	uint32_t flags, modeCount, edidLen;
-	bool hwCursor;
+	bool hwCursor, powerStays;
 	uint8_t edid[256];
 };
 static int stops, replugs, replugSays = 3, shown;
@@ -151,6 +152,7 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
 #include "fb_sleep.inc"
+	bool radeonStays() { return false; }
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	bool hasVblank() { return irqSource || (first && first->irqSource); }
 	AnathemaFB *heads[2] = {}, *first = nullptr;
@@ -695,7 +697,7 @@ static void testSleep()
 	};
 	uint32_t changed = 0, same = 0;
 	for (auto &c : cards) for (uint32_t flags = 0; flags < 256; flags++) for (int own = 0; own < 2; own++) {
-		AnathemaFB f;
+		AnathemaFB f, stays;
 		f.hw.kind = c.kind;
 		f.hw.deviceID = c.id;
 		f.hw.flags = flags;
@@ -704,6 +706,14 @@ static void testSleep()
 		const bool desk = c.kind == kFBIntelHSW && c.id == 0x0412 && own;
 		CHECK(f.restoresPicture() == (before || desk));
 		if (f.restoresPicture() != before) changed++; else same++;
+		stays.hw = f.hw;
+		stays.hw.powerStays = true;
+		CHECK(stays.restoresPicture());
+	}
+	// radeonsleep=: only on the laptop chip, 1 only where the devices keep their power, anything unknown is no
+	for (uint32_t arg = 0; arg < 9; arg++) for (int idle = 0; idle < 2; idle++) {
+		CHECK(radeonSleeps(0x1002, 0x1638, arg, idle) == ((arg == 1 && idle) || arg == 2));
+		CHECK(!radeonSleeps(0x1002, 0x1636, arg, idle) && !radeonSleeps(0x8086, 0x1638, arg, idle));
 	}
 	setsModes = true;
 	CHECK(changed == 128 && same == sizeof cards / sizeof cards[0] * 512 - 128);
