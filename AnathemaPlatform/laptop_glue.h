@@ -135,8 +135,7 @@ static inline bool edid_external(const uint8_t *e, size_t length) {
 // builtIn: its driver says so, but AnathemaFB says it of every screen on the panel's chip. A single one of those, or the
 // firmware's screen, may be shown on the panel as well.
 // unplug: its driver has just seen the monitor in its socket: kReportsUnplugKey on the framebuffer is the time of that look, in
-// seconds of uptime. A word that stayed (Yes) would outlive a driver that stopped looking. Without it the screen stays "in use" for
-// ever, and a laptop taken off its monitor with the lid closed would run on, unlocked, without any screen.
+// seconds of uptime, so it runs out by itself when a driver stops looking. A screen without it doesn't count.
 #define kReportsUnplugKey "AnathemaReportsUnplug"
 enum { kLookedWithin = 8 };         // AnathemaFB looks every 2 s
 static inline bool monitor_seen(uint64_t looked, uint64_t seconds) { return looked && seconds - looked <= kLookedWithin; }
