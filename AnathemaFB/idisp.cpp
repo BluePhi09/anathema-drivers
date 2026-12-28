@@ -1067,6 +1067,7 @@ bool idSetMode(IDisp *d, IDState *s)
 {
 	if (!idCanSetModes(d)) return false;
 	if (d->asleep && !idResume(d)) return false;
+	if (d->gen == kIDGen9 && !gen9Fits(d, s->pclkKHz)) return false;
 	uint32_t irq = idChip(d)->irqBits, hpd = idChip(d)->irqHpd;
 	if (irq && shared(d)) {                        // the other output's vblanks and the sockets' events go on
 		irq = irq & 1u << d->pipe ? 1 : 0;

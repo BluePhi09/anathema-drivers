@@ -180,19 +180,24 @@ bool idAnswers(IDisp *) { return answers; }
 static bool linkLost;
 bool idLinkLost(IDisp *) { return linkLost; }
 uint32_t idPlugged(IDisp *) { return plugged; }
+static uint32_t joins = 1;                  // further outputs the chip lets in
 bool idJoin(IDisp *d, IDisp *lead)
 {
 	CHECK(lead->cold && !lead->on);
+	uint32_t n = 1;
+	while (n < kIDOuts && lead->out[n]) n++;
+	if (n == kIDOuts || n > joins) return false;
 	*d = IDisp{};
-	d->io = lead->io; d->gen = lead->gen; d->lead = lead; d->num = 1; d->pipe = d->trans = 1; d->ddi = 1; d->link = kIDDVI; d->cold = true;
+	d->io = lead->io; d->gen = lead->gen; d->lead = lead; d->num = n; d->pipe = d->trans = (int)n; d->ddi = 1; d->link = kIDDVI; d->cold = true;
 	lead->out[0] = lead;
-	lead->out[1] = d;
+	lead->out[n] = d;
 	return true;
 }
 uint32_t idTaken(const IDisp *d)
 {
-	const IDisp *o = idChip(d)->out[1 - d->num];
-	return o && (o->on || o->sink.edidLen) ? 1u << o->ddi : 0;
+	uint32_t m = 0;
+	for (const IDisp *o : idChip(d)->out) if (o && o->num != d->num && (o->on || o->sink.edidLen)) m |= 1u << o->ddi;
+	return m;
 }
 void idDrop(IDisp *d) { d->sink = IDSink{}; }
 const IDPlug *idPlug(const IDisp *) { static const IDPlug p = {}; return &p; }
@@ -1220,6 +1225,38 @@ static bool two(FBHW *a, FBHW *b)
 	*b = FBHW{};
 	return intelProbe(a) && intelStart(a) && intelHeads(a) == 2 && intelAttachHead(b, a, 1) && intelStart(b);
 }
+// three: each has its own screen, socket and events; one that gets no place leaves two
+static void testThree()
+{
+	FBHW h[3], x = {};
+	CHECK(!locks);
+	joins = 2;
+	socketsAre(0b1110, 1, 5, 7);
+	gen9Cold(&h[0]);
+	CHECK(intelProbe(&h[0]) && intelStart(&h[0]) && intelHeads(&h[0]) == 3);
+	for (uint32_t i = 1; i < 3; i++) { h[i] = FBHW{}; CHECK(intelAttachHead(&h[i], &h[0], i) && intelStart(&h[i]) && h[i].head == i); }
+	CHECK(!intelAttachHead(&x, &h[0], 3) && !intelAttachHead(&x, &h[0], 0) && intelHeads(&h[2]) == 3);
+	for (int i = 0; i < 3; i++) {
+		CHECK(h[i].ddi == i + 1 && h[i].edid[0] == (i ? 3 + 2 * i : 1) && I(&h[i])->d.on && h[i].surfOffset + h[i].surfMax < h[i].apertureLen);
+		for (int k = 0; k < i; k++) CHECK(h[i].surfOffset + h[i].surfMax < h[k].surfOffset || h[k].surfOffset + h[k].surfMax < h[i].surfOffset);
+	}
+	I(&h[0])->d.plugSeen = 8;                      // the third one's socket: every output looks, only that one's link is trained
+	sets = 0;
+	CHECK(intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2 && !sets && intelReplug(&h[2]) == 2 && sets == 1);
+	for (auto &o : h) CHECK(!I(&o)->plugSeen);
+	// the third one's monitor is pulled and comes back while the others show
+	socketsAre(0b0110, 1, 5, 0);
+	later(20);
+	CHECK(intelReplug(&h[2]) == 4);
+	later(2);
+	CHECK(intelReplug(&h[2]) == 1 && intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2);
+	socketsAre(0b1110, 1, 5, 7);
+	CHECK(intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2 && intelReplug(&h[2]) == 3 && h[2].ddi == 3);
+	for (int i = 2; i >= 0; i--) { intelStop(&h[i]); intelFree(&h[i]); }
+	CHECK(!locks);
+	joins = 1;
+}
+
 static void off(FBHW *a, FBHW *b) { intelStop(b); intelFree(b); intelStop(a); intelFree(a); CHECK(!locks && !b->intel); }
 
 // two framebuffers on one Gen9 chip
@@ -1359,6 +1396,7 @@ int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
 	if (!only || only == 22) testTwo();
+	if (!only || only == 25) testThree();
 	if (!only || only == 23) testTake();
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();

@@ -70,7 +70,7 @@ struct IDGen9Out {
 	uint32_t v[kIDGen9Regs];
 };
 
-const uint32_t kIDOuts = 2;        // outputs driven at once
+const uint32_t kIDOuts = 3;        // outputs driven at once: Gen9 has three pipes, and a PLL for each beside the display clock's
 
 struct IDisp;
 // what the chip has once, however many outputs run. The first output (its lead) holds it for the others
@@ -84,7 +84,7 @@ struct IDChip {
 	int pipes;                        // how many were running at the start
 	IDisp *out[kIDOuts];              // all outputs, by their number, once there is more than one (idJoin); else empty
 	uint32_t ctrl2;                   // Gen9 with several outputs: DPLL_CTRL2 as it should be, a word with bits of every port
-	bool sagvOff;                     // Gen9: the memory's clock is told not to change while two pipes run
+	bool sagvOff;                     // Gen9: the memory's clock is told not to change while more than one pipe runs
 	bool sagvNone;                    // the power controller doesn't know that request
 	uint32_t irqBits;                 // enabled interrupt bits: DEIMR
 	uint32_t hpdFor;                  // Gen9: the pipes whose output wants the sockets' interrupt
@@ -119,6 +119,7 @@ struct IDisp : IDChip {
 	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
 	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool asleep;                      // Gen9: idResume() is still due, the chip didn't answer it or not rightly. Every mode tries it first
+	bool tight;                       // the memory can't feed this output beside the others: said once
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t dry;                  // Gen9: frames in which the FIFO ran empty, counted while vblanks are told
 };

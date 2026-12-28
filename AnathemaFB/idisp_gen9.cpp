@@ -407,7 +407,7 @@ bool off(IDisp *d)
 	if (!warm(d)) return false;
 	if (down(d)) {
 		d->on = false;
-		if (!gone(d)) memoryClock(d, false);
+		if (!gone(d)) memoryClock(d, othersOn(d) > 1);        // two others may still run
 		return !gone(d);
 	}
 	if (gone(d)) return false;
@@ -420,8 +420,13 @@ bool off(IDisp *d)
 	return false;
 }
 
+// Intel's PRM vol. 12 (Kaby Lake), "Maximum Memory Read Bandwidth": all planes together at most 60 % of what the memory gives. The
+// slowest a Gen9 chip takes is one channel of DDR3-1333, 10.6 GB/s: 6.4 GB/s of 4 byte pixels. Three monitors at 4K60 just fit
+const uint32_t kMostPixelsKHz = 1600000;
+
 bool on(IDisp *d)
 {
+	if (!gen9Fits(d, d->cur.pclkKHz)) return false;
 	if (othersOn(d) && !gone(d)) memoryClock(d, true);
 	for (int i = 0; i < 2; i++) {
 		if (gone(d)) return false;
@@ -638,6 +643,17 @@ bool idi::gen9Compute(const IDisp *d, const IDSurface &surf, IDState *s)
 	return true;
 }
 
+// May this output run at this pixel clock beside the others that run now? Asked before anything is touched, theirs or its own
+bool idi::gen9Fits(IDisp *d, uint32_t kHz)
+{
+	uint32_t sum = kHz;
+	for (uint32_t i = 0; i < kIDOuts; i++) if (const IDisp *o = other(d, i)) if (o->on) sum += o->cur.pclkKHz;
+	const bool fits = sum <= kMostPixelsKHz || sum == kHz;
+	if (!fits && !d->tight) LOG(d, "gen9: output %u stays as it is: %u kHz and the other monitors' are more than the memory is sure to give", d->num, kHz);
+	d->tight = !fits;
+	return fits;
+}
+
 // The output, off or on, at this mode. false: it is off (or, with d->on, doesn't go off)
 bool idi::gen9Mode(IDisp *d, const IDState *s)
 {
@@ -690,8 +706,9 @@ bool idi::gen9Mode(IDisp *d, const IDState *s)
 	v[PLANE + 0] = s->planeStride;
 	v[PLANE + 2] = (s->pipesrc & 0x1fff) << 16 | s->pipesrc >> 16;
 	v[PLANE + 8] = ON | 2u << 14 | 160;
-	// Several outputs: each has its fixed part from the first mode on, monitor or not, so that none ever has to shrink while it runs
-	const uint32_t part = 896 / kIDOuts, from = part * d->num;
+	// Several outputs: each has its fixed part from the first mode on, monitor or not, so that none ever has to shrink while it runs.
+	// Equal parts for all pipes are the PRM's own way ("Display Buffer Allocation", multi-pipe); its last 4 blocks are not ours
+	const uint32_t part = 892 / kIDOuts, from = part * d->num;
 	v[PLANE + 18] = shared(d) ? (from + part - 19) << 16 | from : 859u << 16;
 	v[PLANE + kPlaneCtl] = s->planeCtl;
 	v[PLANE + kPlaneSurf] = s->planeSurf;

@@ -25,10 +25,11 @@ inline bool shared(const IDisp *d) { return idChip(d)->out[0]; }              //
 // By number: a copy of an output (idFindMonitor's) is no other one
 inline IDisp *other(const IDisp *d, uint32_t i) { IDisp *o = idChip(d)->out[i]; return o && o->num != d->num ? o : nullptr; }
 inline IDisp *nth(IDisp *d, uint32_t i) { return shared(d) ? idChip(d)->out[i] : i ? nullptr : d; }
-inline bool othersOn(const IDisp *d)
+inline uint32_t othersOn(const IDisp *d)
 {
-	for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = other(d, i)) if (o->on) return true;
-	return false;
+	uint32_t n = 0;
+	for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = other(d, i)) n += o->on;
+	return n;
 }
 
 inline bool wait(const IDisp *d, uint32_t reg, uint32_t mask, uint32_t val, uint32_t us)
@@ -58,6 +59,7 @@ bool gen9IrqCheck(IDisp *d);
 uint32_t gen9Irq(IDisp *d, uint64_t ms);
 bool gen9Back(IDisp *d);
 bool gen9Power(IDisp *d, bool on);
+bool gen9Fits(IDisp *d, uint32_t pclkKHz);
 bool gen9Cold(IDisp *d);                           // clocks and power for a start from nothing, everything else off
 bool gen9AllOff(IDisp *d);
 bool gen9Compute(const IDisp *d, const IDSurface &surf, IDState *s);
