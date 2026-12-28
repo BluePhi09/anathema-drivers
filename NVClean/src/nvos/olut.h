@@ -1,0 +1,128 @@
+/* olut.h: the head's output table (OLUT), for the colour tables macOS hands a framebuffer. Included by kms.c.
+ *
+ * From NVIDIA's open modules 620.70.06 (MIT): a pitch surface of R16G16B16A16, one line, a header of four entries (zero: no segments) and
+ * 1025 entries of 16 bits a colour, red first, the last one said twice (kernel-open/nvidia-drm/nvidia-drm-crtc.c 541-570, 970-1100;
+ * src/nvidia-modeset/src/nvkms-evo.c 8480-8486; what a flip checks: nvkms-hw-flip.c 596-660). A flip that changes only the table sends no
+ * report (kapi/src/nvkms-kapi.c 3706-3731), so nothing waits for one.
+ *
+ * The table is kept here and goes into every mode set, so a new mode, another monitor and a wake bring it back by themselves. The one that
+ * is shown is never written: each new one takes the next of four places. All of it only with plug_lock, or before anybody else is there. */
+#define OLUT_ENTRIES 1025
+#define OLUT_HEADER 4
+#define OLUT_PITCH (((OLUT_HEADER + OLUT_ENTRIES) * 8 + 255) & ~255)
+#define OLUT_PLACES 4
+
+static struct {
+    struct NvKmsKapiMemory *mem;
+    void *va;
+    struct NvKmsKapiSurface *surf[OLUT_PLACES];
+    int at;                                             /* the place that is shown */
+    int can;                                            /* the chip has such a table */
+    int fresh;                                          /* the kept one is in no place yet */
+    int on;                                             /* there is one to show; else the plain picture */
+    NvU16 kept[3][NVC_COLOURS];
+} olut;
+
+static void olut_caps(const struct NvKmsKapiDeviceResourcesInfo *res)
+{
+    const struct NvKmsLUTCaps *c = &res->lutCaps.olut;
+    olut.can = c->supported && c->entryFormat == NVKMS_LUT_FORMAT_UNORM16 && c->lutEntries >= OLUT_ENTRIES;
+    DLOG("display: colour table: %s (%u entries, format %u)", olut.can ? "in the chip" : "none this driver can fill", c->lutEntries, (NvU32)c->entryFormat);
+}
+
+static void olut_free(void)
+{
+    NvU32 i;
+    for (i = 0; i < OLUT_PLACES; i++) if (olut.surf[i]) { kapi.destroySurface(kdev, olut.surf[i]); olut.surf[i] = NULL; }
+    if (olut.mem) {
+        if (olut.va) kapi.unmapMemory(kdev, olut.mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, olut.va);
+        kapi.freeMemory(kdev, olut.mem);
+    }
+    olut.mem = NULL;
+    olut.va = NULL;
+    olut.fresh = 1;
+}
+
+static int olut_room(void)
+{
+    struct NvKmsKapiAllocateMemoryParams mp;
+    struct NvKmsKapiCreateSurfaceParams sp;
+    NvU8 compressible = 0;
+    NvU32 i;
+    if (olut.va) return 1;
+    mk_memset(&mp, 0, sizeof(mp));
+    mp.layout = NvKmsSurfaceMemoryLayoutPitch;
+    mp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
+    mp.size = (OLUT_PLACES * OLUT_PITCH + 0xffff) & ~0xffffULL;
+    mp.useVideoMemory = NV_TRUE;
+    mp.noDisplayCaching = NV_TRUE;
+    mp.compressible = &compressible;
+    olut.mem = kapi.allocateMemory(kdev, &mp);
+    if (!olut.mem || !kapi.mapMemory(kdev, olut.mem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &olut.va) || !olut.va) { olut.va = NULL; goto no; }
+    mk_memset(&sp, 0, sizeof(sp));
+    sp.planes[0].memory = olut.mem;
+    sp.planes[0].pitch = OLUT_PITCH;
+    sp.width = OLUT_HEADER + OLUT_ENTRIES;
+    sp.height = 1;
+    sp.format = NvKmsSurfaceMemoryFormatR16G16B16A16;
+    for (i = 0; i < OLUT_PLACES; i++) {
+        sp.planes[0].offset = i * OLUT_PITCH;
+        if (!(olut.surf[i] = kapi.createSurface(kdev, &sp))) goto no;
+    }
+    return 1;
+no:
+    DLOG("display: colour table: no memory for it, the picture stays plain");
+    olut_free();
+    olut.can = 0;                                       /* until the next start of the display: not once per table */
+    return 0;
+}
+
+/* Says in a request what the head's table is; also when there is none. */
+static void olut_into(struct NvKmsKapiHeadModeSetConfig *c)
+{
+    mk_memset(&c->olut, 0, sizeof(c->olut));
+    if (!olut.on || !olut.can || !olut_room()) return;
+    if (olut.fresh) {
+        const int next = (olut.at + 1) % OLUT_PLACES;
+        volatile NvU16 *p = (volatile NvU16 *)((NvU8 *)olut.va + next * OLUT_PITCH);
+        NvU32 i;
+        for (i = 0; i < OLUT_HEADER * 4; i++) *p++ = 0;
+        for (i = 0; i < OLUT_ENTRIES; i++, p += 4) {
+            const NvU32 k = i < NVC_COLOURS ? i : NVC_COLOURS - 1;
+            p[0] = olut.kept[0][k]; p[1] = olut.kept[1][k]; p[2] = olut.kept[2][k]; p[3] = 0;
+        }
+        __asm__ volatile("sfence" ::: "memory");
+        olut.at = next;
+        olut.fresh = 0;
+    }
+    c->olut.enabled = NV_TRUE;
+    c->olut.lutSurface = olut.surf[olut.at];
+    c->olut.lutEntries = OLUT_ENTRIES;
+}
+
+/* The table from now on: three times NVC_COLOURS values of 16 bits, red first; NULL: the plain picture. 0: the head has it, 1: kept for the
+ * next mode set (no head is on, or the chip has no table), -1: the card did not take it. */
+int nvc_display_colours(const uint16_t *rgb)
+{
+    struct NvKmsKapiModeSetReplyConfig *reply;
+    struct NvKmsKapiHeadRequestedConfig *h;
+    int rc = 1;
+    if (!(reply = mk_alloc(sizeof(*reply)))) return -1;
+    mk_memset(reply, 0, sizeof(*reply));
+    if (!plug_take()) { mk_free(reply, sizeof(*reply)); return -1; }
+    if (rgb) mk_memcpy(olut.kept, rgb, sizeof(olut.kept));
+    olut.fresh = 1;
+    olut.on = rgb != NULL;
+    if (mock_va || !kdev || !flip_req || dark || !olut.can || !flip_req->headsMask) goto out;
+    h = &flip_req->headRequestedConfig[flip_head];
+    olut_into(&h->modeSetConfig);
+    h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged = NV_FALSE;
+    h->flags.olutChanged = NV_TRUE;
+    rc = kapi.applyModeSetConfig(kdev, flip_req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS ? 0 : -1;
+    h->flags.olutChanged = NV_FALSE;
+    h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged = NV_TRUE;
+out:
+    plug_give();
+    mk_free(reply, sizeof(*reply));
+    return rc;
+}

@@ -555,6 +555,9 @@ static void take_surfaces(NvU32 w, NvU32 h, NvU32 pitch, struct NvKmsKapiSurface
     mk_picture_on(kmem_va, pitch, w, h, NULL);
 }
 
+static void *mock_va;                                   /* a picture without a card (nvc_mock) */
+#include "olut.h"
+
 /* Lights display on head with this mode and surface; without commit NVKMS only says whether it could. The request is left in req. */
 static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
                     const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface, NvU32 sw, NvU32 sh, NvBool commit)
@@ -596,7 +599,13 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
     head_view.out = plug_fit(sw, sh, best->timings.hVisible, best->timings.vVisible);
     head_view.h = sh;
     head_view.w = sw != best->timings.hVisible || sh != best->timings.vVisible ? sw : 0;
+    olut_into(&h->modeSetConfig);
     ok = kapi.applyModeSetConfig(kdev, req, reply, commit) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    if (!ok && h->modeSetConfig.olut.enabled) {         /* never dark for the sake of its colours */
+        mk_memset(&h->modeSetConfig.olut, 0, sizeof(h->modeSetConfig.olut));
+        ok = kapi.applyModeSetConfig(kdev, req, reply, commit) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+        if (ok) DLOG("display: the mode is only taken without the colour table");
+    }
     head_view.w = 0;
     return ok;
 }
@@ -696,7 +705,6 @@ static void mock_edid(nvc_display *out, NvU32 mm)
  * tables), the boot mode, the test writes and the clear as below, then the caller's real hand-over. The mock device
  * has no display engine: the harness shows the surface from the line logged here. The numbering began in the GPU
  * start (mock_gpu_start), so nvc_stop=N counts across both. */
-static void *mock_va;
 static nvc_timing mock_lit;                        /* the simulated monitor's own mode */
 static NvU64 mock_second, mock_flip_at;            /* nvc_pipeflip on the mock card: a flip "happens" 16 ms after it was asked for */
 
@@ -857,6 +865,7 @@ static int display_start(nvc_display *out)
     if (!kapi.getDeviceResourcesInfo(kdev, res)) { DFAIL("display: getDeviceResourcesInfo failed"); goto done; }
     DLOG("display: %u heads, %u connectors, pitch alignment %u, vidmem %u", res->numHeads, res->numConnectors,
            res->caps.pitchAlignment, res->caps.hasVideoMemory);
+    olut_caps(res);
 
     /* the first connected display, its EDID and its preferred mode */
     STEP("reading the monitor (EDID)");
@@ -991,7 +1000,8 @@ again:
         DLOG("display: no reports about monitors: looking now and then only");
     surf_cap = size; surf_w = sp.width; surf_h = sp.height; surf_pitch = pitch; surf_align = align;
     shown2 = 0; next_ok = 0;
-    if (ksurf2) flip_req = mk_alloc(sizeof(*flip_req));
+    flip_req = mk_alloc(sizeof(*flip_req));              /* also without a second surface: for the colour table */
+    if (flip_req) mk_memset(flip_req, 0, sizeof(*flip_req));
 
     /* light the head */
     STEP("mode set");
@@ -1533,6 +1543,7 @@ static void display_stop(void)
     if (mock_va) { mk_unmap(mock_va); mock_va = NULL; }
     if (!kdev) return;
     if (flip_req) { mk_free(flip_req, sizeof(*flip_req)); flip_req = NULL; }
+    olut_free();
     if (ksurf2) { kapi.destroySurface(kdev, ksurf2); ksurf2 = NULL; }
     if (ksurf) { kapi.destroySurface(kdev, ksurf); ksurf = NULL; }
     if (kmem) {

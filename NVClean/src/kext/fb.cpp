@@ -31,6 +31,7 @@
 #include "cardlost.h"
 #include "cardsleep.h"
 #include "../../../shared/pci_back.h"
+#include "colour.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
 #include "../../../shared/screen_rights.h"
@@ -110,6 +111,7 @@ class NVCleanFB : public IOFramebuffer {
         CardSleep<struct SleepIo> sleep;
         AnaPCIBack back;                // the card's addresses, from before the sleep
         volatile bool looking;          // comeBack runs
+        CardColours colours;
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
     static void fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys);
@@ -178,6 +180,8 @@ public:
     IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
     IOReturn setPowerState(unsigned long state, IOService *who) override;
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
+    IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data) override;
+    bool drawsPlain() const { return !s->offerPipe || s->accelIsOff || s->drawnPlain; }
     bool hasDDCConnect(IOIndex) override { return s->edidLen >= 128; }
     IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
                          IOByteCount *length) override;
@@ -281,6 +285,7 @@ bool NVCleanFB::start(IOService *provider)
     s->list = (nvc_modelist *)IOMallocZero(sizeof(nvc_modelist));
     if (!s->list) return false;
     s->pci = pci;
+    if (!s->colours.init(this)) return false;
     if (!nvc_check_device(pci, &s->desc)) return false;
     // The driver never moves a BAR: where macOS's PCI layer put them is where they stay. A BAR outside the host
     // bridge's windows or on PCI configuration space (MCFG) means the GPU is not started (the framebuffer still is).
@@ -993,7 +998,7 @@ void NVCleanFB::displayChanged()
 
 void NVCleanFB::stop(IOService *provider)
 {
-    if (s) s->stopped = true;
+    if (s) { s->stopped = true; s->colours.stop(); }
     if (s && s->cur != kBootMode) nvc_display_leave();    // plugWatch lets go of this object at once, or the kext could not be unloaded for a while
     if (s && s->gpu) { s->gpu->end(); s->gpu->detach(provider); OSSafeReleaseNULL(s->gpu); }
     IOFramebuffer::stop(provider);
@@ -1001,7 +1006,7 @@ void NVCleanFB::stop(IOService *provider)
 
 void NVCleanFB::free()
 {
-    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); if (s->list) IOFree(s->list, sizeof(nvc_modelist)); IOFree(s, sizeof(State)); s = nullptr; }
+    if (s) { s->colours.destroy(); scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); if (s->list) IOFree(s->list, sizeof(nvc_modelist)); IOFree(s, sizeof(State)); s = nullptr; }
     IOFramebuffer::free();
 }
 
@@ -1020,6 +1025,10 @@ IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUs
         const uint32_t ms = settled ? 0 : (uint32_t)mk_boot_arg("nvc_settle", 0);
         settled = true;
         if (ms && ms <= 10000) { IOSleep(ms); mk_log("framebuffer client: %u ms pause before the open (nvc_settle)", ms); }
+    }
+    if (s && type == kIOFBServerConnectType && drawsPlain()) {      // macOS asks before its first table
+        setProperty(kIOFBGammaWidthKey, 16, 32);
+        setProperty(kIOFBGammaCountKey, 256, 32);
     }
     if (s && s->offerPipe && type == kIOFBServerConnectType) serverOpens();
     const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
@@ -1275,6 +1284,7 @@ void NVCleanFB::tellFamily(IOIndex event, bool there)
 IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
     if (attribute == kIOPowerAttribute) {
+        if (s) s->colours.power(value);
         if (!s || !s->sleeps || (value == 0) == s->powerOff) return kIOReturnSuccess;
         s->powerOff = value == 0;
         SleepIo *io = (SleepIo *)IOMallocZero(sizeof(SleepIo));
@@ -1302,6 +1312,12 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
         return kIOReturnSuccess;
     }
     return IOFramebuffer::setAttribute(attribute, value);
+}
+
+IOReturn NVCleanFB::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data)
+{
+    if (!s || !drawsPlain()) return IOFramebuffer::setGammaTable(channels, count, width, data);
+    return s->colours.table(channels, count, width, data) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn NVCleanFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)

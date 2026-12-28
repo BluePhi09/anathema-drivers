@@ -308,6 +308,8 @@ int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *wan
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
+#define NVC_COLOURS 1024
+int nvc_display_colours(const uint16_t *rgb);   /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: shown, 1: kept for the next mode set, -1: not taken */
 int nvc_display_flip_pending(void);
 void nvc_display_flip_forget(void);
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
