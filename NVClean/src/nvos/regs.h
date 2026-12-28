@@ -29,6 +29,7 @@ typedef struct nvc_regs {
     int gp_get;                 /* the GPU writes GP_GET back to USERD; 0: how far it read follows from completions */
     int snoop;                  /* GPU mappings of system memory ask for CPU cache snooping (NVOS46 CACHE_SNOOP) */
     int ce_partner;             /* the copy engine object names GR0's partner engine as RM lists it */
+    int interrupt;              /* jobs are interrupted in the middle (accel.c): only where a card has shown it, not by channel class */
 } nvc_regs;
 extern const nvc_regs *nvc_r;       /* the card's; set by nvc_gpu_start */
 const nvc_regs *nvc_regs_for(int family);
@@ -36,7 +37,7 @@ NvU64 nvc_block_addr(const nvc_regs *r, NvU32 low, NvU32 high);
 NvU32 nvc_block_target(const nvc_regs *r, NvU32 low);
 int nvc_family_of_boot42(NvU32 boot42);
 int nvc_desktop_by_default(int family);   /* the desktop is drawn on the card without being asked to (nvc_accel) */
-int nvc_ampere_ran(NvU32 boot42);    /* an Ampere chip this driver has run on; the others and Ada need nvc_untested=1 */
+int nvc_ampere_ran(NvU32 boot42);    /* an Ampere chip this driver has run on; the others need nvc_untested=1, and so does all of Ada */
 /* Where a virtual address lands in video memory by page table format 3, read through rd (check.c walks and reports the
  * same tables): 1 and *fb, or 0 when it is not mapped to video memory. */
 int nvc_lookup3(NvU64 (*rd)(NvU64 fb), NvU64 pdb, NvU64 va, NvU64 *fb);

@@ -462,8 +462,9 @@ IOService *NVCleanRender::probe(IOService *provider, SInt32 *score)
     nvc_gpu_desc d;
     pci->setMemoryEnable(true);
     if (!nvc_check_device(pci, &d) || !d.headless) return nullptr;
-    // Turing and Blackwell cards without outputs were always left alone, and none has been tried
-    if (d.family != NVC_FAMILY_GA10X_AD10X && !mk_boot_arg("nvc_render", 0)) {
+    // Turing and Blackwell cards without outputs were always left alone, and none has been tried. Ada laptops come here only
+    // with nvc_untested=1 (family.c)
+    if (d.family != NVC_FAMILY_GA10X_AD10X && d.family != NVC_FAMILY_AD10X && !mk_boot_arg("nvc_render", 0)) {
         mk_log("10de:%04x has no outputs, and that has only been tried on Ampere: not taking it (nvc_render=1 tries it)", d.device);
         return nullptr;
     }

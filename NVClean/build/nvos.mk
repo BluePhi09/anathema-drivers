@@ -39,7 +39,7 @@ $(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(HE
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
 
 # kms.c with monitors that come and go at bad moments
-$(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+$(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/olut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g $< -o $@ -lpthread
 

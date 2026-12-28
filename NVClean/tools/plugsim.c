@@ -26,7 +26,30 @@ static volatile NvU32 no_mhz, fail_mhz, last_mhz;      /* a rate the core refuse
 static volatile int flying_in_set, hangs;               /* hangs: the call for hang_mhz doesn't come back as long as this is set */
 static volatile NvU32 hang_mhz;
 static volatile NvU64 mem_max, map_max, mem_size;       /* mem_max, map_max: the card gives, BAR1 shows no more than that at once */
-struct made { NvU32 w, h, pitch, off, magic; };
+struct made { NvU32 w, h, pitch, off, magic; const NvU8 *mem; };
+/* the head's colour table: how many surfaces there are for one, what the head was told last, how often, and what it shall refuse */
+static NvU32 lut_len = 1025;
+static volatile int luts, lut_on, lut_says, lut_no, lut_flips, lut_nomem;
+static const struct made *lut_su;
+/* as the chip does it: a request about the table counts from the next frame's start on, and one frame takes one request; until then the one before
+ * it is on the screen */
+static struct { const struct made *su; NvU64 from; } lut_lines[4][64];                                    /* for each head */
+static unsigned lut_ns[4];
+static const struct made *lut_of[4];
+static int lut_in_use(NvU32 h, const struct made *lu, NvU64 now)
+{
+    const unsigned lut_n = lut_ns[h];
+    for (unsigned i = lut_n > 64 ? lut_n - 64 : 0; i < lut_n; i++)
+        if (lut_lines[h][i % 64].su == lu && (i + 1 == lut_n || lut_lines[h][(i + 1) % 64].from > now)) return 1;
+    return 0;
+}
+static void lut_next(NvU32 h, const struct made *lu, NvU32 mhz)
+{
+    const unsigned lut_n = lut_ns[h];
+    const NvU64 now = mk_now_ns(), frame = 1000000000000ULL / (mhz ? mhz : 60000), last = lut_n ? lut_lines[h][(lut_n - 1) % 64].from : 0;
+    const NvU64 at = last > now ? last : now;
+    lut_lines[h][lut_n % 64].su = lu; lut_lines[h][lut_n % 64].from = (at / frame + 1) * frame; lut_ns[h]++; lut_of[h] = lu;
+}
 static struct made *volatile last_su;
 static struct NvKmsSize core_in;       /* what reached the modesetting core at the last set */
 static struct NvKmsRect core_out;
@@ -53,7 +76,8 @@ static struct NvKmsKapiDevice *f_dev(const struct NvKmsKapiAllocateDeviceParams 
 static void f_free(struct NvKmsKapiDevice *d) { (void)d; cb = NULL; mask = 0; freed++; }
 static NvBool f_grab(struct NvKmsKapiDevice *d) { (void)d; return 1; }
 static void f_rel(struct NvKmsKapiDevice *d) { (void)d; on_heads = 0; }
-static NvBool f_res(struct NvKmsKapiDevice *d, struct NvKmsKapiDeviceResourcesInfo *r) { (void)d; memset(r, 0, sizeof(*r)); r->numHeads = card_heads; r->caps.pitchAlignment = 256; r->caps.hasVideoMemory = 1; return 1; }
+static NvBool f_res(struct NvKmsKapiDevice *d, struct NvKmsKapiDeviceResourcesInfo *r) { (void)d; memset(r, 0, sizeof(*r)); r->numHeads = card_heads; r->caps.pitchAlignment = 256; r->caps.hasVideoMemory = 1;
+    r->lutCaps.olut.supported = 1; r->lutCaps.olut.lutEntries = lut_len; r->lutCaps.olut.entryFormat = NVKMS_LUT_FORMAT_UNORM16; return 1; }
 static NvBool f_disps(struct NvKmsKapiDevice *d, NvU32 *n, NvKmsKapiDisplay *o) { int i; (void)d; for (i = 0; i < SOCKETS; i++) o[i] = 0x100u << i; *n = SOCKETS; return 1; }
 static NvBool f_static(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, struct NvKmsKapiStaticDisplayInfo *s) { (void)d; s->headMask = heads_of[which(x)]; return 1; }
 static NvBool f_conn(struct NvKmsKapiDevice *d, NvKmsKapiConnector x, struct NvKmsKapiConnectorInfo *s) { (void)d; (void)x; s->type = NVKMS_CONNECTOR_TYPE_HDMI; s->signalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS; return 1; }
@@ -101,6 +125,18 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     (void)d;
     if (su && (su->magic != 0x5afe || (c->flags.activeChanged && (l->srcWidth != su->w || l->srcHeight != su->h)))) { printf("plugsim: a surface that is gone or of another size\n"); bad++; }
     r->flipResult = NV_KMS_FLIP_RESULT_SUCCESS;
+    if (c->flags.activeChanged || c->flags.olutChanged) {       /* nvkms-kapi.c: a mode set always says it, a flip only when asked */
+        const struct made *lu = (const void *)c->modeSetConfig.olut.lutSurface;
+        if (c->modeSetConfig.olut.enabled && (!lu || lu->magic != 0x107 || c->modeSetConfig.olut.lutEntries > lut_len)) { printf("plugsim: a colour table that is gone\n"); bad++; return 0; }
+        if (c->modeSetConfig.olut.enabled && !c->flags.activeChanged && (lut_in_use(0, lu, mk_now_ns()) || lut_in_use(1, lu, mk_now_ns()) || lut_in_use(2, lu, mk_now_ns()) || lut_in_use(3, lu, mk_now_ns()))) { printf("plugsim: the shown colour table was written\n"); bad++; }
+        if (c->modeSetConfig.olut.enabled && lut_no) { r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; return 0; }
+        if (commit) { lut_on = c->modeSetConfig.olut.enabled; lut_su = lut_on ? lu : NULL; lut_says++; lut_next(h, lut_su, c->modeSetConfig.mode.timings.refreshRate); }
+        if (!c->flags.activeChanged) {
+            lut_flips++;
+            for (int k = 0; k < NVKMS_KAPI_LAYER_MAX; k++) if (c->layerRequestedConfig[k].flags.surfaceChanged) { printf("plugsim: the colours moved the picture\n"); bad++; }
+            return 1;                                           /* and no report */
+        }
+    }
     if (!commit) return c->modeSetConfig.mode.timings.refreshRate != no_mhz;
     if (c->flags.activeChanged) {
         if (set_hook && !set_hook(q)) { r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; sets++; return 0; }
@@ -137,20 +173,33 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     return 1;
 }
 static NvBool f_interest(const struct NvKmsKapiDevice *d, const NvU32 m) { (void)d; mask = m; return 1; }
-static struct NvKmsKapiMemory *f_mem(struct NvKmsKapiDevice *d, struct NvKmsKapiAllocateMemoryParams *p) { (void)d; if (mem_max && p->size > mem_max) return NULL; mem_size = p->size; return (void *)calloc(1, p->size); }
+static struct NvKmsKapiMemory *f_mem(struct NvKmsKapiDevice *d, struct NvKmsKapiAllocateMemoryParams *p) { (void)d; if (p->size == 0x10000) mem_size = p->size;
+    if (p->size == 0x10000) return lut_nomem ? NULL : (void *)calloc(1, p->size);
+    if (mem_max && p->size > mem_max) return NULL; mem_size = p->size; return (void *)calloc(1, p->size); }
 static void f_memfree(struct NvKmsKapiDevice *d, struct NvKmsKapiMemory *m) { (void)d; free(m); }
 static NvBool f_map(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, void **o) { (void)d; (void)t; if (map_max && mem_size > map_max) return 0; if (map_hook && !map_hook(m, mem_size, 1)) return 0; *o = (void *)m; return 1; }
 static void f_unmap(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, const void *o) { (void)d; (void)t; (void)o; if (map_hook) map_hook(m, 0, 0); }
 static struct NvKmsKapiSurface *f_surf(struct NvKmsKapiDevice *d, struct NvKmsKapiCreateSurfaceParams *p) 
 {
-    struct made *s = malloc(sizeof(*s));
+    struct made *s;
     (void)d;
+    if (p->planes[0].offset & 1023) return NULL;            /* nvkms-surface.c: "The offset must be 1KB-aligned", refused without a word */
+    s = malloc(sizeof(*s));
     s->w = p->width; s->h = p->height; s->pitch = p->planes[0].pitch; s->off = (NvU32)p->planes[0].offset; s->magic = 0x5afe;
+    s->mem = (const void *)p->planes[0].memory;
+    if (p->format == NvKmsSurfaceMemoryFormatR16G16B16A16) {
+        if (s->w != 1029 || s->h != 1 || s->pitch < s->w * 8 || s->pitch % 256 || s->off % 256 || s->off + s->pitch > 0x10000) { printf("plugsim: a colour table of a wrong shape\n"); bad++; }
+        s->magic = 0x107;
+        luts++;
+        return (void *)s;
+    }
     if (s->pitch < s->w * 4 || s->pitch % 256 || (NvU64)s->off + (NvU64)s->pitch * s->h > mem_size) { printf("plugsim: a surface past its memory\n"); bad++; }
     live++;
     return (void *)s;
 }
-static void f_surffree(struct NvKmsKapiDevice *d, struct NvKmsKapiSurface *s) { (void)d; ((struct made *)s)->magic = 0; live--; }       /* not freed: a later use is seen */
+static void f_surffree(struct NvKmsKapiDevice *d, struct NvKmsKapiSurface *s) { (void)d; if (((struct made *)s)->magic == 0x107) luts--; else live--; ((struct made *)s)->magic = 0; }       /* not freed: a later use is seen */
+
+static NvBool f_crc(struct NvKmsKapiDevice *d, NvU32 h, struct NvKmsKapiCrcs *c) { (void)d; if (!on_heads) { printf("plugsim: a checksum of a head that is off\n"); bad++; } c->outputCrc32.value = 7 + h; c->outputCrc32.supported = 1; return 1; }
 
 NvBool nvKmsKapiGetFunctionsTableInternal(struct NvKmsKapiFunctionsTable *t)
 {
@@ -158,6 +207,7 @@ NvBool nvKmsKapiGetFunctionsTableInternal(struct NvKmsKapiFunctionsTable *t)
     t->getDeviceResourcesInfo = f_res; t->getDisplays = f_disps; t->getStaticDisplayInfo = f_static; t->getConnectorInfo = f_conn;
     t->getDynamicDisplayInfo = f_dyn; t->getDisplayMode = f_mode; t->validateDisplayMode = f_valid; t->applyModeSetConfig = f_set;
     t->declareEventInterest = f_interest; t->allocateMemory = f_mem; t->freeMemory = f_memfree; t->mapMemory = f_map; t->unmapMemory = f_unmap;
+    t->getCRC32 = f_crc;
     t->createSurface = f_surf; t->destroySurface = f_surffree;
     return 1;
 }
@@ -196,7 +246,7 @@ int main(int argc, char **argv)
 {
     nvc_display d;
     pthread_t t, t2;
-    int i, n;
+    int i, n, k;
     struct timespec a, b;
 
     (void)argv; talk = argc > 1; setvbuf(stdout, NULL, _IOLBF, 0);
@@ -211,6 +261,25 @@ int main(int argc, char **argv)
     IS(within(&lit_count, 1, 1500), 1);
     IS(lit_w, 1920);
     for (i = 0; i < 20; i++) { IS(nvc_display_flip(i & 1), 0); IS(nvc_display_flip_pending(), 0); }
+    {   /* the colour table: shown at once, over a mode set, for another monitor; refused or without memory: plain, never dark */
+        static NvU16 g[3][NVC_COLOURS];
+        const NvU16 *e;
+        int k;
+#define AT(i, c) (((const NvU16 *)(const void *)(lut_su->mem + lut_su->off))[((i) + 4) * 4 + (c)])
+        for (k = 0; k < NVC_COLOURS; k++) { g[0][k] = (NvU16)(k * 64); g[1][k] = (NvU16)(k * 32); g[2][k] = (NvU16)(65535 - k * 64); }
+        nap(9000); IS(lut_on, 0); IS(luts, 0); n = lut_says;
+        for (k = 0; k < 9; k++) { g[0][5] = (NvU16)k; IS(nvc_display_colours(g[0]), 0); IS(lut_on, 1); IS(AT(5, 0), k); IS(lut_says, n + k + 1); }
+        e = (const void *)(lut_su->mem + lut_su->off);
+        for (k = 0; k < 16; k++) IS(e[k], 0);
+        for (k = 0; k < 1025; k++) { const int j = k < 1024 ? k : 1023; IS(AT(k, 0), g[0][j]); IS(AT(k, 1), g[1][j]); IS(AT(k, 2), g[2][j]); IS(AT(k, 3), 0); }
+        IS(luts, 4); IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); IS(lut_says, n + 9);
+        lut_no = 1; IS(nvc_display_colours(g[0]), -1); IS(lut_on, 1); lut_no = 0; IS(nvc_display_colours(g[0]), 0); IS(lut_on, 1);
+        for (k = 0; k < 60; k++) IS(nvc_display_colours(k % 7 == 6 ? NULL : g[0]), 0);          /* a program's burst: none is written while it is on the screen (f_set looks) */
+        nap(100); lut_no = 1; for (k = 0; k < 6; k++) IS(nvc_display_colours(g[0]), -1); lut_no = 0; IS(nvc_display_colours(g[0]), 0);      /* refused ones don't use the shown one's place up */
+        {   uint32_t v[3] = { 0 }; IS(nvc_display_crc(v), 4); IS(v[2], 7 + heads[0].flip_head); }
+        IS(nvc_display_colours(NULL), 0); IS(lut_on, 0); IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 0);
+        sets = 1;                                       /* the count below goes on as if this had not been */
+    }
     nap(4000);
     IS(sets, 1);                                    /* the report of its own mode set: no second one */
     /* pulled and back so fast that no look saw it gone */
@@ -337,6 +406,24 @@ int main(int argc, char **argv)
     { static nvc_display d2; const NvU64 t0 = mk_now_ns(); IS(nvc_display_flip(1), -1); IS(nvc_display_look(&d2, 0, 0), 0); IS(nvc_display_set(&d, &l, &l.m[3]), -1); IS(mk_now_ns() - t0 < 500000000ull, 1); }
     hangs = 0; nap(1000); IS(sets, n + 2); IS(last_mhz, i); IS(nvc_display_free(), 1);
     IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); IS(nvc_display_set(&d, &l, m), 0); IS(last_mhz, hang_mhz);
+    {   static NvU16 g[3][NVC_COLOURS]; nap(9000);
+        /* nobody there: the head runs on and takes it, and the monitor that comes gets it */
+        n = lit_count; plugit(1, 0); nap(900); g[1][7] = 77; IS(nvc_display_colours(g[0]), 0); lut_on = 0;
+        plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1); IS(lut_on, 1); IS(AT(7, 1), 77);
+        n = lit_count; lut_no = 1; plugit(1, 0); nap(900); plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1); IS(lut_on, 0);   /* refused: lit all the same */
+        IS(nvc_display_colours(g[0]), -1); IS(lut_on, 0); lut_no = 0; IS(nvc_display_colours(g[0]), 0); IS(lut_on, 1);
+        IS(nvc_display_colours(NULL), 0); IS(lut_on, 0);
+    }
+    /* somebody asks for a look (Detect Displays): nothing new, nothing is lit; another monitor whose report was lost is found, and only by asking */
+    nap(61000);                                                         /* the monitors just lit above make the watch wait longer each time, up to 8 s, until it was calm for a minute (PLUG_CALM) */
+    k = asks; for (i = 0; asks == k && i < 1200; i++) nap(10);
+    nap(300); n = sets; i = lit_count; k = asks; nvc_display_ask(); nap(2000); IS(asks > k, 1); IS(sets, n); IS(lit_count, i);
+    sock[1].w = sock[1].w == 1280 ? 1920 : 1280; sock[1].h = sock[1].w == 1280 ? 720 : 1080; k = asks; nap(2000); IS(asks, k); IS(lit_count, i);
+    nvc_display_ask(); IS(within(&lit_count, i + 1, 3000), 1);
+    /* asked every 5 ms without an end: that can't hold the look off (the other monitor is found), and doesn't make it a look each time */
+    nap(1500); n = sets; i = lit_count; k = asks; sock[1].w = sock[1].w == 1280 ? 1920 : 1280; sock[1].h = sock[1].w == 1280 ? 720 : 1080;
+    { const NvU64 t0 = mk_now_ns(); while (mk_now_ns() - t0 < 7000000000ull) { nvc_display_ask(); usleep(5000); } }
+    IS(lit_count, i + 1); IS(sets, n + 1); IS(asks - k >= 2 * SOCKETS, 1); IS(asks - k <= 4 * SOCKETS, 1); nap(1000);
     /* the driver goes with a report pending: the watch is out at once, and nothing is lit any more */
     nap(500); n = sets; plugit(1, 0); plugit(1, 1);
     leave = 1; nvc_display_leave();
@@ -351,6 +438,16 @@ int main(int argc, char **argv)
     IS(nvc_display_start(&d), 0); IS(d.mode.width, 1920); IS(nvc_display_modes(&l, &d), 4); IS(l.m[1].w, 1920); nvc_display_stop(); IS(live, 0); map_max = mem_max; mem_max = 0;
     IS(nvc_display_start(&d), 0); IS(nvc_display_modes(&l, &d), 4); IS(l.m[1].w, 1920); nvc_display_stop(); IS(live, 0); map_max = 0;
     IS(nvc_display_start(&d), 0); IS(d.mode.width, 1920); IS(nvc_display_modes(&l, &d), 5); IS(l.m[1].w, 2560); IS(nvc_display_set(&d, &l, &l.m[1]), 0); IS(last_sw, 2560); IS(d.pitch, 10240);
+    {   /* the display stops and starts (sleep): the table is there from the first mode set; a chip without one, no memory: plain */
+        static NvU16 g[3][NVC_COLOURS];
+        g[2][9] = 99;
+        IS(nvc_display_colours(g[0]), 0); IS(luts, 4); nvc_display_stop(); IS(live, 0); IS(luts, 0);
+        IS(nvc_display_start(&d), 0); IS(lut_on, 1); IS(AT(9, 2), 99); nvc_display_stop(); IS(luts, 0);
+        lut_len = 1024; IS(nvc_display_start(&d), 0); IS(lut_on, 0); IS(nvc_display_colours(g[0]), 1); IS(luts, 0); nvc_display_stop(); lut_len = 1025;
+        lut_nomem = 1; IS(nvc_display_start(&d), 0); IS(lut_on, 0); IS(nvc_display_colours(g[0]), 1); nvc_display_stop(); lut_nomem = 0;
+        IS(nvc_display_start(&d), 0); IS(lut_on, 1);
+        IS(nvc_display_colours(NULL), 0); IS(lut_on, 0);
+    }
     nvc_display_stop(); IS(live, 0);
     IS(nvc_display_start(&d), 0); IS(nvc_display_modes(&l, &d) > 1, 1);
     m = &l.m[1]; hang_mhz = m->t.mhz; hangs = 1; IS(nvc_display_set(&d, &l, m), -3); n = sets; i = freed;

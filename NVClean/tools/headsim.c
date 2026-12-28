@@ -14,7 +14,7 @@ const char *__asan_default_options(void) { return "detect_leaks=0"; }
 enum { CARD_HEADS = 4 };
 static NvU64 budget, window, mapped;                    /* pixels a second of all heads, bytes of BAR1; 0: no limit */
 static struct { NvU32 display; NvU64 clk; int sets; const void *su; } card[CARD_HEADS];
-static struct { const void *m; NvU64 size; } maps[8];
+static struct { const void *m; NvU64 size; } maps[16];
 
 static int hook_set(const struct NvKmsKapiRequestedModeSetConfig *q)
 {
@@ -38,8 +38,8 @@ static int hook_set(const struct NvKmsKapiRequestedModeSetConfig *q)
 static int hook_map(const void *m, NvU64 size, int on)
 {
     int i;
-    for (i = 0; i < 8 && maps[i].m != (on ? NULL : m); i++) { }
-    if (i == 8) { printf("headsim: a mapping nobody made\n"); bad++; return 0; }
+    for (i = 0; i < 16 && maps[i].m != (on ? NULL : m); i++) { }
+    if (i == 16) { printf("headsim: a mapping nobody made\n"); bad++; return 0; }
     if (!on) { mapped -= maps[i].size; maps[i].m = NULL; return 1; }
     if (window && mapped + size > window) return 0;
     mapped += size; maps[i].m = m; maps[i].size = size;
@@ -137,6 +137,42 @@ int main(int argc, char **argv)
     down(); for (i = 0; i < 4; i++) sock[i].there = 0;
     IS(up(), 0); IS(lit(), 0); IS(has_memory(), 4); for (i = 0; i < 4; i++) plugit(i, 1);
     rounds(4000); SHOWS(0, 1, 2, 3); down();
+
+    /* each screen has its own colours (macOS gives every framebuffer a table): told to its head alone, kept while it is pulled, for the next
+     * monitor and over a sleep; and nobody's place is written while any head shows it (f_set looks) */
+    {   static NvU16 g[4][3][NVC_COLOURS];
+#define HAS(h) (lut_of[heads[h].khead] ? ((const NvU16 *)(const void *)(lut_of[heads[h].khead]->mem + lut_of[heads[h].khead]->off))[(9 + 4) * 4 + 1] : -1)
+#define COLOURS(a, b, c, d) do { IS(HAS(0), a); IS(HAS(1), b); IS(HAS(2), c); IS(HAS(3), d); } while (0)
+        int k;
+        clean(); for (i = 0; i < 4; i++) sock[i].there = 1;
+        IS(up(), 0); SHOWS(0, 1, 2, 3); COLOURS(-1, -1, -1, -1); n = sets;
+        for (h = 0; h < 4; h++) for (k = 0; k < NVC_COLOURS; k++) g[h][0][k] = g[h][1][k] = g[h][2][k] = (NvU16)(1000 * (h + 1));
+        IS(nvc_head_colours(2, g[2][0]), 0); COLOURS(-1, -1, 3000, -1);
+        for (h = 0; h < 4; h++) IS(nvc_head_colours(h, g[h][0]), 0);
+        COLOURS(1000, 2000, 3000, 4000); IS(sets, n);
+        for (k = 0; k < 40; k++) IS(nvc_head_colours(k % 4, g[k % 4][0]), 0);
+        for (h = 0; h < 4; h++) { uint32_t v[3] = { 0 }; IS(nvc_head_crc(h, v), 4); IS(v[2], 7 + heads[h].khead); }
+        for (h = 0; h < 4; h++) IS(nvc_head_flip(h, 1), 0);
+        COLOURS(1000, 2000, 3000, 4000);
+        IS(nvc_head_colours(1, NULL), 0); COLOURS(1000, -1, 3000, 4000);
+        lut_no = 1; IS(nvc_head_colours(1, g[1][0]), -1); lut_no = 0; IS(nvc_head_colours(1, g[1][0]), 0);
+        /* pulled: its table comes to it meanwhile, and its head goes to a fifth monitor of the same screen */
+        plugit(2, 0); rounds(3000); IS(shows(2), -1); g[2][1][9] = 3333; IS(nvc_head_colours(2, g[2][0]) >= 0, 1);
+        plugit(4, 1); rounds(4000); IS(shows(2), 4); COLOURS(1000, 2000, 3333, 4000);
+        down(); IS(luts, 0); IS(up(), 0); IS(lit(), 4); IS(shows(2), 4); COLOURS(1000, 2000, 3333, 4000);
+        for (h = 0; h < 4; h++) IS(nvc_head_colours(h, NULL), 0);
+        COLOURS(-1, -1, -1, -1); down(); }
+
+    /* "Detect Displays" (nvc_display_ask): another monitor in a lit socket and no report of it, on a screen that is not the first */
+    clean(); for (i = 0; i < 4; i++) sock[i].there = 1;
+    IS(up(), 0); SHOWS(0, 1, 2, 3); rounds(3000); for (h = 0; h < 4; h++) card[h].sets = 0;
+    nvc_display_ask(); rounds(3000); for (h = 0; h < 4; h++) IS(card[h].sets, 0);             /* nothing has changed: nothing goes dark */
+    sock[2].w = 2560; sock[2].h = 1440; rounds(4000); IS(card[heads[2].khead].sets, 0);
+    nvc_display_ask(); rounds(4000); SHOWS(0, 1, 2, 3); IS(card[heads[2].khead].sets, 1); IS(screen[2].shown.h, 2560);
+    for (n = h = 0; h < 4; h++) n += card[h].sets;
+    IS(n, 1); nvc_display_ask(); rounds(3000); IS(card[heads[2].khead].sets, 1);
+    /* one that went without a word, and one that came */
+    sock[1].there = 0; nvc_display_ask(); rounds(3000); IS(shows(1), -1); sock[1].there = 1; nvc_display_ask(); rounds(4000); SHOWS(0, 1, 2, 3); down();
 
     /* macOS has each screen's memory mapped for good: as much of it after every sleep, also for a larger monitor plugged in meanwhile, which is then
      * scaled; one that comes while macOS runs has its own size */

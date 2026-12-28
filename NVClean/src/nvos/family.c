@@ -49,11 +49,26 @@ static const nvc_regs turing = {
     .doorbell = 0xB80000 + 0x30090, .chan_class = 0xc46f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1,
 };
 
-/* Ampere and Ada: Turing's registers and page tables (RM picks the same functions for both: kbusBar1InstBlkBind_TU102,
+/* Ampere: Turing's registers and page tables (RM picks the same functions for both: kbusBar1InstBlkBind_TU102,
  * kbusSetBAR0WindowVidOffset_GM107), but their own channel class, AMPERE_CHANNEL_GPFIFO_A. clc56f.h publishes the same
  * USERD (GP_GET at 0x88) and SEM_EXECUTE (64-bit payload) as Turing's clc46f.h. */
 static const nvc_regs ga10x = {
-    .name = "Ampere/Ada",
+    .name = "Ampere",
+    .bar1_block = 0xB80F40, .bar1_block2 = 0x1704, .bar1_high = 0,
+    .bar2_block = 0xB80F48, .bar2_block2 = 0x1714, .bar2_high = 0,
+    .bind_status = 0xB80F50,
+    .mode_mask = 0xb0000000u, .virt_bit = 0x80000000u, .phys_keep = 0,
+    .bar0_window = 0x1700, .window_base = 0x00ffffffu, .window_clear = 0x03ffffffu,
+    .mmu_ver = 2,
+    .doorbell = 0xB80000 + 0x30090, .chan_class = 0xc56f, .sem64 = 1, .gp_get = 1, .snoop = 1, .ce_partner = 1, .interrupt = 1,
+};
+
+/* Ada: what the driver touches itself is Ampere's, by RM's own choice of functions for AD102..AD107 (g_kern_bus_nvoc.c,
+ * g_gpu_nvoc.c) and by its class list (g_gpu_class_list.c: AMPERE_CHANNEL_GPFIFO_A for AD102 too). What differs is inside
+ * RM: the start programs (Booter, GspRmBoot ..._AD102, the memory scrubber on SEC2) and the 3D, compute, display and video
+ * classes. Only read, never run on a card. */
+static const nvc_regs ad10x = {
+    .name = "Ada",
     .bar1_block = 0xB80F40, .bar1_block2 = 0x1704, .bar1_high = 0,
     .bar2_block = 0xB80F48, .bar2_block2 = 0x1714, .bar2_high = 0,
     .bind_status = 0xB80F50,
@@ -86,6 +101,7 @@ const nvc_regs *nvc_regs_for(int family)
     case NVC_FAMILY_GB20X: return &gb20x;
     case NVC_FAMILY_TURING: return &turing;
     case NVC_FAMILY_GA10X_AD10X: return &ga10x;
+    case NVC_FAMILY_AD10X: return &ad10x;
     default: return NULL;
     }
 }
@@ -97,7 +113,8 @@ const char *nvc_family_name(int family)
     switch (family) {
     case NVC_FAMILY_TURING: return "Turing";
     case NVC_FAMILY_GB20X: return "Blackwell GB20x";
-    case NVC_FAMILY_GA10X_AD10X: return "Ampere/Ada";
+    case NVC_FAMILY_GA10X_AD10X: return "Ampere";
+    case NVC_FAMILY_AD10X: return "Ada";
     default: return "unknown";
     }
 }
@@ -121,14 +138,14 @@ int nvc_family_of_boot42(NvU32 boot42)
     switch (arch) {
     case 0x16: return NVC_FAMILY_TURING;
     case 0x17: return impl == 0 ? NVC_FAMILY_NONE : NVC_FAMILY_GA10X_AD10X;    /* GA100 has no display */
-    case 0x19: return NVC_FAMILY_GA10X_AD10X;
+    case 0x19: return impl >= 0x2 && impl <= 0x7 && impl != 0x5 ? NVC_FAMILY_AD10X : NVC_FAMILY_NONE;   /* AD102, 103, 104, 106, 107 */
     case 0x1b: return impl >= 0x2 && impl <= 0x7 ? NVC_FAMILY_GB20X : NVC_FAMILY_NONE;   /* GB20B/C: GB20Y family */
     default: return NVC_FAMILY_NONE;
     }
 }
 
 /* GA104 (RTX 3070, 10de:2484, with its own display) and GA107 (RTX 3050 Ti Laptop, 10de:25a0, no outputs) have run, both in
- * a VM. GA102, GA103, GA106 and Ada use the same code, but nobody has tried them. */
+ * a VM. GA102, GA103 and GA106 use the same code, but nobody has tried them. Of Ada no chip has run. */
 int nvc_ampere_ran(NvU32 boot42)
 {
     NvU32 chip = (boot42 >> 20) & 0x3ff;
@@ -140,7 +157,7 @@ int nvc_ampere_ran(NvU32 boot42)
  * their classes, and a chip that fails falls back by itself (accelstate.h). */
 int nvc_desktop_by_default(int family)
 {
-    return family == NVC_FAMILY_GA10X_AD10X || family == NVC_FAMILY_GB20X;
+    return family == NVC_FAMILY_GA10X_AD10X || family == NVC_FAMILY_AD10X || family == NVC_FAMILY_GB20X;
 }
 
 int nvc_gpu_family(nvc_gpu_desc *d)
@@ -173,6 +190,10 @@ int nvc_gpu_family(nvc_gpu_desc *d)
     if (f == NVC_FAMILY_GA10X_AD10X && !nvc_ampere_ran(v) && !mk_boot_arg("nvc_untested", 0)) {
         mk_log("10de:%04x is %s: only GA104 and GA107 have run, this chip has never been tried; boot with nvc_untested=1 to try it",
                d->device, nvc_family_name(f));
+        return 0;
+    }
+    if (f == NVC_FAMILY_AD10X && !mk_boot_arg("nvc_untested", 0)) {
+        mk_log("10de:%04x is Ada (RTX 40): this driver has never run on one; boot with nvc_untested=1 to try it", d->device);
         return 0;
     }
     d->family = f;

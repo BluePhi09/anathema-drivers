@@ -217,7 +217,8 @@ enum {
     NVC_FAMILY_NONE = 0,
     NVC_FAMILY_TURING,          /* TU10x/TU11x: gsp_tu10x, PBUS/VF BAR1 block at 0x1704/0xB80F40, MMU format 2 */
     NVC_FAMILY_GB20X,           /* Blackwell GB202..GB207: gsp_ga10x, VF FUNC BAR1 block at 0xB80F60, MMU format 3 */
-    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
+    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x (Ada has its own since): gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
+    NVC_FAMILY_AD10X,           /* Ada AD102..AD107: as Ampere, with its own start programs and classes; no card has run, opt-in */
 };
 
 /* The GPU as the kext sees it: filled by the kext before nvc_gpu_start. */
@@ -300,6 +301,7 @@ void nvc_display_stop(void);
 int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
+void nvc_display_ask(void);                 /* somebody wants a look now (Detect Displays): as if something had been plugged in; doesn't wait */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
 uint32_t nvc_head_serial(int head);
 int nvc_head_seen(int head);                /* a monitor is lit and still there */
@@ -316,6 +318,9 @@ uint64_t nvc_head_second(int head);         /* kms.c, as the next two: a second 
 int nvc_head_flip(int head, int second);
 int nvc_head_flip_pending(int head);
 void nvc_head_flip_forget(int head);
+#define NVC_COLOURS 1024
+int nvc_head_crc(int head, uint32_t v[3]);  /* olut.h: the head's checksums of a frame, for tests */
+int nvc_head_colours(int head, const uint16_t *rgb);    /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: shown, 1: kept for the next mode set, -1: not taken */
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
 int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
 int nvc_head_memory(int head, uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
@@ -327,6 +332,8 @@ static inline int nvc_display_light(nvc_display *out) { return nvc_head_light(0,
 static inline int nvc_display_modes(nvc_modelist *l, const nvc_display *d) { return nvc_head_modes(0, l, d); }
 static inline int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want) { return nvc_head_set(0, d, l, want); }
 static inline uint64_t nvc_display_second(void) { return nvc_head_second(0); }
+static inline int nvc_display_crc(uint32_t v[3]) { return nvc_head_crc(0, v); }
+static inline int nvc_display_colours(const uint16_t *rgb) { return nvc_head_colours(0, rgb); }
 static inline int nvc_display_flip(int second) { return nvc_head_flip(0, second); }
 static inline int nvc_display_flip_pending(void) { return nvc_head_flip_pending(0); }
 static inline void nvc_display_flip_forget(void) { nvc_head_flip_forget(0); }
