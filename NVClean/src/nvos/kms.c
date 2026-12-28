@@ -880,6 +880,7 @@ static NvU32 mock_kind_edid(struct head_state *hs, nvc_display *out)
     if (!w || (k == MOCK_SLOW_EDID && hs->mock_asked < 3)) return 0;
     mock_timing(&out->shown, k == MOCK_5K ? 2560 : w, k == MOCK_5K ? 1440 : mock_kind[k].h);       /* one block has no room for the 5K timing */
     mock_edid(out, mock_kind[k].mm, 0);
+    out->edid[10] = (NvU8)(2 + k);                          /* a product code of its own: macOS takes a monitor of a known kind for the known one */
     out->edid[12] = (NvU8)(k << 4 | (NvU32)(hs - heads));
     out->edid[89] = (NvU8)('0' + k);
     for (i = 0; i < 127; i++) c += out->edid[i];
