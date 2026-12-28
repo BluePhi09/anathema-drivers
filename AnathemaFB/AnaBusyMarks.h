@@ -5,6 +5,9 @@
 // (bounded) instead of showing a half-drawn or old picture, and waits only for the work submitted before the frame:
 // later frames' work into the same surface does not hold this one (a count per surface never reached 0 while the GPU
 // was behind). The framebuffer answers through "AnathemaFBSurfaceBusy".
+// Only a surface the display has asked about lately is taken. Nothing holds back a program that reads any other surface
+// with the processor: WindowServer draws the picture of a window (CGWindowListCreateImage) into one, and the program read
+// it before the GPU was done, black from the top down. Refused, the caller waits for its GPU before it says "scheduled".
 #pragma once
 #include <stdint.h>
 
@@ -14,11 +17,33 @@
 struct AnaBusyMarks {
 	enum : uint32_t { kN = 64 };
 	struct { uint32_t sid; uint64_t seq, at; } m[kN];
-	void reset() { for (auto &e : m) e = {}; }
+	enum : uint32_t { kShown = 16, kShownStales = 10 };      // (several displays with three surfaces each)
+	struct { uint32_t sid; uint64_t at; } shown[kShown];       // the surfaces of the last frames
+	void reset()
+	{
+		for (auto &e : m) e = {};
+		for (auto &e : shown) e = {};
+	}
+	void noteShown(uint32_t sid, uint64_t now)
+	{
+		uint32_t at = 0;
+		for (uint32_t i = 0; i < kShown; i++) {
+			if (shown[i].sid == sid) { at = i; break; }
+			if (shown[i].at < shown[at].at) at = i;
+		}
+		shown[at] = {sid, now};
+	}
+	// (IOSurface ids are used again: not for ever)
+	bool isShown(uint32_t sid, uint64_t now, uint64_t stale) const
+	{
+		for (auto &e : shown) if (e.sid == sid && sid) return now - e.at < stale * kShownStales;
+		return false;
+	}
 	bool live(uint32_t i, uint64_t now, uint64_t stale) const { return m[i].sid && now - m[i].at < stale; }
-	// false: no room (the caller waits for its GPU instead)
+	// false: not a surface of the display, or no room (the caller waits for its GPU instead)
 	bool add(uint32_t sid, uint64_t seq, uint64_t now, uint64_t stale)
 	{
+		if (!isShown(sid, now, stale)) return false;
 		for (uint32_t i = 0; i < kN; i++)
 			if (!live(i, now, stale)) {
 				m[i] = {sid, seq, now};
@@ -34,11 +59,12 @@ struct AnaBusyMarks {
 				return;
 			}
 	}
-	// *mark 0 in: takes a mark (the newest number outstanding for sid, 0 if none) and says whether there is one;
+	// *mark 0 in: a frame of sid comes. Takes a mark (the newest number outstanding for sid, 0 if none), says whether there is one;
 	// *mark not 0 in: whether a number <= *mark is still outstanding.
-	bool busy(uint32_t sid, uint64_t *mark, uint64_t now, uint64_t stale) const
+	bool busy(uint32_t sid, uint64_t *mark, uint64_t now, uint64_t stale)
 	{
 		const uint64_t before = *mark;
+		if (sid && !before) noteShown(sid, now);
 		bool any = false;
 		for (uint32_t i = 0; sid && i < kN; i++) {
 			if (m[i].sid != sid || !live(i, now, stale)) continue;
