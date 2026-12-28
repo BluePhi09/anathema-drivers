@@ -32,6 +32,7 @@ class AnxWiFiBus : public IOService {
 public:
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	void detach(IOService *provider) override;
 	void free() override;
 	IOWorkLoop *getWorkLoop() const override { return (IOWorkLoop *)wq; }
 	/* The controller's CoreCapture pipes keep us open for as long as it needs them: see createCoreCapture() */

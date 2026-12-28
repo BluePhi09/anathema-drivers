@@ -32,6 +32,10 @@ for d in RE RGE IGC EM GbE ALC AQ BGE MSK VMX; do
 	grep -A3 'void detach(IOService \*provider) override' "Anathema$d/Anathema$d.cpp" | grep -q 'anaPCIAgain(this, provider)' ||
 		{ echo "Anathema$d: every second load by hand finds no card on bus 0"; bad=1; }
 done
+for f in AnathemaWiFi/AnathemaWiFi.cpp AnxWiFi80211/src/AnxWiFiController.cpp; do		# Wi-Fi inside the processor's chipset is on bus 0
+	grep -A4 -E '(void|::)[ ]?detach\(IOService \*provider\)|void AnxWiFiBus::detach' "$f" | grep -q 'anaPCIAgain(this, provider)' ||
+		{ echo "$f: every second load by hand finds no card on bus 0"; bad=1; }
+done
 [ "$n" -gt 0 ] || { echo "no driver found"; exit 1; }
 [ "$bad" = 0 ] && echo "$n drivers let go of a device that is gone"
 exit $bad

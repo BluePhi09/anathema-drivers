@@ -19,6 +19,7 @@
 #include "../../shared/start_again.h"
 #include "../../shared/anx_off.h"
 #include "../../shared/pci_quiet.h"
+#include "../../shared/pci_again.h"
 
 using namespace anxwifi;
 
@@ -80,6 +81,13 @@ void AnxWiFiBus::handleClose(IOService *forClient, IOOptionBits)
 bool AnxWiFiBus::handleIsOpen(const IOService *forClient) const
 {
 	return forClient ? user[0] == forClient || user[1] == forClient : user[0] || user[1];
+}
+
+/* unloaded by hand: the next load must find the card (shared/pci_again.h) */
+void AnxWiFiBus::detach(IOService *provider)
+{
+	IOService::detach(provider);
+	anaPCIAgain(this, provider);
 }
 
 void AnxWiFiBus::free()
