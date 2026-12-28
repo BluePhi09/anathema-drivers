@@ -105,7 +105,7 @@ class AnathemaFB : public IOFramebuffer {
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
 	// does the picture come back after a system sleep
 	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep); }
-	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW || hw.kind == kFBAmd) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW || hw.kind == kFBAmd || hw.kind == kFBSvga) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -1420,7 +1420,7 @@ const AnaScanoutOps AnathemaFB::intelOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
-// The laptop Radeon: a frame show() declines is copied into ordinary pages (cached, so no device memory), and flush() shows them
+// The laptop Radeon and VMware's card: a frame show() declines is copied into ordinary pages (cached, so no device memory), and flush() shows them
 const AnaScanoutOps AnathemaFB::amdOps = {
 	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies,
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
@@ -1432,6 +1432,7 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && fb->hw.kind == kFBAmd && fb->metalOn()) amdFlipPush(&fb->hw);
+	if (fb && fb->hw.kind == kFBSvga && fb->metalOn()) svgaFlipPush(&fb->hw);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }
@@ -1443,6 +1444,7 @@ IOReturn AnathemaFB::opShow(IOService *s, AnaScanoutFrame *f)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && f && fb->hw.kind == kFBIntelHSW) return fb->metalOn() ? intelFlipShow(&fb->hw, f) : kIOReturnUnsupported;
 	if (fb && f && fb->hw.kind == kFBAmd) return fb->metalOn() ? amdFlipShow(&fb->hw, f) : kIOReturnUnsupported;
+	if (fb && f && fb->hw.kind == kFBSvga) return fb->metalOn() ? svgaFlipShow(&fb->hw, f) : kIOReturnUnsupported;
 	if (!fb || fb->hw.kind != kFBVirtio || !f) return kIOReturnUnsupported;
 	return virtioPipeShow(&fb->hw, f);
 }
@@ -1490,7 +1492,8 @@ IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	IOMemoryDescriptor *md = !fb ? nullptr : fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) :
 	                         fb->hw.kind == kFBIntelHSW && fb->metalOn() ? intelFlipMemory(&fb->hw) :
-	                         fb->hw.kind == kFBAmd && fb->metalOn() ? amdFlipMemory(&fb->hw) : nullptr;
+	                         fb->hw.kind == kFBAmd && fb->metalOn() ? amdFlipMemory(&fb->hw) :
+	                         fb->hw.kind == kFBSvga && fb->metalOn() ? svgaFlipMemory(&fb->hw) : nullptr;
 	if (!md || !out) return kIOReturnUnsupported;
 	md->retain();
 	*out = md;
@@ -1543,7 +1546,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	}
 	if (name->isEqualTo(kAnaScanoutGetOps)) {
 		if (!p1) return kIOReturnBadArgument;
-		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW ? &intelOps : hw.kind == kFBAmd ? &amdOps : &scanoutOps;
+		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW ? &intelOps : hw.kind == kFBAmd || hw.kind == kFBSvga ? &amdOps : &scanoutOps;
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
 		return kIOReturnSuccess;
 	}

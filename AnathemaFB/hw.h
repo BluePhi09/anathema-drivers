@@ -119,6 +119,10 @@ bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
 bool svgaOwnWatch(FBHW *h, bool on);
 struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
 void svgaStats(FBHW *h, SvgaStats *st);
+struct AnaScanoutFrame;
+IOReturn svgaFlipShow(FBHW *h, AnaScanoutFrame *f);               // the display pipe's frame; on the way to the screen when it returns
+IOMemoryDescriptor *svgaFlipMemory(FBHW *h);                       // not retained
+void svgaFlipPush(FBHW *h);                                        // the pipe has copied a frame into svgaFlipMemory's
 void svgaStop(FBHW *h);
 void svgaFree(FBHW *h);
 
@@ -153,7 +157,6 @@ void virtioSleep(FBHW *h);
 bool virtioWake(FBHW *h);
 void virtioFree(FBHW *h);
 
-struct AnaScanoutFrame;
 // hw_amd.cpp: the firmware's picture on an AMD laptop's panel, and the display pipe's frames there
 bool amdProbe(FBHW *h);
 bool amdStart(FBHW *h);
