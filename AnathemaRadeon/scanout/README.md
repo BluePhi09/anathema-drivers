@@ -3,7 +3,8 @@
 
 Run `bash tests/run_scanout.sh` from AnathemaRadeon. The executable tests use
 the P0 C parser, the project AnaScanoutFrame definition and synthetic memory.
-The only IOKit stand-in is the IOReturn typedef.
+The IOKit stand-in supplies IOReturn. Minimal host headers also let the
+display guard run with standard C functions and 4 KiB page rounding.
 
 Call `AnaSDMA::discover` with the PCI pair, the discovery blob from that
 same function and caller-owned scratch storage. The two currently modeled
