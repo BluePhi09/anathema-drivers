@@ -9,7 +9,8 @@
  * The bytes on the wire are btfw*.c, tested on the host; here is only what IOKit wants.
  *
  * It also takes a finished adapter away from the service before a sleep in which the port would lose it (btsleep.h), and
- * ends an idle service once that leaves an adapter unopened (btwatch.h).
+ * ends an idle service once that leaves an adapter unopened (btwatch.h). While an adapter is in, the service, and nobody
+ * else, is told the name of a board with USB Bluetooth (btboard.h).
  *
  * Who closes: the thread that loads, or didTerminate() when the device goes away. Closing makes every transfer return, so
  * nobody waits for anybody; the thread keeps this object, the device and the pipes alive until it has ended. */
@@ -34,9 +35,11 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <sys/signal.h>
 #include <sys/time.h>
 #include <sys/uio.h>
+#include <sys/vm.h>              /* current_proc */
 #include <sys/vnode.h>
 #include "../shared/anx_off.h"
 #include "../shared/fw_file.h"
+#include "btboard.h"
 #include "btfw.h"
 #include "btid.h"
 #include "btname.h"
@@ -50,6 +53,8 @@ enum { kBuf = 1024, kIo = 4096, kIn = 512, kVendorIntel = 0x8087, kVendorRealtek
 
 /* on the device object: it lives exactly as long as the chip keeps what we gave it */
 static const char kReady[] = "AnathemaBTReady";
+/* on it too: the service will be told a board's name for it. The launcher of the service (r273/btstub) looks here */
+static const char kBoard[] = "AnathemaBTBoard";
 
 /* the host family has two numbers for it: IOReturn.h's, and kIOUSBTransactionTimeout of USB.h */
 static bool timedOut(IOReturn r) { return r == kIOReturnTimeout || r == (IOReturn)0xe0004051; }
@@ -320,11 +325,124 @@ static void watch(IOUSBHostDevice *d)
 		LOG("nobody uses the adapter: Apple's Bluetooth service (pid %d, runs for %llu s) is ended once, launchd starts it again", pid, age / 1000);
 }
 
+/* ---- the board's name, for the service only (btboard.h) ---- */
+
+extern "C" int csproc_get_platform_binary(proc_t p);    /* XNU bsd/sys/codesign.h; com.apple.kpi.private */
+extern "C" const char *cs_identity_get(proc_t p);
+
+class AnathemaBTBoard : public OSDictionary {
+	OSDeclareDefaultStructors(AnathemaBTBoard)
+public:
+	static AnathemaBTBoard *make();
+	void free() override;
+	using OSDictionary::getObject;
+	OSObject *getObject(const OSSymbol *key) const override;
+
+private:
+	const OSSymbol *key;
+	OSData *name;                   /* goes with this object: who asks us holds us until he has a hold of the answer */
+};
+OSDefineMetaClassAndStructors(AnathemaBTBoard, OSDictionary)
+
+AnathemaBTBoard *AnathemaBTBoard::make()
+{
+	auto *b = new AnathemaBTBoard;
+	if (b && b->initWithCapacity(1)) {
+		b->key = OSSymbol::withCStringNoCopy(BTBOARD_KEY);
+		b->name = OSData::withBytes(BTBOARD_NAME, sizeof BTBOARD_NAME);
+		if (b->key && b->name)
+			return b;
+	}
+	OSSafeReleaseNULL(b);
+	return nullptr;
+}
+
+void AnathemaBTBoard::free()
+{
+	OSSafeReleaseNULL(key);
+	OSSafeReleaseNULL(name);
+	OSDictionary::free();
+}
+
+OSObject *AnathemaBTBoard::getObject(const OSSymbol *k) const
+{
+	if (!k || k != key)
+		return OSDictionary::getObject(k);
+	proc_t p = current_proc();
+	return btboard_tell(csproc_get_platform_binary(p) != 0, cs_identity_get(p)) ? name : nullptr;
+}
+
+/* gBoardLock is taken before gPastLock, never inside it */
+static IOLock *gBoardLock;
+static AnathemaBTBoard *gBoard;         /* ours on the root */
+
+/* before the service may look at `d`. true: the name is there */
+static bool boardOn(IOUSBHostDevice *d)
+{
+	if (!gBoardLock || anxOff("btboard"))
+		return false;
+	IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+	if (!root)
+		return false;
+	IOLockLock(gBoardLock);
+	if (!gBoard) {
+		OSObject *name = root->copyProperty(BTBOARD_KEY), *in = root->copyProperty(BTBOARD_IN);
+		if (!btboard_free(name, in))
+			LOG("the PC has %s already, left as it is", name ? "a board name" : "a " BTBOARD_IN);
+		else if ((gBoard = AnathemaBTBoard::make()) && !root->setProperty(BTBOARD_IN, gBoard))
+			OSSafeReleaseNULL(gBoard);
+		else if (gBoard)
+			LOG("the Bluetooth service, and nobody else, is told the board name " BTBOARD_NAME);
+		OSSafeReleaseNULL(name);
+		OSSafeReleaseNULL(in);
+	}
+	bool is = gBoard != nullptr;
+	if (is)
+		d->setProperty(kBoard, kOSBooleanTrue);
+	IOLockUnlock(gBoardLock);
+	root->release();
+	return is;
+}
+
+/* true: the name is still there. It goes with the last adapter, or `now` */
+static bool boardStays(bool now)
+{
+	if (!gBoardLock)
+		return false;
+	IOLockLock(gBoardLock);
+	bool any = false;
+	OSDictionary *m = gBoard ? IOService::serviceMatching("IOUSBHostDevice") : nullptr;
+	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+	while (OSObject *o = it ? it->getNextObject() : nullptr) {
+		auto *d = OSDynamicCast(IOUSBHostDevice, o);
+		if (!d || d->isInactive() || d->getProperty(kBoard) != kOSBooleanTrue)
+			continue;
+		any = true;
+		if (now)
+			d->removeProperty(kBoard);
+	}
+	OSSafeReleaseNULL(it);
+	OSSafeReleaseNULL(m);
+	if (gBoard && (now || !any)) {
+		IORegistryEntry *root = IORegistryEntry::fromPath("/", gIODTPlane);
+		if (root) {
+			root->removeProperty(BTBOARD_IN);
+			root->release();
+			OSSafeReleaseNULL(gBoard);
+			LOG("no adapter: the board name is gone");
+		}
+	}
+	bool stays = gBoard != nullptr;
+	IOLockUnlock(gBoardLock);
+	return stays;
+}
+
 /* runs while the service has an adapter, and a minute longer; the kext stays loaded that long */
 static void guard(void *, wait_result_t)
 {
 	IONotifier *n = registerSleepWakeInterest(sleepHeard, nullptr), *l = registerPrioritySleepWakeInterest(sleepHeard, &gSleep);
 	uint64_t none = 0;
+	bool named = true;              /* perhaps */
 	IOLockLock(gPastLock);
 	while (n && l) {
 		IOUSBHostDevice *d = gOut;
@@ -357,10 +475,20 @@ static void guard(void *, wait_result_t)
 			if (gPull || gOut != d || d->isInactive())
 				continue;
 		}
-		if (gOut || gSleep.asleep)
+		if (gOut || gSleep.asleep) {
 			none = 0;
+			named = true;
+		}
 		else if (!none)
 			none = nowMs();
+		else if (named && nowMs() - none >= BTBOARD_GONE_MS) {
+			IOLockUnlock(gPastLock);
+			named = boardStays(false);
+			IOLockLock(gPastLock);
+			if (named)              /* a second adapter */
+				none = 0;
+			continue;
+		}
 		else if (nowMs() - none > kGuardMs)
 			break;
 		uint64_t end;
@@ -375,8 +503,10 @@ static void guard(void *, wait_result_t)
 		n->remove();
 	if (l)
 		l->remove();
-	if (!n || !l)
+	if (!n || !l) {
 		LOG("not told of sleep, Bluetooth may be dead after one");
+		boardStays(true);       /* nobody would take it away with the adapter */
+	}
 	OSSafeReleaseNULL(d);
 	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 	addWorker(-1);
@@ -388,7 +518,7 @@ static void guard(void *, wait_result_t)
 static void given(IOUSBHostDevice *d, bool ours)
 {
 	bool sleep = ours && !anxOff("btsleep"), look = !anxOff("btwatch");
-	if (!sleep && !look)
+	if (!boardOn(d) && !sleep && !look)
 		return;
 	d->retain();
 	IOLockLock(gPastLock);
@@ -424,6 +554,7 @@ static void given(IOUSBHostDevice *d, bool ours)
 	gOut = nullptr;
 	IOLockUnlock(gPastLock);
 	OSSafeReleaseNULL(old);
+	boardStays(true);
 	addWorker(-1);
 	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 }
@@ -610,13 +741,15 @@ bool AnathemaBTFirmware::init(OSDictionary *d)
 {
 	if (!super::init(d))
 		return false;
-	if (!gPastLock) {
-		IOLock *l = IOLockAlloc();
-		if (l && !OSCompareAndSwapPtr(nullptr, l, &gPastLock))
-			IOLockFree(l);
-	}
+	IOLock **const locks[] = { &gPastLock, &gBoardLock };
+	for (auto to : locks)
+		if (!*to) {
+			IOLock *l = IOLockAlloc();
+			if (l && !OSCompareAndSwapPtr(nullptr, l, to))
+				IOLockFree(l);
+		}
 	lock = IOLockAlloc();
-	return lock && gPastLock;
+	return lock && gPastLock && gBoardLock;
 }
 
 void AnathemaBTFirmware::free()
@@ -1104,6 +1237,9 @@ extern "C" void btfwStop(void)
 	IOSleep(100);                   /* the last thread has a few instructions of ours left after its unlock */
 	IOLockFree(gPastLock);
 	gPastLock = nullptr;
+	if (gBoardLock)
+		IOLockFree(gBoardLock);
+	gBoardLock = nullptr;
 }
 
 bool AnathemaBTFirmware::endLoad()
