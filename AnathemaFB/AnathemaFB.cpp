@@ -813,10 +813,11 @@ IOService *AnathemaFB::accelerator()
 	return found;
 }
 
-// IOGraphics shows an accelerator the GPU's framebuffers (requestProbe) once for each controller and counts the attempt even when no accelerator was there
-// yet. Grouped framebuffers (IOFBDependentID) have their controller from start on, so an accelerator that comes later than the attempt never saw them:
-// no display pipe on any output, no flips, black shadows (HD 4600 with 3 outputs). A framebuffer alone gets its controller in the first open and is
-// asked for there. So a group asks once more itself. This runs in open, where IOGraphics asks too and with the same locks held.
+// IOGraphics shows an accelerator the GPU's framebuffers (requestProbe) once for each controller. On a real HD 4600 with 3 grouped outputs
+// (IOFBDependentID) the accelerator was never shown any: no display pipe on any output, no flips, black shadows. Asked again from the first
+// open, it got all three in every start so far (6). Why macOS's own attempt misses it there isn't known: an accelerator that comes late is not enough,
+// in a VM with virtio's 3 outputs and an accelerator 4 s late the pipes came without this. A framebuffer alone gets its controller in the
+// first open and is asked for there. This runs in open, where IOGraphics asks too and with the same locks held.
 void AnathemaFB::showToAccelerator()
 {
 	if (hw.head || !getProperty("IOFBDependentID")) return;
