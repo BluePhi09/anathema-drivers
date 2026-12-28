@@ -25,6 +25,7 @@ that has been seen, on at least one machine or card, not on every card named. An
 | [AnathemaIX](AnathemaIX/README.md) | Intel 10 gigabit Ethernet: 82599, X540, X550 | emulated device only | yes | no real PC has run it yet |
 | [AnathemaMSK](AnathemaMSK) | Marvell Yukon 2 gigabit Ethernet | emulated device only | yes | no real PC has run it yet |
 | [AnathemaVMX](AnathemaVMX/README.md) | the network card of VMware's virtual machines (vmxnet3) | emulated device only | yes | no real PC has run it yet |
+| [AnathemaRNDIS](AnathemaRNDIS) | internet from a phone on the USB cable, for phones that use RNDIS (Android before 14) | emulated device only | yes | no real phone has run it yet |
 | [AnathemaAXEN](AnathemaAXEN) | USB Ethernet adapters with an ASIX AX88178A or AX88179 | emulated device only | no | waits for the loader's reset of the USB controllers to be seen with a real keyboard: without it QEMU's controller wrote into the kernel's memory, a panic in 15 of 15 VMs with this driver (2026-12-23); simulated only |
 | [AnathemaHDA](AnathemaHDA/README.md) | sound on the mainboard (HD Audio) | somebody's PC | yes |  |
 | [AnathemaSD](AnathemaSD) | SD card readers: Realtek PCI Express readers and standard ones (SDHCI) | emulated device only | yes | no real PC has run it yet |

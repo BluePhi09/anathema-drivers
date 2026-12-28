@@ -23,7 +23,9 @@
  * driver for it. The IOKit side follows AnathemaAXEN:
  *  - our personality matches the RNDIS control interface; its data interface is the next one of the same device
  *  - control messages are synchronous and only sent from our work loop (or start), never from a completion
- *  - bulk transfers are asynchronous; disable() and willTerminate() clear `enabled`, then abort the pipes
+ *  - every series of control messages has a time budget (begin()): a phone that is silent costs half a second
+ *  - bulk transfers are asynchronous; halt() and willTerminate() clear `running`, then abort the pipes
+ *  - a halted pipe is cleared, and a phone that lost its settings or its power over a sleep is set up again by the tick
  * One frame per transmit transfer; a receive transfer may hold several. No checksum offload. */
 
 #include <IOKit/IOLib.h>
@@ -43,6 +45,8 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <libkern/OSByteOrder.h>
 #include <sys/kpi_mbuf.h>
 #include <net/kpi_interface.h>
+#include "../shared/anx_off.h"
+#include "../shared/net_card.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaRNDIS: " fmt "\n", ##__VA_ARGS__)
 
@@ -63,9 +67,14 @@ enum {
     kMaxFrame = 1518,
     kTxBufSize = kHdrLen + kMaxFrame + 1,
     kCtrlLen = 1024,            /* OpenBSD's RNDIS_RESPONSE_LEN */
-    kCtrlTimeoutMs = 2000,
+    kCtrlTimeoutMs = 500,
+    kMaxEmpty = 1000,           /* transfers in a second without one good frame, before the next has to wait for the timer */
+    kMaxHalts = 5,              /* halts of a pipe without a good transfer in between, before the phone is set up again */
     kTxTimeoutMs = 5000,
 };
+
+/* what came of a control message. Refused: the phone answered, but not with success */
+enum Answer { kDone, kRefused, kNoAnswer };
 
 class AnathemaRNDIS;
 
@@ -86,6 +95,8 @@ public:
     void free() override;
     bool willTerminate(IOService *provider, IOOptionBits options) override;
     bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override;
+    IOReturn registerWithPolicyMaker(IOService *policyMaker) override;
+    IOReturn setPowerState(unsigned long state, IOService *policyMaker) override;
 
     bool createWorkLoop() override;
     IOWorkLoop *getWorkLoop() const override;
@@ -123,26 +134,55 @@ private:
     RndisSlot *txFree;
     IOSimpleLock *txLock;
     volatile bool txStalled;
-    volatile bool enabled;
+    bool enabled;               /* the interface is up */
+    volatile bool running;      /* the phone is set up and transfers go */
+    volatile bool gone, asleep; /* no request and no transfer any more */
     bool promisc, linkUp;
-    uint32_t requestId, rxErrors, ctrlErrors;
+    uint32_t never;             /* stands in for net_card's status register: always "answers" */
+    AnaCard card;               /* when to try again */
+    uint32_t leftMs;            /* of this series of messages */
+    bool cut;                   /* the series is over: one was not answered */
+    bool said;                  /* the first failure of this trouble is in the log */
+    uint32_t deaf;              /* seconds in a row without an answer */
+    bool canReadFilter, lost;   /* the phone tells its packet filter; a second ago it was not ours */
+    volatile bool haltIn, haltOut, txStuck;
+    bool aborted;               /* clear both pipes before the next start */
+    uint32_t haltsIn, haltsOut;
+    volatile uint32_t emptyRx;
+    uint64_t lastSecond;
+    uint32_t requestId;
+    /* published as the "RNDIS Counters" property once a second for ioreg */
+    volatile uint32_t nRxDone, nRxFail, nTxDone, nTxFail, nUp, upStep, nUnhalt, nSeconds, reqErr, haltErr;
     IOEthernetAddress macAddr;
     uint8_t ctrlBuf[kCtrlLen];
 
+    void begin(uint32_t ms) { leftMs = ms; cut = gone || asleep; }
+    void nap(uint32_t ms);
+    void spent(uint64_t since);
     IOReturn encapsulated(bool in, void *buf, uint16_t len, uint32_t &done);
-    bool command(uint32_t *msg, uint32_t len);
-    bool rndisInit();
-    bool query(uint32_t oid, void *out, uint32_t len);
-    bool set32(uint32_t oid, uint32_t value);
-    void setFilter();
+    Answer command(uint32_t *msg, uint32_t len);
+    Answer rndisInit();
+    Answer query(uint32_t oid, void *out, uint32_t len);
+    Answer set32(uint32_t oid, uint32_t value);
+    uint32_t filter() const;
     void checkLink();
+    bool readMac();
+
+    bool up();
+    void halt();
+    void fault(const char *why);
+    void second();
+    bool failed();
+    bool clearHalts();
+    bool unhalt(IOUSBHostPipe *pipe, const char *which);
+    void publishCounters();
 
     bool findData(IOUSBHostDevice *dev);
     bool allocSlot(RndisSlot &s, size_t bytes, IOUSBHostCompletionAction action);
     void armRx(RndisSlot *s);
     void abortPipes();
     void closeInterfaces();
-    void parseRx(const uint8_t *buf, uint32_t len);
+    bool parseRx(const uint8_t *buf, uint32_t len);
 
     static void rxDone(void *owner, void *param, IOReturn status, uint32_t bytes);
     static void txDone(void *owner, void *param, IOReturn status, uint32_t bytes);
@@ -154,7 +194,23 @@ OSDefineMetaClassAndStructors(AnathemaRNDIS, IOEthernetController)
 
 /* ---- control messages: SEND_ENCAPSULATED_COMMAND and GET_ENCAPSULATED_RESPONSE of CDC */
 
+void AnathemaRNDIS::nap(uint32_t ms) {
+    if (cut) return;
+    IOSleep(ms);
+    leftMs -= ms < leftMs ? ms : leftMs;
+}
+
+void AnathemaRNDIS::spent(uint64_t since) {
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - since, &ns);
+    uint64_t ms = ns / 1000000;
+    leftMs -= ms < leftMs ? (uint32_t)ms : leftMs;
+}
+
 IOReturn AnathemaRNDIS::encapsulated(bool in, void *buf, uint16_t len, uint32_t &done) {
+    done = 0;
+    if (gone || asleep || !leftMs) cut = true;
+    if (cut) return kIOReturnNotResponding;
     StandardUSB::DeviceRequest req;
     req.bmRequestType = (in ? kDeviceRequestDirectionIn : kDeviceRequestDirectionOut) |
                         kDeviceRequestTypeClass | kDeviceRequestRecipientInterface;
@@ -162,84 +218,106 @@ IOReturn AnathemaRNDIS::encapsulated(bool in, void *buf, uint16_t len, uint32_t 
     req.wValue = 0;
     req.wIndex = ctlNumber;
     req.wLength = len;
-    done = 0;
-    return ctl->deviceRequest(req, buf, done, kCtrlTimeoutMs);
+    uint64_t t = mach_absolute_time();
+    IOReturn r = ctl->deviceRequest(req, buf, done, leftMs < kCtrlTimeoutMs ? leftMs : kCtrlTimeoutMs);
+    spent(t);
+    /* "nothing for you" costs nothing and says nothing about the next request. Anything else does. */
+    if (r != kIOReturnSuccess && r != kUSBHostReturnPipeStalled && r != kIOReturnUnderrun) cut = true;
+    if (r != kIOReturnSuccess) reqErr = r;
+    return r;
 }
 
 /* sends one message (its request id is filled in here) and leaves the matching completion in ctrlBuf */
-bool AnathemaRNDIS::command(uint32_t *msg, uint32_t len) {
+Answer AnathemaRNDIS::command(uint32_t *msg, uint32_t len) {
     uint32_t type = OSSwapLittleToHostInt32(msg[0]), id = ++requestId, done;
     msg[2] = OSSwapHostToLittleInt32(id);
     IOReturn r = encapsulated(false, msg, (uint16_t)len, done);
-    if (r != kIOReturnSuccess) {
-        if (ctrlErrors++ < 20) LOG("command %u failed: 0x%x", type, r);
-        return false;
-    }
-    /* a phone may answer "nothing yet" for a while, and may have other messages queued before ours */
-    for (int tries = 0; tries < 100; tries++) {
-        bzero(ctrlBuf, sizeof(ctrlBuf));
-        r = encapsulated(true, ctrlBuf, sizeof(ctrlBuf), done);
-        if (r == kIOReturnSuccess && done >= 16 && done <= sizeof(ctrlBuf)) {
-            uint32_t got = OSReadLittleInt32(ctrlBuf, 0);
-            if (got == (type | kMsgCmplt) && OSReadLittleInt32(ctrlBuf, 8) == id) {
-                uint32_t status = OSReadLittleInt32(ctrlBuf, 12);
-                if (status && ctrlErrors++ < 20) LOG("command %u: status 0x%x", type, status);
-                return status == 0;
+    if (r == kIOReturnSuccess) {
+        /* a phone may answer "nothing yet" for a while, and may have other messages queued before ours */
+        for (int tries = 0; !cut; tries++) {
+            bzero(ctrlBuf, sizeof(ctrlBuf));
+            r = encapsulated(true, ctrlBuf, sizeof(ctrlBuf), done);
+            if (r == kIOReturnSuccess && done >= 12 && done <= sizeof(ctrlBuf)) {     /* KEEPALIVE has 12 bytes */
+                uint32_t got = OSReadLittleInt32(ctrlBuf, 0);
+                if (done >= 16 && got == (type | kMsgCmplt) && OSReadLittleInt32(ctrlBuf, 8) == id) {
+                    uint32_t status = OSReadLittleInt32(ctrlBuf, 12);
+                    if (status && !said) { said = true; LOG("message %u: status 0x%x", type, status); }
+                    return status ? kRefused : kDone;
+                }
+                if (got == kMsgKeepalive) {
+                    uint32_t k[4] = { OSSwapHostToLittleInt32(kMsgKeepalive | kMsgCmplt), OSSwapHostToLittleInt32(16), 0, 0 };
+                    memcpy(&k[2], ctrlBuf + 8, 4);
+                    encapsulated(false, k, 16, done);
+                }
             }
-            if (got == kMsgKeepalive) {
-                uint32_t k[4] = { OSSwapHostToLittleInt32(kMsgKeepalive | kMsgCmplt), OSSwapHostToLittleInt32(16),
-                                  OSReadLittleInt32(ctrlBuf, 8), 0 };
-                k[2] = OSSwapHostToLittleInt32(k[2]);
-                encapsulated(false, k, 16, done);
-            }
-        } else if (r == kIOReturnNotResponding || r == kIOReturnNoDevice || r == kIOReturnAborted) {
-            break;
+            nap(tries < 10 ? 2 : 20);
         }
-        IOSleep(tries < 10 ? 2 : 20);
+    } else if (!cut) {
+        return kRefused;
     }
-    if (ctrlErrors++ < 20) LOG("command %u: no answer", type);
-    return false;
+    cut = true;
+    if (!said && !gone && !asleep) { said = true; LOG("message %u: no answer (0x%x)", type, r); }
+    return kNoAnswer;
 }
 
-bool AnathemaRNDIS::rndisInit() {
+Answer AnathemaRNDIS::rndisInit() {
     uint32_t m[6] = { OSSwapHostToLittleInt32(kMsgInit), OSSwapHostToLittleInt32(24), 0,
                       OSSwapHostToLittleInt32(1), OSSwapHostToLittleInt32(0), OSSwapHostToLittleInt32(kRxBufSize) };
     return command(m, sizeof(m));
 }
 
-bool AnathemaRNDIS::query(uint32_t oid, void *out, uint32_t len) {
+Answer AnathemaRNDIS::query(uint32_t oid, void *out, uint32_t len) {
     uint32_t m[7] = { OSSwapHostToLittleInt32(kMsgQuery), OSSwapHostToLittleInt32(28), 0,
                       OSSwapHostToLittleInt32(oid), 0, 0, 0 };
-    if (!command(m, sizeof(m))) return false;
+    Answer a = command(m, sizeof(m));
+    if (a != kDone) return a;
     uint32_t n = OSReadLittleInt32(ctrlBuf, 16), off = OSReadLittleInt32(ctrlBuf, 20);
     /* the offset counts from the request id, at byte 8 */
-    if (n < len || off > kCtrlLen - 8 || len > kCtrlLen - 8 - off) return false;
+    if (n < len || off > kCtrlLen - 8 || len > kCtrlLen - 8 - off) return kRefused;
     memcpy(out, ctrlBuf + 8 + off, len);
-    return true;
+    return kDone;
 }
 
-bool AnathemaRNDIS::set32(uint32_t oid, uint32_t value) {
+Answer AnathemaRNDIS::set32(uint32_t oid, uint32_t value) {
     uint32_t m[8] = { OSSwapHostToLittleInt32(kMsgSet), OSSwapHostToLittleInt32(32), 0, OSSwapHostToLittleInt32(oid),
                       OSSwapHostToLittleInt32(4), OSSwapHostToLittleInt32(20), 0, OSSwapHostToLittleInt32(value) };
     return command(m, sizeof(m));
 }
 
-void AnathemaRNDIS::setFilter() {
-    uint32_t f = kFilterDirected | kFilterMulticast | kFilterAllMulticast | kFilterBroadcast;
-    if (promisc) f |= kFilterPromiscuous;
-    set32(kOidFilter, f);
+uint32_t AnathemaRNDIS::filter() const {
+    return kFilterDirected | kFilterMulticast | kFilterAllMulticast | kFilterBroadcast | (promisc ? kFilterPromiscuous : 0);
 }
 
 void AnathemaRNDIS::checkLink() {
-    uint32_t state = 0;
-    /* 0 = connected. A device without the object is taken as connected */
-    bool up = !query(kOidMediaStatus, &state, 4) || state == 0;
-    if (up == linkUp) return;
-    linkUp = up;
-    if (up) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 100000000);
+    bool is = linkUp;
+    for (int same = 0, i = 0; same < 2; i++) {      /* one odd answer is no news: a change counts once it reads the same twice */
+        uint32_t state = 0;
+        Answer a = query(kOidMediaStatus, &state, 4);
+        state = OSSwapLittleToHostInt32(state);
+        if (a == kNoAnswer || i == 6) return;
+        if (a == kDone && state > 1) { same = 0; continue; }
+        bool now = a == kRefused || state == 0;     /* 0 = connected. A device without the object is taken as connected */
+        if (now == linkUp) return;
+        same = now == is ? same + 1 : 1;
+        is = now;
+    }
+    linkUp = is;
+    if (linkUp) setLinkStatus(kIONetworkLinkValid | kIONetworkLinkActive, medium, 100000000);
     else setLinkStatus(kIONetworkLinkValid);
-    LOG("link %s", up ? "up" : "down");
-    if (up && queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+    LOG("link %s", linkUp ? "up" : "down");
+    if (linkUp && queue) queue->service(IOBasicOutputQueue::kServiceAsync);
+}
+
+/* the address the phone wants this end of the cable to have */
+bool AnathemaRNDIS::readMac() {
+    static const uint32_t oids[2] = { kOidPermanentAddr, kOidCurrentAddr };
+    for (uint32_t oid : oids) {
+        uint8_t m[6];
+        if (query(oid, m, 6) != kDone || (m[0] & 1) || !(m[0] | m[1] | m[2] | m[3] | m[4] | m[5])) continue;
+        memcpy(macAddr.bytes, m, 6);
+        return true;
+    }
+    return false;
 }
 
 /* ---- transfers */
@@ -257,21 +335,24 @@ bool AnathemaRNDIS::allocSlot(RndisSlot &s, size_t bytes, IOUSBHostCompletionAct
 }
 
 void AnathemaRNDIS::armRx(RndisSlot *s) {
-    if (!enabled || !__sync_bool_compare_and_swap(&s->armed, 0, 1)) return;
+    /* the completion and the tick both re-arm: only one of them may own the buffer */
+    if (!running || gone || haltIn || !__sync_bool_compare_and_swap(&s->armed, 0, 1)) return;
     IOReturn r = pipeIn->io(s->md, kRxBufSize, &s->done, 0);
     if (r != kIOReturnSuccess) {
+        nRxFail++;
+        if (r != kIOReturnNoMemory && r != kIOReturnAborted) haltIn = true;     /* the tick clears it and tries again */
         __sync_lock_release(&s->armed);
-        if (rxErrors++ < 20) LOG("bulk-in io failed: 0x%x", r);
     }
 }
 
 void AnathemaRNDIS::abortPipes() {
+    aborted = true;
     if (pipeIn) pipeIn->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
     if (pipeOut) pipeOut->abort(IOUSBHostIOSource::kAbortSynchronous, kIOReturnAborted);
 }
 
-/* urndis_decap: messages one after the other, every length checked against what arrived */
-void AnathemaRNDIS::parseRx(const uint8_t *buf, uint32_t len) {
+/* false: not one good frame. urndis_decap: messages one after the other, every length checked against what arrived */
+bool AnathemaRNDIS::parseRx(const uint8_t *buf, uint32_t len) {
     uint32_t packets = 0, bytes = 0, errors = 0, pos = 0;
     while (len - pos >= kHdrLen) {
         const uint8_t *p = buf + pos;
@@ -304,37 +385,206 @@ void AnathemaRNDIS::parseRx(const uint8_t *buf, uint32_t len) {
     }
     /* IONetworkingFamily on 27 no longer feeds the BSD counters (netstat) itself */
     if (packets || errors) ifnet_stat_increment_in(netif->getIfnet(), packets, bytes, errors);
+    return packets != 0;
 }
 
 void AnathemaRNDIS::rxDone(void *owner, void *param, IOReturn status, uint32_t bytes) {
     AnathemaRNDIS *me = (AnathemaRNDIS *)owner;
     RndisSlot *s = (RndisSlot *)param;
-    if (status == kIOReturnSuccess && me->enabled && bytes <= kRxBufSize) me->parseRx(s->va, bytes);
-    __sync_lock_release(&s->armed);
-    if (!me->enabled) return;
     if (status == kIOReturnSuccess) {
-        me->armRx(s);
-    } else if (status != kIOReturnAborted && me->rxErrors++ < 20) {
-        LOG("bulk-in error 0x%x", status);      /* the tick re-arms, so a dead device cannot spin us */
+        me->nRxDone++;
+        if (me->running) me->emptyRx = bytes <= kRxBufSize && me->parseRx(s->va, bytes) ? 0 : me->emptyRx + 1;
+    } else {
+        me->nRxFail++;
+        if (status != kIOReturnAborted) me->haltIn = true;     /* an endpoint halts at any error */
+    }
+    __sync_lock_release(&s->armed);     /* the buffer is ours again only after parsing */
+    if (!me->running) return;
+    if (status == kIOReturnSuccess) {
+        me->haltsIn = 0;
+        /* a device that sends nothing useful as fast as it can may not have a processor for itself */
+        if (me->emptyRx < kMaxEmpty) me->armRx(s);
+    } else if (status != kIOReturnAborted) {
+        if (me->stats) me->stats->inputErrors++;
+        if (!me->haltsIn) me->timer->setTimeoutMS(20);  /* the first one is cleared at once, the next ones by the tick */
     }
 }
 
 void AnathemaRNDIS::txDone(void *owner, void *param, IOReturn status, uint32_t) {
     AnathemaRNDIS *me = (AnathemaRNDIS *)owner;
     RndisSlot *s = (RndisSlot *)param;
-    if (status != kIOReturnSuccess && status != kIOReturnAborted && me->stats) me->stats->outputErrors++;
+    if (status == kIOReturnSuccess) {
+        me->nTxDone++;
+        me->haltsOut = 0;
+    } else {
+        me->nTxFail++;
+        if (status != kIOReturnAborted) {
+            if (me->stats) me->stats->outputErrors++;
+            if (status == kIOReturnTimeout) me->txStuck = true;     /* five seconds for one frame */
+            me->haltOut = true;
+            if (me->running && !me->haltsOut) me->timer->setTimeoutMS(20);
+        }
+    }
     IOSimpleLockLock(me->txLock);
     s->next = me->txFree;
     me->txFree = s;
     bool kick = me->txStalled;
     me->txStalled = false;
     IOSimpleLockUnlock(me->txLock);
-    if (kick && me->enabled) me->queue->service(IOBasicOutputQueue::kServiceAsync);
+    if (kick && me->running) me->queue->service(IOBasicOutputQueue::kServiceAsync);
 }
 
+/* ---- trouble: everything here runs on our work loop, and follows AnathemaAXEN */
+
+/* A halted pipe, the phone's end and the controller's. macOS refuses CLEAR_FEATURE(ENDPOINT_HALT) from a driver: only
+ * clearStall(true) may send it, and that one waits five seconds for a phone that is silent. So a question of ours, with
+ * our own short time-out, goes first. */
+bool AnathemaRNDIS::unhalt(IOUSBHostPipe *pipe, const char *which) {
+    uint32_t state;
+    if (query(kOidMediaStatus, &state, 4) == kNoAnswer) return false;
+    uint64_t t = mach_absolute_time();
+    IOReturn r = pipe->clearStall(true);    /* gives every pending transfer back, too */
+    spent(t);
+    nUnhalt++;
+    haltErr = r;
+    /* the phone itself refuses the request (QEMU's device always does): our side can still start over. If the endpoint
+     * is halted after all, the next transfer says so and kMaxHalts counts it */
+    if (r == kUSBHostReturnPipeStalled) r = pipe->clearStall(false);
+    if (r == kIOReturnSuccess) return true;
+    cut = true;
+    if (!said && !gone && !asleep) LOG("the %s pipe stays halted: 0x%x", which, r);
+    said = true;
+    return false;
+}
+
+/* false: this does not help any more */
+bool AnathemaRNDIS::clearHalts() {
+    if (txStuck) return false;
+    if (haltIn) {
+        if (haltsIn++ >= kMaxHalts) return false;
+        if (unhalt(pipeIn, "receive")) haltIn = false;
+    }
+    if (haltOut) {
+        if (haltsOut++ >= kMaxHalts) return false;
+        if (unhalt(pipeOut, "send")) haltOut = false;
+    }
+    return true;
+}
+
+/* INITIALIZE again each time: the phone may have lost its power, or its patience. false: not usable, or no answer */
+bool AnathemaRNDIS::up() {
+    begin(2000);
+    nUp++;
+    upStep = 1;
+    if (rndisInit() != kDone) return false;
+    upStep = 2;
+    /* a pipe whose transfers were aborted can take new ones and never complete any (AnathemaAXEN): clear both */
+    if (aborted) haltIn = haltOut = true;
+    if (haltIn && unhalt(pipeIn, "receive")) haltIn = false;
+    if (haltOut && unhalt(pipeOut, "send")) haltOut = false;
+    if (haltIn || haltOut) return false;
+    upStep = 3;
+    if (set32(kOidFilter, filter()) != kDone) return false;
+    uint32_t f = 0;
+    Answer a = query(kOidFilter, &f, 4);
+    if (a == kNoAnswer) return false;
+    canReadFilter = a == kDone && OSSwapLittleToHostInt32(f) == filter();
+    upStep = 0;
+    aborted = lost = txStuck = false;
+    deaf = haltsIn = haltsOut = emptyRx = 0;
+    running = true;
+    for (RndisSlot &s : rx) armRx(&s);
+    checkLink();
+    return true;
+}
+
+void AnathemaRNDIS::halt() {
+    running = false;
+    abortPipes();       /* every transmit buffer is back after this */
+    txStalled = false;
+    if (linkUp) LOG("link down");
+    linkUp = false;
+    setLinkStatus(kIONetworkLinkValid);
+    if (queue) queue->service(IOBasicOutputQueue::kServiceAsync);   /* outputPacket drops what waits */
+}
+
+/* asked again every 8 s at the latest: a phone that is pulled out is gone by itself, a silent one costs half a second */
+bool AnathemaRNDIS::failed() {
+    bool say = anaFailed(&card);
+    if (card.pause > 8) card.pause = card.next = 8;
+    return say;
+}
+
+void AnathemaRNDIS::fault(const char *why) {
+    if (!card.pause) LOG("%s: phone set up again", why);
+    said = true;
+    bool now = anaTrouble(&card);
+    halt();
+    if (now) up();      /* if it fails, second() tries again */
+}
+
+void AnathemaRNDIS::second() {
+    if (!running) {
+        if (anaAgain(&card) && !up() && failed()) LOG("the phone cannot be set up, trying again now and then");
+        return;
+    }
+    anaFine(&card);
+    if (!card.pause) said = false;
+    begin(700);
+    checkLink();
+    uint32_t f = 0;
+    Answer a = canReadFilter && !cut ? query(kOidFilter, &f, 4) : kDone;
+    if (cut) {
+        if (++deaf >= 3) fault("the phone does not answer");
+        return;
+    }
+    deaf = 0;
+    bool odd = canReadFilter && (a != kDone || OSSwapLittleToHostInt32(f) != filter());
+    if (odd && lost) { fault("the phone lost its settings"); return; }
+    lost = odd;
+}
+
+/* once a second, and right away when a pipe halts */
+void AnathemaRNDIS::tick(IOTimerEventSource *src) {
+    if (!enabled || gone || asleep) return;
+    uint64_t ns;
+    absolutetime_to_nanoseconds(mach_absolute_time() - lastSecond, &ns);
+    if (running && (haltIn || haltOut || txStuck)) {
+        begin(700);
+        if (!clearHalts()) fault(txStuck ? "sending stands still" : "transfers fail");
+    }
+    if (ns >= 900000000ull) {
+        lastSecond = mach_absolute_time();
+        emptyRx = 0;
+        second();
+        nSeconds++;
+        publishCounters();
+    }
+    for (RndisSlot &s : rx) armRx(&s);
+    src->setTimeoutMS(1000);
+}
+
+void AnathemaRNDIS::publishCounters() {
+    const struct { const char *k; uint32_t v; } c[] = {
+        {"rx done", nRxDone}, {"rx failed", nRxFail}, {"tx done", nTxDone}, {"tx failed", nTxFail}, {"seconds", nSeconds},
+        {"runs", running}, {"starts", nUp}, {"start stopped at", upStep}, {"pause", card.pause},
+        {"halted", (uint32_t)(haltIn | haltOut << 1)}, {"halts cleared", nUnhalt}, {"last halt answer", haltErr},
+        {"last request error", reqErr}, {"tells its filter", canReadFilter},
+    };
+    OSDictionary *d = OSDictionary::withCapacity(14);
+    if (!d) return;
+    for (auto &e : c) {
+        OSNumber *n = OSNumber::withNumber(e.v, 32);
+        if (n) { d->setObject(e.k, n); n->release(); }
+    }
+    setProperty("RNDIS Counters", d);
+    d->release();
+}
+
+/* called by the gated output queue, so on our work loop */
 UInt32 AnathemaRNDIS::outputPacket(mbuf_t m, void *) {
     size_t len = mbuf_pkthdr_len(m);
-    if (!enabled || !linkUp || len < 14 || len > kMaxFrame) {
+    if (!running || !linkUp || len < 14 || len > kMaxFrame) {
         freePacket(m);
         if (stats) stats->outputErrors++;
         return kIOReturnOutputDropped;
@@ -356,25 +606,21 @@ UInt32 AnathemaRNDIS::outputPacket(mbuf_t m, void *) {
     /* a transfer that ends on a packet boundary would not end at all: one byte more, outside the message's data */
     if (outMaxPacket && total % outMaxPacket == 0) s->va[total++] = 0;
     OSWriteLittleInt32(s->va, 4, total);
-    if (!copied || pipeOut->io(s->md, total, &s->done, kTxTimeoutMs) != kIOReturnSuccess) {
+    IOReturn r = copied ? pipeOut->io(s->md, total, &s->done, kTxTimeoutMs) : kIOReturnNoMemory;
+    if (r != kIOReturnSuccess) {
         IOSimpleLockLock(txLock);
         s->next = txFree;
         txFree = s;
         IOSimpleLockUnlock(txLock);
         if (stats) stats->outputErrors++;
+        if (r != kIOReturnNoMemory && r != kIOReturnAborted && !haltOut) {
+            haltOut = true;
+            if (!haltsOut) timer->setTimeoutMS(20);
+        }
         return kIOReturnOutputDropped;
     }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
-}
-
-/* once a second on our work loop */
-void AnathemaRNDIS::tick(IOTimerEventSource *src) {
-    if (!enabled) return;
-    checkLink();
-    for (RndisSlot &s : rx) armRx(&s);
-    if (rxErrors) rxErrors--;
-    src->setTimeoutMS(1000);
 }
 
 /* ---- IOKit glue */
@@ -391,7 +637,7 @@ IOOutputQueue *AnathemaRNDIS::createOutputQueue() { return IOGatedOutputQueue::w
 /* the data interface is the control interface's neighbour (an interface association of two); its nub may come a
  * moment after ours */
 bool AnathemaRNDIS::findData(IOUSBHostDevice *dev) {
-    for (int tries = 0; tries < 100 && !data; tries++) {
+    for (int tries = 0; tries < 100 && !data && !gone; tries++) {
         OSIterator *it = dev->getChildIterator(gIOServicePlane);
         if (!it) return false;
         while (OSObject *o = it->getNextObject()) {
@@ -410,6 +656,8 @@ bool AnathemaRNDIS::findData(IOUSBHostDevice *dev) {
 }
 
 bool AnathemaRNDIS::start(IOService *provider) {
+    if (anxOff("rndis")) return false;
+    card.alive = &never;
     ctl = OSDynamicCast(IOUSBHostInterface, provider);
     if (!ctl) return false;
     ctl->retain();
@@ -424,7 +672,7 @@ bool AnathemaRNDIS::start(IOService *provider) {
     if (!ctl->open(this)) { LOG("cannot open the control interface"); goto fail; }
     ctlOpen = true;
     if (!findData(dev)) { LOG("no data interface"); goto fail; }
-    for (int tries = 0; tries < 50 && !dataOpen; tries++) {
+    for (int tries = 0; tries < 50 && !dataOpen && !gone; tries++) {
         dataOpen = data->open(this);
         if (!dataOpen) IOSleep(20);
     }
@@ -460,11 +708,15 @@ bool AnathemaRNDIS::start(IOService *provider) {
         txFree = &s;
     }
 
-    if (!rndisInit()) { LOG("the device did not accept INITIALIZE"); goto fail; }
-    if (!query(kOidPermanentAddr, macAddr.bytes, 6) && !query(kOidCurrentAddr, macAddr.bytes, 6)) {
-        LOG("cannot read the MAC address");
-        goto fail;
+    for (int i = 0;; i++) {
+        begin(1500);
+        said = i < 2;       /* the last try says what is wrong */
+        if (rndisInit() == kDone && readMac()) break;
+        if (gone) goto fail;
+        if (i == 2) { LOG("the device did not say its MAC address"); goto fail; }
+        IOSleep(100);
     }
+    said = false;
 
     timer = IOTimerEventSource::timerEventSource(this,
         OSMemberFunctionCast(IOTimerEventSource::Action, this, &AnathemaRNDIS::tick));
@@ -483,6 +735,7 @@ bool AnathemaRNDIS::start(IOService *provider) {
     }
 
     queue = getOutputQueue();
+    if (!queue) { LOG("cannot create the output queue"); goto fail; }
     if (!attachInterface((IONetworkInterface **)&netif, false)) { LOG("cannot attach the interface"); goto fail; }
     setLinkStatus(kIONetworkLinkValid);
     netif->registerService();
@@ -497,35 +750,72 @@ fail:
 }
 
 bool AnathemaRNDIS::willTerminate(IOService *provider, IOOptionBits options) {
-    enabled = false;
+    /* the phone is going away: stop issuing transfers before stop() runs */
+    gone = true;
+    running = false;
     abortPipes();
     return super::willTerminate(provider, options);
 }
 
 void AnathemaRNDIS::closeInterfaces() {
-    OSSafeReleaseNULL(pipeIn);
-    OSSafeReleaseNULL(pipeOut);
     if (data && dataOpen) { data->close(this); dataOpen = false; }
     if (ctl && ctlOpen) { ctl->close(this); ctlOpen = false; }
 }
 
-/* IOKit calls stop() only once the provider is closed */
+/* IOKit calls stop() only once the provider is closed. The pipes stay: the timer may still be looking at them */
 bool AnathemaRNDIS::didTerminate(IOService *provider, IOOptionBits options, bool *defer) {
-    closeInterfaces();
+    if (provider == ctl) closeInterfaces();
     return super::didTerminate(provider, options, defer);
 }
 
 void AnathemaRNDIS::stop(IOService *provider) {
+    /* first no transfer and no timer any more, then the interface they hand frames to */
+    if (enabled)
+        workLoop->runAction([](OSObject *o, void *, void *, void *, void *) { return ((AnathemaRNDIS *)o)->disable(NULL); }, this);
+    gone = true;
+    running = false;
+    if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); }
+    abortPipes();
     if (netif) {
         detachInterface(netif, true);
         netif->release();
         netif = NULL;
     }
-    enabled = false;
-    if (timer) { timer->cancelTimeout(); workLoop->removeEventSource(timer); timer->release(); timer = NULL; }
-    abortPipes();
+    OSSafeReleaseNULL(timer);
+    OSSafeReleaseNULL(pipeIn);
+    OSSafeReleaseNULL(pipeOut);
     closeInterfaces();
     super::stop(provider);
+}
+
+IOReturn AnathemaRNDIS::registerWithPolicyMaker(IOService *policyMaker) {
+    static IOPMPowerState states[2] = {
+        {kIOPMPowerStateVersion1, 0, 0, 0},
+        {kIOPMPowerStateVersion1, kIOPMDeviceUsable, kIOPMPowerOn, kIOPMPowerOn},
+    };
+    return policyMaker->registerPowerDriver(this, states, 2);
+}
+
+/* macOS may take the phone for a new one after the sleep, then all of this starts over. If not, the phone may still have
+ * forgotten what it was told: the timer sets it up again. */
+IOReturn AnathemaRNDIS::setPowerState(unsigned long state, IOService *) {
+    bool was = asleep;
+    asleep = state == 0;        /* ends a series of messages that holds the gate right now */
+    if (was == asleep || !workLoop) return IOPMAckImplied;
+    workLoop->runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
+        AnathemaRNDIS *me = (AnathemaRNDIS *)o;
+        if (me->asleep) {
+            me->halt();
+        } else if (me->enabled && !me->gone) {
+            bzero(&me->card, sizeof(me->card));
+            me->card.alive = &me->never;
+            me->said = false;
+            me->lastSecond = 0;
+            me->timer->setTimeoutMS(100);
+        }
+        return kIOReturnSuccess;
+    }, this);
+    return IOPMAckImplied;
 }
 
 void AnathemaRNDIS::free() {
@@ -548,14 +838,15 @@ bool AnathemaRNDIS::configureInterface(IONetworkInterface *interface) {
 
 IOReturn AnathemaRNDIS::enable(IONetworkInterface *) {
     if (enabled) return kIOReturnSuccess;
-    setFilter();
-    linkUp = false;
-    rxErrors = 0;
+    if (gone) return kIOReturnNoDevice;
     enabled = true;
-    for (RndisSlot &s : rx) armRx(&s);
+    linkUp = false;
     queue->setCapacity(1024);
     queue->start();
-    checkLink();
+    setLinkStatus(kIONetworkLinkValid);
+    /* a phone that does not answer now may do so later: the interface is up either way */
+    if (!asleep && !up() && failed()) LOG("the phone cannot be set up, trying again now and then");
+    lastSecond = mach_absolute_time();
     timer->setTimeoutMS(1000);
     return kIOReturnSuccess;
 }
@@ -567,11 +858,10 @@ IOReturn AnathemaRNDIS::disable(IONetworkInterface *) {
     queue->flush();
     queue->setCapacity(0);
     timer->cancelTimeout();
-    set32(kOidFilter, 0);
-    abortPipes();
-    linkUp = false;
-    txStalled = false;
-    setLinkStatus(kIONetworkLinkValid);
+    bool was = running;
+    halt();
+    begin(600);
+    if (was) set32(kOidFilter, 0);
     return kIOReturnSuccess;
 }
 
@@ -582,7 +872,8 @@ IOReturn AnathemaRNDIS::getHardwareAddress(IOEthernetAddress *addr) {
 
 IOReturn AnathemaRNDIS::setPromiscuousMode(bool active) {
     promisc = active;
-    if (enabled) setFilter();
+    begin(500);
+    if (running) set32(kOidFilter, filter());   /* else up() does it */
     return kIOReturnSuccess;
 }
 
