@@ -344,6 +344,7 @@ bool amdWake(FBHW *h)
 		a->p.going = true;                      // the way home from before may still be under way: the chip takes one at a time
 		apAsked(&a->p, nowNS());
 		a->p.gaveUp = 0;                        // it starts afresh
+		a->p.pauseNS = kAPRetryNS;
 		a->p.newest = a->p.home;
 	}
 	a->stopped = !ok;

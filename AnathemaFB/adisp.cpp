@@ -217,6 +217,16 @@ bool adFlipDone(ADisp *d)
 	return true;
 }
 
+bool adSteady(ADisp *d)
+{
+	if (!d->taken || gone(d)) return false;
+	const uint32_t flip = hr(d, kFlipCntl);
+	const uint64_t from = pair(d, kEarliest);
+	if (flip & (~kFlipKnown | kFlipPending)) return false;
+	for (int i = 0; i < 8; i++) if (hr(d, kFlipCntl) != flip || pair(d, kEarliest) != from) return false;
+	return true;
+}
+
 ADResult adFlipWait(ADisp *d, uint32_t us)
 {
 	if (!d->taken) return kADNoPicture;

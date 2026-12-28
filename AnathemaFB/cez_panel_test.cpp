@@ -138,9 +138,57 @@ static void odd(const char *only)
 	printf("odd answers: %d cases\n", oddCases);
 }
 
+// WindowServer goes on drawing while the flips' register answers with nonsense, from the start on or later: the frames go into the picture shown, and
+// once the answers are right the flips come back within 5 s. A chip that really takes no flip any more is asked now and then only
+static uint64_t flips() { return A(&h)->p.shown; }
+static int until(int ms, bool (*done)())     // 60 frames a second
+{
+	static uint32_t c;
+	for (int t = 0; t < ms; t += 16) {
+		if (done && done()) return t;
+		AnaScanoutFrame f = {}; f.w = W; f.h = H; f.stride = W * 4; f.format = 'BGRA'; f.md = surf;
+		if (c++ % 32 == 0) f = frame(1 + c % 60);               // painting them all takes too long
+		OK(!amdFlipShow(&h, &f));
+		live(16);
+	}
+	return ms;
+}
+static uint64_t had;
+static bool flipping() { return !A(&h)->p.stuck && flips() > had + 20; }
+static void comesBack(int part)              // 1 to 7: one kind of nonsense, 8: no flip any more, 0: all
+{
+	static const char *const how[] = {"odd=3 oddreg=2", "odd=2 oddreg=2", "odd=1 oddreg=2", "odd=3 oddreg=6", "odd=2 oddreg=6", "odd=3 oddreg=4", "odd=3"};
+	int worst = 0;
+	int k = 0;
+	for (const char *sick : how) if (++k == part || !part) for (int s : {1, 7, 40}) for (int start = 0; start < 2; start++) {
+		static char name[100]; snprintf(name, sizeof name, "flips again after %s for %d s %s", sick, s, start ? "from the start" : "later");
+		if (!up(name, start ? sick : "")) { amdFree(&h); OSSafeReleaseNULL(h.mmioMap); cez_panel_end(chip); OK(writes == 0); free(chip); free(mem.p); continue; }
+		if (!start) { until(500, nullptr); OK(flips() > 20); sw(sick); }
+		until(s * 1000, nullptr);
+		sw("odd=0"); had = ~0ull >> 1;
+		until(100, nullptr); had = flips();
+		const int ms = until(8000, flipping);
+		if (ms > worst) worst = ms;
+		OK(ms < 5000);
+		down();
+	}
+	if (part != 8) printf("flips again after at most %d ms\n", worst);
+	if (part && part != 8) return;
+	OK(up("a chip that takes no flip any more")); sw("noflip=-1"); until(20000, nullptr);
+	OK(A(&h)->p.gaveUps == 1);                           // it isn't even at home yet
+	sw("noflip=0"); had = flips(); OK(until(8000, flipping) < 5000);
+	down();
+	OK(up("a chip that takes only the way home"));
+	until(180000, [] { if (!A(&h)->p.stuck) sw("noflip=1"); return false; });
+	OK(A(&h)->p.gaveUps >= 8 && A(&h)->p.gaveUps <= 13); printf("every flip lost for 180 s: tried %d times\n", A(&h)->p.gaveUps);
+	sw("noflip=0"); had = flips(); OK(until(70000, flipping) < 65000);
+	down();
+}
+
 int main()
 {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
+	if (getenv("BACK")) { comesBack(atoi(getenv("BACK"))); printf("cez panel: %s\n", bad ? "FAILED" : "ok"); return bad != 0; }
 	if (getenv("ODD")) { odd(getenv("ODD")); printf("cez panel: %s\n", bad ? "FAILED" : "ok"); return bad != 0; }
 	OK(up("frames")); OK(h.stride == ROW && h.surfOffset == HOME && panel().offset == HOME);
 	for (int i = 1; i <= 60; i++) { OK(show(i)); OK(seen(i)); live(i % 23); }
