@@ -330,6 +330,8 @@ psp_run(struct cez *c)
 	uint32_t wptr = c->r[MP_MP0_SMN_C2PMSG_67], f[16], cmd[256], resp[4] = { 0 }, status = 0;
 	uint64_t a;
 
+	if (c->how & CEZ_PSP_STUCK)
+		return;
 	while (c->psp_rptr != wptr) {
 		if (cez_vm(c, HUB_MM, 0, c->psp_ring + c->psp_rptr * 4, f, sizeof(f), 0, "PSP ring") != 0)
 			return;
@@ -379,7 +381,7 @@ psp_run(struct cez *c)
 static void
 psp_control(struct cez *c, uint32_t v)
 {
-	if (v & 0x80000000)
+	if ((v & 0x80000000) || (c->how & CEZ_PSP_DEAD))
 		return;
 	switch (v >> 16 & 0x7fff) {
 	case 1: case 2:		/* a ring of this kind */
@@ -777,6 +779,8 @@ cez_power_lost(struct cez *c)
 
 	n->st = c->st;
 	n->how = c->how;
+	if (c->how & CEZ_NO_POST)
+		n->r[NBIO_BIOS_SCRATCH_7] = 0;
 	*c = *n;
 	free(n);
 }

@@ -109,9 +109,9 @@ class AnathemaFB : public IOFramebuffer {
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
 	// does the picture come back after a system sleep
-	bool restoresPicture() { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep) || hd4600Wakes() || hw.powerStays; }
-	// a Radeon that keeps its power keeps its mode too, and AnathemaRadeon brings the 3D side to rest
-	bool radeonStays() { return hw.kind == kFBAmd && hw.pci && radeonSleepsHere(hw.pci->configRead16(kIOPCIConfigVendorID), hw.pci->configRead16(kIOPCIConfigDeviceID)); }
+	bool restoresPicture() { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep) || hd4600Wakes() || hw.powerStays || hw.powerGoes; }
+	// a Radeon that may sleep: AnathemaRadeon brings the 3D side to rest. One that keeps its power keeps its mode too
+	bool radeonMaySleep() { return hw.kind == kFBAmd && hw.pci && radeonSleepsHere(hw.pci->configRead16(kIOPCIConfigVendorID), hw.pci->configRead16(kIOPCIConfigDeviceID)); }
 	// the HD 4600: the picture after a sleep is this driver's own mode set, with the 3D driver running or not (anhsw=0, a failed
 	// start). Not where the firmware's mode stays (VGA, eDP, no usable EDID), and not on the other Intel chips: none of them was tried
 	bool hd4600Wakes() { return hw.kind == kFBIntelHSW && intelDeskDefault(hw.deviceID) && intelSetsModes(&hw); }
@@ -384,7 +384,8 @@ bool AnathemaFB::start(IOService *provider)
 		setLocation(place);
 	}
 	if (hw.intel) light = panelLightStart(this, &hw, intelPanelIO(&hw));       // before the family asks for "backlight"
-	hw.powerStays = radeonStays();
+	hw.powerGoes = radeonMaySleep() && radeonSleepsOff();
+	hw.powerStays = radeonMaySleep() && !hw.powerGoes;
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
 		panelLightStop(light);
@@ -1162,7 +1163,7 @@ void AnathemaFB::hardwareSleep()
 	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	bool dark = true;
 	if (hw.powerStays) dark = amdRest(&hw);
-	else if (hw.kind == kFBAmd) amdSleep(&hw);
+	else if (hw.kind == kFBAmd) dark = amdSleep(&hw, hw.powerGoes) || !hw.powerGoes;
 	if (hw.intel) intelIrqEnable(&hw, false);
 	if (hw.intel && intelSetsModes(&hw)) intelPower(&hw, false);
 	poweredOff = true;

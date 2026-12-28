@@ -64,6 +64,7 @@ struct FBHW {
 
 	uint32_t flags;                // anfb boot-arg bits
 	bool powerStays;               // Radeon: the chip keeps its power, mode and memory while macOS sleeps (shared/radeon_sleep.h)
+	bool powerGoes;                // Radeon: it is off meanwhile (radeonsleep=3). The panel comes back only if the firmware lights it (amdWake)
 	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
@@ -161,7 +162,7 @@ bool amdProbe(FBHW *h);
 bool amdStart(FBHW *h);
 void amdStop(FBHW *h);
 void amdFree(FBHW *h);
-void amdSleep(FBHW *h);
+bool amdSleep(FBHW *h, bool dark = false);     // dark: the PC sleeps and the chip's power goes. The answer: the lamp is off
 bool amdWake(FBHW *h);
 bool amdPower(FBHW *h, bool on);          // display sleep and back
 bool amdRest(FBHW *h);                    // sleep with the chip's power on (powerStays)

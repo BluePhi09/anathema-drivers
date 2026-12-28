@@ -386,13 +386,29 @@ bool amdPower(FBHW *h, bool on)
 	return ok;
 }
 
-void amdSleep(FBHW *h)
+bool amdSleep(FBHW *h, bool dark)
 {
+	Amd *a = A(h);
+	if (dark) {                                     // first, or the firmware's picture is seen on the way
+		IOLockLock(a->lock);
+		if (!a->stopped) adLamp(&a->p.d, false);
+		IOLockUnlock(a->lock);
+	}
 	amdFlipHome(h);
-	amdPower(h, true);                              // the lamp as the firmware had it
-	IOLockLock(A(h)->lock);
-	A(h)->stopped = true;
-	IOLockUnlock(A(h)->lock);
+	if (!dark) amdPower(h, true);                   // the lamp as the firmware had it
+	IOLockLock(a->lock);
+	if (dark) {
+		a->dark = a->due = false;
+		if (!a->stopped && a->p.off) {
+			settle(a);
+			apOn(&a->p, nowNS());
+			settle(a);
+		}
+		dark = !a->stopped && adLamp(&a->p.d, false);
+	}
+	a->stopped = true;
+	IOLockUnlock(a->lock);
+	return dark;
 }
 
 // The picture is back only if the firmware lit the same one again
@@ -400,13 +416,19 @@ bool amdWake(FBHW *h)
 {
 	Amd *a = A(h);
 	IOLockLock(a->lock);
+	// the PC's sleep was called off and the chip never lost its power: nobody else lights the lamp, whatever becomes of the picture
+	const bool left = adLampLeft(&a->p.d);
+	if (left) adLamp(&a->p.d, true);
 	ADisp d = {};
 	d.io = a->p.d.io;
 	d.base = a->p.d.base;
 	const bool ok = adTakeOver(&d) == kADOk && d.pipe == a->p.d.pipe && d.fwAddr == a->p.d.fwAddr && d.strideBytes == h->stride && d.mode.srcW == h->native.srcW && d.mode.srcH == h->native.srcH;
 	if (ok) {
 		d.mode = a->p.d.mode;
+		if (left) d.fwLamp = a->p.d.fwLamp;
 		a->p.d = d;
+		a->due = left && !adLamp(&a->p.d, true);
+		a->dueNS = nowNS();
 		a->p.front = -1;
 		a->p.stuck = a->p.homeNext = false;
 		a->p.going = true;                      // the way home from before may still be under way: the chip takes one at a time

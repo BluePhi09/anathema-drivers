@@ -43,4 +43,5 @@ struct ADState { uint64_t inUse; uint32_t frame; bool blank, running, underflow;
 ADResult adState(ADisp *d, ADState *s);
 void adUnderflowClear(ADisp *d);
 bool adLamp(ADisp *d, bool on);                                 // the backlight off, or as the firmware had it. The level isn't touched. false: not done, ask again
+bool adLampLeft(ADisp *d);                                      // the backlight is off the way adLamp leaves it, not the way a reset or the firmware does
 ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b);            // of a whole frame as it leaves for the encoder

@@ -447,7 +447,7 @@ gate_enter(gate_call *c)
 static int
 sleep_body(void *up)
 {
-	return up != NULL ? xkpi_wake() : xkpi_pc_sleeps();
+	return up != NULL ? xkpi_wake() : xkpi_pc_sleeps(radeonSleepsOff());
 }
 
 IOReturn
