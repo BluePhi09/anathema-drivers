@@ -35,17 +35,42 @@ struct AppleTrackpad {
     uint32_t ticks = 0;                 // 100 us since the first frame
     int16_t lastX[16] = {}, lastY[16] = {};
 
-    // a mouse (report 2), and a vendor report of 1387 bytes that is never sent and only sets the longest report
+    /* What the device says it sends, written from the HID specification (1.11, sections 6.2.2 and 5.6) and from frame() below:
+     *   report 2      a mouse with the one button frame() sets, x and y, then the 3 bytes and the state, which only Apple's driver
+     *                 reads. It also carries the multitouch frame behind them, which no item here speaks of
+     *   kLongReport   never sent. Apple's driver makes room for the longest report there is, so one has to hold a frame of every finger */
+    enum : uint8_t { kMouseReport = 2, kLongReport = 3 };
+    enum : unsigned { kLongBytes = kReportSize };                  // without its ID
     static constexpr uint8_t kDescriptor[] = {
-        0x05, 0x01, 0x09, 0x02, 0xa1, 0x01, 0x85, 0x02, 0x09, 0x01, 0xa1, 0x00,
-        0x05, 0x09, 0x19, 0x01, 0x29, 0x03, 0x15, 0x00, 0x25, 0x01, 0x75, 0x01, 0x95, 0x03, 0x81, 0x02,   // 3 buttons
-        0x75, 0x05, 0x95, 0x01, 0x81, 0x03,
-        0x05, 0x01, 0x09, 0x30, 0x09, 0x31, 0x15, 0x81, 0x25, 0x7f, 0x75, 0x08, 0x95, 0x02, 0x81, 0x06,   // X, Y
-        0x75, 0x08, 0x95, 0x04, 0x81, 0x03, 0xc0, 0xc0,                                                   // the touch state
-        0x05, 0x0d, 0x09, 0x05, 0xa1, 0x01,                                                               // never sent
-        0x06, 0x00, 0xff, 0x09, 0x0c, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x95, 0x10, 0x85, 0x3f, 0x81, 0x22, 0xc0,
-        0x06, 0x00, 0xff, 0x09, 0x0c, 0xa1, 0x01,
-        0x85, 0x44, 0x15, 0x00, 0x26, 0xff, 0x00, 0x75, 0x08, 0x96, 0x6b, 0x05, 0x81, 0x00, 0xc0,
+        0x05, 0x01,                     // Usage Page: Generic Desktop
+        0x09, 0x02,                     // Usage: Mouse
+        0xa1, 0x01,                     // Collection: Application
+        0x85, kMouseReport,             //   Report ID
+        0x09, 0x01,                     //   Usage: Pointer
+        0xa1, 0x00,                     //   Collection: Physical
+        0x15, 0x00, 0x25, 0x01,         //     Logical 0 to 1
+        0x75, 0x01, 0x95, 0x01,         //     1 bit, once
+        0x05, 0x09, 0x09, 0x01,         //     Usage Page: Button, Usage: 1
+        0x81, 0x02,                     //     Input: Data, Variable, Absolute
+        0x95, 0x07, 0x81, 0x01,         //     7 bits: Input: Constant
+        0x05, 0x01,                     //     Usage Page: Generic Desktop
+        0x15, 0x81, 0x25, 0x7f,         //     Logical -127 to 127
+        0x75, 0x08, 0x95, 0x02,         //     8 bits, twice
+        0x09, 0x30, 0x09, 0x31,         //     Usage: X, Usage: Y
+        0x81, 0x06,                     //     Input: Data, Variable, Relative
+        0x95, 0x04, 0x81, 0x01,         //     4 bytes: Input: Constant
+        0xc0,                           //   End Collection
+        0xc0,                           // End Collection
+        0x06, 0x00, 0xff,               // Usage Page: vendor's own
+        0x09, 0x01,                     // Usage: 1
+        0xa1, 0x01,                     // Collection: Application
+        0x85, kLongReport,              //   Report ID
+        0x09, 0x02,                     //   Usage: 2
+        0x15, 0x00, 0x26, 0xff, 0x00,   //   Logical 0 to 255
+        0x75, 0x08,                     //   8 bits
+        0x96, kLongBytes & 0xff, kLongBytes >> 8,       // Report Count, two bytes long
+        0x81, 0x02,                     //   Input: Data, Variable, Absolute
+        0xc0,                           // End Collection
     };
 
     static void le16(uint8_t *p, int v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
