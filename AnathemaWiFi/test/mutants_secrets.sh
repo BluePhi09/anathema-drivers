@@ -8,7 +8,7 @@ mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host test/rtw89 "$t/test
 sh "$t/test/host/forward.sh" "$d/inc"; F=$(ls src/$dir/*Backend.cpp); bad=0; n=0
 try() {         # WHAT, the line taken out
 	grep -qF -- "$2" "$F" || { echo "mutants_secrets: '$2' is not in $F"; bad=1; return; }
-	T=$2 perl -0777 -pe 'BEGIN { $f = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = "" if $i >= 0' "$F" > "$t/$F"
+	T=$2 perl -0777 -pe 'BEGIN { $f = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = ";" if $i >= 0' "$F" > "$t/$F"
 	cmp -s "$F" "$t/$F" && { echo "mutants_secrets: nothing taken out: $1"; bad=1; }     # (grep looks at single lines)
 	n=$((n + 1))
 	if ! clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -D$def -I"$d/inc" $FLAGS -I"$t/src/crypto" -I"$t/src/iwl" -I"$t/src/$dir" "$t/test/host/test_secrets.cpp" "${@:3}" $LINK -o "$t/m"; then echo "does not compile: $1"; bad=1
@@ -20,10 +20,7 @@ try 'the request keeps it' '		dropSecret();
 try 'the stack keeps it' 'anxWipe(&jp, sizeof jp);' "$@"
 try 'a failed join keeps the key' '			if (e)
 				anxWipe(&wpa, sizeof wpa);' "$@"
-down='	if (state == kLinkDown)
-		anxWipe(&wpa, sizeof wpa);'
-[ $def = QUALCOMM ] && down="anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */"       # the if has more lines there
-try 'the key outlives the link' "$down" "$@"
+try 'the key outlives the link' "anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */" "$@"
 # WPA3 (Intel so far): what the making of the password element leaves on the stack, one file's wiping at a time
 c_file() {      # WHAT "FILE..." OBJECT...
 	local w=$1 fs=$2 o=() m=() x f; shift 2

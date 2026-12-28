@@ -38,7 +38,7 @@ for x in iwl/IwlBackend:INTEL mt76/Mt76Backend:MEDIATEK qwx/QwxBackend:QUALCOMM 
 	mut $c $f 'a leave waits' 'req == REQ_JOIN || req == REQ_DISCONNECT' 'req == REQ_JOIN'
 	mut $c $f 'another join waits' 'req == REQ_JOIN || req == REQ_DISCONNECT' 'req == REQ_DISCONNECT'
 	mut $c $f 'a scan ends it' 'req == REQ_JOIN || req == REQ_DISCONNECT' 'req != REQ_NONE'
-	mut $c $f 'switching off waits' 'return r || !up;' 'return r;'
+	mut $c $f 'switching off waits' 'return r || !up' 'return r || false'
 	mut $c $f 'a called off join forgets the network' 'if (!ok && joinCancelled())' 'if (false)'
 done
 [ $bad = 0 ] && echo "join_tries: $n of $n mutants caught"
