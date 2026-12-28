@@ -1165,15 +1165,18 @@ static void lateUnmap(int)
 }
 // EXEC asleep in a wait while another thread frees the channel
 static int32_t raceCh;
-static void *execWaits(void *rc) { agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
+static std::atomic<bool> asksExec{false};       // its call must be on the way before the channel goes, else it finds the next one under the same handle
+static void *execWaits(void *rc) { asksExec = true; agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
 static void execAndFree(int)
 {
+    asksExec = false;
     uint32_t h = 0, rc = 0;
     int32_t next = 0;
     pthread_t th;
     openVm();
     CHECK(!chanNew(&raceCh) && !syncNew(&h) && h == 1);
     CHECK(!pthread_create(&th, nullptr, execWaits, &rc));
+    while (!asksExec) usleep(1000);
     usleep(50000);
     CHECK(!chanEnd((uint64_t)raceCh));
     CHECK(chanEnd((uint64_t)raceCh) == (uint32_t)kIOReturnNotFound);
