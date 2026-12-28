@@ -25,6 +25,7 @@ uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfte
 
 static uint16_t coefs[256]; static int coefAt;	// the ALC269VC's number 4 has bit 15 set at power-on: EAPD without effect
 static void coefsAtPowerOn() { memset(coefs, 0, sizeof coefs); if (chip.vid == 0x10ec0269) coefs[4] = 0x8123; }
+static bool mute;	// the analog codec answers nothing, the display codec does
 static int deaf;	// a pin that doesn't answer what is in it
 static int dead;	// a part of the codec that answers nothing
 static int nonsense; static std::vector<Codec> everyChip;	// one answer in this many is anything at all
@@ -70,7 +71,7 @@ void hostDelay()
 	if (dev && dev->regs) {
 		bool now = dev->r32(HDA_GCTL) & HDA_GCTL_CRST;
 		if (now && !up) {	// a reset clears the rings' registers; what sizes they can have stays
-			resets++; corbDone = 0; dev->w8(HDA_CORBCTL, 0); dev->w8(HDA_RIRBCTL, 0); dev->w16(HDA_CORBWP, 0); dev->w16(HDA_RIRBWP, 0);
+			resets++; corbDone = 0; dev->w32(HDA_GCTL, dev->r32(HDA_GCTL) & ~HDA_GCTL_UNSOL); dev->w8(HDA_CORBCTL, 0); dev->w8(HDA_RIRBCTL, 0); dev->w16(HDA_CORBWP, 0); dev->w16(HDA_RIRBWP, 0);
 			dev->w8(HDA_CORBSIZE, 0x42); dev->w8(HDA_RIRBSIZE, 0x42);
 		}
 		up = now;
@@ -79,18 +80,20 @@ void hostDelay()
 	if (!answers) return;
 	if (dev && dev->regs && (dev->r16(HDA_IRS) & HDA_IRS_ICB)) {	// one at a time, without the rings
 		uint32_t v = dev->r32(HDA_IC);
-		if (displayAt || (deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) return;
+		if (mute || displayAt || (deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) return;
 		if (answers > 0) answers--;
 		dev->w32(HDA_IR, verb(v)); dev->w16(HDA_IRS, HDA_IRS_IRV); return;
 	}
 	if (!dev || !dev->corb || noRings || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
+	if (corbDone && !dev->r16(HDA_CORBRP)) { corbDone = 0; dev->w16(HDA_RIRBWP, 0); }	// the driver started the rings anew
 	while (corbDone != dev->r16(HDA_CORBWP)) {
-		corbDone = (corbDone + 1) % 256;
+		corbDone = (corbDone + 1) % 256; dev->w16(HDA_CORBRP, corbDone);
 		if (answers > 0) answers--;
 		uint32_t v = dev->corb[corbDone];
 		if (displayAt && int(v >> 28) == displayAt) { displayTurn(v); continue; }
 		if (spoken) spoken->push_back(v);
 		if (displayAt) displayLate();
+		if (mute) continue;
 		if ((deaf && int(v >> 20 & 0x7f) == deaf && (v >> 8 & 0xfff) == 0xf09) || (dead && int(v >> 20 & 0x7f) == dead)) continue;
 		answer(verb(v), v >> 28);
 	}
@@ -270,6 +273,7 @@ static void machine(uint32_t sub)
 #include "faults.h"
 #include "pch.h"
 #include "lineout.h"
+#include "late.h"
 int main(int argc, char **argv)
 {
 	FILE *f = fopen(argv[1], "r"); if (argc > 2) { only = argv[2]; quiet = false; }
@@ -279,7 +283,7 @@ int main(int argc, char **argv)
 		if (sscanf(l, "codec %x", &a) == 1) { now = {}; now.vid = a; }
 		else if (sscanf(l, "node %x %x %x %x %x %x %n", &a, &b, &c, &d, &e, &g, &u) == 6) { Node &w = now.n[a]; w.w = b; w.pin = c; w.ai = d; w.ao = e; w.pcm = g; for (char *q = strtok(l + u, ",\n"); q && *q != '-'; q = strtok(nullptr, ",\n")) w.c.push_back(strtoul(q, nullptr, 16)); }
 		else if (sscanf(l, "machine %x %63s %n", &a, o, &u) == 2) {
-			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && strcmp(only, "pch") && strcmp(only, "lineout") && a != 0x102806bb) continue;
+			char s[16]; snprintf(s, sizeof s, "%08x", a); if (only && strcmp(only, s) && strcmp(only, "faults") && strcmp(only, "pch") && strcmp(only, "lineout") && strcmp(only, "late") && a != 0x102806bb) continue;
 			chip = now; for (char *q = strtok(l + u, " \n"); q; q = strtok(nullptr, " \n")) if (sscanf(q, "%x=%x", &b, &c) == 2) chip.n[b].cfg = c;
 			if (a == 0x102806bb) desktop = chip;
 			everyChip.push_back(chip);
@@ -291,6 +295,7 @@ int main(int argc, char **argv)
 	if (!only || !strcmp(only, "screens")) { int before = bad; run++; allScreens(); failed += bad != before; }
 	if (!only || !strcmp(only, "faults")) { int before = bad; run++; allFaults(); failed += bad != before; }
 	if (!only || !strcmp(only, "lineout")) { int before = bad; run++; allLineOuts(); failed += bad != before; }
+	if (!only || !strcmp(only, "late")) { int before = bad; run++; allLate(); failed += bad != before; }
 	if (!only || !strcmp(only, "pch")) { int before = bad; run++; allPch((std::string(argv[1]).substr(0, std::string(argv[1]).rfind('/')) + "/../Info.plist").c_str()); failed += bad != before; }
 	printf("%d machines, %d with faults, %d faults\n", run, failed, bad);
 	return bad || !run;

@@ -130,7 +130,7 @@ static void allFaults()
 	dev->stop(badPCI); dev->stop(badPCI); t = waited; UInt32 r; ok(!dev->command(0x000f0000, &r) && waited == t, "a verb after the end");
 	dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr); dev->performPowerStateChange(kIOAudioDeviceSleep, kIOAudioDeviceActive, nullptr);
 	dev->release(); gone("stopped");
-	who = "failed start"; chip = good; newMachine(); answers = 0; t = waited; ok(!dev->initHardware(badPCI), "starts without a codec"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
+	who = "failed start"; chip = good; newMachine(); for (auto &[nid, w] : chip.n) if (!(w.w >> 20 & 15)) w.w |= 15u << 20; t = waited; ok(!dev->initHardware(badPCI), "starts with a codec that has no output"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
 	dev->release(); gone("a start that failed");
 
 	// unloaded by hand: the next load finds the device, wherever it sits, and what macOS can reset is left to macOS

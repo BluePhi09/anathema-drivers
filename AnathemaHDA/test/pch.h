@@ -101,9 +101,13 @@ static void allPch(const char *plistName)
 	// silence from every codec, or all ones in the middle: it gives up in time and never leaves clock saving off
 	for (int how = 0; how < 2; how++) {
 		who = how ? "51ca, lost in use" : "51ca, no answer"; newPch(); uint64_t t = waited; if (!how) answers = 0;
-		bool up = dev->initHardware(badPCI); ok(up == how, "start: %d", up); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
+		bool up = dev->initHardware(badPCI); ok(up, "no start"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
 		ok(badPCI->configRead32(0x48) == kGating, "clock saving stays off");
-		if (!how) { dev->release(); gone("no answer"); continue; }
+		if (!how) {	// clock saving is as it was after every look too
+			for (int i = 0; i < 3; i++) { t = waited; waited += dev->codecDelay->ms * 1000; t = waited; dev->codecDelay->armed = false; AnathemaHDADevice::codecTimer(dev, nullptr); ok(waited - t < 2000000, "a look takes %d ms", int((waited - t) / 1000)); ok(badPCI->configRead32(0x48) == kGating && dev->codecDelay->armed, "after look %d", i); }
+			answers = -1; dev->codecDelay->armed = false; AnathemaHDADevice::codecTimer(dev, nullptr); ok(dev->engines[kAnaHDAOutput] && !dev->codecDelay->armed, "not found when it answers");
+			dev->stop(badPCI); dev->release(); gone("no answer"); continue;
+		}
 		pch.on = false; answers = 0; memset(bad_regs, 0xff, sizeof bad_regs); memset(badPCI->cfg, 0xff, 256); t = waited; dev->bringBack(1);
 		ok(waited - t < 2000000 && badPCI->configRead32(0x48) == 0xffffffff, "a lost one takes %d ms", int((waited - t) / 1000)); dev = nullptr;
 	}

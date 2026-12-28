@@ -18,6 +18,7 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLocks.h>
+#include <sys/proc.h>
 #include "../shared/pci_back.h"
 #include "../shared/irq_storm.h"
 #include "azalia/azalia.h"
@@ -97,6 +98,13 @@ private:
 	bool setupRings();
 	bool pollRing(UInt32 *resp, UInt32 from = 0);
 	bool openCodec();
+	bool openCodecs();
+	bool missing() const { return !codecOpen && unheard; }
+	void lookForCodec();
+	void forget();
+	bool offer(bool running);
+	bool audioRuns();
+	static void codecTimer(OSObject *owner, IOTimerEventSource *src);
 	void openHDMI();
 	bool wakeHDMI(bool ok);
 	void screensChanged();
@@ -154,6 +162,7 @@ private:
 	IOTimerEventSource *silentDelay = nullptr;	// a stream that has just started: does it move?
 	IOTimerEventSource *again = nullptr;	// after a stuck interrupt, or for a codec that was lost
 
+	IOTimerEventSource *codecDelay = nullptr;	// a codec that was silent at the start: does it answer now?
 	IOTimerEventSource *ringsDelay = nullptr;	// immediate commands in use: do the rings answer again?
 
 	IOLock *cmdLock = nullptr;
@@ -188,6 +197,8 @@ private:
 
 	codec_t codec;
 	bool codecOpen = false;
+	UInt16 unheard = 0;	// codecs that did not answer when they were opened; all of them if none showed up
+	UInt32 looks = 0;	// how often they were looked for since the start or the last wake
 
 	// output: the pins of each way, and the one that the built-in output plays through now
 	nid_t outPins[kAnaHDAWays][8];

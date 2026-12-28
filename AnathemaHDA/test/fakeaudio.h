@@ -74,6 +74,7 @@ struct IOBufferMemoryDescriptor : OSObject {
 struct IOEventSource : OSObject {};
 struct IOInterruptEventSource : IOEventSource { void enable() {} void disable() {} };
 struct IOWorkLoop { typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *); IOReturn runAction(Action f, OSObject *o, void *a) { return f(o, a, 0, 0, 0); } IOReturn addEventSource(IOEventSource *) { return 0; } void removeEventSource(IOEventSource *) {} };
+inline int soundServer; static inline void proc_name(int pid, char *b, int n) { if (soundServer && pid == soundServer) snprintf(b, n, "coreaudiod"); }
 struct IOFilterInterruptEventSource : IOInterruptEventSource { int pending;
 	template <class A, class B, class C, class D> static IOFilterInterruptEventSource *filterInterruptEventSource(A, B, C, D, int) { return noMemory() ? nullptr : new IOFilterInterruptEventSource; }
 	void signalInterrupt() { pending = 1; } };
