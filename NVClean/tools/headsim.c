@@ -139,7 +139,10 @@ int main(int argc, char **argv)
      * monitor and over a sleep; and nobody's place is written while any head shows it (f_set looks) */
     {   static NvU16 g[4][3][NVC_COLOURS];
 #define HAS(h) (lut_of[heads[h].khead] ? ((const NvU16 *)(const void *)lut_of[heads[h].khead])[(9 + 4) * 4 + 1] : -1)
-#define COLOURS(a, b, c, d) do { IS(HAS(0), a); IS(HAS(1), b); IS(HAS(2), c); IS(HAS(3), d); } while (0)
+        /* the place written down as shown is the one the head reads, or the next table could go over it; lit screens only */
+#define PLACES() do { for (int s_ = 0; s_ < 4; s_++) { uint32_t t_[2]; const char *l_ = (const char *)(const void *)lut_of[heads[s_].khead]; if (shows(s_) < 0) continue; \
+        nvc_head_table(s_, t_); IS(t_[0], l_ ? (l_ - (const char *)oluts[s_].va) / OLUT_STEP + 1 : 0); } } while (0)
+#define COLOURS(a, b, c, d) do { IS(HAS(0), a); IS(HAS(1), b); IS(HAS(2), c); IS(HAS(3), d); PLACES(); } while (0)
         int k;
         clean(); for (i = 0; i < 4; i++) sock[i].there = 1;
         IS(up(), 0); SHOWS(0, 1, 2, 3); COLOURS(-1, -1, -1, -1); n = sets;
