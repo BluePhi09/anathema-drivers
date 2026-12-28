@@ -53,6 +53,19 @@ H="-O1 -g -std=gnu11 -w -fno-strict-aliasing -fsanitize=address,undefined -fno-s
 S=src/ath9k/ath9k_hal_glue.c
 try 'a card without calibration is taken' 'if (AH9300(h->ah)->calibration_data_source == calibration_data_none) {' 'if (false) {'
 try 'a domain the list does not know refuses the card' 'CTRY_DEFAULT, WORLD_DOMAIN, AH_TRUE' 'CTRY_DEFAULT, SKU_NONE, AH_TRUE'
+S=src/ath9k/hal/ar9300/ar9300_recv_ds.c
+try 'a frame the chip does not call good keeps its key' 'if ((rxs->rs_status & ~HAL_RXERR_KEYMISS) == 0) {' 'if (0) {'
+try 'a frame that is not good for no reason keeps its key' 'if ((rxs->rs_status & ~HAL_RXERR_KEYMISS) == 0) {' 'if (rxs->rs_status == 0 && (rxsp->status11 & AR_phyerr)) {'
+try 'a new signal behind it leaves the key' 'if ((rxs->rs_status & ~HAL_RXERR_KEYMISS) == 0) {' 'if (rxs->rs_status == 0 && !(rxsp->status11 & AR_phyerr)) {'
+try 'a frame with a new signal behind it is lost' 'rxs->rs_keyix = HAL_RXKEYIX_INVALID;
+        }
+    } else {' 'rxs->rs_status |= HAL_RXERR_PHY;
+        }
+    } else {'
+try 'a good frame gets no key' '    } else {
+        if (rxsp->status11 & AR_position_bit) {' '    } else {
+        rxs->rs_keyix = HAL_RXKEYIX_INVALID;
+        if (rxsp->status11 & AR_position_bit) {'
 S=src/ath9k/hal/ar9300/ar9300_attach.c
 try 'a card that says it is part of a system on a chip is believed' 'case AR_SREV_VERSION_WASP:
         case AR_SREV_VERSION_SCORPION:' 'case AR_SREV_VERSION_SCORPION:'

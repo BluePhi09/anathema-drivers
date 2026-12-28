@@ -171,6 +171,15 @@ ar9300_proc_rx_desc_fast(struct ath_hal *ah, struct ath_desc *ds,
         } else if (rxsp->status11 & AR_michael_err) {
             rxs->rs_status |= HAL_RXERR_MIC;
         }
+        /*
+         * Anathema: let through although the chip doesn't call it good (the
+         * restart above, or no reason given). A PHY error's code lies in the
+         * same bits as the key's number (23 reads as "valid, key 11"), and
+         * nothing says that the check value was right: no key, then.
+         */
+        if ((rxs->rs_status & ~HAL_RXERR_KEYMISS) == 0) {
+            rxs->rs_keyix = HAL_RXKEYIX_INVALID;
+        }
     } else {
         if (rxsp->status11 & AR_position_bit) {
 #if 1
