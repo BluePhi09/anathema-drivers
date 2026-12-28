@@ -20,13 +20,17 @@ struct Amd {
 	IOBufferMemoryDescriptor *wire;                 // the accelerator family wants pages it can wire, and copies frames there that we don't take (amdFlipPush)
 	uint32_t *line;
 	bool stopped, tried;                            // tried: there are no screens to be had, said once
+	bool away;                                      // the card was given up, and amdLook has seen it
 	uint64_t backNS;                                // when a card that was given up was asked last
 	uint64_t said, softNS;                          // softNS: when WindowServer said that software draws now
 	uint32_t row, from, to;                         // the copy into the screen shown (amdLook)
 	IOService *engine;                              // AnathemaRadeon, whose copy engine takes the frames to the screens
 	uint64_t engineNS;                              // not asked again before then
 	struct { uint64_t frames, engine, waitNS, copyNS, worstNS, saidNS, said; } n;   // kFlipsKey
+	bool dark, due;                                 // the screen is to be off; due: the chip gave no sense when it was to go off or on, amdLook does the rest
+	uint64_t dueNS;
 };
+static const uint64_t kDueNS = 500000000;        // the lamp is tried again this much later
 static Amd *A(FBHW *h) { return (Amd *)h->amd; }
 
 #ifndef AMD_REG                                         // the test on the pretend chip has registers that are no memory
@@ -88,7 +92,7 @@ bool amdProbe(FBHW *h)
 	h->pipe = d.pipe;
 	h->native = d.mode;
 	apInit(&a->p, base);
-	FB_LOG("radeon: pipe %d, %ux%u, %u kHz, row %u, picture at 0x%llx of the window", d.pipe, d.mode.srcW, d.mode.srcH, d.mode.pclkKHz, h->stride, h->surfOffset);
+	FB_LOG("radeon: pipe %d, %ux%u, %u kHz (counted: %u), row %u, picture at 0x%llx of the window", d.pipe, d.mode.srcW, d.mode.srcH, d.mode.pclkKHz, d.measuredKHz, h->stride, h->surfOffset);
 	return true;
 }
 
@@ -185,7 +189,7 @@ static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, ui
 	const uint64_t t1 = nowNS();
 	bool engine = false;
 	// a card that is gone takes frames and shows none: nothing waits for it
-	for (int i = 0; i < 2 && apTarget(&a->p, &to); i++) {
+	for (int i = 0; i < 2 && (apTarget(&a->p, &to) || apSpare(&a->p, &to)); i++) {
 		bool busy;
 		engine = f && format == 1 && engineCopy(h, f, to);
 		if (!engine && !flipCopy(at(h, to), h->stride, h->modes[0].srcW, h->modes[0].srcH, from, stride, w, rows, format, a->line)) return false;
@@ -272,6 +276,17 @@ void amdFlipServer(FBHW *h, bool gpu)
 	if (!gpu) amdFlipHome(h);
 }
 
+static bool goDark(FBHW *h)      // lock held; then wait for the black picture
+{
+	Amd *a = A(h);
+	uint32_t to;
+	screens(h);
+	if (!apDark(&a->p, &to)) return false;
+	if (apBlack(&a->p, to)) memset(at(h, to), 0, h->surfMax);
+	__asm__ volatile("sfence" ::: "memory");
+	return apOff(&a->p, to, nowNS());
+}
+
 // Every so many ms (the answer): did the last flip come through, and if none does any more, the newest picture into the screen that is shown.
 // 5 ms at a time: the processor reads that memory slowly
 uint32_t amdLook(FBHW *h)
@@ -279,9 +294,25 @@ uint32_t amdLook(FBHW *h)
 	Amd *a = A(h);
 	uint32_t ms = 200, from, to;
 	IOLockLock(a->lock);
+	// first after as long as any flip gets: the one under way when the card fell silent may still be waiting in it
+	if (a->p.d.dead && !a->away) a->backNS = nowNS() - kBackNS + kAPGiveUpNS;
+	a->away = a->p.d.dead;
 	if (!a->stopped && a->p.d.dead && nowNS() - a->backNS >= kBackNS) {
 		a->backNS = nowNS();
-		if (apBack(&a->p, a->backNS)) FB_LOG("radeon: the card answers again: the picture goes on");
+		if (apBack(&a->p, a->backNS)) {
+			FB_LOG("radeon: the card answers again: the picture goes on");
+			a->due = true;                  // the screen went off or on meanwhile, or half of it was done when the card fell silent
+		}
+	}
+	// a chip that takes no flip shows the last picture, dark only by its lamp: black as soon as it takes one (apAgain says when to try)
+	const bool bright = a->dark && a->p.off && a->p.stuck && a->p.n;
+	if (!a->stopped && (a->due || bright) && !a->p.d.dead && (!a->p.going || a->p.stuck) && nowNS() - a->dueNS >= kDueNS) {
+		a->dueNS = nowNS();
+		apAgain(&a->p, a->dueNS);
+		if (a->dark && (a->due || !a->p.stuck)) a->p.off = false;       // from the beginning
+		const bool done = a->dark ? goDark(h) : adLamp(&a->p.d, true);
+		if (a->due && done) FB_LOG("radeon: the display is %s after all", a->dark ? "asleep" : "on");
+		a->due = !done;
 	}
 	if (!a->stopped) {
 		look(a);
@@ -336,24 +367,20 @@ static void settle(Amd *a)       // lock held, but not all the time: until the f
 bool amdPower(FBHW *h, bool on)
 {
 	Amd *a = A(h);
-	uint32_t to;
 	if (!a || !a->lock) return false;
 	IOLockLock(a->lock);
+	a->dark = !on;
 	if (!a->stopped && a->p.off == on) settle(a);
 	bool ok = !a->stopped && a->p.off == on;
 	if (ok && on) {
 		apOn(&a->p, nowNS());
 		settle(a);                              // the lamp once the newest picture is there
-		adLamp(&a->p.d, true);
+		a->due = !adLamp(&a->p.d, true);
 	} else if (ok) {
-		screens(h);
-		if ((ok = apTarget(&a->p, &to))) {
-			if (apBlack(&a->p, to)) memset(at(h, to), 0, h->surfMax);
-			__asm__ volatile("sfence" ::: "memory");
-			apOff(&a->p, to, nowNS());
-			settle(a);
-		}
+		a->due = !goDark(h);
+		if ((ok = a->p.off)) settle(a);
 	}
+	a->dueNS = nowNS();
 	ok = ok && !a->p.d.dead;
 	IOLockUnlock(a->lock);
 	return ok;
@@ -385,6 +412,7 @@ bool amdWake(FBHW *h)
 		a->p.going = true;                      // the way home from before may still be under way: the chip takes one at a time
 		apAsked(&a->p, nowNS());
 		a->p.gaveUp = 0;                        // it starts afresh
+		a->p.pauseNS = kAPRetryNS;
 		a->p.newest = a->p.home;
 	}
 	a->stopped = !ok;
