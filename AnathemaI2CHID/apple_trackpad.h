@@ -8,7 +8,9 @@
  *   - input report 2: ID, buttons, dx, dy, 3 bytes, the touch state, then from byte 8 the multitouch frame: 0x31, a 3 byte time
  *     stamp and 9 bytes for each finger (a Magic Trackpad 2's over USB; Linux's hid-magicmouse.c describes the same bytes)
  *   - feature report 1 as a question ("how long is report N?") and the feature reports below, read when it starts
- *   - a report descriptor with a report longer than any it is sent */
+ *   - a report descriptor with a report longer than any it is sent
+ * The values of feature reports D0, A1, D3 and 7F are those a Magic Trackpad 2 gives, as VoodooInput's emulation of it does (from
+ * ZenTrackpad.h); what they mean is not known to us. */
 #pragma once
 #include "touchpad.h"
 

@@ -1,5 +1,8 @@
 # AnathemaRadeon (P1a, work in progress)
 
+By BluePhi09 (the driver's beginning: amdgpu on our layer over XNU) and goldenarmyrebel (Strix Point, the stages, display, video, the panel's
+brightness), pull requests 343 and 350 of [summythq/anathema](https://github.com/summythq/anathema), with Anathema's work on Vega chips on top.
+
 amdgpu from FreeBSD's drm-kmod (master, Linux 6.14), compiled unchanged into a kext on top of our own FreeBSD/LinuxKPI
 layer over XNU. Target: the Radeon 860M (Krackan, 1002:1114) and the Radeon 880M/890M (Strix Point, 1002:150E; same amdgpu
 code paths and DCN 3.5 registers, other firmware names). P1a brings the GPU up stage by stage, without the

@@ -1,5 +1,6 @@
 // What macOS is told about the machine's identity. Plain C++, tested on the host (tests/identity_test.cpp).
-// Copyright Anathema.
+// Copyright Anathema. The serial number, MLB and ROM from the loader's optional identity began as Aiyan Chowdhury's, pull request 499 of
+// summythq/anathema.
 #pragma once
 #include <stdint.h>
 #include <stddef.h>
