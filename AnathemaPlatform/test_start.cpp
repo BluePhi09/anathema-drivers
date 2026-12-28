@@ -23,6 +23,9 @@ enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2
 #define kIODisplayParametersKey "IODisplayParameters"
 #define iokit_vendor_specific_msg(n) (0x1000 + (n))
 #define kIODisplayBrightnessKey "brightness"
+#define kIODisplayLinearBrightnessKey "linear-brightness"
+#define kIODisplayBrightnessProbeKey "brightness-probe"
+#define kIODisplayLinearBrightnessProbeKey "linear-brightness-probe"
 #define kIODisplayPowerStateKey "dsyp"
 #define kIODisplayEDIDKey "IODisplayEDID"
 #define kAppleClamshellStateKey "AppleClamshellState"
@@ -109,7 +112,8 @@ struct IOACPIPlatformDevice : IOService {
     const char *kind() const override { return "IOACPIPlatformDevice"; }
     bool compareName(OSString *s, OSString **) { return s->s == id; }
     IOReturn validateObject(const char *n) { return says.count(n) ? kIOReturnSuccess : kIOReturnNotFound; }
-    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject ** = nullptr, int = 0, int = 0) { if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
+    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject **a = nullptr, int c = 0, int = 0) { if (c == 1 && a && *a && !strcmp(n, "_BCM")) level = (int)((OSNumber *)*a)->v; if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
+    static inline int level = -1;       // what _BCM was last told
     template <class H> IOReturn registerAddressSpaceHandler(int, H, void *who, int) { if (refused("handler")) return kIOReturnNoMemory; handler = who; return 0; }
     void *handler;
 };
@@ -129,7 +133,9 @@ struct IOHIDDevice : IOService {
     virtual OSNumber *newVendorIDNumber() const { return nullptr; } virtual OSNumber *newProductIDNumber() const { return nullptr; } virtual OSNumber *newLocationIDNumber() const { return nullptr; }
     IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) { reports++; return 0; }
 };
-struct IODisplay : IOService { template <class... A> static bool addParameter(A...) { return true; } template <class... A> static bool setParameter(A...) { return true; } };
+static std::map<std::string, int> offered;      // the display's parameters, as macOS reads them
+struct IODisplay : IOService { static bool addParameter(OSDictionary *, const OSSymbol *k, int, int) { offered[k->s] = -1; return true; }
+    static bool setParameter(OSDictionary *, const OSSymbol *k, int v) { if (!offered.count(k->s)) return false; offered[k->s] = v; return true; } };
 struct IODisplayParameterHandler : IOService {
     virtual bool setDisplay(IODisplay *) { return true; } virtual bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32) { return false; }
     virtual bool doDataSet(const OSSymbol *, OSData *) { return false; } virtual bool doUpdate() { return true; }
@@ -207,6 +213,19 @@ int main()
     b->setPowerState(0, nullptr); pm1 = 0x100; look(0, "while asleep"); look(0, "while asleep"); look(0, "while asleep");
     b->setPowerState(1, nullptr); look(1, "let go at the wake, and the press that woke it is none"); pm1 = 0x100; look(1, "the first after a sleep"); if (pm1on != 0x300) { printf("  FAILED: buttons, events on: %x\n", pm1on); bad++; }
     fadt->b[112] = 0x30; if ((new AnathemaButtons)->start(panel)) { puts("  FAILED: started without buttons"); bad++; }
+    // the slider: macOS asks, reads the answer, sets what the answer says; nothing answered = nothing set
+    for (auto list : {std::vector<int>{100, 50, 0, 1, 5, 10, 50, 100}, std::vector<int>{255, 40, 12, 40, 128, 255}}) {
+        panel->says["_BCL"] = [list]() -> OSObject * { auto *a = new OSArray; for (int v : list) { auto *n = new OSNumber; n->v = v; a->a.push_back(n); } return a; };
+        panel->says["_BQC"] = number(list.back()); offered.clear(); auto &level = IOACPIPlatformDevice::level; level = -1;
+        auto *l = new AnathemaBacklight; auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); panel->retain(); l->init(); l->startPanel(panel, panel); l->setDisplay(d); l->doUpdate();
+        auto is = [&](const char *what, int want) { if (level != want) { printf("  FAILED: brightness, %s: the panel is at %d, not %d\n", what, level, want); bad++; } };
+        auto slider = [&](int v) { level = -1; l->doIntegerSet(nullptr, l->askKey, v); is("only asked", -1); l->doUpdate(); if (offered.count("linear-brightness-probe")) l->doIntegerSet(nullptr, l->linearKey, offered["linear-brightness-probe"]); };
+        int low = list[2] ? list[2] : 5, full = list.back();
+        slider(1024); is("slider at the top", full); slider(512); is("slider in the middle", list[2] ? 128 : 50); slider(0); is("lowest step, still lit", low);
+        l->doIntegerSet(nullptr, l->powerKey, 0); is("display off", list[2]); l->doIntegerSet(nullptr, l->powerKey, 2); is("on again", low);
+        slider(1024); level = -1; UInt32 down = 0x87; AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("a key, macOS sets the light", -1);
+        l->macSets = false; for (int i = 0; i < 20; i++) AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("20 times the key, nobody else sets it", low);
+    }
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;
 }
