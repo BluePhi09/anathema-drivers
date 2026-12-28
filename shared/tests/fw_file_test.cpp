@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // fw_file.cpp with real threads: the kext unloaded while a thread waits for a file, and loaded again. The kernel is played below;
 // whatever a thread of ours calls after anxFwStop() is a call from code that is gone: a panic in macOS.
+#include "../start_again.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -132,6 +133,9 @@ int main()
 		still = false; file = 1; anxFwGone(card); for (int i = 0; i < 200 && !registered; i++) ms(5);
 		T(registered == 1, "the other card is not started"); card->inactive = false; card->removeProperty(""); unload("after one card went", other); delete other;
 	}
+	/* macOS unloads a kext without a running driver after 60 s, and the wait with it */
+	{ int all = 0, n = 0; for (int p; n < 1000 && (p = anxStartPause((unsigned)n)) >= 0; n++) { T(p > 0 && p <= 45000, "a pause of %d ms: unloaded before it ends", p); all += p; }
+	  T(all > 13 * 60000 && all < 20 * 60000, "tries for %d s", all / 1000); }
 	/* a card that did not start is matched again after a pause (start_again.h); a second of the driver is 10 ms */
 	for (int round = 0; round < 3; round++) {
 		registered = 0; still = false; T(anxFwLater(card, 2000), "nobody waits for the pause to end"); T(!registered, "matched again without a pause");
