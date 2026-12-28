@@ -172,6 +172,28 @@ static void own()
 	card.slowMs = 100000; { uint64_t t = nowMs(); leave(); T(nowMs() - t < 300, "%llu ms", (unsigned long long)(nowMs() - t)); }
 	/* it is told of the protection, and only then */
 	begin("the card and WPA2", false, kPlain, 0, 2); T(go() == kWiFiOK && !card.pmf, "told of a protection there is not"); leave();
+	/* what the card did open, looked at frame by frame. A refused one must not use up its number either: the genuine one after it counts */
+	begin("believed", false); T(go() == kWiFiOK, "%s", kitLastLog); run(20);
+	{ static const struct { const char *what; int at, bits; } no[] = { { "for another station", 9, 1 }, { "to everybody", 4, 1 }, { "with more to come", 1, 4 }, { "with an order bit", 1, 0x80 } };
+	  for (auto &n : no) {
+		Bytes f = AP.sealed(0xc0, kBye7, AP.pn + 50, true); f[n.at] ^= n.bits; uint8_t *p = (uint8_t *)&f[0]; uint32_t len = (uint32_t)f.size();
+		T(!B0->believed(p, len) && B0->mgmtRxPn < AP.pn + 50, "one %s, number now %llu", n.what, (unsigned long long)B0->mgmtRxPn); }
+	  Bytes f = AP.sealed(0xc0, kBye7, ++AP.pn, true); uint8_t *p = (uint8_t *)&f[0]; uint32_t len = (uint32_t)f.size();
+	  B0->pmf.keyed = 0; T(!B0->believed(p, len), "one before there is a key"); B0->pmf.keyed = 1;
+	  T(B0->believed(p, len) && len == 26 && p[0] == 0xc0 && p[24] == 7, "a genuine one: %u bytes left", len); }
+	/* what is not robust goes out as it is, also under the key */
+	{ const Bytes b(6, 0); B0->sendMgmt(0x00b0, (const uint8_t *)b.data(), 6); run(20); T(AP.last(0xb0) && !AP.last(0xb0)->marked, "an authentication frame went out protected"); }
+	leave();
+	/* a question the card did not take is not one without an answer */
+	begin("a question not sent", false); T(go() == kWiFiOK, "%s", kitLastLog); run(20); AP.answers = false; AP.clear(0xc0, kBye7); run(20);
+	{ const int asked = B0->pmf.asked; T(asked > 0 && B0->pmf.query, "it does not ask"); B0->pmf.query_sent = 0; card.refuse = -1; B0->saWork(false); card.refuse = 0;
+	  T(B0->pmf.asked == asked, "%d counted, %d sent", (int)B0->pmf.asked, asked); }
+	AP.answers = true; run(500); lives("the next one"); leave();
+	/* the access point's own question in the middle of a scan does not make us count ours */
+	begin("both ask during a scan", false); T(go() == kWiFiOK, "%s", kitLastLog); run(20); AP.answers = false; scanMs = 3000;
+	AP.in(100, [] { AP.clear(0xc0, kBye7); }); AP.in(2000, [] { AP.ours(0xd0, B({ 8, 0, 7, 7 })); }); AP.in(2900, [] { AP.answers = true; });
+	{ WiFiScanRequest q{}; B0->doScan(q); T(AP.count(0xd0) == 2, "%u frames in it, not one question and one answer", AP.count(0xd0)); }
+	run(500); lives("after both"); leave(); scanMs = 0;
 	/* a scan: the questions wait for its end, no missing answer counts meanwhile, and it isn't cut short */
 	begin("a farewell in clear during a scan", false); T(go() == kWiFiOK, "%s", kitLastLog); run(20);
 	AP.answers = false; scanMs = 3000;
