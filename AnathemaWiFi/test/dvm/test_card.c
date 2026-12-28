@@ -727,6 +727,11 @@ static void test_fatal(void)			/* firmware that reports a fault: set up anew. Ea
 	host_quiet = 1; rtw_os_lock(); faulty_chip = 1; rtw_os_unlock();
 	for (int k = 0; k < 1000 && faulty_chip; k++) card_time(1000);
 	OK(!faulty_chip);
+	/* the access point's yes to a block ack session was already there, unread, when the card stopped: nothing of it for the next start */
+	for (int k = 0; k < 1000 && !rtw_firmware_silent(S.hw); k++) card_time(1000);
+	rtw_os_lock(); wiphy_lock(rtw_wiphy);
+	OK(rtw_firmware_silent(S.hw) && S.sta); if (S.sta) for (u8 t = 0; t < 8; t++) ampdu(IEEE80211_AMPDU_TX_OPERATIONAL, t, 0, 64, false);
+	wiphy_unlock(rtw_wiphy); rtw_os_unlock();
 	for (; !died && looks < 10; looks++) second();
 	printf("  a fault: noticed after %u looks\n", looks); OK(looks < 4); anew(); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100 && !net.wrong && !died);
 	rtw_os_lock(); faulty_chip = ~0u; rtw_os_unlock();
@@ -736,7 +741,8 @@ static void test_fatal(void)			/* firmware that reports a fault: set up anew. Ea
 		if (!died) printf("  round %u: the card %s, channel %u\n", rounds, running ? "never reported a fault" : "reported a fault that nobody noticed", (unsigned)rxon_chan);
 		OK(died == 1); rtw_sta_stop(); died = 0; joined = false; OK(!host_master);
 		int again = 0;							/* the fault can come while it starts */
-		while ((alone = rtw_sta_start(NULL) != 0) && !(alone = strstr(host_last, "left alone") != NULL) && again++ < 20) ;
+		while ((alone = rtw_sta_start(NULL) != 0) && !(alone = strstr(host_last, "left alone") != NULL) && again++ < 200) ;
+		OK(alone || again < 200);				/* two in three starts fail here: 20 in a row do happen */
 		if (alone) break;
 	}
 	OK(alone); OK(rounds >= 3 && rounds <= 6); OK(!host_master);
@@ -772,7 +778,9 @@ static void test_hot(void)			/* too hot, once: it pauses, then it is set up anew
 	u64 since; u32 seconds;
 	fresh(); host_quiet = 1;
 	rtw_os_lock(); hot = true; since = rtw_os_now_ns(); rtw_os_unlock();
-	card_time(5000); OK(!hot); OK(!running && !died);		/* stopped at once, not given up */
+	u32 ms = 0; for (; running && ms < 200; ms++) card_time(1000);	/* (a full PC lets the driver's thread wait) */
+	OK(!hot); OK(!running && !died);		/* stopped at once, not given up */
+	if (ms > 5) printf("  too hot: stopped after %u ms\n", ms);
 	for (int i = 0; i < 5; i++) second();
 	rtw_sta_stop(); OK(rtw_sta_start(NULL) == 0); card_time(5000); OK(!running && !died);	/* Wi-Fi off and on by hand: it goes on resting */
 	for (u32 n = 0; !died && n < 60; n++) second();

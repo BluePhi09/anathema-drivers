@@ -1464,6 +1464,22 @@ static void op_vif_cfg(struct ieee80211_hw *hw, struct ieee80211_vif *vif, u64 c
 		listen_there();
 	}
 }
+/* nothing of this access point may reach the next one: no key, no block ack session, no number */
+static void forget_station(void)
+{
+	A->sta = NULL;
+	A->key_on = false;
+	memset(A->key, 0, sizeof A->key);
+	memset(A->many, 0, sizeof A->many);
+	A->many_on = 0;
+	for (int i = 0; i < TIDS; i++) {
+		struct tid *t = &A->t[i];
+		t->txq = NULL;
+		t->more = t->hold = t->starting = t->on = t->broken = t->closing = t->bar = false;
+		t->q = Q_BE;
+		t->late_ns = 0;
+	}
+}
 static int op_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct ieee80211_sta *sta, enum ieee80211_sta_state from, enum ieee80211_sta_state to)
 {
 	(void)hw; (void)vif; (void)from;
@@ -1476,16 +1492,7 @@ static int op_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif, stru
 		drain(DRAIN_MS);				/* what the card still has names this access point */
 		for (u8 i = 0; i < 8; i++)
 			session_off(i);
-		A->sta = NULL;
-		A->key_on = false;
-		memset(A->key, 0, sizeof A->key);
-		memset(A->many, 0, sizeof A->many);
-		A->many_on = 0;
-		for (int i = 0; i < TIDS; i++) {
-			A->t[i].hold = false;
-			A->t[i].q = Q_BE;
-			A->t[i].late_ns = 0;
-		}
+		forget_station();
 		tell();
 		return 0;
 	}
@@ -1582,6 +1589,8 @@ static int op_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif, struct i
 		t->next_sn = p->ssn & 0xfff;
 		return 0;
 	case IEEE80211_AMPDU_TX_OPERATIONAL:
+		if (!A->up || !A->sta)			/* the answer was still waiting to be read when the card stopped */
+			return -EIO;
 		t->depth = p->buf_size && p->buf_size < 64 ? p->buf_size : AGG_DEPTH;
 		t->starting = true;				/* send_tid(), once the frames sent singly are through */
 		pump();
@@ -1878,10 +1887,8 @@ void dvm_given_up(struct ieee80211_hw *hw)
 	op_stop(hw, false);
 	A->dead = true;
 	A->scan.req = NULL;
-	A->sta = NULL;
 	A->vif = NULL;
-	for (int i = 0; i < TIDS; i++)
-		A->t[i].txq = NULL;
+	forget_station();
 }
 
 /* ---- what the station asks about the card ---- */
