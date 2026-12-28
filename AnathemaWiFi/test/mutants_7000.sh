@@ -129,6 +129,8 @@ try $E 'f8000 && ms < 250 &&' 'f7000 && ms < 250 &&'
 RUN=groupRefused; whole
 try $G 'if (r && f8000 && !pairwise && !fwDead) {' 'if (r && f7000 && !pairwise && !fwDead) {'
 RUN=storm; whole
+try $I 'if (!storming || ++stormLooks % 10 == 0)' 'if (true)'
+try $I 'if (!storming || ++stormLooks % 10 == 0)' 'if (!storming)'
 try $E 'if (count > 0 && irqOn &&' 'if (f7000 && count > 0 && irqOn &&'
 try $E 'return f8000 && anaStormTick(' 'return f7000 && anaStormTick('
 try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''

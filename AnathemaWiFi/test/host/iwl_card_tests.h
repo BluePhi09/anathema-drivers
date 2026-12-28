@@ -348,6 +348,16 @@ static void storm()
 	auto quiet = [&] { return !(c.pci->cfg[0x52] & 1); };
 	for (int i = 0; i < 1000 && !quiet(); i++) { kitNs += 1000000; c.b->irq->act(c.b->irq->owner, c.b->irq, 20); }
 	T(quiet(), "not quiet in a storm");
+	/* a cause that is there again whenever it was cleared: the frames are taken as they come, the registers left alone */
+	size_t late = 0; uint32_t r0 = c.hw.intReads;
+	for (int i = 0; i < 1000; i++) {
+		kitNs += 1000000; feed(1); c.hw.intStatus |= f8265reg::INT_FH_RX;
+		c.b->poller->act(c.b->poller->owner, c.b->poller); late += c.hw.rxq.size();
+	}
+	T(quiet() && !late && c.hw.intReads - r0 <= 250, "a stale cause in a storm: %zu frames late, its register read %u times in 1000 ms", late, c.hw.intReads - r0);
+	c.hw.raiseFwError();
+	for (int i = 0; i < 10; i++) { kitNs += 1000000; c.b->poller->act(c.b->poller->owner, c.b->poller); }
+	T(quiet() && c.b->fwDead, "the firmware died in a storm, and nobody saw it for 10 ms");
 	c.b->powerOff(); T(!quiet() && !c.b->storm.end, "off, and the card still kept quiet");
 	c.rules();
 }
