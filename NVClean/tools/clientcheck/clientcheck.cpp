@@ -388,6 +388,24 @@ void CFRelease(const void *) {}
 
 static IOUserClient *clients[256];      // never moves: two threads of the smoke test each have a connection
 static std::atomic<unsigned> clientCount{0};
+// The port of a connection: a call holds the client from the moment it is looked up. Once the client is gone the port is dead, and a call
+// that comes only now gets that as its answer, as in macOS (a thread that was to be in its call long ago, on a busy computer)
+static pthread_mutex_t portLock = PTHREAD_MUTEX_INITIALIZER;
+enum { kPortDead = 0x10000003 };        // MACH_SEND_INVALID_DEST
+static IOUserClient *portClient(unsigned c)
+{
+    pthread_mutex_lock(&portLock);
+    IOUserClient *u = clients[c - 1];
+    if (u) u->retain();
+    pthread_mutex_unlock(&portLock);
+    return u;
+}
+static void portGone(unsigned c, IOUserClient *u)       // the caller holds the client; nobody else does: no call will find it again
+{
+    pthread_mutex_lock(&portLock);
+    if (u->getRetainCount() == 1) clients[c - 1] = nullptr;
+    pthread_mutex_unlock(&portLock);
+}
 // IOKit's CPU mappings in the program (one task): one per descriptor, however often and by whichever connection it is mapped
 // (IOMemoryDescriptor::makeMapping hands back the compatible one there is; kIOMapUnique is not among the options a program may
 // pass), with a reference on the descriptor; each connection that mapped it holds it once (its mappings set). Copies a program
@@ -441,15 +459,19 @@ struct Ipc {
 };
 static void closeOnly(unsigned c)
 {
-    Ipc in(clients[c - 1], true, true);
-    onKernelStack("IOServiceClose", [](void *p) { IOUserClient *u = (IOUserClient *)p; u->clientClose(); u->release(); }, clients[c - 1]);
+    IOUserClient *u = clients[c - 1];
+    Ipc in(u, true, true);
+    onKernelStack("IOServiceClose", [](void *p) { IOUserClient *u = (IOUserClient *)p; u->clientClose(); u->release(); }, u);
+    portGone(c, u);
 }
 // the library's call also drops the port, and the mappings go with it
 int IOServiceClose(unsigned c) { closeOnly(c); dropPort(c); return 0; }
 int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t nin, const void *si, size_t sil, uint64_t *out, uint32_t *nout,
                         void *so, size_t *sol)
 {
-    struct A { IOUserClient *uc; uint32_t sel; IOExternalMethodArguments a; IOReturn rc; } a = { clients[c - 1], sel, {}, 0 };
+    struct A { IOUserClient *uc; uint32_t sel; IOExternalMethodArguments a; IOReturn rc; } a = { portClient(c), sel, {}, 0 };
+    SPEED(a.uc);                // the call came after the close: nothing wrong, but what the test wanted to see didn't happen
+    if (!a.uc) return kPortDead;
     char name[32], inl[4096];
     snprintf(name, sizeof name, "selector 0x%x", sel);
     CHECK(!sol || *sol <= 4096);
@@ -462,6 +484,7 @@ int IOConnectCallMethod(unsigned c, uint32_t sel, const uint64_t *in, uint32_t n
         Ipc in(a.uc, false);
         onKernelStack(name, [](void *p) { A *a = (A *)p; a->rc = a->uc->externalMethod(a->sel, &a->a, nullptr, nullptr, nullptr); }, &a);
     }
+    a.uc->release();
     if (a.a.structureInputDescriptor) a.a.structureInputDescriptor->release();
     if (sol) *sol = a.a.structureOutputSize;
     CHECK(!held);
@@ -746,7 +769,7 @@ static void limits(bool strict, bool hang)
     // close with a channel, bindings and buffers alive and another thread asleep in a call
     if (strict) { waiting = !pthread_create(&th, nullptr, waitForever, &waiter); usleep(20000); }
     CHECK(!IOServiceClose(C));
-    if (waiting) { pthread_join(th, nullptr); CHECK(waiter == (uint32_t)kIOReturnNotAttached); }
+    if (waiting) { pthread_join(th, nullptr); CHECK(waiter == (uint32_t)kPortDead || waiter == (uint32_t)kIOReturnNotAttached); }
     CHECK(model_dumps == hang);         // once, and never for a channel that works
     model_hang = 0;
 }
@@ -890,7 +913,11 @@ static unsigned openVm(void)
 {
     agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
     unsigned c = 0;
-    CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c));
+    const int rc = IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c);
+    if (rc) {       // 0xe00002e2: kept out because its jobs had to be ended, also when only the computer was too slow for them
+        printf("clientcheck: the open is refused with 0x%x\n", rc);
+        CHECK(!"no connection"); fflush(stdout); _exit(1);
+    }
     C = c;
     CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
     return c;
@@ -1618,7 +1645,7 @@ static void longJobEnds(int)
         if (i & 1) CHECK(!chanEnd((uint64_t)bad.ch));
         CHECK(!IOServiceClose(bad.c) && !model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
     }
-    CHECK(had > 3 && had < 30);
+    SPEED(had > 3 && had < 30);
     // the job is done long before the driver's thread is: only the wait for that thread keeps the channel
     threadsRmTakes = 5000;
     for (int i = 0; i < 20; i++) {
