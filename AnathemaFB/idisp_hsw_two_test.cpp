@@ -370,6 +370,12 @@ static void memory()
 	CHECK(p.power(2, false) && p.big(1, 533000) && !p.power(2, true) && !p.o[2].on && p.alive(0) && p.alive(1), "no way back");
 	CHECK(p.mode(1) && p.power(2, true) && p.all(), "until there is room\n%s", p.c.log.c_str());
 	p.rules("memory");
+	Outs l;                                    // memory that answers after 6 us: 533 MHz needs a watermark of 202 there, 127 is the most
+	l.plug(7);
+	l.o[0].memLat[0] = 60;
+	CHECK(l.big(0, 533000) && l.mode(0) && l.mode(1), "alone every mode goes\n%s", l.c.log.c_str());
+	CHECK(!l.big(1, 533000) && l.said("memory is sure") == 1 && l.alive(0) && l.alive(1), "slow memory\n%s", l.c.log.c_str());
+	l.rules("slow memory");
 	Outs q;                                    // a picture made smaller reads more
 	q.plug(7);
 	CHECK(q.big(0, 533000) && q.mode(1), "two");
