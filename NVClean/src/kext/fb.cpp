@@ -1203,7 +1203,10 @@ IOReturn NVCleanFB::getAttributeForConnection(IOIndex index, IOSelect attribute,
 
 IOReturn NVCleanFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
 {
-    if (attribute == kConnectionProbe) return kIOReturnSuccess;
+    if (attribute == kConnectionProbe) {        // "Detect Displays", IOServiceRequestProbe. Only an awake card is asked: a start looks by itself
+        if (s && s->sleep.asks([] { return true; })) nvc_display_ask();
+        return kIOReturnSuccess;
+    }
     return IOFramebuffer::setAttributeForConnection(index, attribute, value);
 }
 

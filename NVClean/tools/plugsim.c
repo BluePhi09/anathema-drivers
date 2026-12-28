@@ -184,7 +184,7 @@ int main(int argc, char **argv)
 {
     nvc_display d;
     pthread_t t, t2;
-    int i, n;
+    int i, n, k;
     struct timespec a, b;
 
     (void)argv; talk = argc > 1; setvbuf(stdout, NULL, _IOLBF, 0);
@@ -325,6 +325,11 @@ int main(int argc, char **argv)
     { static nvc_display d2; const NvU64 t0 = mk_now_ns(); IS(nvc_display_flip(1), -1); IS(nvc_display_look(&d2, 0, 0), 0); IS(nvc_display_set(&d, &l, &l.m[3]), -1); IS(mk_now_ns() - t0 < 500000000ull, 1); }
     hangs = 0; nap(1000); IS(sets, n + 2); IS(last_mhz, i); IS(nvc_display_free(), 1);
     IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); IS(nvc_display_set(&d, &l, m), 0); IS(last_mhz, hang_mhz);
+    /* somebody asks for a look (Detect Displays): nothing new, nothing is lit; another monitor whose report was lost is found, and only by asking */
+    k = asks; for (i = 0; asks == k && i < 1200; i++) nap(10);
+    nap(300); n = sets; i = lit_count; k = asks; nvc_display_ask(); nap(2000); IS(asks > k, 1); IS(sets, n); IS(lit_count, i);
+    sock[1].w = sock[1].w == 1280 ? 1920 : 1280; sock[1].h = sock[1].w == 1280 ? 720 : 1080; k = asks; nap(2000); IS(asks, k); IS(lit_count, i);
+    nvc_display_ask(); IS(within(&lit_count, i + 1, 3000), 1);
     /* the driver goes with a report pending: the watch is out at once, and nothing is lit any more */
     nap(500); n = sets; plugit(1, 0); plugit(1, 1);
     leave = 1; nvc_display_leave();

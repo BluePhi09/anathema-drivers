@@ -338,6 +338,8 @@ static plug_state plug;
 static volatile NvU32 plug_events;                  /* NVKMS says that something was plugged in or pulled */
 static volatile NvU32 plug_which;                   /* the displays it named, but for what our own mode set stirred up */
 static volatile NvU64 plug_own;                     /* until then (ns) a report is about our own mode set */
+static volatile int plug_asked;                     /* nvc_display_ask: the next look compares the EDID too */
+static NvU32 lit_sum, next_sum;                     /* the EDID of the monitor that is lit, of the one look found; 0: it gave none */
 static volatile int plug_over;                      /* the driver is leaving: nobody waits any more */
 static volatile NvU32 display_serial;               /* another one with every start and every monitor lit */
 static plug_bunch bunch;
@@ -652,6 +654,14 @@ static void say_edid(nvc_display *out, const struct NvKmsKapiDynamicDisplayParam
     mk_memcpy(out->edid, dyn->edid.buffer, out->edid_len);
 }
 
+static NvU32 edid_sum(const struct NvKmsKapiDynamicDisplayParams *dyn)
+{
+    NvU32 i, h = 2166136261u;
+    if (!dyn->edid.bufferSize || dyn->edid.bufferSize > sizeof(dyn->edid.buffer)) return 0;
+    for (i = 0; i < dyn->edid.bufferSize; i++) h = (h ^ ((const unsigned char *)dyn->edid.buffer)[i]) * 16777619u;
+    return h ? h : 1;
+}
+
 /* The simulated monitor's own data, `mm` wide: macOS picks its sizes (sharp or not) by the size in millimetres. */
 static void mock_edid(nvc_display *out, NvU32 mm)
 {
@@ -877,6 +887,7 @@ static int display_start(nvc_display *out)
     plug_init(&plug, found ? (int)i - 1 : -1);
     if (found) {
         say_edid(out, dyn);
+        lit_sum = edid_sum(dyn);
         DLOG("display: monitor 0x%x on head %u, EDID %u bytes", kdisplay, khead, dyn->edid.bufferSize);
         found = choose_mode(kdisplay, align, ~0ULL, 0, 0, 0, &best);
         if (!found) { DFAIL("display: no valid mode"); goto done; }
@@ -1137,6 +1148,15 @@ int nvc_display_wait(uint64_t us)
     return told;
 }
 
+/* A look although NVKMS has reported nothing: a report can be lost, and while the picture moves nobody looks by himself. The look is the same
+ * one, on nvc_display_wait's thread, but it also sees that the monitor in the lit socket is another one; a monitor that is lit and still the same stays as it is. */
+void nvc_display_ask(void)
+{
+    __sync_lock_test_and_set(&plug_asked, 1);
+    __sync_fetch_and_add(&plug_events, 1);
+    mk_wakeup((void *)&plug_events, 1);
+}
+
 /* The driver is leaving: nvc_display_wait returns, and nothing is looked at or lit any more. */
 void nvc_display_leave(void)
 {
@@ -1158,7 +1178,7 @@ int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
     NvKmsKapiDisplay displays[PLUG_MAX];
     unsigned char there[PLUG_MAX];
     NvU32 n = PLUG_MAX, i, which;
-    int at, gone, rc = 0;
+    int at, gone, asked, rc = 0;
 
     if (!plug_lock || mock_va || !(dyn = mk_alloc(sizeof(*dyn)))) return 0;
     mk_memset(out, 0, sizeof(*out));
@@ -1166,7 +1186,11 @@ int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
     next_ok = 0;
     if (plug_over || !kdev || !ksurf || nvc_card_given_up() || !kapi.getDisplays(kdev, &n, displays)) goto out;
     which = __sync_lock_test_and_set(&plug_which, 0);           /* before the questions: what comes meanwhile is for the next look */
-    for (i = 0; i < n; i++) there[i] = (unsigned char)ask_display(displays[i], dyn);
+    asked = __sync_lock_test_and_set(&plug_asked, 0);
+    for (i = 0; i < n; i++) {
+        there[i] = (unsigned char)ask_display(displays[i], dyn);
+        if (asked && there[i] && (int)i == plug.lit && lit_sum && edid_sum(dyn) && edid_sum(dyn) != lit_sum) which |= displays[i];     /* another one, and its report was lost */
+    }
     for (i = 0; i < n; i++) if (which & displays[i]) plug_told(&plug, (int)i, now_ms());
     if (which) mk_log("display: reports about sockets 0x%x (%u in all)", which, plug_events);
     gone = plug.gone;
@@ -1188,6 +1212,7 @@ int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
     next_ok = rc = 1;
     say_mode(out, &next.mode, next.mode.timings.hVisible, next.mode.timings.vVisible);
     say_edid(out, dyn);
+    next_sum = edid_sum(dyn);
     DLOG("display: a monitor in socket %d (0x%x, EDID %u bytes): %ux%u, %u.%03u Hz", at, next.display, dyn->edid.bufferSize, out->mode.width,
          out->mode.height, out->mode.refresh_mhz / 1000, out->mode.refresh_mhz % 1000);
 out:
@@ -1254,6 +1279,7 @@ int nvc_display_light(nvc_display *out)
     DLOG("display: lit %ux%u on head %u for a monitor that came later (%llu ms)", w, h, khead, (unsigned long long)ms_since(t0));
 out:
     plug_tried(&plug, next.at, !rc, now_ms());
+    if (!rc) lit_sum = next_sum;
     plug_own = mk_now_ns() + PLUG_OWN_NS;
     if (b) kapi.destroySurface(kdev, b);
     if (a) kapi.destroySurface(kdev, a);
