@@ -36,3 +36,11 @@ The application never saves or executes ROM contents, probes BAR sizes,
 sets a mode, or submits GPU commands. Firmware can initialize hardware
 before the application starts. No firmware or machine-specific data is
 required for the unit tests.
+
+For 1002:744c the probe also prints the raw BAR4 and BAR5 dwords and
+the PCI command register's I/O and memory decode bits. Compare them with
+the hypervisor's active mappings at the same point in boot. For example,
+BAR4 = 0x6001 with command = 0x0006 describes an I/O base of 0x6000 with
+I/O decoding disabled. The hypervisor may report an unmapped range even
+though the register contains an address. This observation alone does
+not explain a missing GOP. The probe never enables either decoder.

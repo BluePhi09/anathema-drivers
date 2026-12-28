@@ -55,6 +55,15 @@ fn main() -> Status {
                 cfg[4],
                 io.rom_size
             );
+            if cfg[0] == 0x744c1002 {
+                println!(
+                    "radeon-gop: 744c BAR4={:08x} BAR5={:08x} io_decode={} mem_decode={}",
+                    cfg[8],
+                    cfg[9],
+                    cfg[1] & 1 != 0,
+                    cfg[1] & 2 != 0
+                );
+            }
             if cfg[0] != 0x744c1002
                 || io.rom_image.is_null()
                 || !(1..=16 * 1024 * 1024).contains(&io.rom_size)
