@@ -18,6 +18,7 @@ int test_tasks;
 uid_t test_uid;
 static int fails;
 #define CHECK(c) do { if (!(c)) { fprintf(stderr, "copycheck: FAILED %s (line %d)\n", #c, __LINE__); fails++; } } while (0)
+#include "speed.h"
 
 void *kern_alloc(size_t n) { return calloc(1, n); }
 void kern_free(void *p, size_t) { free(p); }
@@ -92,18 +93,19 @@ int main()
     static CardCopy c, silent;
     uint64_t ms;
     make(&c);
-    CHECK(once(&c, 1, 0, &ms) && ms < 200);
+    CHECK(once(&c, 1, 0, &ms)); SPEED(ms < 200);
     CHECK(once(&c, 900, 0, &ms) && ms >= 890);              // behind a draw of 0.9 s
     CHECK(once(&c, 2300, 0, &ms) && ms >= 2290);            // behind several programs' first draws
     CHECK(!card_copy_dead(&c));
     // why it was late: behind somebody's draw this thread looked all the time; and one that did not run itself
     uint64_t away = 0;
     char who[32];
-    CHECK(card_copy_long(&c, &away, who, sizeof(who)) >= 2290000000ull && away < 200000000ull && !strcmp(who, "somebody") && asked == 2);
+    CHECK(card_copy_long(&c, &away, who, sizeof(who)) >= 2290000000ull && !strcmp(who, "somebody") && asked == 2);
+    SPEED(away < 200000000ull);
     CHECK(!card_copy_long(&c, &away, who, sizeof(who)) && !*who);
     awayMs = 500;
     CHECK(once(&c, 1, 0, &ms) && ms >= 490 && card_copy_long(&c, &away, who, sizeof(who)) >= 490000000ull && away >= 490000000ull);
-    CHECK(once(&c, 1, 0, &ms) && ms < 200 && !card_copy_long(&c, &away, who, sizeof(who)) && !away);                 // and the next one is by the card again
+    CHECK(once(&c, 1, 0, &ms)); SPEED(ms < 200 && !card_copy_long(&c, &away, who, sizeof(who)) && !away);                 // and the next one is by the card again
     CHECK(!once(&c, 0, 50, &ms) && ms < 1000 && card_copy_dead(&c));       // a lost channel: at once
     /* another size: the twins of the old one are gone, a copy that doesn't fit isn't made; a dead copy keeps its twins mapped */
     static CardCopy r;

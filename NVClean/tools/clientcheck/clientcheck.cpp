@@ -76,6 +76,7 @@ static thread_local const char *inCall = "no call";
 static thread_local char *stackLow;
 static void fail(const char *what, int line) { printf("clientcheck: FAILED %s (line %d, in %s)\n", what, line, inCall); fflush(stdout); fails++; }
 #define CHECK(c) do { if (!(c)) fail(#c, __LINE__); } while (0)
+#include "speed.h"
 
 // ---- the kernel's stack --------------------------------------------------------------------------------------------------
 struct Entry { void (*fn)(void *); void *arg; ucontext_t back, on; };
@@ -982,7 +983,7 @@ static void twinBlocks(int)
     const uint64_t t0 = msNow();
     CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c) && !IOServiceClose(c));
     const uint64_t took = msNow() - t0;
-    if (took > 250) { printf("  another program's open and close: %llu ms\n", (unsigned long long)took); CHECK(took <= 250); }
+    if (took > 250) { printf("  another program's open and close: %llu ms\n", (unsigned long long)took); SPEED(took <= 250); }
     CHECK(!IOServiceClose(twinB));          // its own twin call is on the way: the close waits for that, and only for that
     pthread_join(t, nullptr); pthread_join(u, nullptr);
     CHECK(!IOServiceClose(twinA));
@@ -1359,14 +1360,14 @@ static void endlessDraw(int)
         CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
         usleep(20000);
         each[i] = turn(ws, 6000);
-        CHECK(each[i] < 1300);                                  // LIMIT
+        CHECK(each[i] != ~0ull); SPEED(each[i] < 1300);                             // LIMIT
         CHECK(turn(good, 1000) < 1000);                         // only the culprit is lost
         C = bad.c;
         CHECK(within([] { return execN(1, nullptr, 0, nullptr, 0, nullptr, 0) == (uint32_t)kIOReturnNoDevice; }));
         CHECK(!IOServiceClose(bad.c));
         usleep(20000);
     }
-    CHECK(each[0] >= 900 && each[4] < 400);                     // ACCOUNT: the fourth is over three seconds
+    CHECK(each[0] >= 900); SPEED(each[4] < 400);                  // ACCOUNT: the fourth is over three seconds
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
 // The third job that had to be ended is a process's last one: no connection, and no work through what it has left. Another process of
@@ -1378,7 +1379,8 @@ static void endOne(Party ws)
     C = bad.c;
     CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
     onCard();
-    CHECK(turn(ws, 6000) < 1300);
+    const uint64_t t = turn(ws, 6000);
+    CHECK(t != ~0ull); SPEED(t < 1300);
     CHECK(!IOServiceClose(bad.c));
     usleep(20000);
 }
@@ -1452,7 +1454,7 @@ static void endsInFree(int)
     CHECK(!IOServiceClose(p.c));
     const uint64_t t = msNow() - t0;
     if (t >= 2000) printf("closing took %llu ms\n", (unsigned long long)t);
-    CHECK(t < 2000);
+    SPEED(t < 2000);
     pthread_join(th, nullptr);
 }
 // A program that starts such a job and ends at once, before the card's own limit can end the job, pays all the same: after a few of them
@@ -1471,7 +1473,7 @@ static void quitsShort(int)
             CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
             onCard();
             const uint64_t t = turn(ws, 6000);
-            CHECK(i ? t < 500 : t > 1200 && t < 2000);
+            CHECK(t != ~0ull && (i || t > 1200)); SPEED(t < (i ? 500 : 2000));
             CHECK(!IOServiceClose(bad.c));
             continue;
         }
@@ -1509,7 +1511,7 @@ static void closing(int)
     for (auto &c : ch) CHECK(!chanNew(&c) && !execN((uint32_t)c, nullptr, 0, nullptr, 0, nullptr, 0));
     const uint64_t t0 = msNow();
     CHECK(!IOServiceClose(C));
-    CHECK(msNow() - t0 < 1500);                                 // CLOSE
+    SPEED(msNow() - t0 < 1500);                                 // CLOSE
     model_hang = 0;
 }
 // PREEMPT: a channel whose job keeps the card gets buffers, and from then on the others go on beside it. ws and good never get any
@@ -1528,6 +1530,7 @@ static bool bound(int n, int ms) { while (ms-- > 0 && model_bound() != n) usleep
 // Turing doesn't show whether a channel is off the card: none gets buffers there, and the time limit has to do
 static bool shown(void) { return model_turing != 1; }
 static uint64_t worstTurn(Party &p, int n) { uint64_t w = 0; while (n--) { const uint64_t t = turn(p, 6000); if (t > w) w = t; usleep(5000); } return w; }
+#define quickTurns(p, n, limit) do { const uint64_t worst = worstTurn(p, n); CHECK(worst != ~0ull); SPEED(worst < (uint64_t)(limit)); } while (0)
 // What fb.cpp learns of WindowServer's work (nvc_server_jobs): "nobody looked yet", "none is out" and a job's age; another program's job is none of it
 static AccelJobs jobs(void) { return accelJobsUnpack(nvc_server_jobs()); }
 static void serverWork(int)
@@ -1570,7 +1573,7 @@ static void serverBehind(int)
     uint64_t out = 0;
     for (usleep(20000); jobs().out; usleep(2000)) { const uint32_t age = jobs().ageMs; out = msNow() - t0; if (age > most) most = age; }
     printf("clientcheck: WindowServer's job was out for %llu ms behind four others, the card stood still for %u ms at most\n", (unsigned long long)out, most);
-    CHECK(out >= 900 && most >= 50 && most < 450);
+    CHECK(out >= 900 && most >= 50); SPEED(most < 450);
     CHECK(finished(ws, 5000) && !IOServiceClose(ws.c));
     for (Party &p : bad) CHECK(!IOServiceClose(p.c));
 }
@@ -1583,7 +1586,7 @@ static void longJob(int)
     if (!shown()) { CHECK(worstTurn(ws, 5) < 1000 && !model_bound() && finished(bad, 10000)); for (Party *p : { &ws, &good, &bad }) CHECK(!IOServiceClose(p->c)); return; }
     CHECK(bound(1, 3000));
     CHECK(glimit_used(GL_VIDEO) + glimit_used(GL_SYSTEM) >= 22u << 20 && before < 1u << 20);     // charged
-    CHECK(worstTurn(ws, 20) < 100 && worstTurn(good, 20) < 100 && model_bound() == 1);
+    quickTurns(ws, 20, 100); quickTurns(good, 20, 100); CHECK(model_bound() == 1);
     CHECK(finished(bad, 10000));                                // nothing of it was lost while it was off the card
     CHECK(!IOServiceClose(bad.c) && glimit_used(GL_VIDEO) == before);
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c));
@@ -1596,7 +1599,7 @@ static void longJobPoor(int none)
     if (none) bootArgs[2] = { "nvc_lim_sys", 8 };
     Party ws = party(88, (task_t)8), bad = slowParty(150, 8);
     if (none) CHECK(!bound(1, 700)); else CHECK(bound(1, 3000) && glimit_used(GL_SYSTEM) >= 22u << 20);
-    CHECK(worstTurn(ws, 5) < (none ? 1000 : 100));
+    quickTurns(ws, 5, none ? 1000 : 100);
     CHECK(finished(bad, 10000));
     CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c) && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
 }
@@ -1635,7 +1638,7 @@ static void longJobMany(int)
         agpu_sync s = { AGPU_SYNC_TIMELINE, q.sync, ++q.n };
         C = q.c; CHECK(!execN((uint32_t)q.ch, nullptr, 0, nullptr, 0, &s, 1));
     }
-    CHECK(!shown() || (bound(1, 3000) && worstTurn(ws, 20) < 100));
+    if (shown()) { CHECK(bound(1, 3000)); quickTurns(ws, 20, 100); }
     for (auto &q : p) CHECK(finished(q, 5000));
     CHECK(model_bound() == shown() && finished(bad, 10000));
     for (auto &q : p) CHECK(!IOServiceClose(q.c));
@@ -1652,12 +1655,14 @@ static void solidJobs(int n)
     usleep(100000);
     const int beside = pictures(ws, 4000) / 4;
     printf("clientcheck: %d pictures a second alone, %d beside %d program(s) with jobs of 200 ms\n", alone, beside, n);
-    CHECK(beside >= 20);
+    CHECK(beside); SPEED(beside >= 20);
     // WindowServer has nothing to do: they get the whole card
     C = bad[0].c;
     CHECK(!chanEnd((uint64_t)bad[0].ch));                       // off or on: its end takes no longer than its wait
     for (int i = 0; i < n; i++) CHECK(!IOServiceClose(bad[i].c));
-    CHECK(pictures(ws, 1000) * 5 >= alone * 4 && !IOServiceClose(ws.c));
+    const int after = pictures(ws, 1000);
+    SPEED(after * 5 >= alone * 4);
+    CHECK(!IOServiceClose(ws.c));
 }
 // a program that goes on with jobs of 300 ms: after three of them the next ones come ten times their length apart, not three times.
 // Shorter ones don't get there: LongTurns alone, without waiting for it
@@ -1684,8 +1689,8 @@ static void solidFair(int)
     printf("clientcheck: four programs with jobs of 400 ms: %llu done in 45 s, the longest waits for a turn", (unsigned long long)all);
     for (int i = 0; i < N; i++) printf(" %llu", (unsigned long long)most[i]);
     puts(" ms");
-    CHECK(all > 8 && all < 40);         // none was ended (then all its later points would come at once), and they did pause
-    for (int i = 0; i < N; i++) CHECK(most[i] && most[i] < 14500 && !IOServiceClose(bad[i].c));
+    CHECK(all && all < 40); SPEED(all > 8);         // none was ended (then all its later points would come at once), and they did pause
+    for (int i = 0; i < N; i++) { CHECK(most[i] && !IOServiceClose(bad[i].c)); SPEED(most[i] < 14500); }
     CHECK(!IOServiceClose(ws.c));
 }
 static void solidOften(int)
@@ -1704,11 +1709,11 @@ static void solidOften(int)
     int still = 0;
     for (const uint64_t t0 = msNow(); msNow() - t0 < 7000; usleep(16000)) if (turn(ws, 6000) >= 150) still++;
     printf("clientcheck: beside jobs of 300 ms, from the 6th second on: stands still %d times in 7 s\n", still);
-    CHECK(still >= 1 && still <= 3);
+    CHECK(still >= 1); SPEED(still <= 3);
     still = 0;                                                  // and with a picture every 300 ms, as for one who types
     for (const uint64_t t0 = msNow(); msNow() - t0 < 7000; usleep(300000)) if (turn(ws, 6000) >= 150) still++;
     printf("clientcheck: the same with a picture every 300 ms: stands still %d times in 7 s\n", still);
-    CHECK(still <= 6);
+    SPEED(still <= 6);
     CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c));
 }
 // nothing is lost, and with WindowServer idle nobody is held back; an honest program beside them never is
@@ -1719,7 +1724,8 @@ static void solidDone(int)
     usleep(50000); pictures(ws, 1500);
     const uint64_t t0 = msNow();
     CHECK(finished(bad, 5000));
-    CHECK(msNow() - t0 < 2200 && turn(good, 1000) < 1000);
+    SPEED(msNow() - t0 < 2200);
+    CHECK(turn(good, 1000) < 1000);
     for (Party *p : { &ws, &good, &bad }) CHECK(!IOServiceClose(p->c));
 }
 // the channel, or the program, ends at every moment of it

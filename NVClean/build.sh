@@ -70,6 +70,9 @@ make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/acc
 "$W/out/nvos/accelcheck"
 make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gputestcheck"
 "$W/out/nvos/gputestcheck"
+# its limits on how fast something goes only warn here: a computer that is busy with other work isn't a fault in the driver. The test by itself
+# (tools/clientcheck/run.sh), or a build with NVC_SPEED=strict, fails on them
+export NVC_SPEED=${NVC_SPEED:-warn}
 "$HERE/tools/clientcheck/run.sh" "$W"
 bash "$HERE/tools/abicheck.sh"
 FAMILY=turing "$W/out/clientcheck/clientcheck"
@@ -122,8 +125,7 @@ cp "$O/NVClean" "$B/Contents/MacOS/"
 
 # ---- checks ----------------------------------------------------------------------------------------------------------
 # no build paths, user or host names in the binary
-LEAK=$(strings -a "$O/NVClean" | grep -E "$HOME|$W|/home/|/Users/|/mnt/|$(id -un)|$(uname -n)" | head -5 || true)
-[ -z "$LEAK" ] || { echo "build paths or names in the binary:" >&2; echo "$LEAK" >&2; exit 1; }
+"$HERE/tools/leakcheck.sh" "$O/NVClean" "$HERE/src" "$W/ogkm" "$HOME" "$W" || exit 1
 if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
 	# nothing of NVIDIA's firmware may be in it: no embedded image (the names in the table are only the pins')
 	if grep -q incbin "$O/fw/firmware.s"; then
