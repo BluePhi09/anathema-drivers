@@ -43,6 +43,11 @@ $(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g $< -o $@ -lpthread
 
+# several monitors on one card, over the same made-up core
+$(OUT)/headsim: $(HERE)/../tools/headsim.c $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/heads.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g $< -o $@ -lpthread
+
 # the driver's own GPU test over the same model
 $(OUT)/gputestcheck: $(HERE)/../tools/gputestcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(SRC)/gputest.c $(SRC)/accel.c $(SRC)/family.c $(SRC)/../mk.h $(SRC)/../accel.h $(HERE)/../tools/agpu-shader.h
 	@mkdir -p $(OUT)

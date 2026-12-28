@@ -38,7 +38,8 @@ void mk_wakeup(void *ev, int all) { (void)ev; (void)all; if (sleeping) pthread_c
 void mk_sleep_ms(uint32_t ms) { nap((int)ms); }
 void mk_delay_us(uint64_t us) { (void)us; }
 void mk_yield(void) { sched_yield(); }
-uint64_t mk_boot_arg(const char *n, uint64_t def) { (void)n; return def; }
+static volatile uint64_t arg_heads;                     /* headsim.c: nvc_heads */
+uint64_t mk_boot_arg(const char *n, uint64_t def) { return arg_heads && !strcmp(n, "nvc_heads") ? arg_heads : def; }
 int mk_boot_screen(mk_screen *s) { (void)s; return 0; }
 void mk_backtrace(void) {}
 int mk_desktop_offered(void) { return 1; }
@@ -55,6 +56,7 @@ void mk_trace_sync(int a, int b) { (void)a; (void)b; }
 /* the driver's log; the test counts the lines that have `look_for` in them */
 static const char *volatile look_for, *volatile look_way, *volatile look_text;
 static volatile int found, found_way, found_text;
+static volatile int refusals;                          /* lines about a monitor there is no room for */
 void mk_log(const char *fmt, ...)
 {
     char b[512]; va_list ap; const char *f = look_for;
@@ -62,6 +64,7 @@ void mk_log(const char *fmt, ...)
     if (f && strstr(b, f)) found++;
     if (look_way && strstr(b, look_way)) found_way++;
     if (look_text && strstr(b, look_text)) found_text++;
+    if (strstr(b, "stays dark")) refusals++;
     if (talk) printf("%8.3f %s\n", (double)(mk_now_ns() / 1000000 % 10000000) / 1000, b);
 }
 SAY(mk_trace) SAY(mk_trace_all) SAY(mk_trace_error) SAY(mk_trace_pin) SAY(mk_trace_pin_error)

@@ -1,6 +1,7 @@
 /* plugsim.c: src/nvos/kms.c itself on this machine, over a made-up modesetting core whose monitors are pulled and plugged at bad moments.
  * Proves what the driver asks for and when, nothing about a card. SPDX-License-Identifier: MIT */
 #include "../src/nvos/kms.c"
+static struct head_state *const hs = heads;             /* the only screen of these tests */
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -15,7 +16,10 @@ static void nap(int ms) { usleep((useconds_t)(ms * 1000 / SPEED)); }
 #define IS(e, want) do { long g_ = (long)(e), w_ = (long)(want); if (g_ != w_) { printf("plugsim:%d: " #e " is %ld, not %ld\n", __LINE__, g_, w_); bad++; } } while (0)
 
 /* ---- the sockets */
-enum { SOCKETS = 4 };
+#ifndef SIM_SOCKETS             /* headsim.c has more */
+#define SIM_SOCKETS 4
+#endif
+enum { SOCKETS = SIM_SOCKETS };
 static volatile struct { int there, noedid; NvU32 w, h, more[7]; } sock[SOCKETS];       /* more: rates beside 60 Hz; 1 is an interlaced one, 2 and 3 other sizes */
 static volatile int asks, sets, fail_sets, lose_flips, pull_in_set = -1, freed, live;       /* live: surfaces */
 static volatile NvU32 no_mhz, fail_mhz, last_mhz;      /* a rate the core refuses when asked, one it takes and then fails on */
@@ -28,6 +32,8 @@ static struct NvKmsSize core_in;       /* what reached the modesetting core at t
 static struct NvKmsRect core_out;
 static volatile NvU32 mask, last_sw, last_dw, last_dh, on_heads;
 static void (*volatile cb)(const struct NvKmsKapiEvent *);
+static int (*set_hook)(const struct NvKmsKapiRequestedModeSetConfig *q);                  /* headsim.c: 0: turned down */
+static int (*map_hook)(const void *m, NvU64 size, int on);                                  /* headsim.c: 0: no room */
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
 
 static void report(int i)
@@ -96,6 +102,7 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     r->flipResult = NV_KMS_FLIP_RESULT_SUCCESS;
     if (!commit) return c->modeSetConfig.mode.timings.refreshRate != no_mhz;
     if (c->flags.activeChanged) {
+        if (set_hook && !set_hook(q)) { r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; sets++; return 0; }
         if (!c->modeSetConfig.bActive) { on_heads &= ~(1u << h); return 1; }
         sets++;
         while (hangs && c->modeSetConfig.mode.timings.refreshRate == hang_mhz) nap(10);
@@ -131,8 +138,8 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
 static NvBool f_interest(const struct NvKmsKapiDevice *d, const NvU32 m) { (void)d; mask = m; return 1; }
 static struct NvKmsKapiMemory *f_mem(struct NvKmsKapiDevice *d, struct NvKmsKapiAllocateMemoryParams *p) { (void)d; if (mem_max && p->size > mem_max) return NULL; mem_size = p->size; return (void *)calloc(1, p->size); }
 static void f_memfree(struct NvKmsKapiDevice *d, struct NvKmsKapiMemory *m) { (void)d; free(m); }
-static NvBool f_map(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, void **o) { (void)d; (void)t; if (map_max && mem_size > map_max) return 0; *o = (void *)m; return 1; }
-static void f_unmap(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, const void *o) { (void)d; (void)m; (void)t; (void)o; }
+static NvBool f_map(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, void **o) { (void)d; (void)t; if (map_max && mem_size > map_max) return 0; if (map_hook && !map_hook(m, mem_size, 1)) return 0; *o = (void *)m; return 1; }
+static void f_unmap(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, const void *o) { (void)d; (void)t; (void)o; if (map_hook) map_hook(m, 0, 0); }
 static struct NvKmsKapiSurface *f_surf(struct NvKmsKapiDevice *d, struct NvKmsKapiCreateSurfaceParams *p) 
 {
     struct made *s = malloc(sizeof(*s));
@@ -180,6 +187,10 @@ static void *unhang(void *x) { nap((int)(long)x); hangs = 0; return NULL; }
 static volatile int storming;
 static void *storm(void *x) { (void)x; while (storming) { report(1); usleep(50); } return NULL; }
 
+#ifdef HEADSIM
+#define main plugsim_main
+int main(int argc, char **argv);
+#endif
 int main(int argc, char **argv)
 {
     nvc_display d;

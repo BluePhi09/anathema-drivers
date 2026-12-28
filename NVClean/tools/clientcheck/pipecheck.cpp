@@ -88,8 +88,8 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
     if (!e) pthread_detach(t);
     return e;
 }
-uint64_t nvc_display_second(void) { return cardSecond; }
-int nvc_display_flip(int second)
+uint64_t nvc_head_second(int) { return cardSecond; }
+int nvc_head_flip(int, int second)
 {
     if (flipRefused || !cardSecond) return -1;
     if (flipMs) usleep(flipMs * 1000);
@@ -101,8 +101,8 @@ int nvc_display_flip(int second)
     flipTo = second;
     return 0;
 }
-int nvc_display_flip_pending(void) { displayRuns(); return !cardSecond ? -1 : unreported || flipTo >= 0; }
-void nvc_display_flip_forget(void) { unreported = 0; }
+int nvc_head_flip_pending(int) { displayRuns(); return !cardSecond ? -1 : unreported || flipTo >= 0; }
+void nvc_head_flip_forget(int) { unreported = 0; }
 }
 
 static std::atomic<bool> over;

@@ -1,0 +1,166 @@
+/* headsim.c: several monitors on one card: src/nvos/kms.c itself over plugsim.c's made-up modesetting core, with a limit on what all heads
+ * take together and on what BAR1 shows at once. Proves which head shows which monitor and what is asked of the core, nothing about a card.
+ * SPDX-License-Identifier: MIT */
+#define HEADSIM 1
+#define SIM_SOCKETS 6
+#include "plugsim.c"
+#undef main
+
+/* ---- what the card does as a whole */
+enum { CARD_HEADS = 4 };
+static NvU64 budget, window, mapped;                    /* pixels a second of all heads, bytes of BAR1; 0: no limit */
+static struct { NvU32 display; NvU64 clk; int sets; const void *su; } card[CARD_HEADS];
+static struct { const void *m; NvU64 size; } maps[8];
+
+static int hook_set(const struct NvKmsKapiRequestedModeSetConfig *q)
+{
+    const NvU32 h = (NvU32)__builtin_ctz(q->headsMask);
+    const struct NvKmsKapiHeadModeSetConfig *c = &q->headRequestedConfig[h].modeSetConfig;
+    NvU64 sum = 0;
+    int i;
+    if (q->headsMask & (q->headsMask - 1) || h >= CARD_HEADS) { printf("headsim: a set for heads 0x%x\n", q->headsMask); bad++; return 0; }
+    card[h].sets++;
+    if (!c->bActive) { card[h].display = 0; card[h].clk = 0; card[h].su = NULL; return 1; }
+    if (!(heads_of[which(c->displays[0])] & 1u << h)) { printf("headsim: head %u can't have socket %d\n", h, which(c->displays[0])); bad++; return 0; }
+    for (i = 0; i < CARD_HEADS; i++) if (i != (int)h) {
+        if (card[i].display == c->displays[0]) { printf("headsim: monitor 0x%x on heads %d and %u\n", c->displays[0], i, h); bad++; }
+        sum += card[i].clk;
+    }
+    if (budget && sum + c->mode.timings.pixelClockHz > budget) return 0;       /* as NVKMS: nothing has changed then */
+    card[h].display = c->displays[0]; card[h].clk = c->mode.timings.pixelClockHz;
+    card[h].su = q->headRequestedConfig[h].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.surface;
+    return 1;
+}
+static int hook_map(const void *m, NvU64 size, int on)
+{
+    int i;
+    for (i = 0; i < 8 && maps[i].m != (on ? NULL : m); i++) { }
+    if (i == 8) { printf("headsim: a mapping nobody made\n"); bad++; return 0; }
+    if (!on) { mapped -= maps[i].size; maps[i].m = NULL; return 1; }
+    if (window && mapped + size > window) return 0;
+    mapped += size; maps[i].m = m; maps[i].size = size;
+    return 1;
+}
+
+/* ---- fb.cpp's part: one thread for all screens */
+static nvc_display screen[NVC_HEADS];
+static int round_(void)
+{
+    int h, did = 0;
+    for (h = 0; h < heads_n; h++) {
+        nvc_display d;
+        const int r = nvc_head_look(h, &d, 0, 0);
+        if ((r == 1 && !nvc_head_light(h, &d)) || (r == 2 && !nvc_head_start(h, &d) && !d.dark)) { screen[h] = d; did++; }
+    }
+    return did;
+}
+static void rounds(int ms) { for (; ms > 0; ms -= 250) { round_(); nap(250); } }
+static int up(void) { int h, r; memset(screen, 0, sizeof(screen)); r = nvc_display_start(&screen[0]); for (h = 1; !r && h < nvc_heads(); h++) nvc_head_start(h, &screen[h]); return r; }
+static void down(void) { nvc_display_stop(); memset(card, 0, sizeof(card)); IS(live, 0); IS(mapped, 0); }
+/* the socket whose monitor screen h shows, -1: none; and the card must see it the same way */
+static int shows(int h)
+{
+    const struct head_state *g = heads + h, *o;
+    if (h >= heads_n || g->dark || g->plug.gone) return -1;
+    for (o = heads; o < heads + heads_n; o++) if (o != g && !o->dark && o->khead == g->khead) { printf("headsim: screens %d and %d on head %u\n", h, (int)(o - heads), g->khead); bad++; }
+    if (card[g->khead].display != 0x100u << g->plug.lit) { printf("headsim: screen %d: head %u shows 0x%x, not socket %d\n", h, g->khead, card[g->khead].display, g->plug.lit); bad++; }
+    return g->plug.lit;
+}
+static int lit(void) { int h, n = 0; for (h = 0; h < heads_n; h++) n += shows(h) >= 0; return n; }
+static int on_card(void) { int i, n = 0; for (i = 0; i < CARD_HEADS; i++) n += card[i].display != 0; return n; }
+static int has_memory(void) { int h, n = 0; for (h = 0; h < NVC_HEADS; h++) n += heads[h].kmem != NULL; return n; }
+static void clean(void)
+{
+    static const NvU32 any[SOCKETS] = { 0xf, 0xf, 0xf, 0xf, 0xf, 0xf };
+    int i;
+    for (i = 0; i < SOCKETS; i++) { sock[i].there = 0; sock[i].w = 1920; sock[i].h = 1080; sock[i].more[0] = 0; heads_of[i] = any[i]; }
+    for (i = 0; i < NVC_HEADS; i++) heads[i].home = 0;
+    budget = window = 0; arg_heads = 4;
+}
+#define SHOWS(a, b, c, d) do { IS(shows(0), a); IS(shows(1), b); IS(shows(2), c); IS(shows(3), d); IS(on_card(), lit()); } while (0)
+
+int main(int argc, char **argv)
+{
+    int i, h, n;
+    (void)argv; talk = argc > 1; setvbuf(stdout, NULL, _IOLBF, 0);
+    (void)plugsim_main; (void)within; (void)unhang; (void)storm; (void)watch;
+    set_hook = hook_set; map_hook = hook_map;
+
+    /* without the switch: one screen, whatever is plugged in, and nothing for the others */
+    clean(); arg_heads = 0; sock[1].there = sock[2].there = 1;
+    IS(up(), 0); IS(heads_n, 1); IS(shows(0), 1); rounds(3000); IS(on_card(), 1); IS(has_memory(), 1); n = sets;
+    IS(nvc_head_start(1, &screen[1]), -1); plugit(2, 0); plugit(2, 1); rounds(3000); IS(sets, n); down();
+
+    /* room for four, one monitor: the others take no memory and no call that lights */
+    clean(); sock[0].there = 1; n = sets;
+    IS(up(), 0); IS(heads_n, 4); SHOWS(0, -1, -1, -1); rounds(3000); IS(has_memory(), 1); IS(sets, n + 1);
+    /* the second one is plugged in, then the third and the fourth, and a fifth for which there is no head */
+    for (i = 1; i < 4; i++) { plugit(i, 1); rounds(2500); IS(has_memory(), i + 1); IS(lit(), i + 1); }
+    SHOWS(0, 1, 2, 3); for (h = 0; h < 4; h++) IS(card[h].sets, 1);
+    n = sets; plugit(4, 1); rounds(4000); SHOWS(0, 1, 2, 3); IS(sets, n); IS(refusals, 0);
+    /* each one's flips, all at once, with the reports late: nobody takes another's */
+    for (h = 0; h < 4; h++) IS(nvc_head_second(h) != 0, 1);
+    slow_flips = 1;
+    for (h = 0; h < 4; h += 2) IS(nvc_head_flip(h, 1), 0);
+    IS(nvc_head_flip_pending(0), 1); IS(nvc_head_flip_pending(1), 0); IS(nvc_head_flip_pending(2), 1); IS(nvc_head_flip_pending(3), 0);
+    nap(400); for (h = 0; h < 4; h++) IS(nvc_head_flip_pending(h), 0);
+    slow_flips = 0;
+    lose_flips = 1; IS(nvc_head_flip(1, 1), 0); lose_flips = 0; IS(nvc_head_flip(3, 1), 0);
+    IS(nvc_head_flip_pending(1), 1); IS(nvc_head_flip_pending(3), 0); nvc_head_flip_forget(1);
+    /* one of four is pulled and comes back: to the same screen, nobody else is touched; meanwhile the fifth has its head */
+    plugit(4, 0); rounds(1500); for (h = 0; h < 4; h++) card[h].sets = 0;
+    plugit(2, 0); rounds(3000); SHOWS(0, 1, -1, 3); IS(on_card(), 3);
+    IS(nvc_head_flip(2, 0), 0); IS(nvc_head_flip(0, 0), 0); IS(nvc_head_flip_pending(0), 0);
+    plugit(2, 1); rounds(3000); SHOWS(0, 1, 2, 3);
+    IS(card[0].sets, 0); IS(card[1].sets, 0); IS(card[3].sets, 0); IS(live, 8);
+    plugit(4, 1); rounds(2000); SHOWS(0, 1, 2, 3); plugit(1, 0); rounds(4000); SHOWS(0, 4, 2, 3);
+    plugit(1, 1); rounds(4000); SHOWS(0, 4, 2, 3); plugit(4, 0); rounds(12000); SHOWS(0, 1, 2, 3);
+    /* sleep: all is given back, and the four come back as they were, also when one was pulled asleep */
+    down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(live, 8);
+    down(); sock[1].there = 0; IS(up(), 0); IS(lit(), 3); IS(shows(0), 0); IS(shows(2), 2); IS(shows(3), 3); IS(shows(1), -1); IS(has_memory(), 3);
+    plugit(1, 1); rounds(3000); SHOWS(0, 1, 2, 3);
+    /* the first one pulled asleep: the others don't move up */
+    down(); sock[0].there = 0; IS(up(), 0); IS(shows(1), 1); IS(shows(2), 2); IS(shows(3), 3); IS(shows(0), -1);
+    plugit(0, 1); rounds(3000); SHOWS(0, 1, 2, 3);
+    /* all pulled asleep, all back at once */
+    down(); for (i = 0; i < 4; i++) sock[i].there = 0;
+    IS(up(), 0); IS(lit(), 0); IS(has_memory(), 1); for (i = 0; i < 4; i++) plugit(i, 1);
+    rounds(4000); SHOWS(0, 1, 2, 3); down();
+
+    /* another monitor was plugged in while the PC slept, in a socket that is asked first: macOS's main screen stays where it was */
+    clean(); sock[3].there = 1; IS(up(), 0); IS(shows(0), 3); down(); sock[0].there = 1; IS(up(), 0); SHOWS(3, 0, -1, -1);
+    /* a flip nobody reported on a screen that then lost its monitor: the report from its old head belongs to the screen that has it now */
+    lose_flips = 1; IS(nvc_head_flip(0, 1), 0); lose_flips = 0; plugit(3, 0); rounds(3000); IS(shows(0), -1);
+    heads[0].flip_head = heads[1].flip_head; heads[0].flips_asked = heads[0].flips_done + 1;
+    IS(nvc_head_flip(1, 1), 0); IS(nvc_head_flip_pending(1), 0); down();
+
+    /* whose head: the first one must not take the only one another can have */
+    clean(); heads_of[0] = 0x3; heads_of[1] = 0x1; heads_of[2] = 0x6; heads_of[3] = 0xc;
+    for (i = 0; i < 4; i++) sock[i].there = 1;
+    IS(up(), 0); SHOWS(0, 1, 2, 3); IS(heads[0].khead, 1); IS(heads[1].khead, 0); IS(heads[2].khead, 2); IS(heads[3].khead, 3); down();
+    /* two sockets on one head: the second stays dark, and has it once the first is gone */
+    clean(); heads_of[0] = heads_of[1] = 0x2; sock[0].there = sock[1].there = sock[2].there = 1;
+    refusals = 0; IS(up(), 0); n = sets; rounds(4000); IS(lit(), 2); IS(shows(0), 0); IS(sets, n); IS(has_memory(), 2); IS(refusals, 1);
+    plugit(0, 0); rounds(4000); IS(lit(), 2); IS(shows(0), 1); IS(heads[0].khead, 1); down();
+
+    /* more than the card can feed: the running ones aren't touched, the last one is dark without its memory, and lit once there is room */
+    clean(); budget = 2ull * (2080ull * 1120 * 60) + 1000;
+    for (i = 0; i < 3; i++) sock[i].there = 1;
+    refusals = 0; IS(up(), 0); SHOWS(0, 1, -1, -1); IS(has_memory(), 2); IS(live, 4); n = sets; rounds(12000); IS(sets, n); IS(refusals, 1); SHOWS(0, 1, -1, -1);
+    IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip(1, 1), 0);
+    plugit(1, 0); rounds(6000); IS(shows(0), 0); IS(lit(), 2); IS(shows(1), 2); down();
+
+    /* four 4K monitors in a BAR1 of 256 MB, 16 of them for others: three fit, the fourth is refused, and has the room of one that is gone after the next start */
+    clean(); window = 240ull << 20;
+    for (i = 0; i < 4; i++) { sock[i].w = 3840; sock[i].h = 2160; sock[i].there = 1; }
+    refusals = 0; IS(up(), 0); SHOWS(0, 1, 2, -1); IS(refusals, 1); IS(has_memory(), 3); IS(live, 6); IS(mapped <= window, 1); n = sets; rounds(6000); IS(sets, n);
+    down(); sock[0].there = 0; IS(up(), 0); IS(lit(), 3); IS(on_card(), 3); down();
+
+    /* a card with fewer heads than asked for, or more asked for than there can be */
+    clean(); arg_heads = 99; IS(nvc_heads(), 4); arg_heads = 2;
+    for (i = 0; i < 4; i++) sock[i].there = 1;
+    IS(up(), 0); IS(heads_n, 2); IS(lit(), 2); rounds(3000); IS(on_card(), 2); IS(nvc_head_start(2, &screen[2]), -1); IS(nvc_head_start(4, &screen[0]), -1); down();
+
+    printf(bad ? "headsim: %d FAILED\n" : "headsim: ok (%d)\n", bad ? bad : sets);
+    return bad != 0;
+}
