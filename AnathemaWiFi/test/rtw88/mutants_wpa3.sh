@@ -36,7 +36,7 @@ try $L/tx.c 'data goes out in clear' 'sec_type = 0x03;' 'sec_type = 0;'
 try $K 'the table is not asked' 'protects = k.protects;' ''
 try $K 'a card without it' '"rtw8821c_fw.bin", true }, { 0xc821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin", true }' '"rtw8821c_fw.bin", false }, { 0xc821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin", false }'
 try $S 'nothing sealed' 'S.pmf.on && S.pmf.keyed && anx_pmf_is_robust(s->data, s->len)' 'false'
-try $S 'one packet number for all' '(u64)atomic64_inc_return(&S.ptk->tx_pn)' '7'
+try $S 'one packet number for all' 'anx_ccmp_mgmt_seal(S.ptk->key, (u64)atomic64_inc_return(&S.ptk->tx_pn)' 'anx_ccmp_mgmt_seal(S.ptk->key, 7'
 try $S 'forged farewells are believed' 'return false;
 	case ANX_PMF_ASK:' 'return false;
 	case ANX_PMF_ASK:

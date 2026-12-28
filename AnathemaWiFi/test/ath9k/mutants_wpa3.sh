@@ -39,7 +39,7 @@ try $D 'nothing counts as decrypted' 'st->flag |= RX_FLAG_DECRYPTED;' ';'
 try $K 'the table is not asked' 'protects = k.protects;' ''
 try $K 'a card without it' '{ 0x0032, "Atheros AR9485 Wi-Fi 4", 0x18000, true }' '{ 0x0032, "Atheros AR9485 Wi-Fi 4", 0x18000, false }'
 try $S 'nothing sealed' 'S.pmf.on && S.pmf.keyed && anx_pmf_is_robust(s->data, s->len)' 'false'
-try $S 'one packet number for all' '(u64)atomic64_inc_return(&S.ptk->tx_pn)' '7'
+try $S 'one packet number for all' 'anx_ccmp_mgmt_seal(S.ptk->key, (u64)atomic64_inc_return(&S.ptk->tx_pn)' 'anx_ccmp_mgmt_seal(S.ptk->key, 7'
 try $S 'forged farewells are believed' 'return false;
 	case ANX_PMF_ASK:' 'return false;
 	case ANX_PMF_ASK:
