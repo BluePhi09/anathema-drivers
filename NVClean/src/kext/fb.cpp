@@ -430,7 +430,7 @@ bool NVCleanFB::start(IOService *provider)
     // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
     screen_start_pending(true);
     if (nvc_heads() > 1) named();
-    if (!IOFramebuffer::start(provider)) {
+    if (nvc_mock_injected("fb_start") || !IOFramebuffer::start(provider)) {
         screen_start_pending(false);
         mk_log("IOFramebuffer::start failed");
         return false;
