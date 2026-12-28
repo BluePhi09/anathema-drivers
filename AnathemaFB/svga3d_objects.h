@@ -17,8 +17,9 @@ struct S3Pages { void *p; uint64_t bytes; };
 //   void strand(uint64_t bytes)                                     the card may still use it: never given back
 enum S3What : uint32_t { S3_DEFINE_MOB, S3_DEFINE_SURFACE, S3_BIND_SURFACE, S3_DESTROY_SURFACE, S3_DESTROY_MOB };
 // Without any news from the card: a long queue that moves is no silent card. Work may take long (the host builds shaders at the first draw, or is busy itself);
+// VMware Workstation 26 on an Intel UHD 630 was seen busy with ONE buffer of WindowServer for 8 to 10 s and more (its renderer at 100 % of a processor), then it answered.
 // for a sleep, an unload and the card's own switches nobody waits that long.
-enum { S3_WAIT_MS = 10000, S3_END_MS = 2000, S3_NAP_MOST = 100 };
+enum { S3_WAIT_MS = 60000, S3_END_MS = 2000, S3_NAP_MOST = 100 };
 
 // The ms a nap counts, from a clock: on a busy PC a nap of 1 ms takes longer, and 10000 of them took 20 s. At least 1, so a clock that
 // stands still can't make a wait endless; at most S3_NAP_MOST, so a machine that was stopped for a minute doesn't cost a good card its life.

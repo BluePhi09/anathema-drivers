@@ -443,10 +443,10 @@ int main()
 		w.f.silent = false; }
 		w.over("waits in pieces");
 	}
-	{	// six pieces of work, one done every 4 s: 24 s with something always under way, and the card is a good one
+	{	// six pieces of work, each done after 2/5 of the limit: 2.4 times the limit with something always under way, and the card is a good one
 		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
 		w.f.slow = 1; w.f.silent = true; for (int i = 0; i < 6; i++) CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent");
-		const uint64_t t0 = w.f.now; uint64_t next = t0 + 4000; w.f.inNap = [&] { w.f.silent = w.f.now < next; if (!w.f.silent) next += 4000; };
+		const uint64_t t0 = w.f.now; uint64_t next = t0 + S3_WAIT_MS * 2 / 5; w.f.inNap = [&] { w.f.silent = w.f.now < next; if (!w.f.silent) next += S3_WAIT_MS * 2 / 5; };
 		const S3Result r = u.wait(); const uint64_t took = w.f.now - t0;
 		CHECK(r == S3_OK && !w.card.lost && took > 2 * S3_WAIT_MS, "a slow card that works: result %d, lost %d after %llu ms", (int)r, w.card.lost, (unsigned long long)took);
 		w.f.silent = false; w.f.slow = 0; w.f.inNap = nullptr; }
