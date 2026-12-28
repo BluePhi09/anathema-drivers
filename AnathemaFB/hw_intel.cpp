@@ -546,11 +546,76 @@ static void withoutMonitor(FBHW *h)
 	h->curMode = 0;
 }
 
-bool intelStart(FBHW *h)
+// what the firmware showed, while a start of our own is tried
+struct Firmware {
+	IDisp d;
+	FBMode native;
+	uint64_t surfOffset, surfMax;
+	uint32_t stride;
+};
+
+// Gen9: may the firmware's picture give way to modes of our own? nullptr: no, and nothing has changed on screen
+static Firmware *firmwareGivesWay(FBHW *h)
 {
 	Intel *in = I(h);
+	if (h->kind != kFBIntelGen9 || !(h->flags & kANFBGen9Take) || in->d.cold || in->lead != in) return nullptr;
+	Firmware *was = IONew(Firmware, 1);
+	if (!was) return nullptr;
+	bool ok = idFwKeep(&in->d, &was->d);
+	if (ok) {
+		listModes(h);
+		if (!(ok = in->pref.hActive)) FB_LOG("intel: the firmware's picture stays: no mode of the monitor's can be made");
+		h->modeCount = 0;
+	}
+	if (!ok) {
+		IODelete(was, Firmware, 1);
+		return nullptr;
+	}
+	was->native = h->native;
+	was->surfOffset = h->surfOffset;
+	was->surfMax = h->surfMax;
+	was->stride = h->stride;
+	return was;
+}
+
+static bool firmwareBack(FBHW *h, const Firmware *was)
+{
+	Intel *in = I(h);
+	freeState(in->second);
+	in->second = nullptr;
+	const bool up = idFwBack(&in->d, &was->d);
+	in->none = in->ours = in->setsModes = false;
+	h->native = was->native;
+	h->surfOffset = was->surfOffset;                // its GGTT entries were never touched
+	h->surfMax = was->surfMax;
+	h->stride = was->stride;
+	h->pipe = in->d.pipe;
+	h->trans = in->d.trans;
+	h->ddi = in->d.ddi;
+	h->ddiMode = in->d.link;
+	h->curMode = 0;
+	OSSafeReleaseNULL(h->apertureMap);
+	return up;
+}
+
+static bool startOutput(FBHW *h, bool taken);
+
+bool intelStart(FBHW *h)
+{
 	ChipLock c(h);
-	if (in->d.cold) {
+	Firmware *was = firmwareGivesWay(h);
+	bool ok = startOutput(h, was);
+	if (!was) return ok;
+	if (!ok) ok = firmwareBack(h, was) && startOutput(h, false);
+	IODelete(was, Firmware, 1);
+	return ok;
+}
+
+// taken: the firmware's picture gives way
+static bool startOutput(FBHW *h, bool taken)
+{
+	Intel *in = I(h);
+	if (in->d.cold || taken) {
 		if (in->lead != in) firstLook(&in->d);
 		else {
 			if (!idColdStart(&in->d)) { FB_LOG("intel: the output can't be started"); return false; }
@@ -558,6 +623,8 @@ bool intelStart(FBHW *h)
 		}
 		// no monitor: start all the same, or macOS has nothing it can open and stays black until a restart
 		in->none = !in->d.sink.edidLen;
+		// (one that is there and has just stopped saying what it is: better the firmware's picture on it)
+		if (taken && in->none && idPlugged(&in->d)) return false;
 		if (in->none) h->native = noMonitorMode();
 		h->pipe = in->d.pipe;
 		h->trans = in->d.trans;
@@ -576,6 +643,9 @@ bool intelStart(FBHW *h)
 		// the screen must be there before IOFramebuffer starts: the monitor's own mode, or the first that comes up
 		bool up = false;
 		for (uint32_t i = 0; in->setsModes && !up && i < h->modeCount && i < 4; i++) up = setReal(h, i);
+#ifdef ANFB_TEST_TAKE_FAILS                             // test builds only: our mode was there, and counts as failed
+		if (taken && up) { IOSleep(3000); up = false; idSetPower(&in->d, false); }
+#endif
 		if (!up && in->setsModes && in->lead != in) {       // later looks try again; the first output goes on
 			FB_LOG("intel: no mode comes up on the second output");
 			withoutMonitor(h);

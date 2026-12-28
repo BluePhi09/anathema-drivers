@@ -173,7 +173,8 @@ bool idProbe(IDisp *d)
 	d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; return d->on = true;
 }
 bool idCanSetModes(const IDisp *) { return true; }
-bool idColdStart(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
+static int leaves;                               // while everything is off: 1 the monitor is pulled, 2 it says nothing any more
+bool idColdStart(IDisp *d) { if (leaves) monitorIn[1] = 0; if (leaves == 1) plugged = 0; d->on = false; d->sink = IDSink{}; d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
 static bool answers = true;
 bool idAnswers(IDisp *) { return answers; }
 uint32_t idPlugged(IDisp *) { return plugged; }
@@ -222,6 +223,10 @@ bool idSetPower(IDisp *d, bool on)
 	if (d->asleep && !idResume(d)) return false;
 	return lightsUp(d);
 }
+static bool keeps = true, comesBack = true;
+static int kept, returned;
+bool idFwKeep(IDisp *d, IDisp *was) { kept++; if (!keeps) return false; CHECK(d->on && !d->cold); *was = *d; return idReadSink(d); }
+bool idFwBack(IDisp *d, const IDisp *was) { returned++; *d = *was; return d->on = comesBack; }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
 static int resumeFails;
 bool idResume(IDisp *d) { return !(d->asleep = resumeFails && resumeFails--); }
@@ -545,6 +550,7 @@ static void testFirmwareAlone()
 }
 
 static bool touched;
+static void off(FBHW *a, FBHW *b);
 static void testClockRace()
 {
 	FBHW h;
@@ -825,6 +831,105 @@ static void testGen9Cold()
 			intelFree(&h);
 		}
 	pipeAtStart = true;
+	sockets(2, 1, 0, 0);
+}
+
+// Gen9 that shows the firmware's picture: modes of our own in its place, or that picture again
+static void shows(FBHW *h, uint32_t flags)
+{
+	firmware(h, 1920, 1080, 1920 * 4 / 64);
+	h->kind = kFBIntelGen9;
+	h->deviceID = 0x1912;
+	h->flags = kANFBEnable | kANFBScaled | flags;
+	reg(PLANE_CTL) = ENABLE | 4u << 24;
+	reg(PLANE_SIZE) = 1079u << 16 | 1919;
+	pipeAtStart = true;
+	offered[0] = mode(2560, 1440);
+	offeredN = 1;
+	armed = powers = sets = setsFail = kept = returned = leaves = 0;
+	keeps = comesBack = true;
+}
+static bool sameMode(const FBMode &a, const FBMode &b) { return a.srcW == b.srcW && a.srcH == b.srcH && a.pclkKHz == b.pclkKHz && a.hActive == b.hActive; }
+static void testTake()
+{
+	const uint32_t take = kANFBGen9Off | kANFBGen9Take;
+	FBHW h, b;
+	// taken over: every mode, and the second monitor
+	for (bool second : {true, false}) {
+		sockets(second ? 0b1010 : 2, 1, 0, second ? 5 : 0);
+		shows(&h, take);
+		b = FBHW{};
+		CHECK(intelProbe(&h) && I(&h)->d.on && intelStart(&h) && kept == 1 && !returned && !armed);
+		CHECK(intelSetsModes(&h) && I(&h)->d.on && I(&h)->d.cold && h.modes[h.curMode].srcW == 2560 && intelHeads(&h) == 2);
+		CHECK(intelAttachHead(&b, &h, 1) && intelStart(&b) && kept == 1 && I(&b)->d.on == second && intelNoMonitor(&b) == !second);
+		CHECK(intelPower(&h, false) && !I(&h)->d.on && intelPower(&h, true) && I(&h)->d.on);
+		off(&h, &b);
+	}
+	// not taken, or given back: exactly today's driver
+	enum { kNoFlag, kRefused, kNoMode, kNoModeFits, kSilent, kWays };
+	for (int way = 0; way < kWays; way++) {
+		sockets(way == kSilent ? 2 : 0b1010, 1, 0, way == kSilent ? 0 : 5);      // (with a second one the start goes on there)
+		shows(&h, way == kNoFlag ? (uint32_t)kANFBGen9Off : take);
+		CHECK(intelProbe(&h));
+		const FBMode native = h.native;
+		const uint64_t at = h.surfOffset, max = h.surfMax;
+		const uint32_t stride = h.stride;
+		if (way == kRefused) keeps = false;
+		if (way == kNoMode) setsFail = 1000;
+		if (way == kNoModeFits) offeredN = 0;
+		if (way == kSilent) leaves = 2;
+		const bool started = intelStart(&h);
+		CHECK(started && kept == (way != kNoFlag) && returned == (way == kNoMode || way == kSilent) && (way == kNoMode ? sets > 0 : !sets));
+		CHECK(I(&h)->d.on && !I(&h)->d.cold && !intelSetsModes(&h) && !intelNoMonitor(&h) && intelHeads(&h) == 1 && !intelAttachHead(&b, &h, 1) && armed == 1);
+		CHECK(sameMode(h.native, native) && h.surfOffset == at && h.surfMax == max && h.stride == stride && h.modeCount && !h.curMode && sameMode(h.modes[0], native));
+		setsFail = 0;
+		CHECK(intelPower(&h, false) && !I(&h)->d.on && intelPower(&h, true) && I(&h)->d.on);
+		intelStop(&h);
+		intelFree(&h);
+		CHECK(!locks);
+	}
+	// pulled meanwhile: no picture to go back to; macOS starts without a monitor and takes the next one
+	sockets(2, 1, 0, 0);
+	shows(&h, take);
+	leaves = 1;
+	CHECK(intelProbe(&h) && intelStart(&h) && !returned && intelNoMonitor(&h) && intelSetsModes(&h) && !I(&h)->d.on);
+	leaves = 0;
+	sockets(4, 0, 7, 0);
+	CHECK(intelReplug(&h) == 3 && I(&h)->d.on && h.ddi == 2);
+	intelStop(&h);
+	intelFree(&h);
+	// neither: the start says so, and nothing stays behind
+	sockets(2, 1, 0, 0);
+	shows(&h, take);
+	setsFail = 1000;
+	comesBack = false;
+	CHECK(intelProbe(&h) && !intelStart(&h) && returned == 1);
+	intelFree(&h);
+	CHECK(!locks);
+	// every piece of memory refused once: a picture all the same
+	bool all = false;
+	int gaveUp = 0;
+	for (int i = 1; !all; i++) {
+		sockets(0b1010, 1, 0, 5);
+		shows(&h, take);
+		b = FBHW{};
+		asked = 0;
+		refuse = i;
+		if (intelProbe(&h)) {
+			if (intelStart(&h)) {
+				CHECK(I(&h)->d.on);
+				if (intelHeads(&h) == 2 && intelAttachHead(&b, &h, 1)) { if (intelStart(&b)) intelStop(&b); intelFree(&b); }
+				CHECK(I(&h)->d.on);
+				intelStop(&h);
+			} else gaveUp++;
+		}
+		all = asked < i;
+		refuse = 0;
+		intelFree(&h);
+		CHECK(!locks);
+	}
+	CHECK(!gaveUp);
+	shows(&h, 0);
 	sockets(2, 1, 0, 0);
 }
 
@@ -1192,6 +1297,7 @@ int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
 	if (!only || only == 22) testTwo();
+	if (!only || only == 23) testTake();
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();

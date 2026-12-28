@@ -188,6 +188,10 @@ bool idRestoreFirmware(IDisp *d);
 bool idRunning(IDisp *d, uint32_t *milliHz);   // the frame counter moves; measures the refresh rate
 bool idSetPower(IDisp *d, bool on);         // false: came back with the firmware's mode and surface
 bool idGen9Arm(IDisp *d);                  // Gen9: may idSetPower() switch this output? Only reads. false: says why
+// Gen9, the firmware's picture for a start of our own: idFwKeep(), idColdStart(), and idFwBack() if nothing comes of that
+bool idFwKeep(IDisp *d, IDisp *was);       // is that picture one we could bring back, and does its monitor say what it is? Changes
+                                           // nothing on screen. true: `was` has all idFwBack() needs, d the monitor and the display clock
+bool idFwBack(IDisp *d, const IDisp *was); // every output joined to d must be gone. false: it doesn't come, the output is off
 bool idConnected(IDisp *d);
 bool idClockOn(IDisp *d);                  // the running output's clock is on. Without it a read of a pipe's register may never
                                            // return: ask before touching one

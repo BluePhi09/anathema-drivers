@@ -8,6 +8,8 @@
 //           firmware's: anfb=33. Vblank and hot plug interrupts, the monitor sleeps with the display.
 //   +64     Gen9 (Skylake .. Comet Lake) with one external monitor: the output goes off while the display sleeps, so the monitor
 //           sleeps too. NOT TESTED on a real chip. The machine still never sleeps
+//   +128    with +64, Gen9: the firmware's picture gives way to the monitor's own modes and a second monitor (anfb=209); if nothing
+//           comes of them, the firmware's picture comes back and all is as with +64 alone. NOT TESTED on a real chip
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
 // virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.

@@ -475,6 +475,14 @@ bool clockMail(IDisp *d, uint32_t value, uint32_t wanted) { return mail(d, MAIL_
 const uint32_t LIMIT_FUSE = 0x51000, CD_OVERRIDE = 1u << 19;
 const struct { uint32_t kHz, select, letter; } kClock[4] = {{675000, 3, 3}, {540000, 1, 2}, {450000, 0, 1}, {337500, 2, 0}};
 
+uint32_t clockRate(uint32_t cdclk)                                // 0: not one of this chip's
+{
+	const uint32_t kHz = ((cdclk & 0x7ff) + 2) * 500;
+	return kHz < 300000 || kHz > 675000 ? 0 : kHz;
+}
+
+const uint32_t kPanels[] = {0x64000, 0x64400, 0x6F400, 0x7F008};       // ports A and E, the panel's transcoder and pipe
+
 // The display clock. One that runs stays as it is: what the firmware chose fits this chip. One that is off starts in the order of
 // i915's skl_set_cdclk() (MIT) with its workaround 1183 (the override bit)
 bool displayClock(IDisp *d)
@@ -509,8 +517,8 @@ bool displayClock(IDisp *d)
 	}
 	uint32_t cd;
 	if (!steady(d, at(d, CDCLK), &cd)) return false;
-	uint32_t kHz = ((cd & 0x7ff) + 2) * 500;
-	if (kHz < 300000 || kHz > 675000) { LOG(d, "gen9: display clock %08x?", cd); return false; }
+	const uint32_t kHz = clockRate(cd);
+	if (!kHz) { LOG(d, "gen9: display clock %08x?", cd); return false; }
 	idChip(d)->cdclkKHz = idChip(d)->cdclkSeen = kHz;
 	return true;
 }
@@ -591,8 +599,7 @@ bool idi::gen9Cold(IDisp *d)
 	if (!displayClock(d)) return false;
 	// well 2, and the ports' own: the AUX channels and the registers of pipes B and C live there
 	if (!well(d, &asked, 1u << 31) || !fuses(d, 2) || !well(d, &asked, 1u << 5 | 1u << 7 | 1u << 9)) return false;
-	static const uint32_t panels[] = {0x64000, 0x64400, 0x6F400, 0x7F008};
-	for (uint32_t a : panels) {
+	for (uint32_t a : kPanels) {
 		if (!steady(d, a, &v)) return false;
 		if (v & ON) { LOG(d, "gen9: a laptop panel or port E is half on: left alone"); return false; }
 	}
@@ -875,4 +882,115 @@ bool idGen9Arm(IDisp *d)
 	if (why) { LOG(d, "gen9: the output can't be turned off: %s", why); return false; }
 	d->g9.armed = true;
 	return true;
+}
+
+bool idFwKeep(IDisp *d, IDisp *was)
+{
+	*was = *d;
+	was->g9 = IDGen9Out{};
+	const char *why = nullptr;
+	uint32_t v, cd = 0;
+	if (d->gen != kIDGen9 || d->lead || d->dead || !d->on || d->cold) why = "no picture runs";
+	else if (d->pipe != d->trans || d->trans > 2 || d->ddi < 1 || d->ddi > 3) why = "not an external output (port B to D)";
+	else if (d->link != kIDHDMI && d->link != kIDDVI && d->link != kIDDP) why = "neither HDMI, DVI nor DisplayPort";
+	for (uint32_t a : kPanels) if (!why && (!steady(d, a, &v) || v & ON)) why = "a laptop panel or port E is on";     // gen9Cold() refuses it too
+	if (!why && !save(was)) return false;                         // has said why
+	if (!why) why = wrong(was);
+	if (!why && !warm(was)) return false;
+	if (!why) {
+		was->cold = true;                                     // the pins as a start from nothing takes them
+		if (!idReadSink(was) || !was->sink.edidLen || was->sink.otherPin) why = "its monitor doesn't say what it is";
+		was->cold = false;
+	}
+	if (!why && (!steady(d, at(d, CDCLK), &cd) || !clockRate(cd))) why = "an unknown display clock";
+	if (why) { LOG(d, "gen9: the firmware's picture stays: %s", why); return false; }
+	d->sink = was->sink;
+	d->cdclkKHz = clockRate(cd);
+	return true;
+}
+
+namespace {
+// what makes the picture: timing, link, scalers, lanes, and if asked the planes' own and the sound. 0: as the firmware had it, else the first register that isn't
+uint32_t differs(IDisp *d, bool planes)
+{
+	const uint32_t *v = d->g9.v;
+	for (uint32_t i = HTOTAL; i < CURSOR; i++) {
+		if ((i > CLKSEL && i < TRANS) || (isDP(d) && i >= DIP && i < AVI + 8)) continue;
+		if (i >= SCALER1 && i < PLANE && (!there(d, i) || !(v[i - (i - SCALER1) % kScalerRegs + kScCtl] & ON))) continue;
+		if (i >= PLANE && (!planes || !(v[i - (i - PLANE) % kPlaneRegs + kPlaneCtl] & ON))) continue;
+		if (get(d, i) != v[i] && get(d, i) != v[i]) return at(d, i);
+	}
+	const uint32_t heard = audioBit(d, 0) | audioBit(d, 2);
+	return planes && (get(d, AUDIO) ^ v[AUDIO]) & heard && (get(d, AUDIO) ^ v[AUDIO]) & heard ? at(d, AUDIO) : 0;
+}
+
+// Is the port still set as the firmware left it? Then at most planes and pipe went off
+bool untouched(IDisp *d)
+{
+	static const uint32_t what[] = {CTRL2, FUNC, BUF};
+	const uint32_t *v = d->g9.v;
+	for (uint32_t i : what) {
+		uint32_t now;
+		if (!steady(d, at(d, i), &now) || (i == BUF ? (now ^ v[i]) & ~BUF_IDLE : now ^ v[i])) return false;
+	}
+	return !differs(d, false) && warm(d);
+}
+
+// the PLL as the firmware had it. Only with every user of it off
+bool pllBack(IDisp *d)
+{
+	const uint32_t *v = d->g9.v, n = pllOf(d, v[CTRL2]), field = 0x3fu << (6 * n), lock = 1u << (8 * n);
+	uint32_t c1, st, a = 0, b = 0;
+	if (!steady(d, at(d, CTRL1), &c1) || !steady(d, DPLL_STATUS, &st)) return false;
+	const bool own = n && v[CTRL1] >> (6 * n) & 1u << 5;          // HDMI: a clock of its own numbers
+	const uint32_t cfg = CFG1_1 + 2 * (n ? n - 1 : 0);
+	if (own && (!steady(d, at(d, cfg), &a) || !steady(d, at(d, cfg + 1), &b))) return false;
+	if (st & lock && !((c1 ^ v[CTRL1]) & field) && (!own || (a == v[cfg] && b == v[cfg + 1]))) return true;
+	if (!n) return false;                                         // the display clock's: not ours to change
+	put(d, kPllOn[n], 0);
+	if (!wait(d, DPLL_STATUS, lock, 0, 5000)) return false;
+	put(d, CTRL1, (c1 & ~field) | (v[CTRL1] & field));
+	flush(d, CTRL1);
+	if (own) { back(d, cfg); back(d, cfg + 1); flush(d, cfg + 1); }
+	put(d, kPllOn[n], ON);
+	return wait(d, DPLL_STATUS, lock, lock, 5000);
+}
+}
+
+// From wherever the start of our own ended: nothing touched yet, a pipe that doesn't stop, all off, or our PLL in the place of the firmware's
+bool idFwBack(IDisp *d, const IDisp *was)
+{
+	*d = *was;
+	uint32_t *v = d->g9.v, conf;
+	bool again = false;
+	d->on = false;
+	for (int i = 0; i < 3 && !gone(d); i++) {
+		if (i) usleep_(d, 10000);
+		if (d->on) {
+			// it shows. What didn't arrive would be taken for the firmware's own by the next idGen9Arm(): once more, but a picture is a picture
+			const uint32_t other = differs(d, true);
+			if (other) LOG(d, "gen9: register %05x isn't the firmware's yet", other);
+			if (!other || again) break;
+			again = true;
+		}
+		d->on = false;
+		if (untouched(d)) {
+			put(d, CONF, (v[CONF] & ~CONF_RUNS) | ON);
+			planesOn(d);
+			sound(d, v[AUDIO]);
+			d->on = idRunning(d, nullptr) && lit(d);
+			if (d->on) continue;
+		}
+		if (gen9AllOff(d)) {
+			v[CTRL2] |= (0xeu & ~(1u << d->ddi)) << 15;       // a second picture of the firmware's is off now, and its clock
+		} else if (!steady(d, at(d, CONF), &conf) || conf & CONF_RUNS || !down(d)) continue;      // else another pipe hangs: it keeps its clock
+		if (pllBack(d)) (void)on(d);
+	}
+	if (gone(d)) d->on = false;
+	idChip(d)->pipes = d->on;                                     // a second picture of the firmware's may have gone off, and one that hangs still runs
+	for (uint32_t p = 0; p < 3; p++)
+		if (p != (uint32_t)d->pipe && (rd(d, 0x70008 + 0x1000 * p) & (ON | CONF_RUNS)) != 0) idChip(d)->pipes++;
+	LOG(d, "gen9: the firmware's picture %s", d->on ? "is back" : "doesn't come back");
+	d->g9 = IDGen9Out{};                                          // idGen9Arm() looks for itself
+	return d->on;
 }

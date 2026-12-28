@@ -634,8 +634,63 @@ static void waking()
 		}
 }
 
+// the firmware shows a picture on one monitor or on both; ours take its place, or its first one comes back
+static void takeOver()
+{
+	enum { kBoth, kOnePipe, kOneMonitor, kPulled, kHangs, kHangsAWhile, kGone, kCases };
+	static const char *const name[] = {"both", "the firmware shows on one", "one monitor", "the second is pulled meanwhile", "the second pipe never stops", "it stops late", "the chip is gone"};
+	for (int k = 0; k < kCases; k++)
+		for (int way = 0; way < 3; way++) {                    // the driver gives up: not at all, after "all off", after a mode on each
+			Pair p;
+			p.both(true);
+			Chip &c = p.c;
+			if (k == kOnePipe || k == kOneMonitor) CHECK(p.power(1, false), "off");
+			if (k == kOneMonitor) c.plug(2, nullptr);
+			// a driver that knows nothing of how this picture came about
+			IDisp was;
+			memset(&p.o, 0x5a, sizeof p.o);
+			p.o[0] = IDisp{};
+			p.o[0].io = {&c, ioRd, ioWr, ioDelay, ioLog};
+			p.o[0].gen = kIDGen9;
+			p.o[0].ddi = -1;
+			CHECK(idProbe(&p.o[0]) && p.o[0].ddi == 1 && p.o[0].on, "%s: probe\n%s", name[k], c.log.c_str());
+			const auto regs = c.r;
+			CHECK(idFwKeep(&p.o[0], &was) && c.shows(0) && c.shows(1) == (k != kOnePipe && k != kOneMonitor), "%s: keep\n%s", name[k], c.log.c_str());
+			if (k == kPulled) c.plug(2, nullptr);
+			if (k == kHangs || k == kHangsAWhile) c.neverStops[1] = true;
+			if (k == kGone) c.goneAt = c.reads + 10;
+			const bool cold = idColdStart(&p.o[0]);
+			CHECK(cold == (k < kHangs), "%s: cold start %d\n%s", name[k], cold, c.log.c_str());
+			if (cold) {
+				CHECK(!c.runs[0] && !c.runs[1] && idJoin(&p.o[1], &p.o[0]), "%s: join\n%s", name[k], c.log.c_str());
+				const bool second = k == kBoth || k == kOnePipe;
+				if (way != 1) {
+					CHECK((p.o[0].sink.edidLen || p.find(0)) && p.o[0].ddi == 1 && p.mode(0) && p.alive(0), "%s: the first\n%s", name[k], c.log.c_str());
+					CHECK(p.find(1) == second && (!second || (p.o[1].ddi == 2 && p.mode(1) && p.alive(1) && p.alive(0))), "%s: the second\n%s", name[k], c.log.c_str());
+				}
+				if (!way) { p.rules(name[k]); continue; }
+			}
+			if (cold) for (int n = 0; n < 2; n++) if (p.o[n].on) CHECK(p.power(n, false), "off");      // the driver ends its own outputs first
+			if (k == kHangsAWhile) { c.neverStops[1] = false; c.tick(100000); }
+			const bool back = idFwBack(&p.o[0], &was);
+			CHECK(back == (k != kGone) && back == p.o[0].on, "%s, %d: back %d\n%s", name[k], way, back, c.log.c_str());
+			if (k == kGone) continue;
+			CHECK(p.alive(0), "%s, %d: the first isn't back\n%s", name[k], way, c.log.c_str());
+			for (u32 a : {0x60000u, 0x6000Cu, 0x6001Cu, 0x60400u, 0x70180u, 0x70188u, 0x7019Cu, 0x7027Cu}) {
+				const auto it = regs.find(a);
+				CHECK(c.r[a] == (it == regs.end() ? 0 : it->second), "%s, %d: %05x is %08x\n%s", name[k], way, a, c.r[a], c.log.c_str());
+			}
+			// that output alone sleeps and wakes, as without the take-over
+			if (k == kHangs) { CHECK(!idGen9Arm(&p.o[0]) && c.shows(0), "two pipes run: as today no display off"); continue; }
+			CHECK(c.r[0x6C05C] & 1u << 17, "%s, %d: port C is off but has its clock\n%s", name[k], way, c.log.c_str());
+			CHECK(idGen9Arm(&p.o[0]) && idSetPower(&p.o[0], false) && !c.runs[0] && idSetPower(&p.o[0], true) && p.alive(0), "%s, %d: off and on\n%s", name[k], way, c.log.c_str());
+			p.rules(name[k]);
+		}
+}
+
 int main()
 {
+	takeOver();
 	joining();
 	together();
 	cables();
