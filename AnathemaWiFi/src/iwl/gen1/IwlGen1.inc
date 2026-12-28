@@ -84,7 +84,8 @@ public:
 	int macContext(uint32_t action, bool assoc) override;
 
 private:
-	const bool f8000 = (dev->flags & IWL_DEV_8000) != 0;
+	const bool f7000 = (dev->flags & IWL_DEV_7000) != 0;
+	const bool f8000 = f7000 || (dev->flags & IWL_DEV_8000);  /* what the 8000 and the 7000 family share */
 	bool cStep = false;                             /* 8000: the MAC is of step C */
 	uint32_t intMask = 0;                           /* 8000: CSR_INT_MASK as it should be */
 	bool quotaOn = false;                           /* 8000: the association has its TIME_QUOTA */
@@ -261,7 +262,12 @@ bool IwlGen1Backend::attach()
 {
 	/* before anything touches the card: code that no real one has run stays off unless it is asked for */
 	uint32_t on = 0, sw = 0;
-	if (f8000 && (!PE_parse_boot_argn("anxwifi_8000", &on, sizeof on) || !on)) {
+	if (f7000 && (!PE_parse_boot_argn("anxwifi_7000", &on, sizeof on) || !on)) {
+		LOG("8086:%04x: %s found. Its driver has never run on a real card: off without boot-arg anxwifi_7000=1",
+		    dev->device, iwl_dev_name(dev->device, 0, 0));
+		return false;
+	}
+	if (f8000 && !f7000 && (!PE_parse_boot_argn("anxwifi_8000", &on, sizeof on) || !on)) {
 		LOG("8086:%04x: the Intel 8260/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1",
 		    dev->device);
 		return false;

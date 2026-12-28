@@ -55,6 +55,13 @@ static const struct iwl_pci_dev iwl_pci_devs[] = {
 	{ 0x24fd, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	{ 0x24f3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	{ 0x24f4, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	/* the 7000 family (OpenBSD if_iwm.c iwm_attach): 7260, 3160, 7265; the last file made for all three is version 17 */
+	{ 0x08b1, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x08b2, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x08b3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x08b4, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x095a, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x095b, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
 };
 
 const struct iwl_pci_dev *iwl_pci_lookup(uint16_t device)
@@ -87,6 +94,8 @@ static size_t fwname_pre(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t 
 	 * the backend checks on the device: CSR_HW_REV alone does not say) */
 	if (d->flags & IWL_DEV_8000)
 		return put(buf, len, 0, d->device == 0x24fd ? "iwlwifi-8265" : "iwlwifi-8000C");
+	if (d->flags & IWL_DEV_7000)
+		return put(buf, len, 0, d->device >= 0x095a ? "iwlwifi-7265" : d->device >= 0x08b3 ? "iwlwifi-3160" : "iwlwifi-7260");
 	if (d->gen == IWL_GEN1) {
 		/* one file per MAC, whatever its step; iwlwifi refuses steps other than B and C, and these firmware files
 		 * are for the JF radio only */
@@ -217,6 +226,12 @@ const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id)
 		return "Intel Wireless-AC 8265";
 	if (device == 0x24f3 || device == 0x24f4)
 		return "Intel Wireless-AC 8260";
+	if (device == 0x08b1 || device == 0x08b2)
+		return "Intel Wireless-AC 7260";
+	if (device == 0x08b3 || device == 0x08b4)
+		return "Intel Wireless-AC 3160";
+	if (device == 0x095a || device == 0x095b)
+		return "Intel Wireless-AC 7265";
 	if (device == 0x2723 && subdevice == 0x1653)
 		return "Killer Wi-Fi 6 AX1650w";
 	if (device == 0x2723 && subdevice == 0x1654)

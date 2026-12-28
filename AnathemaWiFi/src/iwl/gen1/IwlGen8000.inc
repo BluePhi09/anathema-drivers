@@ -43,8 +43,15 @@ bool IwlGen1Backend::readRfId()
 {
 	if (!f8000)
 		return IwlBackend::readRfId();
+	/* the 7265D has the 7265's PCI ids and only its revision tells: another firmware, which this driver does not have */
+	if (f7000 && (hwRev & 0xfff0) == 0x210) {
+		LOG("this is a 7265D (HW_REV 0x%08x), not a 7265: it needs iwlwifi-7265D firmware and is not supported yet", hwRev);
+		return false;
+	}
 	if (!prepareCard8000())
 		return false;
+	if (f7000)
+		return true;                            /* no step to look up: the registers below are the 8000's */
 	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	IODelay(2);
 	if (!poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 25000)) {

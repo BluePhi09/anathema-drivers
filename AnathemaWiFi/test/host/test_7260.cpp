@@ -1,0 +1,146 @@
+/*
+ * The 7260, 3160 and 7265 on a fake card (host test, the driver's own source on kit.h): what differs from the 8265 of
+ * test_8265.cpp. The rules of the card are fake_8265.h's with fam7000 set, written from OpenBSD's iwm(4) and from what a
+ * simulated 7260 was seen to want. No real card has run any of this.
+ *
+ * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
+ */
+#define ANX_KIT_REGS
+#include "fake_8265.h"          /* first: the driver's register names are macros */
+#include <algorithm>
+#include "../../src/iwl/IwlBackend.cpp"
+
+static int bad;
+static std::string what;
+#define T(c, ...) do { if (!(c)) { bad++; printf("FAIL %s: ", what.c_str()); printf(__VA_ARGS__); printf(" (last line: %s)\n", kitLastLog); } } while (0)
+
+/* the three cards: PCI id, CSR_HW_REV, firmware file, and what the TLVs of that file say */
+struct Kind { const char *name; uint16_t id; uint32_t hwRev; char file[24]; uint32_t api, capa, phySku; };
+static Kind kinds[] = {
+	{ "7260", 0x08b1, 0x144, "iwlwifi-7260-17.ucode", 0x0d9afcfb, 0x01051010, 0x00330018 },
+	{ "3160", 0x08b3, 0x164, "iwlwifi-3160-17.ucode", 0x0d9afcfb, 0x00009090, 0x00110018 },
+	{ "7265", 0x095a, 0x210 - 0x10 /* GUESS: any but the 7265D's */, "iwlwifi-7265-17.ucode", 0x0d9bfcfb, 0x03051018, 0x00330018 },
+};
+enum { kKinds = 3, kFwLen = 1 << 19 };
+static uint8_t fwFile[kKinds][kFwLen];
+extern "C" {
+const struct anx_iwl_fw_image anx_iwl_fw_images[3] = {
+	{ kinds[0].file, fwFile[0], kFwLen }, { kinds[1].file, fwFile[1], kFwLen }, { kinds[2].file, fwFile[2], kFwLen } };
+const unsigned int anx_iwl_fw_count = 3;
+bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; } bool anx_fw_need(const char *const *, unsigned) { return true; }
+}
+static std::vector<Fake8265::Sect> initList[kKinds], rtList[kKinds];
+
+/* the TLVs of the version 17 files in their order; the sections are short and made up, each image ends in a separator */
+static void makeFile(int k)
+{
+	uint8_t *file = fwFile[k];
+	uint32_t o = 88;
+	auto w = [&](uint32_t v) { memcpy(file + o, &v, 4); o += 4; };
+	auto sec = [&](uint32_t type, uint32_t addr, uint32_t len, std::vector<Fake8265::Sect> &l) {
+		w(type); w(len + 4); w(addr);
+		l.push_back({ addr, file + o, len });
+		for (uint32_t i = 0; i < len; i++) file[o + i] = (uint8_t)(i * 7 + addr + type + k);
+		o += (len + 3) & ~3u;
+	};
+	auto one = [&](uint32_t type, std::initializer_list<uint32_t> v) { w(type); w((uint32_t)v.size() * 4); for (uint32_t x : v) w(x); };
+	uint32_t magic = 0x0a4c5749, ver = 17; memcpy(file + 4, &magic, 4); memcpy(file + 72, &ver, 4);
+	one(6, { 0x200 }); one(7, {});
+	one(29, { 0, kinds[k].api }); one(30, { 0, kinds[k].capa }); one(30, { 2, 0 }); one(27, { 1 });
+	for (uint32_t type : { 19, 20 }) {
+		auto &l = type == 19 ? rtList[k] : initList[k];
+		sec(type, 0x800000, 40000, l); sec(type, 0, 150000, l); sec(type, 0xffffcccc, 32, l);
+	}
+	one(22, { 0, 0x008c15fb, 0x00001133 }); one(22, { 1, 0x008c15fb, 0 });
+	one(23, { kinds[k].phySku }); one(31, { 40 }); one(36, { 17, 0xbfb58538, 0 });
+	w(0xfff); w(kFwLen - o - 4);            /* a kind nobody knows, up to the end */
+}
+
+struct Client : WiFiBackendClient {
+	std::vector<WiFiScanResult> seen; std::vector<std::vector<uint8_t>> rx; unsigned fatal = 0; uint32_t state = 0; int scans = 0;
+	void wifiScanResult(const WiFiScanResult &r) override { seen.push_back(r); }
+	void wifiScanDone(int) override { scans++; }
+	void wifiLinkChanged(uint32_t s, int) override { state = s; }
+	void wifiRxPacket(const uint8_t *f, size_t n) override { rx.emplace_back(f, f + n); }
+	void wifiFatalError(int) override { fatal++; }
+};
+
+struct Card {
+	static Card *&it() { static Card *p; return p; }
+	Fake8265 hw; Client cl; IOPCIDevice *pci; IwlGen1Backend *b = nullptr; std::string log;
+	explicit Card(int k = 0, uint32_t hwRev = 0, uint16_t id = 0)
+	{
+		it() = this;
+		kitOnLog = [](const char *l) { it()->log += l; };
+		hw.init = initList[k]; hw.rt = rtList[k]; hw.nScanChannels = 40;
+		hw.hwRev = hwRev ? hwRev : kinds[k].hwRev;
+		static uint8_t none[0x2000];
+		kitRegs = none; kitRegsLen = sizeof none;       /* the card's BAR is 8 KiB; nothing reads this memory */
+		pci = new IOPCIDevice;
+		pci->configWrite16(kIOPCIConfigVendorID, 0x8086); pci->configWrite16(kIOPCIConfigDeviceID, id ? id : kinds[k].id);
+		hw.onIrq = [] { it()->irq(); };
+		b = (IwlGen1Backend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+		if (b) b->ctlThread = current_thread();         /* the test asks as the driver's own thread does */
+	}
+	~Card() { if (b) b->ctlThread = nullptr; delete b; kitOnLog = nullptr; it() = nullptr; }
+	void irq()
+	{
+		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
+		b->wl->closeGate(); b->interrupt(b->irq, 1); b->wl->openGate();
+	}
+	void idle(int ms) { for (int i = 0; i < ms; i++) IOSleep(1); }
+	void rules() { T(hw.violations == 0, "%d rules of the card broken, first: %s", hw.violations, hw.complaints.empty() ? "" : hw.complaints[0].c_str()); }
+};
+
+/* off unless it is asked for, by its own boot argument, and it says so; every id is taken when it is on */
+static void optIn()
+{
+	const char *args = kitBootArgs;
+	const struct { uint16_t id; int k; const char *name; } ids[] = {
+		{ 0x08b1, 0, "7260" }, { 0x08b2, 0, "7260" }, { 0x08b3, 1, "3160" }, { 0x08b4, 1, "3160" }, { 0x095a, 2, "7265" }, { 0x095b, 2, "7265" } };
+	for (auto &i : ids) {
+		what = std::string("the switch, ") + i.name;
+		for (const char *off : { "", "anxwifi_8000=1", "anxwifi_7000=0" }) {
+			kitBootArgs = off;
+			Card c(i.k, 0, i.id);
+			T(!c.b, "on with \"%s\"", off);
+			T(c.log.find(i.name) != std::string::npos && c.log.find("anxwifi_7000=1") != std::string::npos, "doesn't say what was found and how to switch it on: %s", c.log.c_str());
+			c.rules();
+		}
+		kitBootArgs = args;
+		Card c(i.k, 0, i.id);
+		T(c.b, "not on with \"%s\"", args);
+		if (c.b) T(strstr(c.b->chipName, i.name) && !strcmp(c.b->fwName, kinds[i.k].file), "%s with %s", c.b->chipName, c.b->fwName);
+		c.rules();
+	}
+	kitBootArgs = args;
+}
+/* the 7265's ids, another card: refused in words before anything is done to it */
+static void dCard()
+{
+	what = "a 7265D";
+	for (uint32_t rev : { 0x210u, 0x214u }) {
+		Card c(2, rev);
+		T(!c.b, "taken with revision 0x%x", rev);
+		T(c.log.find("7265D") != std::string::npos && c.log.find("not supported") != std::string::npos, "says: %s", c.log.c_str());
+		c.rules();
+	}
+}
+
+/* a name: that test only, with the driver's log; "list": the names */
+int main(int argc, char **argv)
+{
+	static const struct { const char *name; void (*fn)(); } all[] = {
+		{ "optIn", optIn }, { "dCard", dCard },
+	};
+	int ran = 0;
+	kitQuiet = argc < 2;
+	kitBootArgs = "anxwifi_7000=1";
+	for (int k = 0; k < kKinds; k++) makeFile(k);
+	for (auto &t : all) {
+		if (argc > 1 && !strcmp(argv[1], "list")) { puts(t.name); ran++; }
+		else if (argc < 2 || !strcmp(argv[1], t.name)) { t.fn(); ran++; }
+	}
+	if (argc < 2) printf("test_7260: %s\n", bad ? "FAILED" : "ok");
+	return bad || !ran;
+}
