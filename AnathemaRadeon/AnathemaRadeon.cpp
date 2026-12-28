@@ -20,6 +20,7 @@
 extern "C" {
 void xb_xnu_init(void);
 int xkpi_desk_state(uint64_t *off, uint64_t *room);	// xkpi_amdgpu.c
+extern int xkpi_apps_default;	// radeonapps without the boot argument
 int xkpi_main(void *dev, const char *mode);	// xkpi_amdgpu.c, on the FreeBSD side
 int xb_guarded_call(int (*fn)(void *), void *arg, int *aborted);
 int xb_copyin(const void *uaddr, void *kaddr, size_t len);
@@ -157,13 +158,21 @@ OSDefineMetaClassAndStructors(AnathemaRadeon, IOService)
 IOService *
 AnathemaRadeon::probe(IOService *provider, SInt32 *score)
 {
-	if (aks_boot_arg("radeon", mode, sizeof(mode)) <= 0 || strcmp(mode, "off") == 0)
+	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
+	const bool ours = pci != NULL &&
+	    radeonDeskDefault(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID));
+	if (aks_boot_arg("radeon", mode, sizeof(mode)) <= 0) {
+		if (!ours)
+			return NULL;
+		strlcpy(mode, "sdma", sizeof(mode));
+	}
+	if (strcmp(mode, "off") == 0)
 		return NULL;
 	IOService *s = IOService::probe(provider, score);
-	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-	uint32_t apps = 0;
+	uint32_t apps = xkpi_apps_default = ours;
 	// WindowServer's open waits from here on, or it would find the desktop's screen before the GPU
-	if (s != NULL && pci != NULL && PE_parse_boot_argn("radeonapps", &apps, sizeof(apps)) &&
+	PE_parse_boot_argn("radeonapps", &apps, sizeof(apps));
+	if (s != NULL && pci != NULL &&
 	    radeonDeskAsked(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID), apps))
 		pci->setProperty(kRadeonDeskWait, true);
 	return s;
@@ -480,6 +489,7 @@ AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, 
 		c.cookie = s->cookie;
 		c.offset = off - s->first * PAGE_SIZE;
 		c.row = (uint32_t)(uintptr_t)p3;
+		c.addr = (uintptr_t)p3 >> 32;
 		c.w = (uint32_t)(uintptr_t)p4;
 		c.h = (uint32_t)((uintptr_t)p4 >> 32);
 		r = gate_enter(&c);
@@ -489,7 +499,6 @@ AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, 
 	// ENXIO: not up yet (or not asked for); EINVAL: not a frame of the panel's layout. The rest does not get better.
 	if (r != 0 && r != ENXIO && r != EINVAL) {
 		presentDead = true;
-		c.addr = (uintptr_t)p3 >> 32;
 		IOLog("AnathemaRadeon: present: failed (%d), the processor copies from now on\n", r);
 	}
 	IOLockUnlock(presentLock);

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* What a stage past discovery puts around amdgpu, without changing its files (build.py RENAMES lets single callers reach the
  * wrappers below; the IP blocks are wrapped through their function tables at the stage gate):
- *  - every step and every register access is logged before it happens (radeontrace=0: steps only);
+ *  - every step and every register access is logged before it happens (radeontrace=1; without it: steps only);
  *  - three things amdgpu takes for granted because Linux never runs it with these blocks masked off:
  *      firmware.fw_size 0: amdgpu_ucode_create_bo gets no buffer and fails the whole init with -ENOMEM;
  *      mman.buffer_funcs_ring NULL without SDMA: amdgpu_device_ip_init reads ->sched.ready through it;
@@ -408,7 +408,7 @@ xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma)
 		memcpy(version_mem[i], &nv, sizeof(nv));
 		adev->ip_blocks[i].version = (const struct amdgpu_ip_block_version *)version_mem[i];
 	}
-	trace = !(xb_boot_arg("radeontrace", arg, sizeof(arg)) > 0 && arg[0] == '0');
+	trace = xb_boot_arg("radeontrace", arg, sizeof(arg)) > 0 && arg[0] != '0';
 	return (1);
 }
 

@@ -13,6 +13,9 @@ struct RadeonScreens { uint64_t off, room; uint32_t n, version; };       // offs
 static const uint32_t kRadeonScreensVersion = 1;
 static inline bool radeonPanelChip(uint16_t vendor, uint16_t device) { return vendor == 0x1002 && device == 0x1638; }     // Cezanne: DCN 2.1
 static inline bool radeonDeskAsked(uint16_t vendor, uint16_t device, uint32_t apps) { return radeonPanelChip(vendor, device) && (apps == 1 || apps == 2); }
+// The chips whose panel is ours without a word on the command line; what turns it off: radeon=off or anfb=0. Both leave
+// the screen to IONDRV; anfb=1 with radeon=off: the panel without the 3D side
+static inline bool radeonDeskDefault(uint16_t vendor, uint16_t device) { return radeonPanelChip(vendor, device); }
 // What AnathemaRadeon found out (bit 0: screens, bit 1: programs may) and what it then says. late (kIntelDeskLate): WindowServer was let through
 // before and draws in software; an accelerator that appears under it now would take the picture away from it
 struct RadeonOffer { bool screens, gpu; };

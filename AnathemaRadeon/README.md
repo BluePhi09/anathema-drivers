@@ -4,7 +4,9 @@ amdgpu from FreeBSD's drm-kmod (master, Linux 6.14), compiled unchanged into a k
 layer over XNU. Target: the Radeon 860M (Krackan, 1002:1114) and the Radeon 880M/890M (Strix Point, 1002:150E; same amdgpu
 code paths and DCN 3.5 registers, other firmware names). P1a brings the GPU up stage by stage, without the
 display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothing happens without the boot argument
-`radeon=<mode>`, and the kext is in no stick build by default.
+`radeon=<mode>`, but on the chips of `shared/radeon_desk.h` (today Cezanne, 1002:1638): there `radeon=sdma radeonapps=1` is the default
+together with AnathemaFB on the panel; `radeon=off` or `anfb=0` turns it off. Seen on one laptop's chip, in a virtual machine; macOS
+started straight on such a laptop is not tested. The kext is in no stick build by default.
 
 | Mode | What it does | Status |
 |---|---|---|
@@ -19,7 +21,7 @@ the error paths.
 ## Steps and stop points
 
 Past `discovery`, every log line is written back to RAM (a machine reset otherwise loses the last lines), each step
-is logged before it runs, and so is each register access (`radeontrace=0`: steps only). `radeonstop=<step>` parks the GPU
+is logged before it runs, and so is each register access (`radeontrace=1`; without it steps only). `radeonstop=<step>` parks the GPU
 thread in front of that step: amdgpu does not return, so its error path runs no hardware code either. An unknown name
 starts nothing. The steps, in order, are in `lkpi/steps.c`. Useful first stops: `vram-map` (before the VRAM carve-out is
 mapped), `gmc-hw` (all memory set-up done, MMHUB untouched), `ih-hw` (GART on, interrupts not).

@@ -232,6 +232,7 @@ summary(void)
 	}
 }
 
+int xkpi_apps_default;	/* AnathemaRadeon.cpp: a chip whose desktop is ours by default */
 void *xkpi_xb;	/* xb's handle for the card, for xkpi_gpu_lost */
 
 int
@@ -344,7 +345,7 @@ xkpi_main(void *dev, const char *mode)
 		xkpi_guard_check("after unload");
 	}
 	/* radeonapps=1 (or 2, no check of who asks): programs may use the GPU from here on (AnathemaRadeon.cpp's user client, xkpi_gate.c) */
-	if (!unload && xb_boot_arg("radeonapps", any, sizeof(any)) > 0 && (any[0] == '1' || any[0] == '2')) {
+	if (!unload && (xb_boot_arg("radeonapps", any, sizeof(any)) > 0 ? any[0] == '1' || any[0] == '2' : xkpi_apps_default)) {
 		xkpi_step("apps");
 		r = gate_open = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
 		/* the copy engine also takes the desktop's frames to the screens (xkpi_present.c). radeonpresent=0: the processor does */

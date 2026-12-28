@@ -216,6 +216,11 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	uint32_t flags = 0;
 	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
 	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
+	char radeon[8] = "";
+	if (way == kFBWayDefault && radeonDeskDefault(vendor, device) && PE_parse_boot_argn("radeon", radeon, sizeof(radeon)) && !strcmp(radeon, "off")) {
+		FB_LOG("%04x:%04x off by radeon=off: left to IONDRV", vendor, device);
+		return nullptr;
+	}
 	switch (way) {
 	case kFBWayDefault: FB_LOG("%04x:%04x taken by default (no anfb boot-arg; anfb=0 turns it off)", vendor, device); break;
 	case kFBWayArg: FB_LOG("%04x:%04x taken (anfb=%u)", vendor, device, flags); break;
