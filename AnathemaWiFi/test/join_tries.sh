@@ -41,8 +41,9 @@ for x in iwl/IwlBackend:INTEL mt76/Mt76Backend:MEDIATEK qwx/QwxBackend:QUALCOMM 
 	mut $c $f 'switching off waits' 'return r || !up' 'return r || false'
 	mut $c $f 'a called off join forgets the network' 'if (!ok && joinCancelled())' 'if (false)'
 done
-mut REALTEK rtw89/Rtw89Backend.cpp 'a WPA3 network is asked all the same' 'if (p.security == kWiFiSecWPA2PSK && onlyWPA3(b->r.security))' 'if (false)'
-mut REALTEK rtw89/Rtw89Backend.cpp 'the stronger one though it wants WPA3' 'onlyWPA3(best->r.security) > onlyWPA3(b.r.security)' 'false'
+mut REALTEK wpa/wpa3_join.h 'a WPA3 network is asked all the same' 'if (r < 0) {' 'if (false) {'
+mut REALTEK rtw89/Rtw89Backend.cpp 'the stronger one though it wants WPA3' '|| less > 0 ||' '||'
 mut REALTEK rtw89/Rtw89Backend.cpp 'WPA2 beside WPA3 is refused too' '(sec & kWiFiSecWPA3SAE) && !(sec & kWiFiSecWPA2PSK)' '(sec & kWiFiSecWPA3SAE)'
+mut REALTEK rtw89/Rtw89Backend.cpp 'WPA3 alone is the last choice for WPA3 too' '!best || p.security == kWiFiSecWPA3SAE ? 0' '!best ? 0'
 [ $bad = 0 ] && echo "join_tries: $n of $n mutants caught"
 exit $bad

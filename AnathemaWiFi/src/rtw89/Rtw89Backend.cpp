@@ -963,8 +963,7 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
-/* WPA3 needs SAE and protected management frames, which this station code has for no Realtek card: the RTL8723BE and the other
- * Wi-Fi 4 and 5 cards check neither in hardware (rtw88 leaves BIP to its host). A network with WPA2 beside WPA3 is joined with WPA2 */
+/* A network that can't be joined with WPA2 */
 static bool onlyWPA3(uint32_t sec)
 {
 	return (sec & kWiFiSecWPA3SAE) && !(sec & kWiFiSecWPA2PSK);
@@ -979,9 +978,9 @@ const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 			continue;
 		if (memcmp(p.bssid, zeroMac, 6) && memcmp(p.bssid, b.r.bssid, 6))
 			continue;
-		/* (of several access points of one name one that asks for WPA3 only is the last choice) */
-		if (!best || onlyWPA3(best->r.security) > onlyWPA3(b.r.security) ||
-		    (onlyWPA3(best->r.security) == onlyWPA3(b.r.security) && b.r.rssi > best->r.rssi))
+		/* (of several access points of one name one that takes WPA3 only is the last choice, unless WPA3 is what we join with) */
+		const int less = !best || p.security == kWiFiSecWPA3SAE ? 0 : onlyWPA3(best->r.security) - onlyWPA3(b.r.security);
+		if (!best || less > 0 || (!less && b.r.rssi > best->r.rssi))
 			best = &b;
 	}
 	return best;
