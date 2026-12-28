@@ -34,6 +34,7 @@ struct IDSink {
 	bool     hdmi2;            // says it takes more than HDMI 1.4 has: knows the video codes above 64
 	bool     otherPin;         // the EDID answered on another port's DDC pins: maybe another monitor's
 	uint8_t  dpcd[16];         // DisplayPort receiver capabilities, dpcd[0] = 0: none read
+	uint8_t  pin;              // the DDC pins the EDID came over, 0: none
 };
 
 // a surface to scan out: XRGB8888, linear, in the GGTT
@@ -69,31 +70,26 @@ struct IDGen9Out {
 	uint32_t v[kIDGen9Regs];
 };
 
-struct IDisp {
+const uint32_t kIDOuts = 2;        // outputs driven at once
+
+struct IDisp;
+// what the chip has once, however many outputs run. The first output (its lead) holds it for the others
+struct IDChip {
 	IDIO io;
 	IDGen gen;
 	bool ultULX;                      // Haswell ULT/ULX: other PLL references, lower limits: not proven, not set
-	int pipe, trans, ddi, link;       // the output found: pipe 0..2, transcoder 0..2 or 3 (eDP), port 0..4 (A..E)
-	int wrpll;                        // the WRPLL this output uses, 0 or 1
 	uint32_t cdclkKHz;
 	uint32_t cdclkSeen;               // Gen9: the rate it last ran at, for a start after a sleep that lost it
 	uint16_t memLat[5];               // memory latency per watermark level, 0.1 us
-	uint32_t lanesKeep;               // DDI_BUF_CTL bits of the board: lane reversal, DDI A's 4 lanes
 	int pipes;                        // how many were running at the start
-	FBMode fwMode;
-	IDState fw;                       // as the firmware left it
-	IDState cur;                      // running now
-	IDSink sink;
-	IDGen9Out g9;
-	bool on;
-	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
-	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
-	bool cold;                        // nothing was running: no firmware mode to go back to
-	bool cursor;                      // watermarks cover a 64 pixel cursor
+	IDisp *out[kIDOuts];              // all outputs, by their number, once there is more than one (idJoin); else empty
+	uint32_t ctrl2;                   // Gen9 with several outputs: DPLL_CTRL2 as it should be, a word with bits of every port
+	bool sagvOff;                     // Gen9: the memory's clock is told not to change while two pipes run
+	bool sagvNone;                    // the power controller doesn't know that request
 	uint32_t irqBits;                 // enabled interrupt bits: DEIMR
+	uint32_t hpdFor;                  // Gen9: the pipes whose output wants the sockets' interrupt
 	uint32_t irqHpd;                  // the sockets whose hot plug interrupt is on, as a mask (IDPlug)
 	uint32_t plugSeen;                // sockets with an event nobody has looked at yet
-	uint32_t dry;                  // Gen9: frames in which the FIFO ran empty, counted while vblanks are told
 	uint32_t irqs, irqsLooked;     // interrupts taken, and how many at the last idIrqCheck()
 	uint32_t irqSaw[6];            // what idIrqCheck() found wrong: master, mask, enable, event of the pipe; mask, enable of the sockets
 	uint64_t irqSince;             // a cause that doesn't clear: events since then (ms), too many a second turn the interrupt off
@@ -105,7 +101,33 @@ struct IDisp {
 	uint32_t gtIer;                // Gen9: the 3D driver's own enable word, kept while its part is off
 };
 
-enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8, kIDEvGTStorm = 16 };
+// One output. Alone (lead nullptr) it is its own chip. A further one has the first as lead: what idChip() gives is
+// the only true copy then, and its own IDChip part is worthless but for io, gen and ultULX, which never change
+struct IDisp : IDChip {
+	IDisp *lead;
+	uint32_t num;                     // its place in IDChip::out; pipe, transcoder, PLL and share of the data buffer follow from it
+	int pipe, trans, ddi, link;       // the output found: pipe 0..2, transcoder 0..2 or 3 (eDP), port 0..4 (A..E)
+	int wrpll;                        // the WRPLL this output uses, 0 or 1
+	uint32_t lanesKeep;               // DDI_BUF_CTL bits of the board: lane reversal, DDI A's 4 lanes
+	FBMode fwMode;
+	IDState fw;                       // as the firmware left it
+	IDState cur;                      // running now
+	IDSink sink;
+	IDGen9Out g9;
+	bool on;
+	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
+	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
+	bool cold;                        // nothing was running: no firmware mode to go back to
+	bool asleep;                      // Gen9: idResume() is still due, the chip didn't answer it or not rightly. Every mode tries it first
+	bool cursor;                      // watermarks cover a 64 pixel cursor
+	uint32_t dry;                  // Gen9: frames in which the FIFO ran empty, counted while vblanks are told
+};
+
+inline IDChip *idChip(IDisp *d) { return d->lead ? d->lead : d; }
+inline const IDChip *idChip(const IDisp *d) { return d->lead ? d->lead : d; }
+
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvUnderrun = 4, kIDEvStorm = 8, kIDEvGTStorm = 16, kIDEvVblank2 = 32 };
+inline uint32_t idEvVblank(uint32_t num) { return num ? (uint32_t)kIDEvVblank2 << (num - 1) : (uint32_t)kIDEvVblank; }     // output num's
 
 // ---- which socket has a monitor now, per generation. Sockets are a mask: bit n = port n (1 = B, 2 = C, 3 = D), as in ddi
 struct IDPlug {
@@ -144,11 +166,17 @@ bool idProbe(IDisp *d);                    // finds the running output, reads it
 bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough, or no monitor was on): turns
                                            // off what is half on, finds a port with a monitor and reads it; no mode is set yet.
                                            // true with sink.edidLen 0: no monitor now. false: the chip can't be used
+bool idJoin(IDisp *d, IDisp *lead);        // d becomes the chip's next output, without a monitor. Only after idColdStart(lead) and
+                                           // before its first mode. Gen9 only; false: this chip drives one. Calls for outputs of one
+                                           // chip must not overlap, idIrq() excepted
+uint32_t idTaken(const IDisp *d);          // the sockets whose monitor another output has, as a mask
+void idDrop(IDisp *d);                     // its monitor is gone for good: the socket is free for any output
 bool idAnswers(IDisp *d);                      // the sockets' register can be read
 bool idResume(IDisp *d);                   // before idSetPower(true) out of a system sleep: clocks and wells may be gone
 uint32_t idPlugged(IDisp *d);              // the sockets with something in them now, as a mask
 bool idFindMonitor(IDisp *d, uint32_t sockets);   // the first of these with a monitor that says what it is: ddi, link and sink are
                                            // its. For a copy of the output while that still runs elsewhere; false: d as before
+bool idLinkLost(IDisp *d);                 // the DisplayPort monitor says that it has no link any more. Changes nothing
 void idTake(IDisp *d, const IDisp *found); // the output, off, goes to the socket found. The firmware's mode belonged to another monitor: gone
 void idAllOff(IDisp *d);                   // every pipe, port B..D and their PLLs off, whoever set them
 bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD
@@ -161,6 +189,10 @@ bool idRestoreFirmware(IDisp *d);
 bool idRunning(IDisp *d, uint32_t *milliHz);   // the frame counter moves; measures the refresh rate
 bool idSetPower(IDisp *d, bool on);         // false: came back with the firmware's mode and surface
 bool idGen9Arm(IDisp *d);                  // Gen9: may idSetPower() switch this output? Only reads. false: says why
+// Gen9, the firmware's picture for a start of our own: idFwKeep(), idColdStart(), and idFwBack() if nothing comes of that
+bool idFwKeep(IDisp *d, IDisp *was);       // is that picture one we could bring back, and does its monitor say what it is? Changes
+                                           // nothing on screen. true: `was` has all idFwBack() needs, d the monitor and the display clock
+bool idFwBack(IDisp *d, const IDisp *was); // every output joined to d must be gone. false: it doesn't come, the output is off
 bool idConnected(IDisp *d);
 bool idClockOn(IDisp *d);                  // the running output's clock is on. Without it a read of a pipe's register may never
                                            // return: ask before touching one
@@ -169,5 +201,5 @@ void idIrqDisable(IDisp *d);
 bool idIrqCheck(IDisp *d);                              // once a second: true if interrupts were lost for good and are on again
 void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx);    // the render engine's user interrupt on for fn; nullptr: off.
 	                                                      // Gen9: fn switches its engine's causes itself, only the master bit is ours
-uint32_t idIrq(IDisp *d, uint64_t ms = 0);  // ms: the time now.
+uint32_t idIrq(IDisp *d, uint64_t ms = 0);  // ms: the time now. Once for all outputs of the chip; idEvVblank(num) says whose vblank.
                                                            // acknowledges, returns kIDEv*; 0: not ours

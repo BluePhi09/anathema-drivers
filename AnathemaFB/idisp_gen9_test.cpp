@@ -47,6 +47,7 @@ struct Chip {
 	uint32_t goneAt = 0, zeroAt = 0;       // from this access on: ones, zeros,
 	uint32_t backAt = ~0u;                 // up to this one
 	uint32_t oddRead = 0, oddKind = 0;     // the n-th read alone answers wrongly
+	uint32_t lostAt = 0;                   // its register
 	uint32_t lostWrite = 0;                // the n-th write alone does nothing
 	bool neverStops = false, neverIdle = false, deaf = false, silent = false, frozen = false;
 	int deafFor = 0;                       // that many trainings fail
@@ -78,10 +79,11 @@ struct Chip {
 		bad.push_back(b);
 	}
 	bool clock() { return !(at(0x6C05C) & 1u << (15 + port)) && at(0x6C060) >> (8 * (at(0x6C05C) >> (3 * port + 1) & 3)) & 1 && at(0x46010) >> 30 == 3; }
+	uint32_t pllWord() { return at(0x6C058) >> (6 * (at(0x6C05C) >> (3 * port + 1) & 3)) & 0x3f; }      // of the PLL the port uses
 	// MHz from what stands in the port's PLL or the DisplayPort link, 0: no sense
 	double pixelMHz()
 	{
-		uint32_t f = at(0x6C058) >> 6 & 0x3f, a = at(0x6C040), b = at(0x6C044);
+		uint32_t f = pllWord(), a = at(0x6C040), b = at(0x6C044);
 		if (!(f & 1)) return 0;
 		if (dp) {
 			static const double rate[8] = {540, 270, 162, 0, 0, 0, 0, 0};
@@ -247,8 +249,8 @@ struct Chip {
 		if (cmd == 9) {
 			// it sees the port only if clock, lanes and pattern are right; wants voltage step 1, then equalization in its own pattern
 			uint32_t buf = at(0x64000 + D()), tp = at(0x64040 + D()), pat = tp >> 8 & 7;
-			bool link = clock() && buf & kOn && tp & kOn && us - bufOnAt >= 518 && dpcd[0x100] == (!cold ? 10 : (at(0x6C058) >> 7 & 7) == 0 ? 20 : (at(0x6C058) >> 7 & 7) == 1 ? 10 : 6) && (dpcd[0x101] & 0x1f) == (buf >> 1 & 7) + 1 && dpcd[0x600] == 1;
-			bool cr = link && !deaf && !deafFor && (buf >> 24 & 15) >= 4, eq = cr && (dpcd[0x102] & 3) == (pat == 1 ? 2 : pat == 4 ? 3 : 9);
+			bool link = clock() && buf & kOn && tp & kOn && us - bufOnAt >= 518 && dpcd[0x100] == (!cold ? 10 : (pllWord() >> 1 & 7) == 0 ? 20 : (pllWord() >> 1 & 7) == 1 ? 10 : 6) && (dpcd[0x101] & 0x1f) == (buf >> 1 & 7) + 1 && dpcd[0x600] == 1;
+			bool cr = link && !deaf && !deafFor && (buf >> 24 & 15) >= 4, eq = cr && (pat == 3 ? dpcd[0x204] : (dpcd[0x102] & 3) == (pat == 1 ? 2 : pat == 4 ? 3 : 9));      // 3: the picture, asked meanwhile
 			for (int i = 0; i < 2; i++) dpcd[0x202 + i] = eq ? 0x77 : cr ? 0x11 : 0;
 			dpcd[0x204] = eq;
 			dpcd[0x206] = dpcd[0x207] = 0x11;
@@ -281,7 +283,7 @@ struct Chip {
 		us += 1;
 		if (goneAt && reads + writes >= goneAt && reads + writes < backAt) { writesGone++; return; }
 		if (zeroAt && reads + writes >= zeroAt && reads + writes < backAt) return;
-		if (lostWrite == writes) return;
+		if (lostWrite == writes) { lostAt = a; return; }
 		const bool far = a >= 0xB0000;
 		uint32_t was = far ? hi[a] : at(a), t = T(), buf = at(0x64000 + D()), conf = at(0x70008 + t), func = at(0x60400 + t);
 		bool planes = false;
@@ -382,7 +384,7 @@ static void ioLog(void *c, const char *f, ...)
 	((Chip *)c)->lines++;
 }
 
-enum Kind { kHDMI = 0, kDVI = 1, kDP = 2 };
+enum Kind : int { kHDMI = 0, kDVI = 1, kDP = 2 };
 
 static Chip chip(int p, int port, Kind k, bool scaled = false)
 {
@@ -1060,6 +1062,143 @@ static void coldSweeps()
 		}
 }
 
+// ---- the firmware's picture gives way to modes of our own, and comes back if nothing comes of them
+static Chip shown(int port, Kind k)                      // k < 0: the real one, on port C
+{
+	Chip c = k < 0 ? realChip() : chip(0, port, k);
+	c.r[0x42000] = 0x8e000000;                       // the fuses: the ones made up have none
+	c.port = port;
+	c.cold = true;
+	c.others = 0xA0000082;
+	c.plugged = 1u << port;
+	c.ddc = c.dp ? 0 : port == 1 ? 5 : port == 2 ? 4 : 6;
+	c.dpcd[0] = 0x12; c.dpcd[1] = 10; c.dpcd[2] = 0xc4;
+	return c;
+}
+static std::vector<uint32_t> output(Chip &c)             // all that makes the picture
+{
+	std::vector<uint32_t> o;
+	for (uint32_t a : {0x60000, 0x60004, 0x60008, 0x6000C, 0x60010, 0x60014, 0x6001C, 0x60400, 0x60200, 0x60030, 0x60034, 0x60040, 0x60044, 0x68180, 0x68174, 0x70180, 0x70188,
+	                   0x70190, 0x7019C, 0x7027C, 0x70240, 0x45270, 0x46140, 0x650C0}) o.push_back(c.at(a));
+	o.push_back(c.at(0x64000 + c.D()) & ~(15u << 24));
+	o.push_back(c.pllWord());
+	if (c.pllWord() & 1u << 5 && !c.dp) { o.push_back(c.at(0x6C040)); o.push_back(c.at(0x6C044)); }
+	o.push_back((uint32_t)(c.pixelMHz() * 1000));
+	return o;
+}
+enum End { kLooked, kAllOff, kMode, kModeOff, kNoLock, kNeverStops, kStopsLate, kEnds };
+static const char *const kEnd[] = {"nothing done", "all off", "a mode of our own", "that mode, off", "no PLL lock", "a pipe that never stops", "one that stops late"};
+static void upTo(Chip &c, IDisp *d, End e)               // our start, as far as it came
+{
+	FBMode list[16];
+	idEdidModes(kEdid, 128, list, 16);
+	if (e == kLooked) return;
+	c.neverStops = e == kNeverStops || e == kStopsLate;
+	const bool ok = idColdStart(d);
+	CHECK(ok == !c.neverStops, "%s: cold start %d\n%s", kEnd[e], ok, c.log.c_str());
+	if (e == kStopsLate) { c.neverStops = false; c.tick(1000); }
+	if (!ok || e == kAllOff) return;
+	if (e == kNoLock) c.stuck = Chip::kPortPll;
+	CHECK(mode(d, list[2]) == (e != kNoLock), "%s: mode\n%s", kEnd[e], c.log.c_str());
+	c.stuck = Chip::kNone;
+	if (e == kModeOff) idSetPower(d, false);
+}
+static void givesWay()
+{
+	for (int k = -1; k <= kDP; k++)
+		for (int port = 1; port < 4; port++) {
+			if (k < 0 && port != 2) continue;
+			for (int e = 0; e < kEnds; e++) {
+				Chip c = shown(port, (Kind)k);
+				const auto was = output(c);
+				IDisp d = open(c), keep;
+				const Regs regs = left(c);
+				const bool may = idFwKeep(&d, &keep);
+				CHECK(may && d.sink.edidLen && d.cdclkKHz && !d.cold && c.shows(), "%d on port %c: keep\n%s", k, 'A' + port, c.log.c_str());
+				same(regs, c, "looked at");
+				upTo(c, &d, (End)e);
+				const double t = c.us;
+				CHECK(idFwBack(&d, &keep) && d.on && !d.cold && c.shows(), "%d on port %c, %s: not back\n%s", k, 'A' + port, kEnd[e], c.log.c_str());
+				CHECK(c.us - t < 500000, "%s: %.0f us", kEnd[e], c.us - t);
+				CHECK(output(c) == was, "%d on port %c, %s: another picture\n%s", k, 'A' + port, kEnd[e], c.log.c_str());
+				rules(c, kEnd[e]);
+				// and it is the output today's driver keeps: it sleeps and wakes
+				c.neverStops = false;
+				c.tick(1000);
+				CHECK(idGen9Arm(&d) && idSetPower(&d, false) && c.dark() && idSetPower(&d, true) && c.shows() && output(c) == was, "%s: off and on\n%s", kEnd[e], c.log.c_str());
+				rules(c, "off and on");
+			}
+		}
+	// refused, and nothing has changed
+	struct { const char *what; uint32_t reg, value; } no[] = {{"a laptop panel", 0x64000, kOn}, {"port E", 0x64400, kOn}, {"a panel's pipe", 0x7F008, kOn}, {"an odd display clock", 0x46000, 0x7ff}};
+	for (int i = 0; i < 7; i++) {
+		Chip c = shown(2, (Kind)-1);
+		if (i < 4) c.r[no[i].reg] = no[i].value;
+		if (i == 4) c.ddc = 0;                                 // it doesn't say what it is
+		IDisp d = open(c), keep;
+		if (i == 5) d.cold = true;
+		if (i == 6) c.goneAt = c.reads + c.writes + 1;
+		const Regs regs = left(c);
+		const IDisp before = d;
+		CHECK(!idFwKeep(&d, &keep) && !memcmp(&d.sink, &before.sink, sizeof d.sink) && d.on == before.on && d.cdclkKHz == before.cdclkKHz, "refusal %d\n%s", i, c.log.c_str());
+		if (i != 6) same(regs, c, "refused");
+	}
+	// one fault at every single access, of the look and of the way back
+	for (int k : {-1, (int)kDP})
+		for (int e : {(int)kLooked, (int)kMode, (int)kStopsLate}) {
+			uint32_t R = 0, W = 0, dark = 0, n = 0;
+			for (int pass = 0; pass < 7; pass++)                   // plain, four odd answers, a lost write, gone
+				for (uint32_t at = 1; at <= (!pass ? 1 : pass == 5 ? W : pass == 6 ? R + W : R); at += pass && pass < 5 ? kStep : 1) {
+					Chip c = shown(2, (Kind)k);
+					const auto was = output(c);
+					IDisp d = open(c), keep;
+					CHECK(idFwKeep(&d, &keep), "keep");
+					upTo(c, &d, (End)e);
+					const uint32_t r = c.reads, w = c.writes;
+					const double t = c.us;
+					if (pass && pass < 5) c.oddRead = r + at, c.oddKind = (uint32_t)pass - 1;
+					if (pass == 5) c.lostWrite = w + at;
+					if (pass == 6) c.goneAt = r + w + at;
+					const bool ok = idFwBack(&d, &keep);
+					CHECK(ok == d.on && c.us - t < 3000000, "%s, fault %d at %u: %d, %.0f us\n%s", kEnd[e], pass, at, ok, c.us - t, c.log.c_str());
+					if (!pass) { R = c.reads - r; W = c.writes - w; CHECK(ok, "plain"); }
+					if (pass == 6) continue;
+					if (pass == 5) {                               // as everywhere: right again with the next off and on
+						idGen9Arm(&d);
+						for (int i = 0; i < 4; i++) idSetPower(&d, i & 1);
+						CHECK(d.on && c.shows() && output(c) == was, "%s, lost write %u (%05x): not even at the next try\n%s", kEnd[e], at, c.lostAt, c.log.c_str());
+						n++; dark += !ok;
+						continue;
+					}
+					CHECK(!ok || c.shows(), "%s, fault %d at %u: said to be back (write to %05x lost)\n%s", kEnd[e], pass, at, c.lostAt, c.log.c_str());
+					if (ok) CHECK(output(c) == was, "%s, fault %d at %u: another picture\n%s", kEnd[e], pass, at, c.log.c_str());
+					rules(c, "a fault on the way back");
+					n++; dark += !ok;
+				}
+			printf("  way back, %s, from %s: %u reads, %u writes; dark after %u of %u single faults\n", k < 0 ? "DVI" : "DisplayPort", kEnd[e], R, W, dark, n - 1);
+		}
+	// one odd answer to the look
+	for (int k : {-1, (int)kDP}) {
+		uint32_t R = 0, refused = 0;
+		for (int pass = 0; pass < 5; pass++)
+			for (uint32_t at = 1; at <= (pass ? R : 1); at += pass ? kStep : 1) {
+				Chip c = shown(2, (Kind)k);
+				const auto was = output(c);
+				IDisp d = open(c), keep;
+				const uint32_t r = c.reads;
+				if (pass) c.oddRead = r + at, c.oddKind = (uint32_t)pass - 1;
+				const bool ok = idFwKeep(&d, &keep);
+				if (!pass) { R = c.reads - r; CHECK(ok, "plain"); }
+				CHECK(output(c) == was && c.shows(), "look, odd %d at %u", pass, at);
+				rules(c, "odd look");
+				if (!ok) { refused++; continue; }
+				upTo(c, &d, kMode);
+				CHECK(idFwBack(&d, &keep) && output(c) == was && c.shows(), "look, odd %d at %u: not back\n%s", pass, at, c.log.c_str());
+			}
+		printf("  look at the firmware's %s: %u reads; %u wrong answers leave the firmware's picture\n", k < 0 ? "DVI" : "DisplayPort", R, refused);
+	}
+}
+
 // a system sleep: the chip comes back as the power-on left it, or reset by whoever hands it to a VM
 static void systemSleep()
 {
@@ -1297,6 +1436,7 @@ int main()
 	real();
 	cold();
 	leftovers();
+	givesWay();
 	coldSweeps();
 	interrupts();
 	systemSleep();

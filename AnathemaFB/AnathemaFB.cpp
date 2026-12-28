@@ -8,6 +8,8 @@
 //           firmware's: anfb=33. Vblank and hot plug interrupts, the monitor sleeps with the display.
 //   +64     Gen9 (Skylake .. Comet Lake) with one external monitor: the output goes off while the display sleeps, so the monitor
 //           sleeps too. NOT TESTED on a real chip. The machine still never sleeps
+//   +128    with +64, Gen9: the firmware's picture gives way to the monitor's own modes and a second monitor (anfb=209); if nothing
+//           comes of them, the firmware's picture comes back and all is as with +64 alone. NOT TESTED on a real chip
 //   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
 // virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
@@ -110,11 +112,16 @@ class AnathemaFB : public IOFramebuffer {
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
-	AnathemaFB *first;             // output 0, for the others (it outlives them); there null
 	MirrorEnd mirrorEnd;           // output 0's, for all
 	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
 	static uint64_t nowNS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 	uint32_t headCount;
+	AnathemaFB *first;             // output 0, for the others: the chip's mappings, state and interrupt (retained); there null
+	uint32_t outputs() { return hw.kind == kFBVirtio ? virtioScanouts(&hw) : hw.intel ? intelHeads(&hw) : 1; }
+	bool hasVblank() { return irqSource || (first && first->irqSource); }
+	void probeAsk();
+	void plugEvent() { if (plugTimer && intelSetsModes(&hw)) { plugAsked = true; plugTimer->setTimeoutMS(500); } }
+	void blanked() { vblanks++; vblankAt = mach_absolute_time(); irqClient[0].call(); }
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
 	// plug (after half a second of quiet)
 	typedef FBIrqClient<IOFBInterruptProc, OSObject> IrqClient;
@@ -127,6 +134,7 @@ class AnathemaFB : public IOFramebuffer {
 	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
 	uint32_t gtStormsSaid;
 	volatile bool plugAsked;       // by the interrupt; else a look of our own
+	volatile bool probeAsked;      // by macOS
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
 	static void flipTick(OSObject *owner, IOTimerEventSource *t);
@@ -303,26 +311,32 @@ bool AnathemaFB::initHead(AnathemaFB *primary, uint32_t index)
 {
 	bzero(&hw, sizeof(hw));
 	headCount = 0;
+	if (primary->hw.kind == kFBVirtio ? !virtioAttachHead(&hw, &primary->hw, index) : !intelAttachHead(&hw, &primary->hw, index)) return false;
+	primary->retain();
 	first = primary;
-	return virtioAttachHead(&hw, &primary->hw, index);
+	return true;
 }
 
 void AnathemaFB::startHeads(IOService *provider)
 {
-	uint32_t n = virtioScanouts(&hw);
+	uint32_t n = outputs();
 	for (uint32_t i = 1; i < n && headCount < 15; i++) {
 		AnathemaFB *fb = OSTypeAlloc(AnathemaFB);
 		if (!fb) break;
 		if (!fb->init() || !fb->initHead(this, i)) { fb->release(); continue; }
 		fb->setProperty("AnathemaFBHead", i, 32);
 		if (fb->attach(provider)) {
-			if (fb->start(provider)) heads[headCount++] = fb;    // the reference from OSTypeAlloc is kept
+			if (fb->start(provider)) {                           // the reference from OSTypeAlloc is kept
+				heads[headCount] = fb;
+				OSSynchronizeIO();                               // Intel: the interrupt, already on, looks at them
+				headCount++;
+			}
 			else { fb->detach(provider); fb->release(); }
 		} else {
 			fb->release();
 		}
 	}
-	FB_LOG("virtio: %u of %u outputs have a framebuffer", headCount + 1, n);
+	FB_LOG("%u of %u outputs have a framebuffer", headCount + 1, n);
 }
 
 bool AnathemaFB::start(IOService *provider)
@@ -343,7 +357,7 @@ bool AnathemaFB::start(IOService *provider)
 		setProperty(kIOFBGammaWidthKey, 16, 32);
 		setProperty(kIOFBGammaCountKey, 256, 32);
 	}
-	if (hw.kind == kFBVirtio && virtioScanouts(&hw) > 1) {
+	if (outputs() > 1) {
 		// the framebuffers of one GPU: IOGraphics groups them by this pair (as Apple's multi-head drivers set it)
 		setProperty("IOFBDependentID", hw.pci->getRegistryEntryID(), 64);
 		setProperty("IOFBDependentIndex", hw.head, 32);
@@ -374,15 +388,16 @@ bool AnathemaFB::start(IOService *provider)
 			FB_LOG("no refresh timer: updates are not sent to a host, a stuck screen is not seen");
 	}
 	setProperty("AnathemaFBModes", hw.modeCount, 32);
-	setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
 	if (hw.kind == kFBVirtio && hw.head == 0) startHeads(provider);
+	if (hw.intel && intelInterrupts(&hw)) startInterrupts();                     // before the other output's framebuffer: it lives on the same interrupt
+	if (hw.intel && hw.head == 0 && outputs() > 1) startHeads(provider);
+	setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);    // AnathemaAccel waits for it, then counts the outputs
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
-	if (hw.intel && intelInterrupts(&hw)) startInterrupts();
 	if (hw.intel && intelSwitches(&hw) && getWorkLoop() && (darkTimer = IOTimerEventSource::timerEventSource(this, stillDark)) &&
 	    getWorkLoop()->addEventSource(darkTimer) != kIOReturnSuccess) OSSafeReleaseNULL(darkTimer);
-	if ((hw.kind == kFBIntelHSW || irqSource) && (flipLoop = IOWorkLoop::workLoop())) {
+	if ((hw.kind == kFBIntelHSW || hasVblank()) && (flipLoop = IOWorkLoop::workLoop())) {
 		flipTimer = IOTimerEventSource::timerEventSource(this, flipTick);
 		if (flipTimer && flipLoop->addEventSource(flipTimer) == kIOReturnSuccess) flipTimer->setTimeoutMS(1000);
 	}
@@ -610,13 +625,19 @@ void AnathemaFB::startInterrupts()
 	for (int i = 0; hw.pci->getInterruptType(i, &type) == kIOReturnSuccess; i++)
 		if (type & kIOInterruptTypePCIMessaged) { index = i; break; }
 	irqLoop = IOWorkLoop::workLoop();
-	irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, hw.pci, index);
+	if (!first) irqSource = IOFilterInterruptEventSource::filterInterruptEventSource(this, irqAction, irqFilter, hw.pci, index);
 	plugTimer = IOTimerEventSource::timerEventSource(this, plugSettled);
 	if (!irqLoop || !plugTimer || irqLoop->addEventSource(plugTimer) != kIOReturnSuccess) {
 		FB_LOG("intel: no work loop: no vblank or hot plug events");
 		OSSafeReleaseNULL(irqSource);
 		OSSafeReleaseNULL(plugTimer);
 		OSSafeReleaseNULL(irqLoop);
+		return;
+	}
+	if (first) {                                               // the first output's interrupt tells of this one's too
+		if (first->irqSource) intelIrqEnable(&hw, true);
+		monitorSeen(intelMonitorThere(&hw));
+		if (uint32_t ms = intelLookAgain(&hw)) plugTimer->setTimeoutMS(ms);
 		return;
 	}
 	const IOReturn rc = irqSource ? irqLoop->addEventSource(irqSource) : kIOReturnNoMemory;
@@ -639,10 +660,8 @@ void AnathemaFB::stopInterrupts()
 {
 	if (!plugTimer) return;
 	monitorSeen(false);
-	if (irqSource) {
-		intelIrqEnable(&hw, false);
-		irqSource->disable();
-	}
+	if (hasVblank()) intelIrqEnable(&hw, false);
+	if (irqSource) irqSource->disable();
 	plugTimer->cancelTimeout();
 	if (irqSource) irqLoop->removeEventSource(irqSource);
 	irqLoop->removeEventSource(plugTimer);
@@ -655,11 +674,8 @@ bool AnathemaFB::irqFilter(OSObject *owner, IOFilterInterruptEventSource *)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
 	uint32_t ev = intelIrq(&fb->hw);
-	if (ev & kIDEvVblank) {
-		fb->vblanks++;
-		fb->vblankAt = mach_absolute_time();
-		fb->irqClient[0].call();
-	}
+	if (ev & kIDEvVblank) fb->blanked();
+	for (uint32_t i = 0; i < fb->headCount; i++) if (ev & idEvVblank(fb->heads[i]->hw.head)) fb->heads[i]->blanked();
 	if (ev & kIDEvGTStorm) fb->gtStorms++;
 	return ev & (kIDEvHotplug | kIDEvStorm);
 }
@@ -677,9 +693,16 @@ void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
 	if (intelIrqOff(&fb->hw)) FB_LOG("intel: the display interrupt doesn't stop: off, no vblank or hot plug events any more");
-	if (!intelSetsModes(&fb->hw)) return;
-	fb->plugAsked = true;
-	fb->plugTimer->setTimeoutMS(500);
+	fb->plugEvent();
+	for (uint32_t i = 0; i < fb->headCount; i++) fb->heads[i]->plugEvent();
+}
+
+// macOS wants the sockets looked at. An event that waits to settle does that anyway, and so does the wake
+void AnathemaFB::probeAsk()
+{
+	if (!plugTimer || poweredOff || plugAsked || !intelSetsModes(&hw)) return;
+	probeAsked = true;
+	plugTimer->setTimeoutMS(10);
 }
 
 void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
@@ -691,7 +714,10 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
 		AnathemaFB *fb = (AnathemaFB *)o;
 		if (fb->poweredOff) return kIOReturnSuccess;
-		*(int *)res = fb->plugAsked || intelSocketsChanged(&fb->hw) ? intelReplug(&fb->hw) : 5;
+		const bool probe = fb->probeAsked;
+		fb->probeAsked = false;                            // before the look: one asked for from now on gets its own
+		const bool event = fb->plugAsked || intelSocketsChanged(&fb->hw);
+		*(int *)res = event || probe ? intelReplug(&fb->hw, !event) : 5;
 		fb->monitorIn = intelMonitorThere(&fb->hw);
 		return kIOReturnSuccess;
 	};
@@ -724,7 +750,7 @@ IOReturn AnathemaFB::registerForInterruptType(IOSelect type, IOFBInterruptProc p
                                               void **interruptRef)
 {
 	int i = type == kIOFBVBLInterruptType ? 0 : type == kIOFBConnectInterruptType ? 1 : -1;
-	const bool have = i == 1 ? hw.kind == kFBSvga || hw.kind == kFBVirtio || (plugTimer && intelSetsModes(&hw)) : irqSource != nullptr;
+	const bool have = i == 1 ? hw.kind == kFBSvga || hw.kind == kFBVirtio || (plugTimer && intelSetsModes(&hw)) : hasVblank();
 	if (i < 0 || !have) return IOFramebuffer::registerForInterruptType(type, proc, target, ref, interruptRef);
 	if (!irqClient[i].take(proc, target, ref)) return kIOReturnBusy;
 	if (interruptRef) *interruptRef = &irqClient[i];
@@ -752,6 +778,7 @@ void AnathemaFB::free()
 {
 	amdFree(&hw);
 	intelFree(&hw);
+	OSSafeReleaseNULL(first);
 	OSSafeReleaseNULL(refreshTimer);
 	OSSafeReleaseNULL(refreshLoop);
 	OSSafeReleaseNULL(colours);
@@ -1019,7 +1046,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	bool ok = hw.kind == kFBBochs ? bochsSetMode(&hw, idx) : hw.kind == kFBVirtio ? virtioSetMode(&hw, idx) : hw.kind == kFBSvga ? svgaSetMode(&hw, idx)
 	                                                      : hw.kind == kFBAmd ? false : intelSetMode(&hw, idx);
 	FB_LOG("output %u: mode %u (%ux%u) %s", hw.head, (unsigned)id, hw.modes[idx].srcW, hw.modes[idx].srcH, ok ? "set" : "failed");
-	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
+	if (hasVblank()) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
 	if (ok) mirror().newMode(hw.head, nowNS());
 	if (colours) colours->again();
@@ -1292,7 +1319,12 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 
 IOReturn AnathemaFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
 {
-	if (attribute == kConnectionProbe) return kIOReturnSuccess;
+	if (attribute == kConnectionProbe) {                       // "Detect Displays"
+		AnathemaFB *lead = first ? first : this;           // the monitor that is missing may be the other output's
+		lead->probeAsk();
+		for (uint32_t i = 0; i < lead->headCount; i++) lead->heads[i]->probeAsk();
+		return kIOReturnSuccess;
+	}
 	return IOFramebuffer::setAttributeForConnection(index, attribute, value);
 }
 

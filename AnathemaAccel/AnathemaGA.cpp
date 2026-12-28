@@ -351,15 +351,17 @@ static bool gpu3DUnder(IOService *pci, bool expected)
 static bool intelWithOurScreen(IOService *pci, uint32_t waitMs)
 {
 	for (uint32_t t = 0;; t += 50) {
-		bool ours = false, other = false;
+		bool ours = false, other = false, starting = false;
 		if (OSIterator *it = pci->getChildIterator(gIOServicePlane)) {
 			while (OSObject *o = it->getNextObject())
 				if (IOFramebuffer *f = OSDynamicCast(IOFramebuffer, o)) {
-					if (f->metaCast("AnathemaFB")) ours = f->getProperty(kAnaScanoutVersionKey) != nullptr;
+					// one for each output, the first says it when all have started: populateAccelConfig counts them once
+					if (f->metaCast("AnathemaFB")) (f->getProperty(kAnaScanoutVersionKey) ? ours : starting) = true;
 					else other = true;
 				}
 			it->release();
 		}
+		ours = ours && !starting;
 		if (ours || other || t >= waitMs) {
 			if (!ours) IOLog("anathema-ga: GPU with a screen, but its picture is not AnathemaFB's: no accelerator from us\n");
 			return ours;
