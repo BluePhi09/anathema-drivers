@@ -128,6 +128,9 @@ xkpi_selftest_guard(void)
 	b[1].otg_enabled = 1;
 	ST(!xkpi_fbguard_same(a, b));
 
+	/* a chip another start left running: values of the real 1002:1638 */
+	ST(!xkpi_fbguard_used(1, 0) && xkpi_fbguard_used(1, 0xffffff) && !xkpi_fbguard_used(0, 0xffffff));
+
 	/* the answer amdgpu_gmc_efifb_size reads */
 	ST(preload_search_info(preload_kmdp, MODINFO_METADATA | MODINFOMD_EFI_FB) == NULL);
 	xkpi_fbguard_set_efifb(0x70000000ULL, 21 * MiB, 2880, 1800, 2880);

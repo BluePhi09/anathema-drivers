@@ -44,6 +44,10 @@ int xkpi_fbguard_plan(const struct xkpi_fbguard_in *in, struct xkpi_fbguard_out 
 /* 1 when the pipes scan out the same surfaces as before (enable, blank, address, pitch, viewport, format) */
 int xkpi_fbguard_same(const struct xkpi_pipe *a, const struct xkpi_pipe *b);
 
+/* 1: a driver ran this Vega APU since its last reset. The register behind it is 0 after a reset and amdgpu's memory hub code writes ones
+ * into it (mmhub_v1_0.c: agp_start >> 24, no AGP window); neither its clean-up nor the end of a virtual machine takes them away. */
+int xkpi_fbguard_used(int gc9, uint32_t agp_bot);
+
 /* what preload_search_info(…MODINFOMD_EFI_FB) answers (lx_misc.c); fb_size 0 = no answer */
 void xkpi_fbguard_set_efifb(uint64_t fb_addr, uint64_t fb_size, uint32_t width, uint32_t height, uint32_t stride);
 #endif

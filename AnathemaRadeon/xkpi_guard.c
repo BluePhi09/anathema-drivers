@@ -291,6 +291,13 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 		return (0);
 	}
 	read_mmhub(mmhub_before);
+	/* Before anything is written: such a chip has a running PSP and power controller that this driver can't reset. On the real 1002:1638
+	 * the next start failed at psp-hw, and during the one after that the whole PC hung. */
+	if (xkpi_fbguard_used(xkpi_chip->gc == XKPI_GC9, mmhub_before[4])) {
+		printf("AnathemaRadeon: guard: the GPU wasn't reset since a driver last ran it (AGP_BOT %#x), left alone; "
+		    "switch the PC off and on for acceleration\n", mmhub_before[4]);
+		return (0);
+	}
 	in.fb_base_mc = adev->mmhub.funcs->get_fb_location(adev);
 	/* FB_OFFSET, in 16 MiB: what get_mc_fb_offset of MMHUB 3.3 and of GC 9's hub (MMHUB 1.0 has none) work out */
 	in.aper_base = (uint64_t)(mmhub_before[2] & 0xffffff) << 24;

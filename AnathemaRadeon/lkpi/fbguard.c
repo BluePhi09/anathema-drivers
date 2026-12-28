@@ -123,6 +123,12 @@ xkpi_fbguard_plan(const struct xkpi_fbguard_in *in, struct xkpi_fbguard_out *out
 }
 
 int
+xkpi_fbguard_used(int gc9, uint32_t agp_bot)
+{
+	return (gc9 && agp_bot != 0);
+}
+
+int
 xkpi_fbguard_same(const struct xkpi_pipe *a, const struct xkpi_pipe *b)
 {
 	int i;
