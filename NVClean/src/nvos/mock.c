@@ -14,7 +14,8 @@
  *      first 64 KiB boundary after the boot screen, 1 for the boot screen's own place, at the boot mode, then the real hand-over;
  *   3. every stage is a numbered step, so nvc_pause and nvc_stop=N work and take today's undo path;
  *   4. nvc_mock_fail=STAGE fails a stage as if RM had returned an error, nvc_mock_hang=STAGE blocks there until the
- *      start's time limit fires. Stages: start, bar1test, surface, pattern, modeset.
+ *      start's time limit fires. Stages: start, bar1test, surface, pattern, modeset; with nvc_sleep=2 pm_memory, pm_shut, pm_jobs_off,
+ *      pm_screens_off, pm_save (before the sleep), pm_answer (nothing answers at the wake), pm_restore, pm_screens_on, pm_head, pm_jobs_on.
  *
  * SPDX-License-Identifier: MIT
  */

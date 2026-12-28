@@ -331,6 +331,7 @@ void nvc_head_flip_forget(int head);
 int nvc_head_crc(int head, uint32_t v[3], uint32_t is[3]);      /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
 int nvc_head_colours(int head, const uint16_t *rgb);    /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
 void nvc_head_table(int head, uint32_t is[2]);  /* olut.h: the table the card was told last for this screen: its place (1 to 4; 0: none) and its checksum */
+int nvc_mock_injected(const char *stage);       /* mock.c: nvc_mock=1 and nvc_mock_fail or nvc_mock_hang names this stage */
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
 int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
 int nvc_head_memory(int head, uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */

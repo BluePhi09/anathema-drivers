@@ -1518,7 +1518,7 @@ struct SleepIo {
     void release() { mk_screen_release(); }
     void displayOff() { nvc_display_stop(); }
     void cardStop() { card->gpu->rest(); }
-    bool looks() { const uint32_t v = keeps() ? nvc_card_peek(&card->desc) : nvc_card_look(&card->desc); return v != 0xffffffff && v == boot0; }
+    bool looks() { if (nvc_mock_injected("pm_answer")) return false; const uint32_t v = keeps() ? nvc_card_peek(&card->desc) : nvc_card_look(&card->desc); return v != 0xffffffff && v == boot0; }
     // macOS gives a card up that was away when it wanted to write the addresses back, at this wake and all later ones
     bool answers() { return looks() || (anaPCIBack(&card->back, card->pci, kIOPCIConfigBaseAddress0, false) && looks()); }
     bool cardStart() { return card->gpu->startAgain(); }
