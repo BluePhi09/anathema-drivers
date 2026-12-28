@@ -55,6 +55,7 @@ struct Chip {
 	bool runs[3] = {}, neverStops[3] = {}, stuck[2] = {};      // stuck: a PLL that takes no new value
 	int stops[3] = {}, port[3] = {-1, -1, -1};
 	bool pchWas = false;
+	int dry = 0;
 	u32 guard = 0;                             // the outputs nobody may touch now: a bit each, by their pipes
 	uint8_t edid[4][128] = {}, dpcd[4][0x700] = {};      // by socket; edid[n][1] = 0: none there
 	bool dp[4] = {};
@@ -153,6 +154,10 @@ struct Chip {
 	u32 rd(u32 a)
 	{
 		reads++;
+		for (u32 p = 0; p < 3; p++) {              // timings and plane of a pipe that is on without a clock: may hang a real machine
+			const u32 o = a - p * 0x1000;
+			if (((o >= 0x60000 && o < 0x60060) || (o >= 0x70040 && o < 0x70300)) && r[0x70008 + p * 0x1000] & kOn && !clock((int)(r[0x60400 + p * 0x1000] >> 28 & 7))) dry++;
+		}
 		tick(1);
 		if (goneAt && reads >= goneAt) return ~0u;
 		u32 v = r.count(a) ? r[a] : 0;
@@ -427,6 +432,14 @@ static void firmwareTwo()
 			p.c.r[at] = was | kOn;
 			CHECK(!idFwOnly(&p.o[0], &work) && p.c.wrote.size() == n && !idCanSetModes(&p.o[0]) && p.c.shows(0) && p.c.shows(1), "%05x on\n%s", at, p.c.log.c_str());
 			p.c.r[at] = was;
+		}
+		if (!silent) {                             // the other one has no clock: nothing of it is asked, nothing changes
+			Outs q(p.c, 3);
+			CHECK(idReadSink(&q.o[0]), "monitor");
+			q.c.r[0x46108] = 7u << 29;
+			const size_t n = q.c.wrote.size();
+			q.c.dry = 0;
+			CHECK(!idFwOnly(&q.o[0], &work) && !q.c.dry && q.c.wrote.size() == n && q.c.shows(0), "%d registers of a dead pipe", q.c.dry);
 		}
 		CHECK(idFwOnly(&p.o[0], &work) == !silent && idCanSetModes(&p.o[0]) == !silent, "ours\n%s", p.c.log.c_str());
 		CHECK(p.c.shows(0) && p.c.shows(1) == !!silent, "the other one");

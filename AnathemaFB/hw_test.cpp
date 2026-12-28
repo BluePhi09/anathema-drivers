@@ -297,6 +297,20 @@ static void up(FBHW *h)
 	CHECK(intelProbe(h) && intelStart(h) && intelSetsModes(h) && h->modeCount == 2 && h->hwCursor);
 }
 
+// a WindowServer that starts while the screen is off: the plane has no clock and must not be asked
+static void testFlipWhileOff()
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0) && intelPower(&h, false) && !I(&h)->d.on);
+	const uint32_t at = 0x70184 + (uint32_t)h.pipe * 0x1000, was = reg(at);
+	reg(at) = 64;                                           // what a dead register may answer
+	CHECK(intelFlipMemory(&h));
+	reg(at) = was;
+	intelStop(&h);
+	intelFree(&h);
+}
+
 static void testStop()
 {
 	FBHW h;
@@ -1468,6 +1482,7 @@ int main(int argc, char **argv)
 	if (!only || only == 25) testThree();
 	if (!only || only == 26) testHaswellThree();
 	if (!only || only == 23) testTake();
+	if (!only || only == 1) testFlipWhileOff();
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();

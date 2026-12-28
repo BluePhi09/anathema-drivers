@@ -778,6 +778,15 @@ static bool readSurface(void *c, uint64_t at, void *to, uint32_t n)     // by th
 	return s->md->readBytes(s->base + at, to, n) == n;
 }
 
+// is the plane's picture moved inside its memory? A screen that is off has no clock to ask with: then what it comes back with
+static uint32_t planeMoved(FBHW *h, uint32_t r)
+{
+	const IDState &s = I(h)->d.cur;
+	if (I(h)->none) return 0;
+	RegLock l(h);
+	return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : r == PLANE_LINOFF ? s.planeLinOff : s.planeOff;
+}
+
 static bool flipMake(FBHW *h)          // flipLock held
 {
 	Intel *in = I(h);
@@ -797,12 +806,12 @@ static bool flipMake(FBHW *h)          // flipLock held
 	const int n = bytes + 2 * SCREEN_GUARD * 4096 <= 28ull << 20 ? 3 : 2;        // 87 MiB are free there
 	const uint64_t room = (n == 3 ? 28ull : 40ull) << 20;
 	// behind idisp's own screen, below the cursor
-	const uint32_t at = (uint32_t)(h->apertureLen / 2 + (40ull << 20)), po = pipeOff(h->pipe);
+	const uint32_t at = (uint32_t)(h->apertureLen / 2 + (40ull << 20));
 	if (bytes + 2 * SCREEN_GUARD * 4096 > room || at + n * room > h->apertureLen - (1u << 20) || h->surfOffset + h->surfMax > at - SCREEN_GUARD * 4096 ||
-	    (!in->none && (iRd(h, PLANE_LINOFF + po) || iRd(h, PLANE_OFFSET + po)))) {      // none: the pipe has no clock yet
+	    planeMoved(h, PLANE_LINOFF) || planeMoved(h, PLANE_OFFSET)) {
 		if (in->none) FB_LOG("intel: no room for the display pipe's screens (%llu bytes)", bytes);
 		else FB_LOG("intel: no room for the display pipe's screens (%llu bytes, aperture %llu, plane offset 0x%x 0x%x)", bytes, h->apertureLen,
-		       iRd(h, PLANE_LINOFF + po), iRd(h, PLANE_OFFSET + po));
+		       planeMoved(h, PLANE_LINOFF), planeMoved(h, PLANE_OFFSET));
 		return false;
 	}
 	for (int i = 0; i < n; i++) {

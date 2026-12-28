@@ -406,6 +406,18 @@ bool clockFor(const IDisp *d, uint32_t clkSel)
 	return sel <= 2 || ((sel == 4 || sel == 5) && rd(d, WRPLL[sel - 4]) & ON);
 }
 
+// A pipe somebody else left on, by its transcoder's FUNC_CTL: is it certain that nothing clocks its port? Then its timings, its
+// plane and its cursor are not to be touched: such a register may never answer. (CONF and FUNC_CTL are asked of every pipe, on or off)
+bool noClock(const IDisp *d, uint32_t trans, uint32_t func)
+{
+	if (d->gen != kIDHaswell) return false;
+	if ((rd(d, LCPLL) & (3u << 30 | 1u << 21)) != 1u << 30) return true;
+	const uint32_t port = trans == 3 ? 0 : func >> 28 & 7;
+	if (port > 4) return true;
+	const uint32_t sel = rd(d, PORT_CLK_SEL + 4 * port) >> 29;
+	return sel == 7 || ((sel == 4 || sel == 5) && !(rd(d, WRPLL[sel - 4]) & ON)) || (sel == 3 && !(rd(d, SPLL) & ON));
+}
+
 // before an output that is said to run is touched. A PLL that went off gets one try to come back
 bool clockSafe(IDisp *d)
 {
@@ -560,6 +572,16 @@ void outputOff(IDisp *d)
 	d->on = false;
 }
 
+// The port on its clock, and read back: behind a write that was lost everything after it would run without one
+bool portClock(IDisp *d, const IDState *s)
+{
+	wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
+	const uint32_t v = rd(d, PORT_CLK_SEL + 4 * d->ddi);
+	if (v >> 29 == s->clkSel >> 29) return true;
+	LOG(d, "port %c's clock holds %08x, not %08x: the pipe stays off", 'A' + d->ddi, v, s->clkSel);
+	return false;
+}
+
 bool outputOn(IDisp *d, IDState *s)
 {
 	uint32_t t = T(d), p = P(d), b = BUF_CTL + D(d), sel = s->clkSel >> 29;
@@ -586,7 +608,7 @@ bool outputOn(IDisp *d, IDState *s)
 		return false;
 	}
 	for (int i = 0; i < 20; i++) wr(d, BUF_TRANS + 0x60 * d->ddi + 4 * i, s->trans[i]);
-	wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
+	if (!portClock(d, s)) return false;
 	if (isDP(d)) {
 		// the slowest link that is wide enough first; if the cable or monitor doesn't take it, the next one
 		for (uint32_t skip = 0;; ) {
@@ -596,7 +618,7 @@ bool outputOn(IDisp *d, IDState *s)
 			uint32_t rate = d->sink.dpcd[1] * 27000u, lanes = d->sink.dpcd[2] & 0x1f;
 			if (s == &d->fw || !idDpPick(s->pclkKHz, rate, lanes, ++skip, &l)) return false;
 			dpLink(d, s, l);
-			wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
+			if (!portClock(d, s)) return false;
 		}
 	}
 	wr(d, TRANS_CLK_SEL + 4 * d->trans, (uint32_t)(d->ddi + 1) << 29);
@@ -807,6 +829,7 @@ void idAllOff(IDisp *d)
 	for (uint32_t p = 0; p < 0x3000; p += 0x1000) {
 		if (!(rd(d, CONF + p) & ON)) continue;
 		any = true;
+		if (noClock(d, p >> 12, rd(d, FUNC_CTL + p))) { LOG(d, "pipe %c is on without a clock", 'A' + (int)(p >> 12)); continue; }
 		wr(d, CURCNTR + p, 0);
 		wr(d, CURBASE + p, 0);
 		if (rd(d, SPR_CTL + p) & ON) { wr(d, SPR_CTL + p, 0); wr(d, SPR_SURF + p, 0); }
@@ -935,10 +958,10 @@ bool idFwOnly(IDisp *d, IDisp *o)
 			o->link = (int)(func >> 24 & 7);
 			o->on = true;
 			if (func == ~0u || o->ddi < 1 || o->ddi > 3 || (o->link != kIDHDMI && o->link != kIDDVI && o->link != kIDDP)) { why = "one is on a port of another kind"; break; }
+			if (!idClockOn(o)) { why = "one has no clock"; break; }
 			readState(o, &o->fw);
 			o->cur = o->fw;
-			if (!idClockOn(o)) why = "one has no clock";
-			else if (!go && (!idReadSink(o) || !o->sink.edidLen || o->sink.otherPin)) why = "one doesn't say what it is";
+			if (!go && (!idReadSink(o) || !o->sink.edidLen || o->sink.otherPin)) why = "one doesn't say what it is";
 			else if (go) { outputOff(o); if (o->on) why = "one doesn't go off"; }
 		}
 	d->out[0] = nullptr;
@@ -997,7 +1020,7 @@ bool idProbe(IDisp *d)
 		uint32_t in = (func >> 12) & 7;
 		int p = t < 3 ? t : in == 5 ? 1 : in == 6 ? 2 : 0;
 		idChip(d)->pipes++;
-		if (d->pipe >= 0 || !(rd(d, PLANE_CTL + (uint32_t)p * 0x1000) & ON)) continue;
+		if (d->pipe >= 0 || noClock(d, (uint32_t)t, func) || !(rd(d, PLANE_CTL + (uint32_t)p * 0x1000) & ON)) continue;
 		d->pipe = p;
 		d->trans = t;
 		d->ddi = t == 3 ? 0 : (int)((func >> 28) & 7);
