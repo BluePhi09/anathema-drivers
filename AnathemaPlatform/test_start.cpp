@@ -55,9 +55,10 @@ struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { retur
 struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused("number")) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint64_t unsigned64BitValue() { return v; } uint32_t unsigned32BitValue() { return (uint32_t)v; } };
 struct OSData : OSObject { std::vector<uint8_t> b; const void *getBytesNoCopy() { return b.data(); } unsigned getLength() { return (unsigned)b.size(); } };
 struct OSArray : OSObject { std::vector<OSObject *> a; unsigned getCount() { return (unsigned)a.size(); } OSObject *getObject(unsigned i) { return a[i]; } void free() override { for (auto *o : a) o->release(); OSObject::free(); } };
+static OSObject *facp, *acpiTables;
 struct OSDictionary : OSObject {
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; } static OSDictionary *withDictionary(OSDictionary *) { return new OSDictionary; }
-    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K) { return nullptr; }
+    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K k) { if constexpr (std::is_convertible_v<K, const char *>) return strcmp(k, "FACP") ? nullptr : facp; return nullptr; }
 };
 struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
 struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
@@ -67,7 +68,7 @@ struct IORegistryEntry : OSObject {
     static const IORegistryPlane *getPlane(const char *) { static IORegistryPlane p; return &p; }
     const char *getName() { return "test"; } void setName(const char *) {}
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; } IORegistryEntry *getParentEntry(const IORegistryPlane *) { return nullptr; }
-    template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K) { return nullptr; } template <class K> OSObject *copyProperty(K) { return nullptr; }
+    template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K k) { if constexpr (std::is_convertible_v<K, const char *>) return strcmp(k, "ACPI Tables") ? nullptr : acpiTables; return nullptr; } template <class K> OSObject *copyProperty(K) { return nullptr; }
     template <class K> void removeProperty(K) {}
 };
 static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
@@ -111,6 +112,7 @@ struct IOACPIPlatformDevice : IOService {
     template <class H> IOReturn registerAddressSpaceHandler(int, H, void *who, int) { if (refused("handler")) return kIOReturnNoMemory; handler = who; return 0; }
     void *handler;
 };
+static uint16_t pm1; static int reports;
 struct IOPMPowerSource : IOService {
     void setBatteryInstalled(bool) {} void setExternalConnected(bool) {} void setExternalChargeCapable(bool) {} void setIsCharging(bool) {} void setCurrentCapacity(unsigned) {}
     void setMaxCapacity(unsigned) {} void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned) {} void setTimeRemaining(int) {} void setAtCriticalLevel(bool) {}
@@ -124,7 +126,7 @@ struct IOHIDDevice : IOService {
     bool start(IOService *p) override { IOMemoryDescriptor *d = nullptr; if (!IOService::start(p) || newReportDescriptor(&d) || !d) return false; d->release(); return true; }
     virtual OSString *newTransportString() const { return nullptr; } virtual OSString *newManufacturerString() const { return nullptr; } virtual OSString *newProductString() const { return nullptr; }
     virtual OSNumber *newVendorIDNumber() const { return nullptr; } virtual OSNumber *newProductIDNumber() const { return nullptr; } virtual OSNumber *newLocationIDNumber() const { return nullptr; }
-    IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) { return 0; }
+    IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) { reports++; return 0; }
 };
 struct IODisplay : IOService { template <class... A> static bool addParameter(A...) { return true; } template <class... A> static bool setParameter(A...) { return true; } };
 struct IODisplayParameterHandler : IOService {
@@ -149,7 +151,11 @@ static void clock_get_system_nanotime(clock_sec_t *s, clock_nsec_t *n) { *s = 0;
 static void clock_get_calendar_microtime(clock_sec_t *s, clock_usec_t *u) { *s = 0; *u = 0; }
 static bool queries; static bool PE_parse_boot_argn(const char *n, void *v, int) { if (!queries || strcmp(n, "anec_query")) return false; *(uint32_t *)v = 100; return true; }
 
+#define protected public      // poll() by hand
+#define private public
 #include "driver.inc"
+#undef protected
+#undef private
 
 static int bad;
 static int holders() { int n = 0; for (auto *e : plane) n += e->refs; return n; }
@@ -190,6 +196,16 @@ int main()
     every<AnathemaBattery>("battery", battery);
     every<AnathemaLid>("lid", lid);
     every<AnathemaPanel>("panel", panel);
+    auto *fadt = new OSData; fadt->b.resize(116); fadt->b[57] = 6; fadt->b[88] = 4;
+    facp = fadt; acpiTables = new OSDictionary;
+    every<AnathemaButtons>("buttons", panel);
+    auto *b = new AnathemaButtons; b->start(panel);
+    auto look = [&](int want, const char *what) { reports = 0; b->poll(); if (reports != want) { printf("  FAILED: buttons, %s: %d reports\n", what, reports); bad++; } };
+    pm1 = 0x100; look(0, "pressed before the start"); pm1 = 0x100; look(2, "a press"); look(0, "once only");
+    pm1 = 0x200; look(2, "Sleep");
+    b->setPowerState(0, nullptr); pm1 = 0x100; look(0, "while asleep");
+    b->setPowerState(1, nullptr); look(0, "the press that woke it"); pm1 = 0x100; look(2, "the first after a sleep");
+    fadt->b[112] = 0x30; if ((new AnathemaButtons)->start(panel)) { puts("  FAILED: started without buttons"); bad++; }
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;
 }

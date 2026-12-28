@@ -4,6 +4,7 @@
 //                              AnathemaBatteryEmpty when it is time to shut down (launchd starts what does it)
 //   AnathemaLid       PNP0C0D  a closed lid turns the screen off, and the root domain is told of it, which sleeps the PC if
 //                              it can (boot-arg anlid_sleep=0: never)
+//   AnathemaButtons            the power and Sleep buttons of the PC's case, as keys (boot-arg anbuttons=0: not)
 //   AnathemaBacklight          the panel's _BCL/_BCM/_BQC as its display's brightness parameter, and its keys
 // They follow the firmware's Notify()s. Without ACPI events (boot-arg anacpi_events) they poll, and on a machine with an
 // embedded controller they do both: its firmware sends most Notify()s from the controller's query methods (_Qxx), which
@@ -27,6 +28,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <pexpert/pexpert.h>
 #include "acpi_power.h"
+#include "buttons.h"
 #include "ec_query.h"
 #include "laptop_glue.h"
 #include "storage_trace.h"
@@ -177,6 +179,9 @@ OSDefineMetaClassAndAbstractStructors(AnathemaPolled, IOService)
 
 static inline uint8_t inb_(uint16_t port) { uint8_t v; __asm__ volatile("inb %1, %0" : "=a"(v) : "Nd"(port)); return v; }
 static inline void outb_(uint16_t port, uint8_t v) { __asm__ volatile("outb %0, %1" : : "a"(v), "Nd"(port)); }
+
+static inline uint16_t inw_(uint16_t port) { uint16_t v; __asm__ volatile("inw %1, %0" : "=a"(v) : "Nd"(port)); return v; }
+static inline void outw_(uint16_t port, uint16_t v) { __asm__ volatile("outw %0, %1" : : "a"(v), "Nd"(port)); }
 
 class AnathemaEC : public IOService {
     OSDeclareDefaultStructors(AnathemaEC)
@@ -625,11 +630,12 @@ OSDefineMetaClassAndStructors(AnathemaLid, AnathemaPolled)
 class AnathemaHotKeys : public IOHIDDevice {
     OSDeclareDefaultStructors(AnathemaHotKeys)
 public:
-    enum { kBrightnessUp = 1, kBrightnessDown = 2 };
+    enum { kBrightnessUp = 1, kBrightnessDown = 2, kPower = 4, kSleep = 8 };
     static constexpr uint8_t kDescriptor[] = {
         0x05, 0x01, 0x09, 0x06, 0xa1, 0x01,                                     // a keyboard, so that it is one to macOS
         0x05, 0x0c, 0x15, 0x00, 0x25, 0x01, 0x09, 0x6f, 0x09, 0x70,             // consumer: brightness up, down
-        0x75, 0x01, 0x95, 0x02, 0x81, 0x02, 0x95, 0x06, 0x81, 0x01, 0xc0,
+        0x09, 0x30, 0x09, 0x32,                                                 // power, sleep
+        0x75, 0x01, 0x95, 0x04, 0x81, 0x02, 0x95, 0x04, 0x81, 0x01, 0xc0,
     };
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
         *descriptor = IOBufferMemoryDescriptor::withBytes(kDescriptor, sizeof(kDescriptor), kIODirectionOut);
@@ -663,6 +669,56 @@ public:
 };
 constexpr uint8_t AnathemaHotKeys::kDescriptor[];
 OSDefineMetaClassAndStructors(AnathemaHotKeys, IOHIDDevice)
+
+// ---------------------------------------------------------------- the buttons of the case: buttons.h
+
+class AnathemaButtons : public AnathemaPolled {
+    OSDeclareDefaultStructors(AnathemaButtons)
+    enum { kEvery = 250 };          // ms. A press latches, so none is lost in between
+    FixedButtons buttons;
+    AnathemaHotKeys *keys;
+    bool asleep;
+    volatile bool fresh;            // just started or woken: what is latched is old
+
+protected:
+    void poll() override {
+        if (asleep) return;
+        if (fresh) { fresh = false; buttons.woke(*this); return; }
+        const uint16_t pressed = buttons.poll(*this);
+        if (!pressed) return;
+        IOLog("AnathemaButtons:%s%s pressed\n", pressed & kButtonPower ? " power" : "", pressed & kButtonSleep ? " sleep" : "");
+        keys->press((pressed & kButtonPower ? AnathemaHotKeys::kPower : 0) | (pressed & kButtonSleep ? AnathemaHotKeys::kSleep : 0));
+    }
+public:
+    uint16_t in(uint16_t port) { return inw_(port); }
+    void out(uint16_t port, uint16_t value) { outw_(port, value); }
+
+    bool start(IOService *provider) override {
+        uint32_t wanted = 1;
+        bootArg("anbuttons", &wanted);
+        OSDictionary *tables = wanted ? OSDynamicCast(OSDictionary, getPlatform()->getProperty("ACPI Tables")) : nullptr;
+        OSData *fadt = tables ? OSDynamicCast(OSData, tables->getObject("FACP")) : nullptr;
+        buttons = FixedButtons();
+        if (!fadt || !buttons.take((const uint8_t *)fadt->getBytesNoCopy(), fadt->getLength())) return false;
+        if (!AnathemaPolled::start(provider)) return false;
+        keys = AnathemaHotKeys::publish(this);
+        if (!keys) { IOService::stop(provider); return false; }
+        fresh = true;
+        setProperty("AnathemaButtons", buttons.has, 16);
+        hearOfSleep(provider);
+        registerService();
+        run(1000, kEvery, kEvery);
+        return true;
+    }
+    IOReturn setPowerState(unsigned long state, IOService *) override {
+        if (state && asleep) fresh = true;
+        asleep = state == 0;
+        if (state) again();
+        return IOPMAckImplied;
+    }
+    void free() override { OSSafeReleaseNULL(keys); AnathemaPolled::free(); }
+};
+OSDefineMetaClassAndStructors(AnathemaButtons, AnathemaPolled)
 
 // ---------------------------------------------------------------- backlight
 
