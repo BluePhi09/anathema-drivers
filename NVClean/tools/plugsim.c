@@ -8,6 +8,10 @@ static struct head_state *const hs = heads;             /* the only screen of th
 #include <string.h>
 #include <time.h>
 #include <unistd.h>
+#include <malloc.h>
+#include <sanitizer/asan_interface.h>
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_leaks=0"; }       /* surfaces are kept on purpose: f_surffree */
 
 static int bad;
 /* the driver's clock runs four times as fast as the wall's, nap() and within() count in its milliseconds */
@@ -176,8 +180,16 @@ static NvBool f_interest(const struct NvKmsKapiDevice *d, const NvU32 m) { (void
 static struct NvKmsKapiMemory *f_mem(struct NvKmsKapiDevice *d, struct NvKmsKapiAllocateMemoryParams *p) { (void)d; if (p->size == 0x10000) mem_size = p->size;
     if (p->size == 0x10000) return lut_nomem ? NULL : (void *)calloc(1, p->size);
     if (mem_max && p->size > mem_max) return NULL; mem_size = p->size; return (void *)calloc(1, p->size); }
-static void f_memfree(struct NvKmsKapiDevice *d, struct NvKmsKapiMemory *m) { (void)d; free(m); }
+static void f_memfree(struct NvKmsKapiDevice *d, struct NvKmsKapiMemory *m) { (void)d; __asan_unpoison_memory_region(m, malloc_usable_size(m)); free(m); }
 static NvBool f_map(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, void **o) { (void)d; (void)t; if (map_max && mem_size > map_max) return 0; if (map_hook && !map_hook(m, mem_size, 1)) return 0; *o = (void *)m; return 1; }
+/* src/rm/kapi_mem.c: what lies behind the first bytes is out of the processor's reach */
+void *nvc_kapi_map(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvU64 bytes)
+{
+    (void)d;
+    if (bytes > mem_size || (map_max && bytes > map_max) || (map_hook && !map_hook(m, bytes, 1))) return NULL;
+    __asan_poison_memory_region((const char *)m + bytes, mem_size - bytes);
+    return (void *)m;
+}
 static void f_unmap(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, const void *o) { (void)d; (void)t; (void)o; if (map_hook) map_hook(m, 0, 0); }
 static struct NvKmsKapiSurface *f_surf(struct NvKmsKapiDevice *d, struct NvKmsKapiCreateSurfaceParams *p) 
 {

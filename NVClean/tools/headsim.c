@@ -6,10 +6,6 @@
 #include "plugsim.c"
 #undef main
 
-/* the core's surfaces are never freed (plugsim.c), and that is meant */
-const char *__asan_default_options(void);
-const char *__asan_default_options(void) { return "detect_leaks=0"; }
-
 /* ---- what the card does as a whole */
 enum { CARD_HEADS = 4 };
 static NvU64 budget, window, mapped;                    /* pixels a second of all heads, bytes of BAR1; 0: no limit */
@@ -88,9 +84,10 @@ static void clean(void)
 int main(int argc, char **argv)
 {
     int i, h, n;
+    NvU32 w;
     (void)argv; talk = argc > 1; setvbuf(stdout, NULL, _IOLBF, 0);
     (void)plugsim_main; (void)within; (void)unhang; (void)storm; (void)watch;
-    set_hook = hook_set; map_hook = hook_map;
+    set_hook = hook_set; map_hook = hook_map; the_dev.desc.bar[1].size = 256ull << 20;
 
     /* without the switch: one screen, whatever is plugged in, and nothing for the others */
     clean(); arg_heads = 0; sock[1].there = sock[2].there = 1;
@@ -105,7 +102,7 @@ int main(int argc, char **argv)
     SHOWS(0, 1, 2, 3); for (h = 0; h < 4; h++) IS(card[h].sets, 1);
     n = sets; plugit(4, 1); rounds(4000); SHOWS(0, 1, 2, 3); IS(sets, n); IS(refusals, 0);
     /* each one's flips, all at once, with the reports late: nobody takes another's */
-    for (h = 0; h < 4; h++) IS(nvc_head_second(h) != 0, 1);
+    for (h = 0; h < 4; h++) { IS(nvc_head_second(h) != 0, 1); IS(nvc_head_second_near(h), !h); IS(screen[h].size, heads[h].surf_cap); }
     slow_flips = 1;
     for (h = 0; h < 4; h += 2) IS(nvc_head_flip(h, 1), 0);
     IS(nvc_head_flip_pending(0), 1); IS(nvc_head_flip_pending(1), 0); IS(nvc_head_flip_pending(2), 1); IS(nvc_head_flip_pending(3), 0);
@@ -207,11 +204,22 @@ int main(int argc, char **argv)
     IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip(1, 1), 0);
     plugit(1, 0); rounds(6000); IS(shows(0), 0); IS(lit(), 2); IS(shows(1), 2); down();
 
-    /* four 4K monitors in a BAR1 of 256 MB, 16 of them for others: three fit, the fourth is refused, and has the room of one that is gone after the next start */
+    /* four 4K monitors in a BAR1 of 256 MB, 16 of them for others: all fit, each with a second surface, the first one's in the processor's reach */
     clean(); window = 240ull << 20;
     for (i = 0; i < 4; i++) { sock[i].w = 3840; sock[i].h = 2160; sock[i].there = 1; }
+    refusals = 0; IS(up(), 0); SHOWS(0, 1, 2, 3); IS(refusals, 0); IS(live, 8); IS(mapped, 5 * DARK_CAP);
+    for (h = 0; h < 4; h++) { IS(nvc_head_second(h), DARK_CAP); IS(nvc_head_second_near(h), !h); IS(nvc_head_flip(h, 1), 0); }
+    IS(nvc_panic_surface(&w, &w, &w) == (char *)heads[0].kmem_va + DARK_CAP, 1); IS(heads[1].panic_surf.va == NULL, 1); IS(nvc_head_flip(1, 0), 0); IS(heads[1].panic_surf.va == heads[1].kmem_va, 1);
+    rounds(3000); down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(mapped, 5 * DARK_CAP); down();
+    /* four of 5120x2880: the first one leaves its second to the card too, or the fourth had no room */
+    clean(); window = 240ull << 20;
+    for (i = 0; i < 4; i++) { sock[i].w = 5120; sock[i].h = 2880; sock[i].there = 1; }
+    refusals = 0; IS(up(), 0); SHOWS(0, 1, 2, 3); IS(refusals, 0); IS(live, 8); IS(mapped <= window, 1); for (h = 0; h < 4; h++) { IS(nvc_head_second_near(h), 0); IS(nvc_head_second(h) != 0, 1); } down();
+    /* a small BAR1, 120 MB for the screens: three of 4K fit, the fourth is refused, and has the room of one that is gone after the next start */
+    clean(); window = 120ull << 20; the_dev.desc.bar[1].size = 128ull << 20;
+    for (i = 0; i < 4; i++) { sock[i].w = 3840; sock[i].h = 2160; sock[i].there = 1; }
     refusals = 0; IS(up(), 0); SHOWS(0, 1, 2, -1); IS(refusals, 1); IS(has_memory(), 3); IS(live, 6); IS(mapped <= window, 1); n = sets; rounds(6000); IS(sets, n);
-    down(); sock[0].there = 0; IS(up(), 0); IS(lit(), 3); IS(on_card(), 3); down();
+    down(); sock[0].there = 0; IS(up(), 0); IS(lit(), 3); IS(on_card(), 3); down(); the_dev.desc.bar[1].size = 256ull << 20;
 
     /* a card with fewer heads than asked for, or more asked for than there can be */
     clean(); arg_heads = 99; IS(nvc_heads(), 4); arg_heads = 2;

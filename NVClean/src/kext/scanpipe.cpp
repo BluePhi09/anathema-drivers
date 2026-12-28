@@ -30,6 +30,8 @@ struct ScanFrame {
 };
 
 struct ScanPipe {
+    int head;                                           // the screen, nvc_head_*
+    char who[16];                                       // in front of its lines in the log: "", "screen 1: "
     IOLock *lock;
     uint8_t *va;
     uint32_t w, h, pitch;
@@ -53,6 +55,8 @@ struct ScanPipe {
     bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
+    bool near;                          // the processor can reach that one too (nvc_head_second_near)
+    bool saidFirst, saidBad;
     bool goHome, home;                  // scan_home, scan_rest: asked for, and done (atSecond says how it went)
     bool over;                          // scan_home: for good
     bool atSecond;                      // which is shown; pictures are made in the other one
@@ -64,12 +68,14 @@ struct ScanPipe {
     bool begun;
     uint64_t heldSince, held;
     uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
+    uint64_t borrowed;                  // twins taken over from another screen's pipe
+    uint32_t cant;                      // the surface whose twin could not be: its owner is told that no screen shows it (twinLocked)
     struct { uint32_t sid; uint64_t at; } shown[8];     // the surfaces shown last
     AnaBusyMarks busy;                  // the server's command buffers that still draw into surfaces (AGPU_TWIN_BUSY)
 };
 
 // Calls about twins come from the GPU's connections, which know nothing of the framebuffer's life: they hold pipeLock from
-// looking at these two to the end, and scan_destroy takes thePipe away under it. Made once and kept.
+// looking at these two to the end, and scan_destroy takes its pipe away under it. Made once and kept. Order: pipeLock, a pipe's, a card copy's.
 static IOLock *pipeLock;
 static bool pipeLockMade(void)
 {
@@ -78,7 +84,7 @@ static bool pipeLockMade(void)
     if (l && !__sync_bool_compare_and_swap(&pipeLock, (IOLock *)nullptr, l)) IOLockFree(l);
     return pipeLock != nullptr;
 }
-static ScanPipe *thePipe;                               // one display
+static ScanPipe *pipes[SCAN_PIPES];                     // by screen
 static task_t theServer;                                // referenced: no later task has its address
 
 static void drop(ScanFrame *f)
@@ -103,14 +109,14 @@ static void tell(ScanPipe *p, uint64_t seq)
 }
 
 // Asked for and not reported: either surface may be on the screen.
-static bool flipOpen(ScanPipe *p) { return p->second && nvc_display_flip_pending() == 1; }
+static bool flipOpen(ScanPipe *p) { return p->second && nvc_head_flip_pending(p->head) == 1; }
 
 // Waits until the last flip has happened, 100 ms at most. 1: it has not, 0: it has, -1: there is no second surface.
 static int blank(ScanPipe *p, uint64_t *took)
 {
     const uint64_t t0 = mk_now_ns();
     int pending;
-    while ((pending = nvc_display_flip_pending()) == 1 && mk_now_ns() - t0 < kFlipWaitNs) IOSleep(1);
+    while ((pending = nvc_head_flip_pending(p->head)) == 1 && mk_now_ns() - t0 < kFlipWaitNs) IOSleep(1);
     const uint64_t t = *took = mk_now_ns() - t0;
     p->blankNs += t;
     if (t > p->blankMaxNs) p->blankMaxNs = t;
@@ -123,14 +129,14 @@ static bool hiddenFree(ScanPipe *p, uint64_t *took)
     const uint64_t t0 = mk_now_ns();
     const bool rested = p->flip.resting;
     bool forget;
-    if (!p->flip.use(t0, nvc_display_flip_pending(), &forget)) return false;
-    if (forget) nvc_display_flip_forget();
+    if (!p->flip.use(t0, nvc_head_flip_pending(p->head), &forget)) return false;
+    if (forget) nvc_head_flip_forget(p->head);
     if (rested && p->flip.resumed == 1)
-        mk_log("display pipe: pictures are made in the surface that is not shown again after %llu ms%s", (t0 - p->flip.since) / 1000000, forget ? " (the late flip was never reported)" : "");
+        mk_log("%sdisplay pipe: pictures are made in the surface that is not shown again after %llu ms%s", p->who, (t0 - p->flip.since) / 1000000, forget ? " (the late flip was never reported)" : "");
     const int pending = blank(p, took);
     if (pending == 1) {
         p->flip.hold(mk_now_ns(), false);
-        if (p->flip.late == 1) mk_log("display pipe: flip did not happen in %llu ms: the pictures go into the surface it shows for a while (counted from now on)", kFlipWaitNs / 1000000);
+        if (p->flip.late == 1) mk_log("%sdisplay pipe: flip did not happen in %llu ms: the pictures go into the surface it shows for a while (counted from now on)", p->who, kFlipWaitNs / 1000000);
     }
     return !pending;
 }
@@ -177,6 +183,43 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f, uint64_t to)
     return true;
 }
 
+// The picture by the processor. Where the second surface is out of its reach the first one gets it and is shown, whichever was before: nobody
+// sees more of that than a picture that comes from top to bottom.
+static bool copyShown(ScanPipe *p, const AnaScanoutFrame &f, uint64_t shown, uint64_t other)
+{
+    if (!p->second || p->near) return copy(p, f, shown) && (!flipOpen(p) || copy(p, f, other));
+    if (!copy(p, f, 0)) return false;
+    if (!p->atSecond) return true;
+    uint64_t t;
+    blank(p, &t);
+    if (nvc_head_flip(p->head, 0)) return false;
+    p->atSecond = false;
+    return true;
+}
+
+// With several screens a surface may come to one that has not shown it lately, while its picture is in a twin (AGPU_TWIN_SET) that only the
+// others know: windows moved to another screen take none along, a mirrored desktop does. 0: no twin anywhere else, 1: this pipe has it now too,
+// -1: it can't have it, so the surface's pages are older than the picture.
+static int borrow(ScanPipe *p, uint32_t sid)
+{
+    int r = 0;
+    IOLockLock(pipeLock);
+    for (ScanPipe *o : pipes) {
+        if (!o || o == p || r) continue;
+        IOLockLock(o->lock);
+        CardCopy *from = o->card;
+        IOLockUnlock(o->lock);
+        // the first look without the other copy's lock: it is held for a whole copy
+        if (!from || !card_twin_known(from, sid) || !card_twin_stale(from, sid)) continue;
+        r = p->card && !card_copy_dead(p->card) && !card_twin_share(p->card, from, sid) ? 1 : -1;
+        IOLockLock(p->lock);
+        p->cant = r < 0 ? sid : 0;
+        IOLockUnlock(p->lock);
+    }
+    IOLockUnlock(pipeLock);
+    return r;
+}
+
 static void doing(ScanPipe *p, const char *what)
 {
     __atomic_store_n(&p->doingAt, mk_now_ns(), __ATOMIC_RELAXED);
@@ -189,13 +232,13 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
     // only when asked for: the copy thread waits while a line goes out, on a serial port 87 us a character
     static int log = -1;
     if (log < 0) log = mk_boot_arg("nvc_pipelog", 0) != 0;
-    if (log) mk_log("display pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
+    if (log) mk_log("%sdisplay pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
            "%llu not waited for any longer, %llu replaced by a newer one; mapping %llu us of the copy, %llu us from a shown "
-           "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->copied, (now - p->saidAt) / 1000000,
+           "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->who, p->copied, (now - p->saidAt) / 1000000,
            p->copyNs / p->copied / 1000, p->copyMaxNs / 1000, p->waited, p->waited ? p->waitNs / p->waited / 1000 : 0,
            p->gaveUp, p->dropped, p->mapNs / p->copied / 1000, p->rests ? p->restNs / p->rests / 1000 : 0, p->rests, p->byCard, p->byTwin);
-    if (log && p->flips) mk_log("display pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed, %llu asked for again",
-                         p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed, p->askedAgain);
+    if (log && p->flips) mk_log("%sdisplay pipe: %llu flips, waited %llu us each for the one before (worst %llu); since the start %llu late, %llu refused, %llu never reported, %llu times resumed, %llu asked for again",
+                         p->who, p->flips, p->blankNs / p->flips / 1000, p->blankMaxNs / 1000, p->flip.late, p->flip.refused, p->flip.lost, p->flip.resumed, p->askedAgain);
     p->flips = p->blankNs = p->blankMaxNs = 0;
     p->mapNs = p->restNs = p->rests = p->byCard = p->byTwin = 0;
     p->copied = p->dropped = p->waited = p->gaveUp = p->copyNs = p->copyMaxNs = p->waitNs = 0;
@@ -211,7 +254,7 @@ static void worker(void *ctx)
             IOLockUnlock(p->lock);
             uint64_t t;
             if (p->atSecond && p->flip.on) blank(p, &t);
-            if ((p->atSecond || flipOpen(p)) && nvc_display_flip(0) == 0) p->atSecond = false;
+            if ((p->atSecond || flipOpen(p)) && nvc_head_flip(p->head, 0) == 0) p->atSecond = false;
             IOLockLock(p->lock);
             p->home = p->goHome;                        // scan_resume may have been quicker: scan_rest had waited long enough
             IOLockWakeup(p->lock, &p->home, false);
@@ -228,8 +271,8 @@ static void worker(void *ctx)
             p->asks++;
             p->askedAgain++;
             IOLockUnlock(p->lock);
-            nvc_display_flip_forget();
-            nvc_display_flip(p->atSecond);
+            nvc_head_flip_forget(p->head);
+            nvc_head_flip(p->head, p->atSecond);
             IOLockLock(p->lock);
             continue;
         }
@@ -250,19 +293,23 @@ static void worker(void *ctx)
         if (!p->cardAsked && !home) {
             p->cardAsked = true;
             if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
-                CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
-                p->second = cc ? nvc_display_second() : 0;
+                CardCopy *cc = card_copy_create(p->head, p->w, p->h, p->pitch);
+                p->second = cc ? nvc_head_second(p->head) : 0;
+                p->near = nvc_head_second_near(p->head);
                 p->flip.on = p->second != 0;
-                if (p->flip.on) mk_log("display pipe: pictures are made in the surface that is not shown");
+                if (p->flip.on) mk_log("%sdisplay pipe: pictures are made in the surface that is not shown%s", p->who, p->near ? "" : "; the second one is only for the card");
                 IOLockLock(p->lock);
                 p->card = cc;
                 IOLockUnlock(p->lock);
             }
         }
-        bool twin = false;
+        bool twin = false, unseen = false;
         uint64_t blanked = 0;
+        const int lent = !home && (!p->card || !card_twin_stale(p->card, c.f.sid)) ? borrow(p, c.f.sid) : 0;
+        if (lent > 0 && !p->borrowed++) mk_log("%sdisplay pipe: surface %u is on another screen too, from video memory there: here as well", p->who, c.f.sid);
         bool card = p->card && !home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
         const uint64_t shown = p->atSecond ? p->second : 0, other = p->second - shown;     // the same without a second one: 0
+        if (lent < 0) card = false;
         if (card) {
             const bool hidden = hiddenFree(p, &blanked);
             card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, hidden ? other : shown, &twin);
@@ -270,24 +317,26 @@ static void worker(void *ctx)
             // screen would stand still
             if (card && !hidden && flipOpen(p)) card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, other, &twin);
             const PicScreen made = { (volatile uint32_t *)(p->va + (p->atSecond ? 0 : p->second)), p->pitch, p->w, p->h };
-            if (card && hidden && !p->begun && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
+            // black or not can be told only where the processor sees it: the first picture in the other one is shown as it is
+            unseen = hidden && !p->begun && !p->near && !p->atSecond;
+            if (card && hidden && !p->begun && !unseen && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
                 if (!p->held++) p->heldSince = t1;
             } else if (card && hidden) {
-                p->begun = true;
-                if (nvc_display_flip(!p->atSecond) == 0) {
+                if (!unseen) p->begun = true;
+                if (nvc_head_flip(p->head, !p->atSecond) == 0) {
                     p->atSecond = !p->atSecond;
                     p->flips++;
                 } else {
                     p->flip.hold(mk_now_ns(), true);
-                    if (p->flip.refused == 1) mk_log("display pipe: flip refused: the pictures go into the surface that is shown for a while (counted from now on)");
+                    if (p->flip.refused == 1) mk_log("%sdisplay pipe: flip refused: the pictures go into the surface that is shown for a while (counted from now on)", p->who);
                     card = card_copy(p->card, c.f.sid, c.f.md, c.f.mdOffset, c.f.stride, shown, &twin);
                 }
             }
         }
-        const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = !p->dark && !home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
+        const bool stale = !card && (lent < 0 || (p->card && card_twin_stale(p->card, c.f.sid)));      // the last picture stays instead
+        const bool ok = !p->dark && !home && (card || (!stale && copyShown(p, c.f, shown, other)));
         const uint64_t t2 = mk_now_ns();
-        const bool hold = card && !p->begun && p->held;
+        const bool hold = card && !p->begun && (p->held || unseen);
         uint64_t awayNs = 0;
         char who[96] = "";
         const uint64_t longNs = p->card ? card_copy_long(p->card, &awayNs, who, sizeof(who)) : 0;
@@ -300,10 +349,9 @@ static void worker(void *ctx)
         const ScanLate lates = p->late;
         const uint64_t dropped = p->dropped;
         p->finishedAt = t2;
-        static bool first, bad;
-        const bool sayFirst = ok && !hold && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
+        const bool sayFirst = ok && !hold && !p->saidFirst, sayBad = !ok && !stale && !p->saidBad, sayKept = stale && !p->kept;
         if (ok) {
-            first = first || !hold;
+            p->saidFirst |= !hold;
             p->copied++;
             p->shownAll++;
             p->byCard += card;
@@ -314,27 +362,27 @@ static void worker(void *ctx)
         } else if (stale) {
             p->kept++;
         } else {
-            bad = true;
+            p->saidBad = true;
         }
         if (wait) { p->waited++; p->waitNs += t1 - t0; }
         p->gaveUp += gaveUp;
         say(p, t2);
         IOLockUnlock(p->lock);
-        if (p->begun && !before) picture_over();
-        if (p->begun && !before && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
-        if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
-        if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
+        if (p->begun && !before && !p->head) picture_over();
+        if (p->begun && !before && p->held) mk_log("%sdisplay pipe: %llu black frames in %llu ms were not shown", p->who, p->held, (t1 - p->heldSince) / 1000000);
+        if (sayFirst) mk_console("nvclean: %sthe first frame of the display pipe is on the screen (%llu us)", p->who, (t2 - t1) / 1000);
+        if (sayBad) mk_log("%sdisplay pipe: frame %llu could not be read: not shown", p->who, seq);
         if (sayLate) {
             uint32_t gen, lanes;
             nvc_link_now(&gen, &lanes);
-            mk_log("display pipe: frame %llu came late, after %llu ms: %llu ms until the thread took it, %llu for its drawing, %llu for the flip before, %llu for the rest; "
+            mk_log("%sdisplay pipe: frame %llu came late, after %llu ms: %llu ms until the thread took it, %llu for its drawing, %llu for the flip before, %llu for the rest; "
                    "%s copy of %llu ms (its thread away for %llu at most; on the card: %s); link gen %u x%u",
-                   seq, (t2 - cameAt) / 1000000, (t0 - cameAt) / 1000000, (t1 - t0) / 1000000, blanked / 1000000, (t2 - t1 - blanked) / 1000000,
+                   p->who, seq, (t2 - cameAt) / 1000000, (t0 - cameAt) / 1000000, (t1 - t0) / 1000000, blanked / 1000000, (t2 - t1 - blanked) / 1000000,
                    card ? "the card's" : "no", longNs / 1000000, awayNs / 1000000, longNs ? who : "not asked", gen, lanes);
-            mk_log("display pipe: since the start %llu frames late, the worst %llu ms, %llu given up before they were shown; %llu replaced by a newer one since the last summary",
-                   lates.shown, lates.worstNs / 1000000, lates.givenUp, dropped);
+            mk_log("%sdisplay pipe: since the start %llu frames late, the worst %llu ms, %llu given up before they were shown; %llu replaced by a newer one since the last summary",
+                   p->who, lates.shown, lates.worstNs / 1000000, lates.givenUp, dropped);
         }
-        if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
+        if (sayKept) mk_log("%sdisplay pipe: surface %u's pages are older than its picture: the last one stays on the screen", p->who, c.f.sid);
         tell(p, seq);
         IOLockLock(p->lock);
     }
@@ -343,11 +391,13 @@ static void worker(void *ctx)
     IOLockUnlock(p->lock);
 }
 
-ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
+ScanPipe *scan_create(int head, void *va, uint32_t width, uint32_t height, uint32_t pitch)
 {
-    if (!va || !width || !height || pitch < (uint64_t)width * 4) return nullptr;
+    if (head < 0 || head >= SCAN_PIPES || !va || !width || !height || pitch < (uint64_t)width * 4) return nullptr;
     ScanPipe *p = (ScanPipe *)IOMallocZero(sizeof(ScanPipe));
     if (!p) return nullptr;
+    p->head = head;
+    if (head) snprintf(p->who, sizeof(p->who), "screen %d: ", head);
     p->va = (uint8_t *)va;
     p->w = width;
     p->h = height;
@@ -357,7 +407,7 @@ ScanPipe *scan_create(void *va, uint32_t width, uint32_t height, uint32_t pitch)
     p->lock = IOLockAlloc();
     if (p->lock && pipeLockMade() && mk_thread_start(worker, p) == 0) {
         IOLockLock(pipeLock);
-        thePipe = p;
+        pipes[head] = p;
         IOLockUnlock(pipeLock);
         return p;
     }
@@ -370,7 +420,7 @@ void scan_destroy(ScanPipe *p)
 {
     if (!p) return;
     IOLockLock(pipeLock);
-    thePipe = nullptr;
+    if (pipes[p->head] == p) pipes[p->head] = nullptr;
     IOLockUnlock(pipeLock);
     scan_events(p, nullptr, nullptr);
     scan_release(p);
@@ -387,7 +437,7 @@ void scan_destroy(ScanPipe *p)
     }
     const bool ended = p->ended;
     IOLockUnlock(p->lock);
-    if (!ended) { mk_log("display pipe: its thread has not ended in 10 s, it is left behind"); return; }
+    if (!ended) { mk_log("%sdisplay pipe: its thread has not ended in 10 s, it is left behind", p->who); return; }
     scan_release(p);                                    // one that came in between
     card_copy_destroy(p->card);
     IOLockFree(p->lock);
@@ -402,7 +452,7 @@ IOReturn scan_show(ScanPipe *p, AnaScanoutFrame *f)
         IOLockLock(p->lock);
         const bool first = !p->refused++;
         IOLockUnlock(p->lock);
-        if (first) mk_log("display pipe: frame %ux%u, format %08x, layout %u/%u not taken: the accelerator copies it", f->w,
+        if (first) mk_log("%sdisplay pipe: frame %ux%u, format %08x, layout %u/%u not taken: the accelerator copies it", p->who, f->w,
                           f->h, f->format, f->addressFormat, f->compression);
         return kIOReturnUnsupported;
     }
@@ -491,7 +541,7 @@ bool scan_home(ScanPipe *p)
 {
     if (!p) return true;
     const bool ok = goHome(p, true);
-    mk_log("display pipe: over; the framebuffer's own surface is %s", ok ? "on the screen" : "NOT on the screen");
+    mk_log("%sdisplay pipe: over; the framebuffer's own surface is %s", p->who, ok ? "on the screen" : "NOT on the screen");
     return ok;
 }
 
@@ -506,7 +556,7 @@ bool scan_done(ScanPipe *p, uint64_t seq)
     const uint64_t n = p->late.givenUp, at = __atomic_load_n(&p->doingAt, __ATOMIC_RELAXED);
     const char *what = __atomic_load_n(&p->doing, __ATOMIC_RELAXED);
     IOLockUnlock(p->lock);
-    if (say) mk_log("display pipe: frame %llu not shown after %llu ms: given up (number %llu); the thread is at %s, %s for %llu ms, %s", seq, kScanGiveUpNs / 1000000, n,
+    if (say) mk_log("%sdisplay pipe: frame %llu not shown after %llu ms: given up (number %llu); the thread is at %s, %s for %llu ms, %s", p->who, seq, kScanGiveUpNs / 1000000, n,
                     copying ? "this one" : "an older one", what ? what : "nothing yet", at && now > at ? (now - at) / 1000000 : 0, waiting ? "a frame waits behind it" : "none waits");
     return done;
 }
@@ -544,9 +594,11 @@ void scan_server(const void *server)
     IOLockLock(pipeLock);
     task_t old = theServer;
     theServer = task;
-    if (ScanPipe *p = thePipe) {
+    for (ScanPipe *p : pipes) {
+        if (!p) continue;
         IOLockLock(p->lock);
         p->busy.reset();                                // a new server: the old one's marks mean nothing
+        p->cant = 0;                                    // nor do its surfaces' numbers
         IOLockUnlock(p->lock);
     }
     IOLockUnlock(pipeLock);
@@ -556,23 +608,39 @@ void scan_server(const void *server)
 static IOReturn twinLocked(const void *task, uint32_t sid, uint32_t op, nvc_accel_conn *from, uint64_t va, uint64_t size,
                            uint32_t pitch, uint64_t *state)
 {
-    ScanPipe *p = thePipe;
     if (!task || task != theServer) return kIOReturnNotPrivileged;
-    if (!p) return kIOReturnSuccess;
     const uint64_t now = mk_now_ns();
-    bool shown = false;
-    IOLockLock(p->lock);
-    CardCopy *card = p->card;
-    for (uint32_t i = 0; i < 8; i++) shown |= p->shown[i].sid == sid && now - p->shown[i].at < 10000000000ULL;
-    IOLockUnlock(p->lock);
-    if (!card) return kIOReturnSuccess;
-    if (op == AGPU_TWIN_CLEAR) card_twin_clear(card, task, sid);
-    if (card_copy_dead(card)) return kIOReturnSuccess;
+    CardCopy *on[SCAN_PIPES];                           // the copies of the screens that showed it lately, or have a twin of it
+    uint32_t n = 0, cards = 0, set = 0;
+    bool shown = false, can = true;
+    for (ScanPipe *p : pipes) {
+        if (!p) continue;
+        bool here = false;
+        IOLockLock(p->lock);
+        CardCopy *card = p->card;
+        for (uint32_t i = 0; i < 8; i++) here |= p->shown[i].sid == sid && now - p->shown[i].at < 10000000000ULL;
+        if (op == AGPU_TWIN_CLEAR && p->cant == sid) p->cant = 0;
+        const bool cant = p->cant == sid;
+        IOLockUnlock(p->lock);
+        cards += card && !card_copy_dead(card);
+        if (card && op == AGPU_TWIN_CLEAR) card_twin_clear(card, task, sid);
+        shown |= here;
+        if (!here && !(card && card_twin_stale(card, sid))) continue;
+        // one of them has no working copy: that screen gets its picture from the surface's pages, so they must hold it, for all
+        if (!card || card_copy_dead(card) || (cant && here)) can = false;
+        else on[n++] = card;
+    }
+    if (!can || !cards) return kIOReturnSuccess;
     if (op == AGPU_TWIN_SET) {
         if (!shown) return kIOReturnNotReady;
-        if (card_twin_set(card, task, sid, from, va, size, pitch)) return kIOReturnNoResources;
+        for (uint32_t i = 0; i < n; i++) {
+            if (!card_twin_set(on[i], task, sid, from, va, size, pitch)) continue;
+            while (i) card_twin_clear(on[--i], task, sid);      // the same for every screen
+            return kIOReturnNoResources;
+        }
     }
-    *state = (shown ? AGPU_TWIN_SHOWN : 0) | (card_twin_is_set(card, sid) ? AGPU_TWIN_IS_SET : 0);
+    for (uint32_t i = 0; i < n; i++) set += card_twin_is_set(on[i], sid);
+    *state = (shown ? AGPU_TWIN_SHOWN : 0) | (set ? AGPU_TWIN_IS_SET : 0);
     return kIOReturnSuccess;
 }
 
@@ -591,14 +659,13 @@ void scan_twin_gone(const void *task)
 {
     if (!pipeLock) return;
     IOLockLock(pipeLock);
-    ScanPipe *p = thePipe;
-    CardCopy *card = nullptr;
-    if (p && task && task == theServer) {
+    for (ScanPipe *p : pipes) {
+        if (!p || !task || task != theServer) continue;
         IOLockLock(p->lock);
-        card = p->card;
+        CardCopy *card = p->card;
         IOLockUnlock(p->lock);
+        if (card) card_twin_clear(card, task, 0);
     }
-    if (card) card_twin_clear(card, task, 0);
     IOLockUnlock(pipeLock);
 }
 
@@ -611,15 +678,28 @@ IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
     if (!pipeLock) return kIOReturnNotPrivileged;       // no server known either
     IOReturn rc = kIOReturnSuccess;
     IOLockLock(pipeLock);
-    ScanPipe *p = thePipe;
     if (!task || task != theServer) rc = kIOReturnNotPrivileged;
     else if (!seq) rc = kIOReturnBadArgument;
-    else if (!p) rc = start ? kIOReturnNoResources : kIOReturnSuccess;     // nobody would hold the frame: the caller waits for the card
     else {
-        IOLockLock(p->lock);
-        if (!start) p->busy.remove(sid, seq);
-        else if (!p->busy.add(sid, seq, mk_now_ns(), kBusyStaleNs)) rc = kIOReturnNoResources;
-        IOLockUnlock(p->lock);
+        // every screen gets the mark: which of them is handed the surface shows only later
+        uint32_t n = 0, marked = 0;
+        for (int i = 0; i < SCAN_PIPES; i++) {
+            ScanPipe *p = pipes[i];
+            if (!p) continue;
+            n++;
+            IOLockLock(p->lock);
+            if (!start) p->busy.remove(sid, seq);
+            else if (p->busy.add(sid, seq, mk_now_ns(), kBusyStaleNs)) marked |= 1u << i;
+            else rc = kIOReturnNoResources;
+            IOLockUnlock(p->lock);
+        }
+        if (!n && start) rc = kIOReturnNoResources;     // nobody would hold the frame: the caller waits for the card
+        for (int i = 0; rc && i < SCAN_PIPES; i++) {
+            if (!(marked >> i & 1)) continue;
+            IOLockLock(pipes[i]->lock);
+            pipes[i]->busy.remove(sid, seq);
+            IOLockUnlock(pipes[i]->lock);
+        }
     }
     IOLockUnlock(pipeLock);
     return rc;

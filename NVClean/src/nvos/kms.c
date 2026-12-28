@@ -319,6 +319,7 @@ static struct head_state {
     void *kmem_va;
     struct NvKmsKapiSurface *ksurf, *ksurf2;        /* ksurf2 (nvc_pipeflip): in the same memory, surf2_off further */
     NvU64 surf2_off, surf_cap;                      /* surf_cap: bytes there are for each surface */
+    int second_far;                                 /* the second surface is not in the mapping: only the card draws into it */
     NvU64 cap_first;                                /* several screens: surf_cap of the first start, and so of every start after a sleep; 0: none yet */
     NvU32 surf_w, surf_h, surf_pitch, surf_align;
     int shown2;                                     /* the second surface was the last one asked for */
@@ -541,6 +542,28 @@ static NvU64 most_bytes(NvKmsKapiDisplay display, NvU32 align, NvU64 least)
     }
 }
 
+/* src/rm/kapi_mem.c */
+void nvc_kapi_memory(const struct NvKmsKapiDevice *dev, const struct NvKmsKapiMemory *mem, NvU32 *hClient, NvU32 *hMem, NvU64 *size);
+void *nvc_kapi_map(const struct NvKmsKapiDevice *dev, const struct NvKmsKapiMemory *mem, NvU64 bytes);
+
+/* The processor's way to a screen's memory: size bytes for each surface, total of all. Four 4K screens with two surfaces each need 264 MB of BAR1,
+ * which is 256 MB without Resizable BAR. With several screens only the first one's second surface is mapped (a panic is drawn into what is shown,
+ * and the picture from the start stays until the desktop has one), and that only if as much as this is left for each of the others. */
+static int map_surfaces(struct head_state *hs, NvU64 size, NvU64 total)
+{
+    const NvU64 each = size > DARK_CAP ? size : DARK_CAP, bar1 = nvc_the_dev ? nvc_the_dev->desc.bar[1].size : 0;
+    const int all = total == size || heads_n == 1 || (hs == heads && total + (heads_n - 1) * each + (32ull << 20) <= bar1);
+    hs->second_far = 0;
+    hs->kmem_va = NULL;
+    if (all && kapi.mapMemory(kdev, hs->kmem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &hs->kmem_va) && hs->kmem_va) return 1;
+    hs->kmem_va = NULL;
+    if (total == size || heads_n == 1 || !(hs->kmem_va = nvc_kapi_map(kdev, hs->kmem, size))) return 0;
+    hs->second_far = 1;
+    DLOG("display: screen %d: second surface only for the card, %llu bytes of BAR1 (%llu MB) taken", (int)(hs - heads), (unsigned long long)size,
+         (unsigned long long)bar1 >> 20);
+    return 1;
+}
+
 /* The surfaces of another size, in the memory there is, black. The first one lies where the picture is that is shown now. */
 static int make_surfaces(struct head_state *hs, NvU32 w, NvU32 h, NvU32 pitch, struct NvKmsKapiSurface **a, struct NvKmsKapiSurface **b)
 {
@@ -563,7 +586,7 @@ static int make_surfaces(struct head_state *hs, NvU32 w, NvU32 h, NvU32 pitch, s
 static void clear_surfaces(struct head_state *hs, NvU32 h, NvU32 pitch)
 {
     mk_memset(hs->kmem_va, 0, (NvU64)pitch * h);
-    if (hs->ksurf2) mk_memset((NvU8 *)hs->kmem_va + hs->surf2_off, 0, (NvU64)pitch * h);
+    if (hs->ksurf2 && !hs->second_far) mk_memset((NvU8 *)hs->kmem_va + hs->surf2_off, 0, (NvU64)pitch * h);
     __asm__ volatile("sfence" ::: "memory");
 }
 
@@ -578,7 +601,7 @@ static void take_surfaces(struct head_state *hs, NvU32 w, NvU32 h, NvU32 pitch, 
     hs->panic_surf.va = NULL;
     hs->panic_surf.pitch = pitch; hs->panic_surf.width = w; hs->panic_surf.height = h;
     hs->panic_surf.va = hs->kmem_va;
-    mk_picture_on(hs->kmem_va, pitch, w, h, NULL);
+    if (hs == heads) mk_picture_on(hs->kmem_va, pitch, w, h, NULL);
 }
 
 #include "olut.h"
@@ -1177,7 +1200,7 @@ again:
     mp.noDisplayCaching = NV_TRUE;          /* the CPU draws into it while it is shown */
     mp.compressible = &compressible;        /* written without a check (nvKmsKapiAllocateVideoMemory) */
     hs->kmem = kapi.allocateMemory(kdev, &mp);
-    if (hs->kmem && size > least && (!kapi.mapMemory(kdev, hs->kmem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &hs->kmem_va) || !hs->kmem_va)) {
+    if (hs->kmem && size > least && !map_surfaces(hs, size, total)) {
         kapi.freeMemory(kdev, hs->kmem);                /* BAR1 may be as small as 256 MB */
         hs->kmem = NULL;
         hs->kmem_va = NULL;
@@ -1191,8 +1214,8 @@ again:
     DLOG("display: surface memory allocated: %llu bytes, pitch %u, compressible %u", (unsigned long long)total, pitch,
          compressible);
     STEP("mapping the surface");
-    if (!hs->kmem_va && (!kapi.mapMemory(kdev, hs->kmem, NVKMS_KAPI_MAPPING_TYPE_KERNEL, &hs->kmem_va) || !hs->kmem_va)) {
-        DFAIL("display: mapping the surface failed"); goto done;
+    if (!hs->kmem_va && !map_surfaces(hs, size, total)) {
+        DFAIL("display: screen %d: no room in BAR1 for %llu bytes", (int)(hs - heads), (unsigned long long)size); goto done;
     }
     out->phys = mk_mapped_phys(hs->kmem_va);
     DLOG("display: surface mapped at %p, physical 0x%llx", hs->kmem_va, (unsigned long long)out->phys);
@@ -1203,7 +1226,8 @@ again:
      * (on another PC, writes far into a large BAR1 were lost). Then clear to black. */
     {
         volatile NvU32 *p = hs->kmem_va;
-        NvU64 n = total / 4, k, bad = 0;
+        const NvU64 there = hs->second_far ? size : total;
+        NvU64 n = there / 4, k, bad = 0;
         NvU64 probe[4] = { 0, n / 3, (2 * n) / 3, n - 1 };
         for (k = 0; k < 4; k++) p[probe[k]] = 0x5a000000u | (NvU32)k;
         __asm__ volatile("sfence" ::: "memory");
@@ -1215,7 +1239,7 @@ again:
         }
         DLOG("display: 4 of 4 test writes read back");
         STEP("clearing the surface");
-        mk_memset(hs->kmem_va, 0, total);
+        mk_memset(hs->kmem_va, 0, there);
         __asm__ volatile("sfence" ::: "memory");
         DLOG("display: surface cleared (last word reads 0x%08x)", p[n - 1]);
         hs->panic_surf.pitch = pitch; hs->panic_surf.width = best.timings.hVisible; hs->panic_surf.height = best.timings.vVisible;
@@ -1338,9 +1362,6 @@ int nvc_head_start(int head, nvc_display *out)
     return rc;
 }
 
-/* src/rm/kapi_mem.c */
-void nvc_kapi_memory(const struct NvKmsKapiDevice *dev, const struct NvKmsKapiMemory *mem, NvU32 *hClient, NvU32 *hMem, NvU64 *size);
-
 /* The lit surface's memory object, to be duplicated (accel.c). 0: nothing is lit. */
 int nvc_head_memory(int head, NvU32 *hClient, NvU32 *hMem, uint64_t *size)
 {
@@ -1352,8 +1373,11 @@ int nvc_head_memory(int head, NvU32 *hClient, NvU32 *hMem, uint64_t *size)
     return 1;
 }
 
-/* The second surface's offset from the first, in the memory and in the mapping. 0: there is none. */
+/* The second surface's offset from the first, in the memory and (nvc_head_second_near) in the mapping. 0: there is none. */
 uint64_t nvc_head_second(int head) { struct head_state *hs = heads + head; return hs->mock_va ? hs->mock_second : kdev && hs->ksurf2 && hs->flip_req ? hs->surf2_off : 0; }
+
+/* 1: the processor can draw into the second one too */
+int nvc_head_second_near(int head) { return nvc_head_second(head) && !heads[head].second_far; }
 
 /* Shows the first (0) or second (1) surface from the next vertical blank on. Returns before that. 0: accepted. */
 int nvc_head_flip(int head, int second)
@@ -1380,7 +1404,7 @@ int nvc_head_flip(int head, int second)
 shown:
     if (ok) {
         hs->shown2 = second;
-        hs->panic_surf.va = (NvU8 *)hs->kmem_va + (second ? hs->surf2_off : 0);
+        hs->panic_surf.va = second && hs->second_far ? NULL : (NvU8 *)hs->kmem_va + (second ? hs->surf2_off : 0);
     }
 out:
     plug_give();

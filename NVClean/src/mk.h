@@ -315,6 +315,7 @@ int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d);
 int nvc_head_set(int head, nvc_display *d, const nvc_modelist *l, const nvc_listed *want);
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_head_second(int head);         /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
+int nvc_head_second_near(int head);         /* 1: the processor can draw into it too */
 int nvc_head_flip(int head, int second);
 int nvc_head_flip_pending(int head);
 void nvc_head_flip_forget(int head);

@@ -110,6 +110,17 @@ class NVCleanFB : public IOFramebuffer {
         CardSleep<struct SleepIo> sleep;
         AnaPCIBack back;                // the card's addresses, from before the sleep
         volatile bool looking;          // comeBack runs
+        uint64_t shown() const          // frames, on any screen
+        {
+            uint64_t n = 0;
+            for (int i = 0; i < heads; i++) n += scan_shown(fbs[i]->s->pipe);
+            return n;
+        }
+        bool begun() const
+        {
+            for (int i = 0; i < heads; i++) if (scan_begun(fbs[i]->s->pipe)) return true;
+            return false;
+        }
     } *card;
     struct Head {                       // one screen
         int n;                          // macOS's nth screen of this card (kms.c, heads[n])
@@ -124,7 +135,7 @@ class NVCleanFB : public IOFramebuffer {
         uint32_t edidLen;
         IOBufferMemoryDescriptor *noScreen;     // no picture from the firmware: what macOS draws into until the card is up
         CardColours colours;
-        ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
+        ScanPipe *pipe;                 // set once, before anybody can open this framebuffer; NULL: it shows no frames
     } *s;
     static void fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys);
     const nvc_listed *listed(IODisplayModeID id) const { return s->cur == kBootMode ? nullptr : modes_find(s->list, id); }
@@ -294,7 +305,7 @@ void NVCleanFB::nameAccelerator()
     if (!card->pci->getPath(path, &len, gIOServicePlane)) return;
     strlcat(path, "/AnathemaGA", sizeof(path));
     setProperty("IOAccelTypes", path);
-    setProperty("IOAccelIndex", 0ULL, 32);
+    setProperty("IOAccelIndex", (unsigned long long)s->n, 32);
     setProperty("IOAccelRevision", 2ULL, 32);
     mk_log("display pipe: accelerator named in advance: %s", path);
 }
@@ -342,6 +353,7 @@ bool NVCleanFB::startHead(IOService *provider)
     if (!standIn(1920, 1080, &sc)) { mk_log("screen %d: no memory", s->n); return false; }
     bootMode(sc);
     named();
+    if (card->offerPipe) nameAccelerator();
     return IOFramebuffer::start(provider);
 }
 
@@ -397,10 +409,6 @@ bool NVCleanFB::start(IOService *provider)
     card->forced = accel == 1 || mk_boot_arg("nvc_pipe", 0) == 1;
     card->offerPipe = (accel || card->forced) && mk_boot_arg("nvc_accel", 1) && mk_boot_arg("nvc_pipe", 1) && mk_boot_arg("anametal", 1) &&
                    card->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
-    if (nvc_heads() > 1 && card->offerPipe) {
-        mk_log("nvc_heads: with several screens the processor draws the desktop, for now");
-        card->offerPipe = card->forced = false;
-    }
     mk_log("desktop on the card: %s", card->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
     card->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1, card->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0)});
     if (card->sleeps) {        // for a card that is already gone at the first sleep
@@ -562,7 +570,18 @@ struct PlugIo {
         return (gate ? gate->runAction(run, fb, &go) : run(fb, &go, nullptr, nullptr, nullptr)) == kIOReturnSuccess;
     }
     bool leaving() { return fb->card->stopped || fb->card->resting; }
-    bool light() { return nvc_head_light(fb->s->n, d) == 0; }
+    // Another size than the pipe's: only while that rests
+    bool light()
+    {
+        ScanPipe *pipe = fb->s->pipe;
+        if (!pipe || !fb->several()) return nvc_head_light(fb->s->n, d) == 0;
+        const bool rests = scan_rest(pipe);
+        const bool lit = rests && nvc_head_light(fb->s->n, d) == 0;
+        if (!rests) mk_log("screen %d: not lit: its display pipe does not stop", fb->s->n);
+        if (lit) scan_resize(pipe, d->mode.width, d->mode.height, d->pitch);
+        scan_resume(pipe);
+        return lit;
+    }
     void tell() { fb->monitorCame(*d); }
 };
 
@@ -580,6 +599,8 @@ void NVCleanFB::lightOthers(Card *card, nvc_display *d)
         }
         if (ok) fb->displayUp(*d);
         else s->cur = kBootMode;        // its own memory, and no monitor (tellScreens)
+        if (!ok || !card->offerPipe || card->accelIsOff || s->pipe) continue;
+        if (!(s->pipe = scan_create(i, d->va, d->mode.width, d->mode.height, d->pitch))) mk_log("screen %d: no memory for its display pipe: it shows no picture", i);
     }
 }
 
@@ -627,10 +648,10 @@ void NVCleanFB::plugWatch(void *ctx)
         }
         if (!reported && seen) {
             uint64_t n = 0, m = 0;
-            for (int i = 0; i < card->heads; i++) n += scan_shown(card->fbs[i]->s->pipe);
+            n = card->shown();
             IOSleep(500);
-            for (int i = 0; i < card->heads; i++) m += scan_shown(card->fbs[i]->s->pipe);
-            if (n != m) continue;
+            m = card->shown();
+            if (n != m) { looked = mk_now_ns(); continue; }
         }
         if (card->stopped) break;
         looked = mk_now_ns();
@@ -743,13 +764,13 @@ void NVCleanFB::offerCard(const char *when)
 {
     if (card->offered) return;
     card->offered = true;
-    setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
+    for (int i = 0; i < card->heads; i++) card->fbs[i]->setProperty(kAnaScanoutVersionKey, (unsigned long long)kAnaScanoutVersion, 32);
     __sync_synchronize();
     card->pci->setProperty("AnathemaGPU3D", true);         // metal_policy.h: Metal and the display pipes, without a boot argument
     card->pci->setProperty("AnathemaPipes", true);
     card->pci->retain();
     desktopPci = card->pci;
-    card->pci->setProperty("AnathemaHeads", 1ull, 32);
+    card->pci->setProperty("AnathemaHeads", (unsigned long long)card->heads, 32);      // AnathemaGA waits for as many framebuffers
     card->pci->registerService();          // matched again, now with the property
     mk_log("display pipe: offered to the accelerator %s", when);
 }
@@ -811,7 +832,9 @@ void NVCleanFB::accelOff(const char *why, bool failed, bool slow)
         else persist_accel_server(false, false);    // not tried after all: a start that is cut off from here on says nothing about the card
     }
     // a plain desktop is drawn into the first surface: it has to be the one that is shown
-    if (!scan_home(s->pipe)) cardLost("the card's display stopped answering");
+    bool home = true;
+    for (int i = 0; i < card->heads; i++) home &= scan_home(card->fbs[i]->s->pipe);
+    if (!home) cardLost("the card's display stopped answering");
 }
 
 // The card is gone from under the desktop. RM refuses it for the rest of this start, and what the display engine shows is out of reach, so
@@ -827,7 +850,7 @@ void NVCleanFB::cardLost(const char *why)
     const int how = (int)mk_boot_arg("anxcardrestart", 1);
     mk_console("nvclean: %s: %s, the next start draws the desktop without the card", why, how ? "the PC starts again" : "no restart (anxcardrestart=0)");
     mk_trace_pin_error("the card was lost: %s", why);
-    if (!card->forced) persist_accel_lost(why, scan_begun(s->pipe));
+    if (!card->forced) persist_accel_lost(why, card->begun());
     if (!how) return;
     if (mk_thread_start([](void *) { nvc_restart(); }, nullptr)) nvc_restart();
 }
@@ -972,7 +995,7 @@ void NVCleanFB::accelWatch(void *ctx)
             fb->accelOff(why[0] ? why : "no Metal layer or no Vulkan driver for the card is installed", why[0] != 0);
             break;
         }
-        const uint64_t at = card->serverHere, now = mk_now_ns(), frames = scan_shown(s->pipe);
+        const uint64_t at = card->serverHere, now = mk_now_ns(), frames = card->shown();
         // only under a WindowServer: without one nothing stands still, and at a shutdown the card may be switched off after it has gone
         const CardWord word = !at || card->stopped ? kCardAnswers : cardWatch(watch, now, nvc_card_given_up(), [card] { return nvc_card_look(&card->desc); });
         if (word != kCardAnswers) {
@@ -1067,7 +1090,7 @@ void NVCleanFB::crcWatch(void *ctx)
 void NVCleanFB::offerDisplay(const nvc_display &d)
 {
     if (!card->offerPipe || card->accelIsOff) return;
-    s->pipe = scan_create(d.va, d.mode.width, d.mode.height, d.pitch);
+    s->pipe = scan_create(0, d.va, d.mode.width, d.mode.height, d.pitch);
     retain();
     if (!s->pipe || mk_thread_start(accelWatch, this)) {
         release();

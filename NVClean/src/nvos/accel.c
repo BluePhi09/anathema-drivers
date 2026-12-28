@@ -810,10 +810,10 @@ static int dupInto(nvc_accel_conn *c, NvHandle hClient, NvHandle hMem, NvU64 siz
     return AGPU_OK;
 }
 
-int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size)
+int nvc_accel_bo_lit(nvc_accel_conn *c, int head, nvc_accel_bo **out, uint64_t *size)
 {
     NvU32 hClient, hMem;
-    if (!nvc_display_memory(&hClient, &hMem, size)) return AGPU_ENODEV;
+    if (!nvc_head_memory(head, &hClient, &hMem, size)) return AGPU_ENODEV;
     return dupInto(c, hClient, hMem, *size, "the lit surface", out);
 }
 
