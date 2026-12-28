@@ -420,8 +420,14 @@ static void firmwareTwo()
 		IDisp work;
 		CHECK(!idFwOnly(&p.o[0], &work), "without an EDID");
 		CHECK(idReadSink(&p.o[0]) && !idCanSetModes(&p.o[0]), "two");
-		const auto before = p.c.wrote.size();
-		(void)before;
+		// a laptop panel (its transcoder, port A) or VGA (port E, SPLL) runs too: nothing is touched
+		for (u32 at : {0x7F008u, 0x64000u, 0x64400u, 0x46020u}) {
+			const u32 was = p.c.r[at];
+			const size_t n = p.c.wrote.size();
+			p.c.r[at] = was | kOn;
+			CHECK(!idFwOnly(&p.o[0], &work) && p.c.wrote.size() == n && !idCanSetModes(&p.o[0]) && p.c.shows(0) && p.c.shows(1), "%05x on\n%s", at, p.c.log.c_str());
+			p.c.r[at] = was;
+		}
 		CHECK(idFwOnly(&p.o[0], &work) == !silent && idCanSetModes(&p.o[0]) == !silent, "ours\n%s", p.c.log.c_str());
 		CHECK(p.c.shows(0) && p.c.shows(1) == !!silent, "the other one");
 		if (silent) { IDisp x; CHECK(!idJoin(&x, &p.o[0]), "no further one"); continue; }
