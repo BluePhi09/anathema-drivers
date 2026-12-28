@@ -16,7 +16,7 @@ typedef int IOReturn; typedef uint32_t IOOptionBits; typedef uint64_t IOByteCoun
 #define PAGE_MASK 4095
 #define IOMin(a, b) ((a) < (b) ? (a) : (b))
 #define IOMax(a, b) ((a) > (b) ? (a) : (b))
-enum { kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4, kIOReturnOffline = -5 };
+enum { kIOReturnSuccess = 0, kIOReturnNotResponding = (int)0xe00002ed, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4, kIOReturnOffline = -5 };
 enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryMapperNone = 0x800, kIOInterruptTypePCIMessaged = 0x10000 };
 enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigCommand = 4, kIOPCIMSICapability = 5, kIOPCIMSIXCapability = 0x11,
 	kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2 };
@@ -64,9 +64,10 @@ static inline void IOLockFree(IOLock *l) { ::free(l); }
 static inline void IOLockLock(IOLock *l) { if (l->held++) { puts("lock taken twice"); abort(); } }
 static inline void IOLockUnlock(IOLock *l) { l->held--; }
 static int kernel_task;
+static UInt64 nextPhysical = 0x10000000;	// newMachine() starts again: hundreds of machines do not fit below 4 GB
 struct IOBufferMemoryDescriptor : OSObject {
 	void *p; UInt64 pa;
-	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, size_t n, UInt64) { static UInt64 next = 0x10000000; if (noMemory()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->p = calloc(1, n); m->pa = next; next += n + 65536; return m; }
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, size_t n, UInt64) { UInt64 &next = nextPhysical; if (noMemory()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->p = calloc(1, n); m->pa = next; next += n + 65536; return m; }
 	IOReturn prepare() { return 0; } void complete() {} void *getBytesNoCopy() { return p; }
 	UInt64 getPhysicalSegment(IOByteCount, IOByteCount *l, IOOptionBits) { *l = 0; return pa; }
 	void free() { ::free(p); OSObject::free(); }
@@ -74,6 +75,7 @@ struct IOBufferMemoryDescriptor : OSObject {
 struct IOEventSource : OSObject {};
 struct IOInterruptEventSource : IOEventSource { void enable() {} void disable() {} };
 struct IOWorkLoop { typedef IOReturn (*Action)(OSObject *, void *, void *, void *, void *); IOReturn runAction(Action f, OSObject *o, void *a) { return f(o, a, 0, 0, 0); } IOReturn addEventSource(IOEventSource *) { return 0; } void removeEventSource(IOEventSource *) {} };
+inline int soundServer; static inline void proc_name(int pid, char *b, int n) { if (soundServer && pid == soundServer) snprintf(b, n, "coreaudiod"); }
 struct IOFilterInterruptEventSource : IOInterruptEventSource { int pending;
 	template <class A, class B, class C, class D> static IOFilterInterruptEventSource *filterInterruptEventSource(A, B, C, D, int) { return noMemory() ? nullptr : new IOFilterInterruptEventSource; }
 	void signalInterrupt() { pending = 1; } };
@@ -94,6 +96,8 @@ struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
 	bool msi = false;	// a message interrupt at 0x60, 64-bit address, no mask: as Intel's sound chips have it
 	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id == kIOPCIMSICapability && msi) { *o = 0x60; return id; } if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
 	UInt8 configRead8(int o) { return cfg[o]; } UInt16 configRead16(int o) { return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
+	struct {} space;	// with it the bridge is asked (shared/pci_quiet.h)
+	template <class S> UInt16 configRead16(S, int o) { return configRead16(o); } template <class S> void configWrite16(S, int o, UInt16 v) { configWrite16(o, v); }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; } void configWrite16(int o, UInt16 v) { cfg[o] = v; cfg[o + 1] = v >> 8; } void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
 	void configWrite32(int o, UInt32 v) { configWrite16(o, v); configWrite16(o + 2, v >> 16); if (o == 0x10 && v && addressed) addressed(); } void (*addressed)();
 	IOReturn getInterruptType(int i, int *t) { *t = kIOInterruptTypePCIMessaged; return i ? -1 : 0; }
