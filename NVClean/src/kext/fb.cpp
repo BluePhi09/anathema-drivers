@@ -172,6 +172,7 @@ public:
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override;
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
     IOReturn getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth) override { return getCurrentDisplayMode(id, depth); }
+    IOReturn requestProbe(IOOptionBits options) override;
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info) override;
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
@@ -1167,6 +1168,20 @@ IOReturn NVCleanFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInfo
     t.horizontalSyncConfig = m.hSyncPos ? kIOSyncPositivePolarity : 0;
     t.verticalSyncConfig = m.vSyncPos ? kIOSyncPositivePolarity : 0;
     return kIOReturnSuccess;
+}
+
+// IOServiceRequestProbe can also ask to turn the picture. The family would say yes and report a turned size, while our surface stays as it is.
+// We cannot turn it, so we say so; the picture as it is (0 degrees) stays allowed.
+static constexpr IOOptionBits kSetTransform = 0x400, kRotateFlags = 0xf;    // kIOFBSetTransform, kIOFBRotateFlags: not in the SDK's headers
+static constexpr bool asksToTurn(IOOptionBits o) { return (o & kSetTransform) && ((o >> 16) & (kRotateFlags | kIOScaleRotateFlags)); }
+static_assert(asksToTurn(0x300400) && asksToTurn(0x600400) && asksToTurn(0x500400), "90, 180 and 270 degrees are refused");
+static_assert(asksToTurn(0x100400) && asksToTurn(0x200400) && asksToTurn(0x400400), "so are a swap of the axes and mirrored pictures");
+static_assert(asksToTurn(0x30400) && asksToTurn(0x50400) && asksToTurn(0x60400), "and the same in the framebuffer family's own numbers");
+static_assert(!asksToTurn(kSetTransform) && !asksToTurn(0) && !asksToTurn(0x300000), "0 degrees and a mere probe go on");
+
+IOReturn NVCleanFB::requestProbe(IOOptionBits options)
+{
+    return asksToTurn(options) ? kIOReturnUnsupported : IOFramebuffer::requestProbe(options);
 }
 
 IOReturn NVCleanFB::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)
