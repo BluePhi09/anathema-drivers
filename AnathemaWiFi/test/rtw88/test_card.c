@@ -882,8 +882,7 @@ static void test_wrong_answers(void)
 	for (int i = 0; i < 20; i++) a_second();
 	OK(!rtw_sta_start_anew());
 	deaf_reg = true; for (int i = 0; i < 20; i++) a_second();
-	deaf_reg = false; for (int i = 0; i < 8; i++) a_second();
-	OK(!rtw_sta_start_anew());
+	deaf_reg = false; OK(until_wanted() == 60);		/* a start that is wanted comes after 6 to 14 s: 8 were too few to see it */
 	host_quiet = 1;
 	lie = 0; lies = 23; for (int i = 0; i < 30; i++) {	/* some of the 32 of every look */
 		if (!(i % 6)) { scan_ends = 0; rtw_sta_scan(&all); }

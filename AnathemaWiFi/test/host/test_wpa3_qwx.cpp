@@ -98,6 +98,7 @@ int qwx_card_tx_flush(qwx_softc *) { return 0; } int qwx_card_tx_null(qwx_softc 
 int qwx_card_intr(qwx_softc *c) { if (c->air.empty()) return 0; while (!c->air.empty()) { auto a = c->air.front(); c->air.pop_front(); rx(a.first, a.second); } return 1; }
 uint32_t qwx_card_fwver(qwx_softc *) { return 1; } int qwx_card_has_5ghz(qwx_softc *) { return 1; }
 const uint8_t *qwx_card_mac(qwx_softc *) { static uint8_t m[6] = { 0, 3, 0x7f, 1, 2, 3 }; return m; } const char *qwx_card_name(qwx_softc *) { return "test"; }
+void qwx_card_counts(qwx_softc *, qwx_counts *c, int) { if (c) *c = {}; }
 int qwx_card_rssi(qwx_softc *) { return -50; } void qwx_card_scan_abort(qwx_softc *) {} void qwx_card_set_country(qwx_softc *, const char *) {}
 void qwx_card_timeouts(qwx_softc *, uint64_t) {} uint64_t qwx_card_tx_errors(qwx_softc *) { return 0; } int qwx_card_tx_rate(qwx_softc *) { return 0; }
 static uint64_t scanAt; static unsigned scanMs;
