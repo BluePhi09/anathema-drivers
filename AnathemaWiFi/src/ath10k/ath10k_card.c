@@ -75,6 +75,13 @@ int ath10k_started(struct ieee80211_hw *hw)
 	return 0;
 }
 
+/* Protected management frames are the firmware's work, and not every one can: the file's list of features says which. Known after the probe */
+bool ath10k_protects(void)
+{
+	struct ath10k *ar = ath10k_dev ? dev_get_drvdata(ath10k_dev) : NULL;
+	return ar && test_bit(ATH10K_FW_FEATURE_MFP_SUPPORT, ar->normal_mode_fw.fw_file.fw_features);
+}
+
 /* ---- keys: ath10k's set_key() waits for the firmware's word itself ---- */
 u8 rtw_command_number(struct ieee80211_hw *hw) { (void)hw; return 0; }
 bool rtw_address_speaks(void) { return true; }

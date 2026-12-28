@@ -87,9 +87,8 @@ static void around(const uint8_t *f, uint8_t aad[22], uint8_t nonce[13])
 	nonce[11] = f[25]; nonce[12] = f[24];
 }
 
-size_t anx_ccmp_mgmt_seal(const uint8_t key[16], uint64_t pn, uint8_t *f, size_t len)
+size_t anx_ccmp_mgmt_number(uint64_t pn, uint8_t *f, size_t len)
 {
-	uint8_t aad[22], nonce[13];
 	if (len < 24 || len > 0xffff || (f[0] & 0x0c) || (f[1] & 0xc0))
 		return 0;
 	memmove(f + 32, f + 24, len - 24);
@@ -97,6 +96,14 @@ size_t anx_ccmp_mgmt_seal(const uint8_t key[16], uint64_t pn, uint8_t *f, size_t
 	f[24] = (uint8_t)pn; f[25] = (uint8_t)(pn >> 8); f[26] = 0; f[27] = 0x20;
 	for (int k = 4; k < 8; k++)
 		f[24 + k] = (uint8_t)(pn >> 8 * (k - 2));
+	return len + 8;
+}
+
+size_t anx_ccmp_mgmt_seal(const uint8_t key[16], uint64_t pn, uint8_t *f, size_t len)
+{
+	uint8_t aad[22], nonce[13];
+	if (!anx_ccmp_mgmt_number(pn, f, len))
+		return 0;
 	around(f, aad, nonce);
 	anx_ccm(key, nonce, aad, sizeof aad, f + 32, len - 24, f + 8 + len, 1);
 	return len + ANX_CCMP_MORE;

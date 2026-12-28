@@ -24,3 +24,4 @@ O=$O bash test/ath9k/rate.sh
 card "$O" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"
 card "$O/o2" -O2 ""
 CARDS=1 STARVED=1 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 600 "$O/o2/test_card"	# a PC so busy that the made-up card's thread stands still again and again
+O=$O bash test/ath9k/wpa3.sh		# WPA3 and protected management frames, with mutants of its own

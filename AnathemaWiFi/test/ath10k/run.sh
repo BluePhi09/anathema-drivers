@@ -38,3 +38,4 @@ run() {
 }
 build "$O/san" -O1 "-fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function"; said "$O/san"; run "$O/san"
 [ -n "$QUICK" ] || { build "$O/o2" -O2 ""; run "$O/o2"; [ -n "$CASES" ] || STARVED=1 CARD=6174old one "$O/o2"; }	# last: a PC so busy that threads stand still
+[ -n "$CASES" ] || O=$O bash test/ath10k/wpa3.sh		# WPA3 and protected management frames, with mutants of its own

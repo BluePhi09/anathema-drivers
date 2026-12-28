@@ -19,6 +19,8 @@ enum { ANX_CCMP_HDR = 8, ANX_CCMP_MIC = 8, ANX_CCMP_MORE = 16 };
  * protected bit, the CCMP header with PN (key number 0) and the MIC. The new length, 0 if it is no such frame. The sequence
  * number may still be changed afterwards, the fragment number not */
 size_t anx_ccmp_mgmt_seal(const uint8_t key[16], uint64_t pn, uint8_t *f, size_t len);
+/* only the protected bit and the CCMP header, for a card that does the rest: 8 bytes more, and none for the MIC */
+size_t anx_ccmp_mgmt_number(uint64_t pn, uint8_t *f, size_t len);
 /* the other way: 1 if the MIC is right; the body is then readable where it lies (behind the CCMP header, before the MIC).
  * 0: not genuine, and the body is wiped. The packet number is the caller's to check */
 int anx_ccmp_mgmt_open(const uint8_t key[16], uint8_t *f, size_t len);

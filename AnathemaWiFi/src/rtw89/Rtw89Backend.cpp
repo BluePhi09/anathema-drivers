@@ -190,6 +190,7 @@ public:
 	~Rtw89Backend() override;
 	bool attach();
 	bool protects = ANX_RTW_PROTECTS;	/* before attach() */
+	void allowWpa3(bool card) { w3.allow(card); }		/* the same later, for a card whose firmware says it */
 
 	int powerOn() override;
 	void powerOff() override;

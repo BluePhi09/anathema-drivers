@@ -28,6 +28,9 @@ enum How { kAtOnce = 1, kNoCommit = 2, kNoConfirm = 4, kLoseCommit = 8, kLoseCon
 	kOdd = 512, kOddConfirm = 1024 };
 static const uint8_t kAll[6] = { 255, 255, 255, 255, 255, 255 };
 
+#ifndef WPA3_CARD_OPENS
+#define WPA3_CARD_OPENS true	/* false: a card that never opens protected management frames */
+#endif
 struct Ap {
 	struct Sent { uint8_t sub; bool marked, open; Bytes body; uint64_t at; };       /* OPEN: it was protected and its MIC is right */
 	struct Heard { Bytes f; bool dec; };
@@ -47,7 +50,7 @@ struct Ap {
 	std::function<void()> atAssoc;                                                  /* the exchange is over by then */
 	bool dead = false, mute = false, answers = true;                                /* no WPA2 either; no word about keys; answers our questions */
 	bool tokensForEver = false;
-	bool cardOpens = true;                                                          /* protected management frames come decrypted by the card */
+	bool cardOpens = WPA3_CARD_OPENS;                                                 /* protected management frames come decrypted by the card */
 	unsigned refuse = 0, refuseSt = 30; Bytes refuseIes;
 	std::function<void(Bytes &)> odd;
 	bool withIgtk = true; int igtkLen = 16;

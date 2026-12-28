@@ -35,7 +35,7 @@ try() {         # FILE, WHAT, the text, what it becomes
 try $C 'the nonce without its bit for management frames' 'nonce[0] = 0x10' 'nonce[0] = 0'
 try $C 'any MIC is right' 'return !bad;' 'return 1;'
 try $S 'nothing sealed' 'S.pmf.on && S.pmf.keyed && anx_pmf_is_robust(s->data, s->len)' 'false'
-try $S 'one packet number for all' '(u64)atomic64_inc_return(&S.ptk->tx_pn)' '7'
+try $S 'one packet number for all' 'anx_ccmp_mgmt_seal(S.ptk->key, (u64)atomic64_inc_return(&S.ptk->tx_pn)' 'anx_ccmp_mgmt_seal(S.ptk->key, 7'
 try $S 'forged farewells are believed' 'return false;
 	case ANX_PMF_ASK:' 'return false;
 	case ANX_PMF_ASK:

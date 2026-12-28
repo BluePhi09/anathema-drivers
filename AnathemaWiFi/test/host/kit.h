@@ -151,11 +151,14 @@ struct OSObject {
 #define OSDynamicCast(T, x) (dynamic_cast<T *>(x))
 #define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
 
+struct OSDictionary : OSObject {};
 /* (the platform object: properties that outlive a driver) */
 struct IOService : OSObject {
 	std::map<std::string, OSObject *> props;
 	bool inactive = false; bool isInactive() const { return inactive; }
 	static IOService *getPlatform() { static IOService *p = new IOService; return p; }
+	static struct OSDictionary *serviceMatching(const char *) { return nullptr; }
+	static IOService *copyMatchingService(struct OSDictionary *) { return nullptr; }
 	IOService *getProvider() { return nullptr; }
 	void removeProperty(const char *k) { auto i = props.find(k); if (i != props.end()) { i->second->release(); props.erase(i); } }
 	bool setProperty(const char *k, OSObject *o) { o->retain(); removeProperty(k); props[k] = o; return true; }
@@ -234,7 +237,7 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
 	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
-struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
+struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } uint64_t getLength() { return 0x100000; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
 struct IOEventSource;
 inline void (*kitOnRemove)(IOEventSource *) = nullptr;      /* a source leaves its work loop */
