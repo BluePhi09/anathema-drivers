@@ -932,6 +932,15 @@ const uint8_t *qwx_card_mac(struct qwx_softc *sc) { return sc->mac_addr; }
 const char *qwx_card_name(struct qwx_softc *sc) { return sc->hw_params.name; }
 uint32_t qwx_card_fwver(struct qwx_softc *sc) { return sc->qmi_target.fw_version; }
 
+void
+qwx_card_counts(struct qwx_softc *sc, struct qwx_counts *c, int anew)
+{
+	if (c)
+		*c = sc->sc_counts;
+	if (anew)
+		memset(&sc->sc_counts, 0, sizeof sc->sc_counts);
+}
+
 int
 qwx_card_has_5ghz(struct qwx_softc *sc)
 {

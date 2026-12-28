@@ -283,7 +283,10 @@ public:
 	struct anx_ccmp_replay rxGtk[4] = {};                   /* the work loop's; gtkEpoch says when to start over */
 	volatile uint32_t gtkEpoch[4] = {};
 	uint32_t gtkSeen[4] = {};
-	WiFiStats stats{};
+	WiFiStats stats{}, statsUp{};
+	uint32_t rxOurs = 0, rxAll = 0;                         /* frames from the access point: to us alone, to everybody */
+	uint64_t upSince = 0;
+	unsigned told = 0;
 	uint8_t rxEth[2400];                                    /* work loop only */
 
 	void lock() { IOLockLock(cardLock); }
@@ -293,6 +296,7 @@ public:
 	void handleMgmt(uint8_t *f, uint32_t len, int rssi, uint32_t channel);
 	bool believed(uint8_t *&f, uint32_t &len);
 	void saWork(bool away);
+	void sayCounts();
 	void handleData(const uint8_t *f, uint32_t len, uint32_t flags, const uint8_t *iv);
 
 	void post(uint32_t ev);
@@ -1583,6 +1587,7 @@ void QwxBackend::handleData(const uint8_t *f, uint32_t len, uint32_t flags, cons
 	if (linkState != kLinkUp && !eapol)
 		return;
 	stats.rxPackets++;
+	(f[4] & 1 ? rxAll : rxOurs)++;
 	stats.rxBytes += 14 + payload;
 	client->wifiRxPacket(eth, 14 + payload);
 }
@@ -1945,9 +1950,41 @@ void QwxBackend::setLink(uint32_t state, int reason)
 	}
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
+	if (state == kLinkUp) {
+		qwx_card_counts(card, nullptr, 1);
+		statsUp = stats;
+		rxOurs = rxAll = told = 0;
+		upSince = nowMs();
+	}
 	txGateFor(state, openNet, keysSet);
 	if (!w3.hold(state, reason))
 		client->wifiLinkChanged(state, reason);
+}
+
+/* Twice after a join, what became of the frames: "it joins and then nothing works" has many causes that look the same
+ * from outside. Numbers only, nothing about the network or who sent what */
+void QwxBackend::sayCounts()
+{
+	static const uint32_t at[] = { 20000, 90000 };
+	if (linkState != kLinkUp || told >= sizeof at / sizeof at[0] || nowMs() - upSince < at[told])
+		return;
+	struct qwx_counts c;
+	qwx_card_counts(card, &c, 0);
+	uint32_t lost = 0;
+	for (unsigned i = 1; i < 8; i++)
+		lost += c.tx[i];
+	LOG("%u s after the join: sent %u, acknowledged %u, not acknowledged %u (%u/%u/%u/%u), firmware says %u good %u bad",
+	    (unsigned)(at[told] / 1000), c.given, c.tx[0], lost, c.tx[1], c.tx[2], c.tx[3], c.tx[4] + c.tx[5] + c.tx[6] + c.tx[7],
+	    c.fw_ok, c.fw_bad);
+	LOG("received to us %u, to all %u, refused here %u, without a number %u, marked bad %u", rxOurs, rxAll,
+	    (unsigned)(stats.rxDropped - statsUp.rxDropped), (unsigned)(stats.rxErrors - statsUp.rxErrors), c.reo_bad);
+	for (unsigned i = 0; i < 16; i++) {
+		if (c.reo_err[i])
+			LOG("refused by the reorder unit, code %u: %u", i, c.reo_err[i]);
+		if (c.dma_err[i])
+			LOG("refused by the receiver, code %u: %u", i, c.dma_err[i]);
+	}
+	told++;
 }
 
 int QwxBackend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc)
@@ -2598,6 +2635,7 @@ void QwxBackend::ctlLoop()
 		if ((got & EV_DEAUTH) && linkState != kLinkDown)
 			doDisconnect(deauthReason, false);
 		saWork(false);
+		sayCounts();
 		if ((got & EV_NUMBERS) && linkState == kLinkUp) {
 			LOG("every frame from the access point counts as sent before: the link is made anew");
 			doDisconnect(1 /* unspecified */, true);

@@ -73,6 +73,16 @@ int	qwx_card_tx_data(struct qwx_softc *, const uint8_t *hdr, size_t hdrlen, cons
 const uint8_t *qwx_card_mac(struct qwx_softc *);
 const char *qwx_card_name(struct qwx_softc *);
 uint32_t qwx_card_fwver(struct qwx_softc *);
+
+/* What became of the frames, numbers only: a card that joins and then carries nothing looks the same from outside
+ * whatever the reason is. TX by the chip's release reason (0: acknowledged), the refused ones by its error code */
+struct qwx_counts {
+	uint32_t given, tx[8], fw_ok, fw_bad;		/* data frames; the last two: reported by the firmware instead */
+	uint32_t reo_err[16];				/* came by the error ring, refused by the reorder unit */
+	uint32_t dma_err[16];				/* refused by the receive DMA: 3 not decrypted, 5 in clear */
+	uint32_t reo_bad;				/* on the usual ring, marked as an error */
+};
+void	qwx_card_counts(struct qwx_softc *, struct qwx_counts *, int anew);
 int	qwx_card_has_5ghz(struct qwx_softc *);
 int	qwx_card_channel_ok(struct qwx_softc *, uint8_t ieee);
 int	qwx_card_tx_rate(struct qwx_softc *);			/* kbit/s of the last frame sent */
