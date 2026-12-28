@@ -129,6 +129,7 @@ struct Chan {
     Bo *yields;                 // the memory the card saves its state in, freed after the channel
     // a job that keeps WindowServer waiting (shareThread); pollLock
     bool blocks, off, paid;     // it is one of those that take turns; it is off the runlist; its first time is in the account
+    uint64_t paidJob;           // the last job that is in the account, counted from 1: one job, one charge, whoever sees its end first
     bool sharing;               // the thread is at it: pollRemove waits for it
     bool leaving;               // chanDestroy waits for its last job: neither buffers nor turns any more, but still asked who is on the card
     uint64_t turnAt;            // when it was last let on
@@ -175,6 +176,15 @@ static bool programOut(const Program &p)
     return out;
 }
 static uint64_t limitNs(void);
+// The card ended c's job at its limit. WindowServer's, let on by that, may have been seen finished before the error was: then holdOver has
+// charged it already. A job after one that is paid for costs again.
+static void chargeEndedLocked(Chan *c, uint64_t done)
+{
+    c->paid = true;
+    if (c->paidJob == done + 1) return;
+    c->paidJob = done + 1;
+    chargeLocked(c, limitNs());
+}
 
 // ---- jobs that can't be interrupted (NVC_RULE_SHARE) ------------------------------------------------------------------
 // One large draw can't be left, buffers or not. A program that queues draws of 900 ms stays under the time limit and leaves
@@ -244,7 +254,11 @@ static void holdOver(uint64_t end, Chan *ended)
     Chan *c = holdSure ? holder : holdBlind && ns >= NVC_SHARE_LONG_MS * kMsec && !killing && killedAt < holdFrom ? ended : nullptr;
     if (c && !c->lost && ns >= NVC_SHARE_MS * kMsec) {
         const bool dear = ns >= NVC_SHARE_LONG_MS * kMsec;
-        if (dear && !c->paid) { c->paid = true; chargeLocked(c, ns); }      // later ones it pays with its turns
+        if (dear && !c->paid) {         // later ones it pays with its turns
+            c->paid = true;
+            c->paidJob = c->jobDone + (c->jobSince <= from);    // the job is done, or still to be ended
+            chargeLocked(c, ns);
+        }
         if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? longTurns.pause(ns, end, takeTurns(c)) : ns); }    // yielding: it is about to get buffers
     }
     holdFrom = 0; holder = nullptr; holderSeen = 0; holdSure = holdBlind = looked = false;
@@ -284,7 +298,7 @@ static void pollThread(void *)
                 c->lost = true;
                 if (c->uid == kWindowServer) serverLostPid = c->pid;
                 if (gsync_fence_lost(c->fence)) more = true;
-                if (nvc_accel_chan_timed_out(c->nv)) { c->paid = true; chargeLocked(c, limitNs()); }     // once, not again when it ends (pollRemove)
+                if (nvc_accel_chan_timed_out(c->nv)) chargeEndedLocked(c, done);     // once, not again when it ends (pollRemove)
                 cardAt = killedAt = now;
                 if (c->uid != kWindowServer) ends++;        // so that one whose job came to its end just after isn't taken for it
             }
@@ -1560,8 +1574,8 @@ void NVCleanGPUClient::chanDestroy(Chan *c)
         bool blind = stuck && nvc_accel_chan_on_card(c->nv) < 0;
         IOLockLock(pollLock);
         for (Chan *x = liveChans; x; x = x->nextLive) if (x != c && x->uid != kWindowServer && workOut(x)) blind = false;
-        if (failed && !c->lost && nvc_accel_chan_timed_out(c->nv)) { c->lost = c->paid = true; chargeLocked(c, limitNs()); }      // else the poller has seen it
-        else if (blind && !c->paid && wsBusyAt > from && cardAt < from) { c->paid = true; chargeLocked(c, mk_now_ns() - from); }
+        if (failed && !c->lost && nvc_accel_chan_timed_out(c->nv)) { c->lost = true; chargeEndedLocked(c, nvc_accel_chan_completed(c->nv)); }      // else the poller has seen it
+        else if (blind && !c->paid && wsBusyAt > from && cardAt < from) { c->paid = true; c->paidJob = nvc_accel_chan_completed(c->nv) + 1; chargeLocked(c, mk_now_ns() - from); }
         IOLockUnlock(pollLock);
         gsync_fence_complete(c->fence, nvc_accel_chan_completed(c->nv));      // what ended meanwhile is reached, whatever becomes of the rest
     }
