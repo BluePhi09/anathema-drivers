@@ -1474,9 +1474,9 @@ void Rtw89Backend::ctlLoop()
 				sayAt = 0;
 				rtw_sta_get(&s);
 				LOG("after 30 s: channel %u, %u MHz wide, %d dBm, sending at %u.%u Mbit/s; since its start %llu frames sent, %llu of them without "
-				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons", cur->r.channel, s.width_mhz,
+				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons; of the dropped %u had come before, %u were in clear text, %u in pieces, %u ahead of the keys", cur->r.channel, s.width_mhz,
 				    s.signal, s.tx_rate_100k / 10, s.tx_rate_100k % 10, s.tx_ok + s.tx_fail, s.tx_fail, s.rx_frames,
-				    s.rx_dropped, s.rx_replayed, s.beacons);
+				    s.rx_dropped, s.rx_replayed, s.beacons, s.rx_twice, s.rx_clear, s.rx_pieces, s.rx_early);
 			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
 			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
@@ -1658,6 +1658,10 @@ void Rtw89Backend::getStats(WiFiStats *out) const
 	*out = stats;
 	out->txErrors += s.tx_fail;
 	out->rxDropped += s.rx_dropped + s.rx_replayed + notesLost;
+	out->dropTwice += s.rx_twice;
+	out->dropReplayed += (uint32_t)s.rx_replayed;
+	out->dropClear += s.rx_clear;
+	out->dropPieces += s.rx_pieces;
 }
 
 } /* namespace */

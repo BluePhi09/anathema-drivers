@@ -172,7 +172,9 @@ int main(void)
 			UNTIL(answers != had, 2000);
 		}
 		printf("%s %u of %d pings answered, %u wrong\n", (int)answers == pings && !bad_answers ? "ok  " : "FAIL", answers, pings, bad_answers); wrong += (int)answers != pings || bad_answers;
-		rtw_sta_poll(); rtw_sta_leave(3);
+		{ struct rtw_sta_state c; rtw_sta_poll(); rtw_sta_get(&c);
+		  printf("  %llu frames for macOS, %llu dropped (%u had come before, %u in clear text, %u in pieces, %u ahead of the keys), %llu replayed\n", c.rx_frames, c.rx_dropped, c.rx_twice, c.rx_clear, c.rx_pieces, c.rx_early, c.rx_replayed); }
+		rtw_sta_leave(3);
 		if (!round) { rtw_sta_stop(); r = rtw_sta_start(NULL); if (r) stop("start again", r); printf("ok   stopped and started again\n"); }
 	}
 	rtw_sta_stop(); rtw_sta_remove(); rtw_os_lock();

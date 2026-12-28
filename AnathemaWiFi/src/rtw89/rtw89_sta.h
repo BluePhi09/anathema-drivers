@@ -82,7 +82,10 @@ int rtw_sta_tx_mgmt(uint16_t fc, const uint8_t *body, size_t len);
 int rtw_sta_tx(const uint8_t *eth, size_t len);
 
 struct rtw_sta_state { int8_t signal; uint16_t width_mhz; uint32_t tx_rate_100k, rx_rate_100k;
-	uint64_t tx_ok, tx_fail, rx_frames, rx_dropped, rx_replayed, beacons; };
+	uint64_t tx_ok, tx_fail, rx_frames, rx_dropped, rx_replayed, beacons;
+	/* what most of rx_dropped is made of: sent again though we had it, in clear text on a network with keys, fragments,
+	 * data before the keys were agreed */
+	uint32_t rx_twice, rx_clear, rx_pieces, rx_early; };
 void rtw_sta_get(struct rtw_sta_state *s);
 
 /* 0: channel CH may not be used, 1: listening only until an access point was heard, 2: free (the project's world table) */
