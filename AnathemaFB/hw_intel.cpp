@@ -84,6 +84,7 @@ struct Intel {
 	uint64_t flipBytes, flipSaid;
 	uint32_t *flipLine;                    // a row on its way when its colours change
 	bool flipAsked;
+	uint64_t copied;                       // frames the accelerator copied into software's screen: outputs after the first have no other
 	uint32_t flipLost;                     // the tick's alone
 	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
@@ -863,7 +864,8 @@ IOMemoryDescriptor *intelFlipMemory(FBHW *h)
 	return md;
 }
 
-uint64_t intelFlipFrames(FBHW *h) { return I(h) ? I(h)->flip.seq : 0; }
+uint64_t intelFlipFrames(FBHW *h) { return I(h) ? I(h)->flip.seq + I(h)->copied : 0; }
+void intelCopied(FBHW *h) { if (I(h) && I(h)->d.num) I(h)->copied++; }
 bool intelFlipAsked(FBHW *h, bool forget)
 {
 	const bool was = I(h) && I(h)->flipAsked;

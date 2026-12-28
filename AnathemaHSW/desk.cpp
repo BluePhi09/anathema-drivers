@@ -89,14 +89,15 @@ void hswDeskFailed(const char *why)             // before it was offered
 	pci->setProperty(kIntelDeskWait, false);
 }
 
-IOService *hswDeskScreen()                      // AnathemaFB on the same device, retained
+uint32_t hswDeskScreens(IOService *fb[kHswScreens])
 {
-	IOService *fb = nullptr;
-	if (!pci) return nullptr;
+	uint32_t n = 0;
+	if (!pci) return 0;
 	OSIterator *it = pci->getChildIterator(gIOServicePlane);
-	while (OSObject *o = it ? it->getNextObject() : nullptr) if (o->metaCast("AnathemaFB")) { fb = OSDynamicCast(IOService, o); fb->retain(); break; }
+	while (OSObject *o = it && n < kHswScreens ? it->getNextObject() : nullptr)
+		if (o->metaCast("AnathemaFB")) { fb[n] = OSDynamicCast(IOService, o); fb[n++]->retain(); }
 	OSSafeReleaseNULL(it);
-	return fb;
+	return n;
 }
 
 // The accelerator's name on the framebuffer before it is there, as NVClean does (fb.cpp nameAccelerator): WindowServer that finds the
@@ -105,20 +106,38 @@ static void nameAccelerator()
 {
 	char path[512];
 	int len = sizeof path - 12;
-	IOService *fb = hswDeskScreen();
-	if (fb && pci->getPath(path, &len, gIOServicePlane)) {
-		strlcat(path, "/AnathemaGA", sizeof path);
-		fb->setProperty("IOAccelTypes", path);
-		fb->setProperty("IOAccelIndex", 0ull, 32);
-		fb->setProperty("IOAccelRevision", 2ull, 32);
+	IOService *fb[kHswScreens];
+	const uint32_t n = hswDeskScreens(fb);
+	const bool named = n && pci->getPath(path, &len, gIOServicePlane);
+	if (named) strlcat(path, "/AnathemaGA", sizeof path);
+	for (uint32_t i = 0; i < n; i++) {
+		if (named) {
+			fb[i]->setProperty("IOAccelTypes", path);
+			if (n == 1 || !fb[i]->getProperty("IOAccelIndex")) fb[i]->setProperty("IOAccelIndex", 0ull, 32);       // several: AnathemaFB has numbered them
+			fb[i]->setProperty("IOAccelRevision", 2ull, 32);
+		}
+		fb[i]->release();
 	}
-	OSSafeReleaseNULL(fb);
+	if (n > 1) mk_log("desktop: %u screens on the chip", n);
+}
+
+// how many screens answered; 0: there is none yet, -1: they don't know the question
+static int ask(IntelDesk *now)
+{
+	IOService *fb[kHswScreens];
+	const uint32_t n = hswDeskScreens(fb);
+	int r = n ? -1 : 0;
+	for (uint32_t i = 0; i < n; i++) {
+		IntelDesk one = {};
+		if (fb[i]->callPlatformFunction(kIntelDeskAsk, false, &one, nullptr, nullptr, nullptr) == kIOReturnSuccess) hswDeskAdd(now, one), r = r < 0 ? 1 : r + 1;
+		fb[i]->release();
+	}
+	return r;
 }
 
 static void watch(void *)
 {
 	HswDesk d = {};
-	IOService *fb = nullptr;
 	// AnathemaAccel starts on the chip now; WindowServer is let through when it is there
 	uint32_t ms = 0;
 	while (!pci->getProperty("AnathemaMetal") && ms < 15000 && !watchEnd) { IOSleep(50); ms += 50; }
@@ -137,9 +156,11 @@ static void watch(void *)
 			else if (kept) persist_accel_server(false, false);
 			break;
 		}
-		if (!fb && !(fb = hswDeskScreen())) continue;
 		IntelDesk now = {};
-		if (fb->callPlatformFunction(kIntelDeskAsk, false, &now, nullptr, nullptr, nullptr) != kIOReturnSuccess) break;
+		const int asked = ask(&now);
+		if (!asked) continue;
+		if (asked < 0) break;
+		hswDeskSame(&now, d, asked);
 		const uint64_t t = mk_now_ns(), first = d.first;
 		const AccelJobs jobs = accelJobsUnpack(nvc_server_jobs());
 		const HswDeskSays s = hswDeskLook(&d, now, t, jobs, HGT_JOB_ALONE_MS);     // no job may take longer, not even one that nobody waits for
@@ -164,7 +185,6 @@ static void watch(void *)
 		if (s == kDeskGoneAfterSome) persist_accel_server(false, true);
 		if (s == kDeskGood) persist_accel_result(true, "");
 	}
-	OSSafeReleaseNULL(fb);
 	watching = false;
 }
 

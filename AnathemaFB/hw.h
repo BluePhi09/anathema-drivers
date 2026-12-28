@@ -204,6 +204,7 @@ IOMemoryDescriptor *intelFlipMemory(FBHW *h);                      // not retain
 IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool intelFlipDone(FBHW *h, uint64_t seq);
 uint64_t intelFlipFrames(FBHW *h);                                 // shown since the start
+void intelCopied(FBHW *h);                                         // the accelerator copied one into software's screen
 bool intelFlipAsked(FBHW *h, bool forget);                         // for the pipe's memory, since the last forget
 bool intelMark(FBHW *h, uint32_t sid, uint64_t seq, bool start);    // the 3D side draws into a surface (AnaBusyMarks.h). false: no room
 bool intelSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);

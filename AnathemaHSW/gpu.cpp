@@ -14,6 +14,7 @@
 #include "accel_hsw.h"
 #include "desk.h"
 #include "../shared/intel_desk.h"
+#include "desk_watch.h"
 
 // ---- what NVClean's files ask of its OS layer (mk.h)
 void mk_log(const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); IOLog("AnathemaHSW: %s\n", b); }
@@ -50,10 +51,13 @@ void scan_twin_gone(const void *) {}
 IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
 {
 	if (!seq) return kIOReturnBadArgument;
-	IOService *fb = hswDeskScreen();
-	if (!fb) return kIOReturnNoResources;
-	const IOReturn r = fb->callPlatformFunction(kIntelDeskMark, false, (void *)task, &sid, &seq, start ? &seq : nullptr);
-	fb->release();
+	IOService *fb[kHswScreens];
+	const uint32_t n = hswDeskScreens(fb);
+	if (!n) return kIOReturnNoResources;
+	const IOReturn r = hswDeskMarkAll(n, start, kIOReturnSuccess, kIOReturnNoResources, kIOReturnUnsupported, [&](uint32_t i, bool on) -> int {
+		return fb[i]->callPlatformFunction(kIntelDeskMark, false, (void *)task, &sid, &seq, on ? &seq : nullptr);
+	});
+	for (uint32_t i = 0; i < n; i++) fb[i]->release();
 	return r == kIOReturnUnsupported ? kIOReturnNoResources : r;
 }
 // no list of programs that are kept out: a user's lost time is hgt.cpp's

@@ -1312,6 +1312,8 @@ static void testHaswellThree()
 	}
 	CHECK(n >= 9);
 	for (int i = 0; i < n; i++) { CHECK(at[i].to <= 256u << 20); for (int k = 0; k < i; k++) CHECK(at[i].to <= at[k].from || at[k].to <= at[i].from); }
+	// a frame that was copied is a picture on the later outputs, which have no other; the first one counts what it flips, as ever
+	{ const uint64_t f0 = intelFlipFrames(&h[0]); for (auto &o : h) intelCopied(&o); CHECK(intelFlipFrames(&h[0]) == f0 && intelFlipFrames(&h[1]) == 1 && intelFlipFrames(&h[2]) == 1); }
 	// each its own cursor, on its own pipe
 	for (auto &o : h) intelCursorState(&o, 5, 6, true);
 	for (uint32_t i = 0; i < 3; i++) CHECK(reg(CUR_BASE + 0x1000 * i) == h[i].curGGTT && reg(CUR_CTL + 0x1000 * i) & 0x27);
