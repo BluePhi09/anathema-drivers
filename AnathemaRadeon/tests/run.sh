@@ -61,6 +61,13 @@ done
 start noreport radeonprivint=0 "$P" sdma reggfx
 for t in fuzz work; do start $t CEZ_SEED=1 CEZ_CALLS=2000 "$P" sdma $t; done
 wait
+# the log tells work a closed program left behind (stopped on purpose) from a job that hung; amdgpu's own line calls both "timeout"
+says() { # LOG with|without TEXT
+  if grep -q "$3" "$out/$1.log"; then [ "$2" = with ]; else [ "$2" = without ]; fi || { echo "$1.log: expected $2 '$3'" >>"$out/$1.log"; touch "$out/$1.failed"; }
+}
+says exit with "work left behind by process"
+says exit without "a job that hung"
+says endless with "a job that hung, of process"
 bad=0
 for n in "${runs[@]}"; do
   [ -e "$out/$n.failed" ] || continue

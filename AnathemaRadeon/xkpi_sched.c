@@ -345,6 +345,8 @@ job_timedout(struct drm_sched_job *s_job)
 	int called = was_called(ring, s_job), pid = 0, system = 0, who;
 	u32 pasid = job->pasid, by = 0;
 	int refused = xkpi_fault_of(ring, &by);
+	int64_t ran = -1;
+	uint64_t t1;
 
 	parent = s_job->s_fence->parent;
 	/* a refusal whose program has nothing on the ring any more: the ring got over it. This job is off the list, so it is asked separately */
@@ -401,7 +403,15 @@ job_timedout(struct drm_sched_job *s_job)
 	guilty = pasid;
 	if (!refused)
 		xkpi_standing(ring);
+	/* before the job may be freed. s_job is the program's own only when the ring didn't refuse somebody else's */
+	if (pasid == job->pasid && test_bit(DMA_FENCE_FLAG_TIMESTAMP_BIT, &s_job->s_fence->scheduled.flags))
+		ran = ktime_to_ms(ktime_sub(ktime_get(), s_job->s_fence->scheduled.timestamp));
+	t1 = xb_uptime_ns();
 	r = amdgpu_sched_ops.timedout_job(s_job);
+	/* amdgpu says "timeout" to each of these. Most are none: a program was closed with work under way, and only its own work ends */
+	printf("AnathemaRadeon: %s: %s %d%s, begun %lld ms ago, ended by the driver in %llu ms\n", ring->name,
+	    who == 2 ? "work left behind by process" : who == 1 ? "a job that hung, of process" : "a job of nobody known, process", pid,
+	    system ? " (the system's)" : "", (long long)ran, (unsigned long long)((xb_uptime_ns() - t1) / 1000000));
 	/* After a queue's reset the scheduler has the job again, and may have freed it by now. After the end of its waves, and when nothing
 	 * helped, amdgpu leaves it off the list, and nobody would free it */
 	if (!test_bit(ring->idx, &stopped))
