@@ -742,6 +742,9 @@ OSDefineMetaClassAndStructors(AnathemaButtons, AnathemaPolled)
 // "linear-brightness" to that. Without an answer it sets nothing and the panel stays. Our two scales are the same one: the
 // firmware's levels are steps for the eye already. A question must not move the panel.
 enum { kBrightnessRange = 1024, kBrightnessStep = kBrightnessRange / 16 };
+// The level kept from the last session is never given back darker than this: the login window has to be seen.
+enum { kBrightnessAtLogin = kBrightnessRange / 5 };
+#define kLevelKey "AnathemaBrightnessLevel"
 
 class AnathemaBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(AnathemaBacklight)
@@ -754,6 +757,7 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     uint32_t asked;             // the last "brightness-probe"
     bool macSets;               // macOS sets the light itself: a key is only passed on
     uint32_t power;             // kIODisplayPowerState...
+    bool chosen;                // somebody has set the light since the start: too late to give back the last session's
 
     void range(uint64_t *min, uint64_t *max) {
         *min = ~0ull; *max = 0;
@@ -764,7 +768,14 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     }
     void set(uint32_t v) {
         value = v > kBrightnessRange ? kBrightnessRange : v;
+        chosen = true;
         apply();
+        tell();
+    }
+    // For the helper that keeps the level over a restart (a property and a message, it writes the file).
+    void tell() {
+        setProperty(kLevelKey, value, 32);
+        messageClients(kIOMessageServicePropertyChange);
     }
     void apply() {
         uint64_t min, max, best = levels[2];
@@ -870,7 +881,12 @@ public:
         OSSafeReleaseNULL(output);
         IODisplayParameterHandler::free();
     }
-    bool setDisplay(IODisplay *d) override { display = d; if (!d) macSets = false; return true; }
+    bool setDisplay(IODisplay *d) override {
+        display = d;
+        if (!d) macSets = false;
+        else messageClients(kIOMessageServicePropertyChange);   // the helper: macOS's slider starts at 100 %, wherever we are
+        return true;
+    }
     // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
@@ -894,6 +910,14 @@ public:
     // without a display: IORegistryEntrySetCFProperty(service, CFSTR("AnathemaBrightness"), percent)
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+        if (OSNumber *kept = d ? OSDynamicCast(OSNumber, d->getObject(kLevelKey)) : nullptr) {
+            uint32_t v = kept->unsigned32BitValue();
+            if (v > kBrightnessRange) return kIOReturnBadArgument;
+            if (chosen) return kIOReturnBusy;
+            set(v < kBrightnessAtLogin ? (uint32_t)kBrightnessAtLogin : v);
+            publish();
+            return kIOReturnSuccess;
+        }
         OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaBrightness")) : nullptr;
         if (!n) return kIOReturnUnsupported;
         uint32_t percent = n->unsigned32BitValue();
