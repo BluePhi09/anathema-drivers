@@ -18,6 +18,9 @@ assert p['CFBundleExecutable']==q['IOClass']=='AnathemaArcProbe'
 assert q['IOMatchCategory']=='IOFramebuffer'
 assert set(meta['hardware'])=={'pci:8086:56a5','pci:8086:7d55'}
 assert q['IOPCIPrimaryMatch'].split()==['0x56a58086','0x7d558086']
+src=Path('src/ArcProbe.cpp').read_text()
+off=src.index('if (!arc::allowed(wanted)) return nullptr;')
+assert src.index('PE_parse_boot_argn(arc::bootSwitch') < off < src.index('OSDynamicCast(IOPCIDevice'), 'the probe must be off before it touches the card'
 print('Bundle and PCI metadata passed')
 PY
 python3 -B - <<'PY'
