@@ -1,0 +1,55 @@
+#!/bin/bash
+# mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265) taken away at a time; test/host/test_7260 must notice each. From run.sh: OBJS
+cd "$(dirname "$0")/.." || exit 1
+d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
+mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
+sh "$t/test/host/forward.sh" "$d/inc"; INC=$d/inc      # the headers of the copy, not of the tree beside it
+bad=0; n=0
+build() {
+	clang -fsanitize=address,undefined -w -O1 -I"$t/src/iwl" -c "$t/src/iwl/iwl_devices.c" -o "$t/dev.o" &&
+	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_7260.cpp" \
+	    "$t/dev.o" $(tr ' ' '\n' <<< "$OBJS" | grep -v iwl_devices) -o "$t/m"
+}
+run() { ASAN_OPTIONS=detect_leaks=0 timeout 120 "$t/m" > "$t/out" 2>&1; }
+try() {         # FILE, the text, what it becomes, [which occurrence]
+	local k=${4:-1} rc
+	F=$2 T=$3 K=$k perl -0pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T}; $k = $ENV{K} } $i = -1; while ($k--) { $i = index($_, $f, $i + 1); last if $i < 0 } $i >= 0 or die "not there\n"; substr($_, $i, length $f) = $t' "$1" > "$t/$1" ||
+	    { echo "mutants_7000: '$2' ($k) is not in $1"; bad=1; cp "$1" "$t/$1"; return; }
+	n=$((n + 1))
+	if ! build; then echo "does not build: '$2' ($k)"; bad=1
+	else run; rc=$?
+		if [ $rc = 0 ]; then echo "NOT caught: '$2' ($k)"; bad=1
+		elif [ $rc = 124 ]; then echo "only a time-out: '$2' ($k)"; bad=1; fi
+		[ -z "${SHOW:-}" ] || echo "'$(head -1 <<< "$2")': $(tail -1 "$t/out" | cut -c1-150)"
+	fi
+	cp "$1" "$t/$1"
+}
+build && run || { echo "mutants_7000: test_7260 fails without a mutant"; exit 1; }
+I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = B ]; then
+try $G '(!PE_parse_boot_argn("anxwifi_7000", &on, sizeof on) || !on)' 'false'
+try $E '(hwRev & 0xfff0) == 0x210' 'false'
+try $G $'	if (f7000)\n		apmgStart();' ''
+try $S 'if (oscCard()) {' 'if (f7000) {'
+try $S 'if (oscCard()) {' 'if (false) {'
+try $S 'IODelay(20)' 'IODelay(2)'
+try $S 'setPrph(APMG_PS_CTRL_REG, 0, APMG_PS_CTRL_MSK_PWR_SRC);' 'wrPrph(APMG_PS_CTRL_REG, APMG_PS_CTRL_MSK_PWR_SRC);'
+try $G 'setPrph(APMG_PS_CTRL_REG, APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS, 0);' ';'
+try $G 'f8000 && !f7000 ? (cStep' 'f8000 ? (cStep'
+try $G $'	if (f7000)\n		return loadImage7000(sec, n);' ''
+try $S $'	setIntMask(CSR_INI_SET_MASK);\n' ''
+try $S $'	wr(CSR_RESET, 0);\n' ''
+try $S 'sec[done].addr != IWL_SEP_CPU1_CPU2 &&' ''
+try $S 'if (!done) {' 'if (false) {'
+try $S 'n == ALIVE_RESP_V1_LEN' 'false'
+try $S 'n == ALIVE_RESP_V2_LEN' 'false'
+try $S 'umac = le32(p + 56)' 'umac = le32(p + 60)'
+try $S 'if (le16(p) != IWL_ALIVE_STATUS_OK)' 'if (false)'
+try $G 'aliveScd ? aliveScd : rdPrph(SCD_SRAM_BASE_ADDR)' 'rdPrph(SCD_SRAM_BASE_ADDR)'
+try $E $'	if (f7000)\n		apmgStop();\n' ''
+try $E 'if (oscCard())' 'if (f7000)'
+try $E 'if (oscCard())' 'if (false)'
+try $G $'	if (f7000) {                                    /* no secure boot' $'	if (false) {                                    /* no secure boot'
+fi
+echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
+exit $bad

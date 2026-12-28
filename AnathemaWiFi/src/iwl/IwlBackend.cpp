@@ -4580,6 +4580,7 @@ void IwlBackend::getStats(WiFiStats *s) const
 
 #include "gen1/IwlGen1.inc"
 #include "gen1/IwlGen8000.inc"
+#include "gen1/IwlGen7000.inc"
 
 } /* namespace */
 

@@ -51,7 +51,8 @@ enum : uint32_t {
 /* PRPH, as the low 20 bits the window takes */
 enum : uint32_t {
 	RELEASE_CPU_RESET = 0x0300c, RELEASE_CPU_BIT = 0x01000000, LMPM_CHICK = 0x01ff8, SCD = 0x02c00,
-	SCD_SRAM_BASE = SCD, SCD_DRAM_BASE = SCD + 0x8, SCD_TXFACT = SCD + 0x10, SCD_EN_CTRL = SCD + 0x254,
+	SCD_SRAM_BASE = SCD, SCD_DRAM_BASE = SCD + 0x8, SCD_TXFACT = SCD + 0x10, SCD_EN_CTRL = SCD + 0x254, SB1 = 0x01e30, SB2 = 0x01e34,
+	APMG_CLK_EN = 0x03004, APMG_CLK_DIS = 0x03008, APMG_PS = 0x0300c, APMG_PCIDEV = 0x03010, APMG_RTC_INT = 0x0301c, OSC_CLK = 0x04068,
 	WFPM_CTRL = 0x03030, WFMP_MAC0 = 0x03080, WFMP_MAC1 = 0x03084, HPM_DEBUG = 0x03440, WPROT_9000 = 0x04ce0,
 	UREG_CHICK = 0x05c00, RFH_FIRST = 0x08000, RFH_END = 0x0a000, AUX_MISC = 0x200b0,
 };
@@ -97,6 +98,14 @@ struct Fake8265 {
 	int muteCmd = -1;                       /* group << 8 | opcode that gets no answer */
 	bool packPackets = true;                /* several packets in one receive buffer */
 	uint32_t hwRev = 0x230, auxMisc = 0;
+	/* ---- the 7000 family (7260, 3160, 7265), from iwm(4)'s branches for it ---- */
+	bool fam7000 = false;
+	bool osc = false;                       /* 7260 and 3160: the oscillator and the interrupt mode have to be set */
+	size_t aliveLen = 68;                   /* ALIVE notice, version 1: 44 bytes, 2: 64, 3: 68; else: a form nobody knows */
+	uint32_t aliveStatus = f8265reg::ALIVE_OK;
+	bool scdRegister = true;                /* the scheduler's memory is in its register as well as in ALIVE */
+	bool needHold = false;                  /* and that is a rule */
+	int cmdsHeld = 0;                       /* commands that ran with the MAC held awake from the kick to the answer */
 	uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 	std::map<uint16_t, std::vector<uint8_t>> nvm;
 	bool groupInCard = true;                /* GUESS: the card uses a group key that was given to it (iwm never gives it one) */
@@ -217,7 +226,7 @@ struct Fake8265 {
 		case MEM_RDAT: { uint32_t v = sram[memR]; memR += 4; return v; }
 		case PRPH_RDAT: return prphRead(prphR);
 		case MEM_RADDR: case MEM_WADDR: case PRPH_RADDR: case PRPH_WADDR: return 0;
-		case UCODE_LOAD_STATUS: return loadStatus;
+		case UCODE_LOAD_STATUS: if (fam7000) violate("UCODE_LOAD_STATUS read: the 7000 family has none"); return loadStatus;
 		case RSSR_STATUS: return fh[RCSR_CONFIG] >> 31 ? 0 : 0x01000000;
 		case TSSR_STATUS: return 0xffff0000;
 		}
@@ -241,6 +250,8 @@ struct Fake8265 {
 		case INT_MASK: intMask = v; break;
 		case FH_INT_STATUS: fhInt &= ~v; break;
 		case RESET:
+			if ((v & SW_RESET) && fam7000 && (prph[APMG_CLK_EN] & 0x200)) violate("software reset with the DMA clock on");
+			if (!v && fam7000 && fwState != 2) { releaseCpu7000(); break; }
 			if (v & SW_RESET) { hardReset(); resetUntil = kitNs + 5000000; } else csr[r] = v;
 			break;
 		case GP_CNTRL:
@@ -249,6 +260,7 @@ struct Fake8265 {
 				if (!nicReady) violate("INIT_DONE set before the NIC_READY handshake");
 				initAt = kitNs;
 			}
+			if (cmdOpen && cmdHeld && !(v & MAC_ACCESS)) { cmdHeld = false; if (needHold) violate("the MAC let go while a command is under way"); }
 			csr[r] = v;
 			break;
 		case GP1_SET: csr[GP1] |= v; break;
@@ -304,6 +316,8 @@ private:
 	uint64_t resetUntil = 0, initAt = 0, preparedAt = 0;
 	uint32_t ictIdx = 0, ictSent = 0;
 	std::deque<std::pair<uint64_t, std::function<void()>>> events;
+	int oscBefore = 0, oscAfter = 0; uint64_t dmaClockAt = 0; bool rfkillCleared = false;
+	bool cmdHeld = false, cmdOpen = false;  /* 7000: a command is under way, and since its kick the MAC access stood */
 	/* RX */
 	uint32_t rbHead = 0, rbWptr = 0;
 	std::deque<std::vector<Bytes>> rxq;
@@ -349,6 +363,7 @@ private:
 		for (auto &x : q) x = Queue();
 		fwState = 0; cpu = 1; secInCpu = 0; pos = 0; off = 0; loadStatus = 0; cpuReleased = secDone = chunkBusy = false;
 		pagingDone = scanCfg = scanning = bound = false; phyDbGot = 0;
+		oscBefore = oscAfter = 0; dmaClockAt = 0; rfkillCleared = false; cmdHeld = cmdOpen = false;
 		memset(phyUp, 0, sizeof phyUp); memset(macUp, 0, sizeof macUp); memset(sta, 0, sizeof sta);
 		for (auto &k : keys) k = Key();
 		memset(staAddr, 0, sizeof staAddr);
@@ -386,9 +401,34 @@ private:
 		return v & 0xfffff;
 	}
 
+	/* what the 7000 has and has not; the oscillator wants two reads before its bit is set and two after */
+	void only8000(uint32_t a, const char *how)
+	{
+		using namespace f8265reg;
+		if (a == WFPM_CTRL || a == AUX_MISC || a == WFMP_MAC0 || a == WFMP_MAC1 || a == SB1 || a == SB2)
+			violate("PRPH register 0x%x %s: the 7000 family has no such thing", a, how);
+	}
+	void ready7000(const char *for_)
+	{
+		using namespace f8265reg;
+		if (osc && !(oscBefore >= 2 && (prph[OSC_CLK] & 8) && oscAfter >= 2)) violate("%s: the oscillator isn't set as the 7260 wants it (%d reads, 0x%x, %d reads)", for_, oscBefore, prph[OSC_CLK], oscAfter);
+		if (!(prph[APMG_CLK_EN] & 0x200) || kitNs < dmaClockAt + 20000) violate("%s: the DMA clock isn't on for 20 us", for_);
+		if (!(prph[APMG_PCIDEV] & 0x800)) violate("%s: L1 isn't off", for_);
+		if (!rfkillCleared) violate("%s: the RF-kill bit of APMG_RTC_INT_STT isn't cleared", for_);
+		if ((prph[APMG_PS] & 0x03400000) != 0x00400000) violate("%s: APMG_PS_CTRL 0x%x", for_, prph[APMG_PS]);
+		if ((csr[INT_COALESCING] >> 31) != (osc ? 1u : 0u)) violate("%s: INT_COALESCING 0x%x", for_, csr[INT_COALESCING]);
+		if ((csr[HW_IF_CONFIG] & 0xf) != (hwRev & 0xf)) violate("%s: step and dash in HW_IF_CONFIG 0x%x, revision 0x%x", for_, csr[HW_IF_CONFIG], hwRev);
+		if (!(csr[GIO_CHICKEN] & 0x20000000)) violate("%s: the L0S exit timer isn't off", for_);
+	}
 	uint32_t prphRead(uint32_t a)
 	{
 		using namespace f8265reg;
+		if (fam7000) {
+			only8000(a, "read");
+			if (a == OSC_CLK) { if (prph[a] & 8) oscAfter++; else oscBefore++; if (!osc) violate("the 7265's oscillator touched"); }
+			if (a == SCD_SRAM_BASE && !scdRegister) return 0;
+			if (a >= 0x3000 && a < 0x3100) return prph[a];
+		}
 		if (a >= RFH_FIRST && a < RFH_END) { violate("RFH PRPH register 0x%x read", a); return 0; }
 		if (a == HPM_DEBUG || a == WPROT_9000) violate("9000 persistence register 0x%x read", a);
 		if (a == SCD_SRAM_BASE) return 0x800000;
@@ -401,6 +441,22 @@ private:
 	void prphWrite(uint32_t a, uint32_t v)
 	{
 		using namespace f8265reg;
+		if (fam7000) {
+			only8000(a, "written");
+			if (a == OSC_CLK && !osc) violate("the 7265's oscillator touched");
+			if (a >= 0x3000 && a < 0x3100) {
+				if (a == APMG_CLK_EN) { if (v & 0x200) { prph[a] |= 0x200; dmaClockAt = kitNs; } }
+				else if (a == APMG_CLK_DIS) {
+					for (int c = 0; c < 8; c++) if (fh[TCSR + 0x20 * c] >> 31) violate("DMA clock off with TX channel %d on", c);
+					if (rxOn()) violate("DMA clock off with RX DMA on");
+					prph[APMG_CLK_EN] &= ~v;
+				}
+				else if (a == APMG_RTC_INT) { if (v == 0x10000000) rfkillCleared = true; }
+				else if (a == APMG_PS || a == APMG_PCIDEV) prph[a] = v;
+				else violate("APMG register 0x%x written", a);
+				return;
+			}
+		}
 		if (a >= RFH_FIRST && a < RFH_END) { violate("RFH PRPH register 0x%x written", a); return; }
 		if (a == HPM_DEBUG || a == WPROT_9000) { violate("9000 persistence register 0x%x written", a); return; }
 		if (a == UREG_CHICK) { violate("UREG_CHICK written: only for MSI-X capable families"); return; }
@@ -419,7 +475,8 @@ private:
 		if (fh[TCSR + 0x128] != (1u << 20 | 1u << 12 | 3)) violate("service channel buffer status 0x%x", fh[TCSR + 0x128]);
 		if (chunkBusy) { violate("firmware chunk started while one is in flight"); return; }
 		if (fwState == 2) { violate("firmware chunk while firmware runs (no reset)"); return; }
-		if (!cpuReleased) violate("firmware chunk before RELEASE_CPU_RESET");
+		if (fam7000) ready7000("firmware chunk");
+		else if (!cpuReleased) violate("firmware chunk before RELEASE_CPU_RESET");
 		bool ext = dst >= 0x40000 && dst <= 0x57fff;
 		if (ext != (bool)(prph[LMPM_CHICK] & 1)) violate("chunk at 0x%x with the extended address bit %d", dst, !ext);
 		if (!len || len > 0x20000) { violate("firmware chunk of %u bytes", len); return; }
@@ -447,15 +504,25 @@ private:
 		after(20, [this, len, slen] {
 			chunkBusy = false;
 			off += len;
-			if (off == slen) { off = 0; pos++; secInCpu++; secDone = true; }
+			if (off == slen) { off = 0; pos++; secInCpu++; secDone = !fam7000; }
 			fhInt |= 2;
 			intStatus |= INT_FH_TX;
 		});
 	}
 
+	/* iwm_load_firmware_7000: interrupts on, then 0 into CSR_RESET starts the CPU */
+	void releaseCpu7000()
+	{
+		const std::vector<Sect> &l = image == 2 ? rt : init;
+		if (fwState != 1 || chunkBusy || off || pos >= l.size() || l[pos].addr != f8265reg::SEP_CPU) { violate("CPU started with the image not complete (state %d, section %zu)", fwState, pos); return; }
+		if (!(intMask & f8265reg::INT_ALIVE)) violate("CPU started with the ALIVE interrupt off");
+		after(200, [this] { if (fwState == 1) startFirmware(); });
+	}
+
 	void loadStatusWrite(uint32_t v)
 	{
 		using namespace f8265reg;
+		if (fam7000) { violate("UCODE_LOAD_STATUS written: the 7000 family has none"); return; }
 		const std::vector<Sect> &l = image == 2 ? rt : init;
 		int shift = cpu == 1 ? 0 : 16;
 		uint32_t all = cpu == 1 ? 0xffff : 0xffffffff;
@@ -484,12 +551,17 @@ private:
 		if (!rxOn()) violate("firmware started with RX DMA not set up");
 		if (noAlive) return;
 		Bytes a(68, 0);                                     /* iwm_alive_resp_v3 */
-		w16(&a[0], ALIVE_OK);
+		w16(&a[0], aliveStatus);
 		w16(&a[2], rfKill ? 1 : 0);
 		w32(&a[20], 0x800100);                              /* error table */
 		w32(&a[24], 0x800200);                              /* log table */
 		w32(&a[40], 0x800000);                              /* scd_base_ptr */
 		w32(&a[60], 0x800300);                              /* umac error table */
+		if (fam7000) {
+			if (aliveLen == 68) { w32(&a[4], 1); w32(&a[8], 17); }
+			else { a[4] = 1; a[5] = 17; w32(&a[60], 0); if (aliveLen == 64) w32(&a[56], 0x800300); }
+			a.resize(aliveLen);
+		}
 		notify(ALIVE, a);
 		intStatus |= INT_ALIVE;
 		alives++;
@@ -566,6 +638,12 @@ private:
 		uint32_t stts = prph[SCD + 0x10c + n * 4];
 		if (n == 0 && (stts >> 3 & 1) && (prph[SCD_EN_CTRL] & 1)) x.enabled = true;
 		if (!x.enabled) { x.rd = x.wr = wr; return; }
+		if (n == 0 && fam7000) {
+			if (!sram[0x800000 + 0x600 + 4]) violate("the command queue's context isn't in the scheduler's memory");
+			if (prph[APMG_PCIDEV] & 0x800) violate("a command with L1 still off");
+			cmdOpen = true; cmdHeld = csr[GP_CNTRL] & MAC_ACCESS;
+			if (!cmdHeld && needHold) violate("a command kicked without the MAC held awake");
+		}
 		x.wr = wr;
 		after(20, [this, n] { runQueue(n); });
 	}
@@ -610,6 +688,8 @@ private:
 
 	void answer(uint32_t group, uint32_t op, uint32_t idx, const Bytes &d)
 	{
+		if (cmdOpen && cmdHeld) cmdsHeld++;
+		cmdOpen = false;
 		rxq.push_back({ packet(group, op, 0, idx, d) });
 	}
 
@@ -655,7 +735,7 @@ private:
 		if (group && r16(&b[4]) != len) violate("command 0x%x wide header length %u, %zu bytes follow", op, r16(&b[4]), len);
 		uint32_t id = group == 1 ? op : group << 8 | op;
 		cmdLog.push_back(id);
-		if ((int)id == muteCmd) return;
+		if ((int)id == muteCmd) { cmdOpen = false; return; }     /* the driver gives up on it by and by */
 		if (fwState == 2 && image == 2 && !pagingDone && id != PAGING) {
 			for (auto &s : rt)
 				if (s.addr == SEP_PAGING) { violate("command 0x%x before the paging command", id); pagingDone = true; }

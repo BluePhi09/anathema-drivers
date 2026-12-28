@@ -94,6 +94,12 @@ private:
 	bool capa(unsigned bit) const { return fw.capa[bit / 32] >> (bit % 32) & 1; }
 	void setIntMask(uint32_t m) { intMask = m; wr(CSR_INT_MASK, m); }
 	bool prepareCard8000();
+	/* the 7000 family's side (IwlGen7000.inc) */
+	bool oscCard() const { return f7000 && dev->device < 0x095a; }  /* 7260 and 3160, not the 7265 */
+	uint32_t aliveScd = 0;                          /* the scheduler's memory as the ALIVE notice names it */
+	void apmgStart();
+	void apmgStop();
+	void alive7000(const uint8_t *p, uint32_t n);
 	void stopRxDma8000();
 	bool rxInit8000();
 	void stopCard8000();
@@ -120,6 +126,7 @@ private:
 		kTidNonQos = 0,                         /* IWL_TID_NON_QOS: data; management is IWL_MAX_TID_COUNT */
 	};
 	struct FwSec { uint32_t addr; const uint8_t *data; uint32_t len; };
+	bool loadImage7000(const FwSec *sec, unsigned n);
 	struct PhyDb { uint16_t type, chg, len; uint8_t *data; };
 	struct Rate { uint8_t rate, plcp; bool cck; };  /* rate in 500 kb/s */
 	static const Rate kRates[kMaxRates];
@@ -373,11 +380,15 @@ bool IwlGen1Backend::nicInit()
 	}
 	wr(CSR_INT, 0xffffffff);
 	swReset();
+	if (f7000)
+		setBit(CSR_GIO_CHICKEN_BITS, CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER);
 	apmInit();
 	if (!wakeMac()) {
 		LOG("MAC clock not ready (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
 		return false;
 	}
+	if (f7000)
+		apmgStart();
 	fwDead = false;
 	if (f8000) {
 		setIntMask(CSR_INT_BIT_RF_KILL);        /* iwm_enable_rfkill_int */
@@ -400,11 +411,13 @@ bool IwlGen1Backend::nicInit()
 	    CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP | CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH |
 	    CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI | CSR_HW_IF_CONFIG_REG_BIT_MAC_SI);
 	/* the 8000 family's CSR_HW_REV has the step in its two low bits; the register wants it two bits up, the dash 0 */
-	cfg |= (f8000 ? (cStep ? SILICON_C_STEP : hwRev & 3) << 2 : hwRev & CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH) |
+	cfg |= (f8000 && !f7000 ? (cStep ? SILICON_C_STEP : hwRev & 3) << 2 : hwRev & CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH) |
 	    FW_PHY_CFG_RADIO_TYPE(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE |
 	    FW_PHY_CFG_RADIO_STEP(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_STEP |
 	    FW_PHY_CFG_RADIO_DASH(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_DASH;
 	wr(CSR_HW_IF_CONFIG_REG, cfg);
+	if (f7000)      /* the radio must not be left without power by an early reset of the platform (iwm_nic_config) */
+		setPrph(APMG_PS_CTRL_REG, APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS, 0);
 
 	if (f8000 ? !rxInit8000() : !rxInitMq())
 		return false;
@@ -523,6 +536,8 @@ bool IwlGen1Backend::loadImage()
 		}
 		sec = rt;
 	}
+	if (f7000)
+		return loadImage7000(sec, n);
 	wrPrph(RELEASE_CPU_RESET, RELEASE_CPU_RESET_BIT);
 	if (!loadSections(sec, n, 1, &first) || !loadSections(sec, n, 2, &first))
 		return false;
@@ -534,6 +549,7 @@ bool IwlGen1Backend::loadImage()
 bool IwlGen1Backend::transInit()
 {
 	alive = false;
+	aliveScd = 0;
 	if (!nicInit())
 		return false;
 	return loadImage();
@@ -584,7 +600,7 @@ void IwlGen1Backend::transStop()
 /* iwm_post_alive: the scheduler's state in SRAM cleared, the byte-count table, the command queue, the DMA channels */
 bool IwlGen1Backend::postAlive()
 {
-	scdBase = rdPrph(SCD_SRAM_BASE_ADDR);
+	scdBase = aliveScd ? aliveScd : rdPrph(SCD_SRAM_BASE_ADDR);
 	writeSram(scdBase + SCD_CONTEXT_MEM_LOWER_BOUND, nullptr,
 	    (SCD_TRANS_TBL_MEM_UPPER_BOUND - SCD_CONTEXT_MEM_LOWER_BOUND) / 4);
 	wrPrph(SCD_DRAM_BASE_ADDR, (uint32_t)(scdBc.pa >> 10));
@@ -599,6 +615,8 @@ bool IwlGen1Backend::postAlive()
 		    FH_TCSR_TX_CONFIG_REG_VAL_DMA_CREDIT_ENABLE);
 	setBit(FH_TX_CHICKEN_BITS_REG, FH_TX_CHICKEN_BITS_SCD_AUTO_RETRY_EN);
 	releaseNic();
+	if (f7000)                                      /* the link may use L1 again */
+		setPrph(APMG_PCIDEV_STT_REG, 0, APMG_PCIDEV_STT_VAL_L1_ACT_DIS);
 	return true;
 }
 
@@ -752,6 +770,10 @@ void IwlGen1Backend::handlePacket(const uint8_t *pkt, uint32_t len)
 			}
 			break;
 		case WIDE_ID(LEGACY_GROUP, UCODE_ALIVE_NTFY):
+			if (f7000) {
+				alive7000(p, n);
+				return;
+			}
 			/* version 3: one LMAC (48 bytes from byte 4), then the UMAC's versions and error table */
 			IwlBackend::handlePacket(pkt, len);
 			umacErrTable = n >= 64 ? le32(p + 60) : 0;
@@ -915,6 +937,10 @@ int IwlGen1Backend::waitAlive(const char *what)
 {
 	if (waitEvents(EV_ALIVE | EV_FW_ERROR, 2000) & EV_ALIVE)
 		return kWiFiOK;
+	if (f7000) {                                    /* no secure boot, no registers of it */
+		LOG("no ALIVE from the %s image (GP_CNTRL 0x%08x)", what, rd(CSR_GP_CNTRL));
+		return kWiFiErrIO;
+	}
 	LOG("no ALIVE from the %s image (GP_CNTRL 0x%08x, secure boot CPU1 0x%x CPU2 0x%x)", what, rd(CSR_GP_CNTRL),
 	    rdPrph(SB_CPU_1_STATUS), rdPrph(SB_CPU_2_STATUS));
 	return kWiFiErrIO;

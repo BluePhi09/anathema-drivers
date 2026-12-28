@@ -577,6 +577,27 @@ static_assert(__builtin_offsetof(struct iwl_scan_req_umac_v8, direct_scan) == 10
 #define HW_STEP_LOCATION_BITS           24
 #define SILICON_C_STEP                  2u
 
+/* ---- the 7000 family (7260, 3160, 7265) ---- */
+#define CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER 0x20000000
+#define IWL_HOST_INT_OPER_MODE          0x80000000u     /* in CSR_INT_COALESCING */
+/* the power management block */
+#define APMG_CLK_EN_REG                 0x3004
+#define APMG_CLK_DIS_REG                0x3008
+#define APMG_PS_CTRL_REG                0x300c
+#define APMG_PCIDEV_STT_REG             0x3010
+#define APMG_RTC_INT_STT_REG            0x301c
+#define APMG_CLK_VAL_DMA_CLK_RQT        0x00000200
+#define APMG_PS_CTRL_EARLY_PWR_OFF_RESET_DIS 0x00400000
+#define APMG_PS_CTRL_MSK_PWR_SRC        0x03000000      /* 0: VMAIN */
+#define APMG_PCIDEV_STT_VAL_L1_ACT_DIS  0x00000800
+#define APMG_RTC_INT_STT_RFKILL         0x10000000
+#define OSC_CLK                         0xa04068
+#define OSC_CLK_FORCE_CONTROL           0x8
+/* UCODE_ALIVE_NTFY of these firmware versions: struct iwm_alive_resp_v1, _v2, _v3 */
+#define ALIVE_RESP_V1_LEN               44
+#define ALIVE_RESP_V2_LEN               64
+#define ALIVE_RESP_V3_LEN               68
+
 #define REPLY_RX_PHY_CMD                0xc0
 #define TIME_QUOTA_CMD                  0x2c
 #define IWL_MAX_QUOTA                   128

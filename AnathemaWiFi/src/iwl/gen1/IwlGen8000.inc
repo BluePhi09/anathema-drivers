@@ -94,6 +94,8 @@ void IwlGen1Backend::stopCard8000()
 		releaseNic();
 	}
 	stopRxDma8000();
+	if (f7000)
+		apmgStop();
 	releaseNic();
 	setBit(CSR_DBG_LINK_PWR_MGMT_REG, CSR_RESET_LINK_PWR_MGMT_DISABLED);
 	setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE | CSR_HW_IF_CONFIG_REG_ENABLE_PME);
@@ -199,6 +201,8 @@ bool IwlGen1Backend::rxInit8000()
 	wr(FH_MEM_RCSR_CHNL0_CONFIG_REG, FH_RCSR_RX_CONFIG_8000);
 	wr8(CSR_INT_COALESCING, IWL_HOST_INT_TIMEOUT_DEF);
 	releaseNic();
+	if (oscCard())
+		setBit(CSR_INT_COALESCING, IWL_HOST_INT_OPER_MODE);
 	wr(FH_RSCSR_CHNL0_WPTR, 8);
 	return true;
 }

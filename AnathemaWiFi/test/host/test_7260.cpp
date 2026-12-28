@@ -74,6 +74,7 @@ struct Card {
 		kitOnLog = [](const char *l) { it()->log += l; };
 		hw.init = initList[k]; hw.rt = rtList[k]; hw.nScanChannels = 40;
 		hw.hwRev = hwRev ? hwRev : kinds[k].hwRev;
+		hw.fam7000 = true; hw.osc = k < 2;
 		static uint8_t none[0x2000];
 		kitRegs = none; kitRegsLen = sizeof none;       /* the card's BAR is 8 KiB; nothing reads this memory */
 		pci = new IOPCIDevice;
@@ -127,11 +128,68 @@ static void dCard()
 	}
 }
 
+/* power, one image, its ALIVE, the scheduler, off again: 0 if all of it went */
+static int image(Card &c, bool init)
+{
+	c.b->bootInit = init;
+	if (!c.b->allocRings()) return 1;
+	int r = !c.b->transInit() ? 2 : c.b->waitAlive(init ? "INIT" : "runtime") ? 3 : !c.b->postAlive() ? 4 : 0;
+	c.b->transStop();
+	return r;
+}
+static void images()
+{
+	for (int k = 0; k < kKinds; k++) for (int form = 0; form < 3; form++) {
+		static const size_t len[] = { 44, 64, 68 };
+		what = std::string("both images of the ") + kinds[k].name + ", ALIVE of " + std::to_string(len[form]) + " bytes";
+		Card c(k); if (!c.b) { T(false, "no backend"); return; }
+		c.hw.aliveLen = len[form]; c.hw.scdRegister = false;
+		for (int round = 0; round < 2; round++) for (bool init : { true, false }) {
+			int r = image(c, init);
+			T(!r, "%s: step %d failed", init ? "INIT" : "runtime", r);
+			c.hw.initRan = true;            /* the fake wants the order; nothing was calibrated here */
+			T(c.b->lmacErrTable == 0x800100 && c.b->umacErrTable == (form ? 0x800300u : 0u) && c.b->scdBase == 0x800000, "tables 0x%x 0x%x, scheduler 0x%x", c.b->lmacErrTable, c.b->umacErrTable, c.b->scdBase);
+		}
+		T(c.hw.alives == 4 && c.log.find("ALIVE (17.1") != std::string::npos, "%d images alive", c.hw.alives);
+		c.rules();
+	}
+}
+/* one thing goes wrong, the driver says no in good order, and the next start works */
+template <class F> static void once(const char *name, F knob, int step)
+{
+	what = name;
+	Card c; if (!c.b) { T(false, "no backend"); return; }
+	knob(c.hw);
+	int r = image(c, true);
+	T(r == step, "failed at step %d, not %d", r, step);
+	T(!c.b->alive, "alive");
+	c.hw.failChunk = 0; c.hw.noAlive = false; c.hw.cardGone = false; c.hw.aliveLen = 68; c.hw.aliveStatus = f8265reg::ALIVE_OK;
+	c.b->events = 0; c.b->fwDead = false;
+	r = image(c, true);
+	T(r == 0, "afterwards step %d", r);
+	c.rules();
+}
+static void badImages()
+{
+	once("a chunk that never loads", [](Fake8265 &h) { h.failChunk = 3; }, 2);
+	once("no ALIVE", [](Fake8265 &h) { h.noAlive = true; }, 3);
+	once("ALIVE that says no", [](Fake8265 &h) { h.aliveStatus = 0xbadd; }, 3);
+	once("ALIVE of no known form", [](Fake8265 &h) { h.aliveLen = 60; }, 3);
+	once("ALIVE of two bytes", [](Fake8265 &h) { h.aliveLen = 2; }, 3);
+	once("ALIVE of no bytes", [](Fake8265 &h) { h.aliveLen = 0; }, 3);
+	once("the card is gone", [](Fake8265 &h) { h.cardGone = true; }, 2);
+	what = "an image without sections";
+	Card c; if (!c.b) { T(false, "no backend"); return; }
+	c.b->initSec[0].addr = 0xffffcccc;
+	T(image(c, true) == 2, "started");
+	c.rules();
+}
+
 /* a name: that test only, with the driver's log; "list": the names */
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
-		{ "optIn", optIn }, { "dCard", dCard },
+		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages },
 	};
 	int ran = 0;
 	kitQuiet = argc < 2;
