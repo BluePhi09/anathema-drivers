@@ -2189,6 +2189,7 @@ dvm_cmd_done(struct iwn_softc *sc, const struct iwn_rx_desc *desc)
 	if ((desc->qid & 0xf) != DVM_CMD_QUEUE || sc->cmd_done[desc->idx])
 		return;		/* Not a command ack, or one that came twice. */
 	sc->cmd_done[desc->idx] = true;
+	ring->read = (desc->idx + 1) % IWN_TX_RING_COUNT;	/* (stuck() sees from it that answers come) */
 	if (ring->queued > 0)
 		ring->queued--;
 	for (i = 0; i < DVM_CMD_BUFS; i++)
@@ -2430,7 +2431,7 @@ dvm_look(struct iwn_softc *sc)
 }
 
 /*
- * RXON as sc->rxon says, and what it wipes in the card: the transmit power and all nodes.
+ * RXON as sc->rxon says, and what it wipes in the card: the transmit power and, unless it joins, all nodes.
  */
 int
 dvm_rxon(struct iwn_softc *sc, bool five)
@@ -2443,6 +2444,8 @@ dvm_rxon(struct iwn_softc *sc, bool five)
 	}
 	if ((error = iwn5000_set_txpower(sc, 0)) != 0)
 		return error;
+	if (sc->rxon.filter & htole32(IWN_FILTER_BSS))	/* joined: the nodes stay, and there is no adding one twice */
+		return 0;
 	return iwn_add_broadcast_node(sc, 0, five ? IWN_RIDX_OFDM6 : IWN_RIDX_CCK1);
 }
 

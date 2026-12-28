@@ -28,6 +28,7 @@
 #include "../rtw89/rtw89_80211.h"
 #include "dvm_hw.h"
 #include "../ath9k/ath9k_rate.h"
+bool dvm_ccmp_open(const u8 key[16], u8 *frame, u32 len);	/* dvm_ccmp.c */
 
 #define LOG(f, a...) rtw_os_log("dvm: " f, ##a)
 
@@ -70,6 +71,7 @@ struct dvm {
 	struct { u16 freq; bool ht; int ht40; } home;
 	struct { int aifs, cw_min, cw_max, txop; } edca[QUEUES];
 	u8 bssid[6], key[16], key_id;
+	u8 many[4][16], many_on;		/* the keys of frames for many, and a bit for each there is */
 	bool key_on, short_slot;
 	struct { u64 tsf, ns; u8 htprot; bool erp, any; u16 interval; } beacon;
 	u16 aid, own_sn, aggr_off;
@@ -537,7 +539,11 @@ void dvm_got_frame(struct iwn_softc *sc, const u8 *d, u32 len, u32 flags)
 			i++;
 		st->rate_idx = (u8)(st->band == NL80211_BAND_2GHZ ? i : max(i - 4, 0));
 	}
-	if (ieee80211_has_protected(h->frame_control) && (flags & IWN_RX_CIPHER_MASK) == IWN_RX_CIPHER_CCMP &&
+	if (len >= 28 && (h->addr1[0] & 1)) {		/* the card has no key for these, whatever it says of them */
+		const u32 hl = ieee80211_hdrlen(h->frame_control);
+		if (ieee80211_has_protected(h->frame_control) && len >= hl + 16 && A->many_on >> (d[hl + 3] >> 6) & 1 && dvm_ccmp_open(A->many[d[hl + 3] >> 6], s->data, len))
+			st->flag |= RX_FLAG_DECRYPTED;
+	} else if (ieee80211_has_protected(h->frame_control) && (flags & IWN_RX_CIPHER_MASK) == IWN_RX_CIPHER_CCMP &&
 	    (flags & (IWN_RX_MPDU_DEC | IWN_RX_MPDU_MIC_OK)) == (IWN_RX_MPDU_DEC | IWN_RX_MPDU_MIC_OK))
 		st->flag |= RX_FLAG_DECRYPTED;
 	fc = le16_to_cpu(h->frame_control);
@@ -1473,6 +1479,8 @@ static int op_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif, stru
 		A->sta = NULL;
 		A->key_on = false;
 		memset(A->key, 0, sizeof A->key);
+		memset(A->many, 0, sizeof A->many);
+		A->many_on = 0;
 		for (int i = 0; i < TIDS; i++) {
 			A->t[i].hold = false;
 			A->t[i].q = Q_BE;
@@ -1491,9 +1499,21 @@ static int op_set_key(struct ieee80211_hw *hw, enum set_key_cmd cmd, struct ieee
 {
 	int error = 0;
 	(void)hw; (void)vif; (void)sta;
-	/* those for many are the station's own work: the card knows one key per station it talks to */
-	if (!(k->flags & IEEE80211_KEY_FLAG_PAIRWISE) || k->cipher != WLAN_CIPHER_SUITE_CCMP || k->keylen != 16)
+	if (k->cipher != WLAN_CIPHER_SUITE_CCMP || k->keylen != 16)
 		return -EOPNOTSUPP;
+	/* the card knows one key per station it talks to; frames for many are opened in dvm_got_frame() */
+	if (!(k->flags & IEEE80211_KEY_FLAG_PAIRWISE)) {
+		if ((u8)k->keyidx > 3)
+			return -EINVAL;
+		k->hw_key_idx = 0;
+		A->many_on &= (u8)~(1u << k->keyidx);
+		memset(A->many[k->keyidx], 0, 16);
+		if (cmd == SET_KEY) {
+			memcpy(A->many[k->keyidx], k->key, 16);
+			A->many_on |= (u8)(1u << k->keyidx);
+		}
+		return 0;
+	}
 	/* what waits under the old key must not go out under none, or a new one. (What is in a ring carries its own) */
 	if (A->key_on) {
 		drop_waiting();

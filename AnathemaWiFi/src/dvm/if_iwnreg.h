@@ -1828,7 +1828,7 @@ static const struct iwn_rate {
 };
 
 /* Convert an MCS index into an iwn_rates[] index. */
-const int iwn_mcs2ridx[] = { 4, 6, 7, 8, 9, 10, 11, 12 };
+static const int iwn_mcs2ridx[] = { 4, 6, 7, 8, 9, 10, 11, 12 };
 
 #define IWN4965_MAX_PWR_INDEX	107
 
@@ -2097,10 +2097,10 @@ static const char * const iwn_fw_errmsg[] = {
 	bus_space_read_4((sc), (reg))
 
 #define IWN_WRITE(sc, reg, val)						\
-	(*(volatile uint32_t *)((sc)->regs + (reg)) = (val))
+	writel((val), (sc)->regs + (reg))
 
 #define IWN_WRITE_1(sc, reg, val)					\
-	(*(volatile uint8_t *)((sc)->regs + (reg)) = (val))
+	writeb((val), (sc)->regs + (reg))
 
 #define IWN_SETBITS(sc, reg, mask)					\
 	IWN_WRITE(sc, reg, IWN_READ(sc, reg) | (mask))

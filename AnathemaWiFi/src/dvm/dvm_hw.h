@@ -165,7 +165,7 @@ struct iwn_softc {
 
 static inline uint32_t bus_space_read_4(struct iwn_softc *sc, uint32_t reg)
 {
-	uint32_t v = *(volatile uint32_t *)(sc->regs + reg);
+	uint32_t v = readl(sc->regs + reg);
 	if (v == 0xffffffff && reg == IWN_GP_CNTRL)
 		sc->gone = true;		/* this one is never all ones */
 	return v;
