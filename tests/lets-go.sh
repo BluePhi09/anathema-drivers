@@ -28,7 +28,7 @@ while IFS= read -r f; do
 		{ echo "$f: closes its device only in stop()"; bad=1; }
 done < <(grep -rlE --include='*.cpp' -e '->open\(this' Anathema*/)
 # Unloaded by hand, a card on bus 0 is found again only if detach() asks for the reset macOS has marked (shared/pci_again.h)
-for d in RE RGE IGC EM GbE ALC AQ BGE MSK VMX; do
+for d in RE RGE IGC EM GbE ALC AQ BGE MSK VMX I2CHID; do
 	grep -A3 'void detach(IOService \*provider) override' "Anathema$d/Anathema$d.cpp" | grep -q 'anaPCIAgain(this, provider)' ||
 		{ echo "Anathema$d: every second load by hand finds no card on bus 0"; bad=1; }
 done

@@ -28,6 +28,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "i2chid.h"
+#include "../shared/pci_again.h"
 #include "apple_trackpad.h"
 #include "touch_track.h"
 #include "touch_again.h"
@@ -988,6 +989,10 @@ public:
     void stop(IOService *provider) override {
         PMstop();
         IOService::stop(provider);
+    }
+    void detach(IOService *provider) override {
+        IOService::detach(provider);
+        anaPCIAgain(this, provider);        // else every second load by hand finds no Intel controller
     }
     // here and not in stop: a start that failed comes only here, and until now somebody may read the counts
     void free() override {
