@@ -15,7 +15,7 @@ static bool refused(const char *what) { if (!failAt || --failAt) return false; f
 
 typedef int IOReturn; typedef uint32_t IOOptionBits, UInt32; typedef uint8_t UInt8; typedef int32_t SInt32; typedef uint64_t UInt64; typedef size_t vm_size_t;
 typedef uint64_t clock_sec_t; typedef uint32_t clock_nsec_t, clock_usec_t; typedef int IOHIDReportType;
-enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotFound, kIOReturnNotResponding, kIOReturnTimeout, kIOReturnNoMemory };
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported, kIOReturnNotFound, kIOReturnNotResponding, kIOReturnTimeout, kIOReturnNoMemory, kIOReturnNotReady };
 enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, IOPMAckImplied = 0, kIORegistryIterateRecursively = 1,
        kIOACPIMessageDeviceNotification = 77, kIOACPIAddressSpaceIDEmbeddedController = 3, kIODirectionOut = 2, kIOHIDReportTypeInput = 0,
        kIODisplayPowerStateOff = 0, kIODisplayPowerStateMinUsable, kIODisplayPowerStateOn, kIOPMClamshellClosed = 1, kIOPMClamshellOpened = 2,
@@ -89,6 +89,7 @@ struct IOService : IORegistryEntry {
     virtual IOReturn setPowerState(unsigned long, IOService *) { return 0; }
     virtual IOReturn message(UInt32, IOService *, void * = nullptr) { return kIOReturnUnsupported; }
     virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
+    virtual IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
     void registerService() {}
     void PMinit() { powerTree.insert(this); } void PMstop() { powerTree.erase(this); }
     void joinPMtree(IOService *) {} void makeUsable() {} void registerPowerDriver(IOService *, IOPMPowerState *, unsigned) {}
@@ -201,10 +202,10 @@ int main()
     every<AnathemaButtons>("buttons", panel);
     auto *b = new AnathemaButtons; b->start(panel);
     auto look = [&](int want, const char *what) { reports = 0; b->poll(); if (reports != want) { printf("  FAILED: buttons, %s: %d reports\n", what, reports); bad++; } };
-    pm1 = 0x100; look(0, "pressed before the start"); pm1 = 0x100; look(2, "a press"); look(0, "once only");
-    pm1 = 0x200; look(2, "Sleep");
-    b->setPowerState(0, nullptr); pm1 = 0x100; look(0, "while asleep");
-    b->setPowerState(1, nullptr); look(0, "the press that woke it"); pm1 = 0x100; look(2, "the first after a sleep"); if (pm1on != 0x300) { printf("  FAILED: buttons, events on: %x\n", pm1on); bad++; }
+    pm1 = 0x100; look(0, "pressed before the start"); pm1 = 0x100; look(1, "a press"); look(0, "still held"); look(0, "still held"); look(1, "let go"); look(0, "once only");
+    pm1 = 0x200; look(1, "Sleep");
+    b->setPowerState(0, nullptr); pm1 = 0x100; look(0, "while asleep"); look(0, "while asleep"); look(0, "while asleep");
+    b->setPowerState(1, nullptr); look(1, "let go at the wake, and the press that woke it is none"); pm1 = 0x100; look(1, "the first after a sleep"); if (pm1on != 0x300) { printf("  FAILED: buttons, events on: %x\n", pm1on); bad++; }
     fadt->b[112] = 0x30; if ((new AnathemaButtons)->start(panel)) { puts("  FAILED: started without buttons"); bad++; }
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;

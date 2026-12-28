@@ -28,5 +28,12 @@ arm(h, again); =>;
 flags & 1u << 20 =>false
 || size < 4 =>
 length < 116 =>length < 90
+kSleep = 750 =>kSleep = 0
+kSleep = 750 =>kSleep = 1500
+kDialog = 2000 =>kDialog = 750
+canSleep ? kSleep : kDialog =>kSleep
+        down = pressed; =>        down |= kButtonPower;
+if (down) { =>if (down && !pressed) {
+down = 0; left = 0; return was; =>left = 0; return was;
 M
 echo "every mistake noticed"

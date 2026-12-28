@@ -647,13 +647,11 @@ public:
     OSNumber *newVendorIDNumber() const override { return OSNumber::withNumber(0x1209, 32); }
     OSNumber *newProductIDNumber() const override { return OSNumber::withNumber(0xa703, 32); }
     OSNumber *newLocationIDNumber() const override { return OSNumber::withNumber(0x41435049, 32); }
-    void press(uint8_t keys) {
-        const uint8_t reports[2] = {keys, 0};
-        for (const uint8_t &report : reports) {
-            IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(&report, 1, kIODirectionOut);
-            if (d) { handleReport(d, kIOHIDReportTypeInput, 0); d->release(); }
-        }
+    void hold(uint8_t keys) {           // until the next call
+        IOBufferMemoryDescriptor *d = IOBufferMemoryDescriptor::withBytes(&keys, 1, kIODirectionOut);
+        if (d) { handleReport(d, kIOHIDReportTypeInput, 0); d->release(); }
     }
+    void press(uint8_t keys) { hold(keys); hold(0); }
     static AnathemaHotKeys *publish(IOService *on) {
         AnathemaHotKeys *h = OSTypeAlloc(AnathemaHotKeys);
         if (h && h->init()) {
@@ -676,6 +674,7 @@ class AnathemaButtons : public AnathemaPolled {
     OSDeclareDefaultStructors(AnathemaButtons)
     enum { kEvery = 250 };          // ms. A press latches, so none is lost in between
     FixedButtons buttons;
+    ButtonHold held;
     AnathemaHotKeys *keys;
     bool asleep;
     volatile bool fresh;            // just started or woken: what is latched is old
@@ -683,11 +682,17 @@ class AnathemaButtons : public AnathemaPolled {
 protected:
     void poll() override {
         if (asleep) return;
-        if (fresh) { fresh = false; buttons.woke(*this); return; }
+        if (fresh) { fresh = false; buttons.woke(*this); if (held.letGo()) tell(); return; }
         const uint16_t pressed = buttons.poll(*this);
+        if (held.tick(pressed, kEvery, canSleep())) tell();
         if (!pressed) return;
         IOLog("AnathemaButtons:%s%s pressed\n", pressed & kButtonPower ? " power" : "", pressed & kButtonSleep ? " sleep" : "");
-        keys->press((pressed & kButtonPower ? AnathemaHotKeys::kPower : 0) | (pressed & kButtonSleep ? AnathemaHotKeys::kSleep : 0));
+    }
+    void tell() { keys->hold((held.down & kButtonPower ? AnathemaHotKeys::kPower : 0) | (held.down & kButtonSleep ? AnathemaHotKeys::kSleep : 0)); }
+    // the question IOPMrootDomain asks; no answer: another platform driver, take it that it can
+    bool canSleep() {
+        IOService *platform = getPlatform();
+        return platform->callPlatformFunction("IOPMSetSleepSupported", false, nullptr, nullptr, nullptr, nullptr) != kIOReturnNotReady;
     }
 public:
     uint16_t in(uint16_t port) { return inw_(port); }
@@ -699,6 +704,7 @@ public:
         OSDictionary *tables = wanted ? OSDynamicCast(OSDictionary, getPlatform()->getProperty("ACPI Tables")) : nullptr;
         OSData *fadt = tables ? OSDynamicCast(OSData, tables->getObject("FACP")) : nullptr;
         buttons = FixedButtons();
+        held = ButtonHold();
         if (!fadt || !buttons.take((const uint8_t *)fadt->getBytesNoCopy(), fadt->getLength())) return false;
         if (!AnathemaPolled::start(provider)) return false;
         keys = AnathemaHotKeys::publish(this);

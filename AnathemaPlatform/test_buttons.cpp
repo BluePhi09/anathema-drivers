@@ -64,6 +64,13 @@ int main() {
     FixedButtons x; t[148] = 1; put(t + 152, 0x1800);
     ok(x.take(t, 244) && x.status[0] == 0x1800, "the wide address counts before the old one");
     FixedButtons m; memset(t + 56, 0, 8); t[148] = 0; ok(!m.take(t, 244), "registers in memory: left alone");
+    for (int sleeps = 0; sleeps < 2; sleeps++) {        // how long macOS sees a press: under 350 ms is none, over 1500 ms the dialog
+        ButtonHold h; int ms = 0, changes = h.tick(kButtonPower, 250, sleeps) && h.down == kButtonPower;
+        while (ms < 5000 && h.down) { ms += 250; changes += h.tick(ms == 250 ? kButtonPower : 0, 250, sleeps); }
+        ok(changes == 2 && (sleeps ? ms > 500 && ms < 1250 : ms >= 1750 && ms < 3000), sleeps ? "held as long as it takes to sleep" : "a PC that can't sleep: as long as it takes to be asked");
+        ok(!h.tick(0, 250, sleeps) && h.tick(kButtonSleep, 250, sleeps) && h.down == kButtonSleep, "and the next press counts");
+        ok(h.letGo() && !h.down && !h.letGo() && !h.tick(0, 250, sleeps), "let go at once, and once");
+    }
     puts(bad ? "buttons: FAILED" : "buttons: ok");
     return bad != 0;
 }
