@@ -101,6 +101,7 @@ int qwx_card_intr(struct qwx_softc *c)
 const uint8_t *qwx_card_mac(struct qwx_softc *) { static uint8_t m[6]; return m; }
 const char *qwx_card_name(struct qwx_softc *) { return ""; }
 int qwx_card_rssi(struct qwx_softc *) { return {}; }
+void qwx_card_counts(struct qwx_softc *, struct qwx_counts *c, int) { if (c) *c = {}; }
 void qwx_card_scan_abort(struct qwx_softc *) { }
 void qwx_card_set_country(struct qwx_softc *, const char cc[2]) { }
 void qwx_card_timeouts(struct qwx_softc *, uint64_t now_ms) { }
