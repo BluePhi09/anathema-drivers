@@ -7,8 +7,10 @@
 // address. The kernel restores the CPU, its local APIC, MTRRs and time base; everything else of the platform is ours.
 #include "anacpi.h"
 #include "sleep_guard.h"
+#include "wake_light.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/pexpert.h>
 #include <machine/machine_routines.h>
 extern "C" {
 #include "acpi.h"
@@ -199,6 +201,38 @@ static void stayAwake(thread_call_param_t, thread_call_param_t) {
 }
 static void tried(bool slept) { if (gGuard.tried(slept) && gStayAwake) thread_call_enter(gStayAwake); }
 
+// A full wake ends the rest of the display's dark time (wake_light.h says why there is one) and reports the user again.
+// IORequestIdle = false is the display driver's own way to do both. anwakelight=0 leaves it out.
+static_assert(WakeLight::kGraphics == (uint32_t)kIOPMSystemCapabilityGraphics && WakeLight::kDidChange == (uint32_t)kIOPMSystemCapabilityDidChange, "RootDomain.h");
+static thread_call_t gLight;
+static void light(thread_call_param_t, thread_call_param_t) {
+    OSDictionary *match = IOService::serviceMatching("IODisplayWrangler");
+    IOService *displays = match ? IOService::copyMatchingService(match) : NULL;
+    OSDictionary *awake = OSDictionary::withCapacity(1);
+    if (displays && awake && awake->setObject("IORequestIdle", kOSBooleanFalse)) {
+        unsigned before = displays->getPowerState();
+        IOReturn r = displays->setProperties(awake);
+        IOLog("AnathemaACPI: full wake, the display was at %u, its dark time is ended (0x%x)\n", before, r);
+    }
+    OSSafeReleaseNULL(awake);
+    OSSafeReleaseNULL(displays);
+    OSSafeReleaseNULL(match);
+}
+static bool isTrue(IOService *s, const char *key) {
+    OSObject *o = s->copyProperty(key);
+    bool yes = o == kOSBooleanTrue;
+    OSSafeReleaseNULL(o);
+    return yes;
+}
+static IOReturn capabilityChanged(void *, void *, UInt32 message, IOService *, void *argument, vm_size_t) {
+    if (message != kIOMessageSystemCapabilityChange || !argument) return kIOReturnUnsupported;
+    const IOPMSystemCapabilityChangeParameters *c = (const IOPMSystemCapabilityChangeParameters *)argument;
+    IOService *root = IOService::getPMRootDomain();
+    bool lid = isTrue(root, "AppleClamshellState") && isTrue(root, "AppleClamshellCausesSleep");
+    if (WakeLight::endsDarkTime(c->changeFlags, c->fromCapabilities, c->toCapabilities, lid)) thread_call_enter(gLight);
+    return kIOReturnSuccess;
+}
+
 void AnathemaPlatform::startSleep(void) {
     UINT8 a, b;
     // PM1 control in memory space would need a mapping made with interrupts off (AcpiOsReadMemory): not attempted
@@ -207,6 +241,10 @@ void AnathemaPlatform::startSleep(void) {
     gCanSleep = machine && anacpiHasS3Block();
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
     gStayAwake = thread_call_allocate(stayAwake, NULL);
+    uint32_t lightOn = 1;
+    PE_parse_boot_argn("anwakelight", &lightOn, sizeof(lightOn));
+    if (lightOn && (!(gLight = thread_call_allocate(light, NULL)) || !registerPrioritySleepWakeInterest(capabilityChanged, this)))
+        IOLog("AnathemaACPI: a wake can't be reported to the display\n");
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
     for (unsigned i = 0; i < gWakeCount; i++)
         IOLog("AnathemaACPI: %s can wake the machine (GPE 0x%x)%s\n", gWake[i].name, (unsigned)gWake[i].gpe, gWake[i].enabled ? ", enabled" : "");
