@@ -13,3 +13,6 @@ uefi-raw = "0.18"
 name = "radeon-gop"
 path = "src/main.rs"
 test = false
+
+# Our main repository keeps the drivers inside another cargo workspace.
+[workspace]
