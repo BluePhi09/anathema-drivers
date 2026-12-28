@@ -8,7 +8,8 @@
 #ifndef ATH10K_NAMES_H
 #define ATH10K_NAMES_H
 #define RTW_LOG_NAME "ath10k"
-#define ANX_RTW_PROTECTS false			/* protected management frames and WPA3: not tried with these cards yet */
+#define ANX_RTW_PROTECTS false			/* protected management frames and WPA3: the firmware decides, and it isn't known before the first start (powerOn() in Ath10kBackend.cpp) */
+#define RTW_CARD_SEALS_MGMT 1			/* the firmware seals and opens them */
 #define rtw_sta_protect a10_rtw_sta_protect
 #define rtw_sta_set_mgmt_key a10_rtw_sta_set_mgmt_key
 /* fields ath10k uses and Realtek's drivers don't (../rtw89/rtw89_80211.h). The station code sees them too: the same layout everywhere */

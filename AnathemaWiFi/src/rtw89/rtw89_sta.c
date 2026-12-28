@@ -761,6 +761,9 @@ static void listen_for_ap(void)
 	}
 }
 
+#ifndef RTW_CARD_SEALS_MGMT
+#define RTW_CARD_SEALS_MGMT 0		/* 1: the card seals protected management frames itself, with the pairwise key it has */
+#endif
 static int tx_mgmt(u16 fc, const u8 *body, size_t len)
 {
 	struct sk_buff *s;
@@ -777,8 +780,14 @@ static int tx_mgmt(u16 fc, const u8 *body, size_t len)
 			kfree_skb(s);
 			return -ENOTCONN;
 		}
-		skb_put(s, ANX_CCMP_MORE);
-		anx_ccmp_mgmt_seal(S.ptk->key, (u64)atomic64_inc_return(&S.ptk->tx_pn), s->data, 24 + len);
+		if (RTW_CARD_SEALS_MGMT) {
+			/* the packet number in front of the body, and the rest is the card's: its driver leaves room for the MIC */
+			skb_put(s, 8);
+			anx_ccmp_mgmt_number((u64)atomic64_inc_return(&S.ptk->tx_pn), s->data, 24 + len);
+		} else {
+			skb_put(s, ANX_CCMP_MORE);
+			anx_ccmp_mgmt_seal(S.ptk->key, (u64)atomic64_inc_return(&S.ptk->tx_pn), s->data, 24 + len);
+		}
 	}
 	s->priority = 7;
 	return tx_now(s, NULL);
@@ -2556,6 +2565,7 @@ int rtw_sta_protect(void)
 	ENTER();
 	if (S.joined && !S.ptk) {
 		anx_pmf_start(&S.pmf, S.vif->addr, S.sta->addr, 1);
+		S.sta->mfp = true;		/* (for drivers that tell the card with the association) */
 		r = 0;
 	}
 	LEAVE();

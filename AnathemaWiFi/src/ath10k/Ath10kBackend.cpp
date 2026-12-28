@@ -9,6 +9,8 @@
 #define RTW_OTHER_CARDS
 #include "../rtw89/Rtw89Backend.cpp"
 
+extern "C" bool ath10k_protects(void);		/* ath10k_card.c */
+
 namespace {
 /* A QCA6174 says which revision it is only once it is awake, and the number of the device doesn't tell. So the files of both have to be
  * there. Names: shared/fw_file.h knows no folders (ath10k_request_firmware() in ath10k_os.c) */
@@ -35,14 +37,18 @@ public:
 		strlcpy(version, v ? v + 1 : "ath10k", sizeof version);
 		strlcpy(c->firmware, version, sizeof c->firmware);
 	}
+	/* WPA3 and protected management frames: off in attach(), and on once the firmware's file has said that it can. The front end asks for
+	 * the card's abilities after powerOn(), also after one that ends at the radio switch */
+	void firmwareKnown() { allowWpa3(ath10k_protects()); }
 	int powerOn() override
 	{
 		bool was = isPoweredOn();
 		int r = Ath10kBackend::powerOn();
+		firmwareKnown();
 		WiFiCapabilities c;
 		getCapabilities(&c);
 		if (!was)
-			LOG("%s, firmware %s: %s", c.chip, c.firmware, r ? "did not start" : "started");
+			LOG("%s, firmware %s: %s%s", c.chip, c.firmware, r ? "did not start" : "started", r || ath10k_protects() ? "" : "; no WPA3 with this card's firmware");
 		return r;
 	}
 private:
