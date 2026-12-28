@@ -102,11 +102,12 @@ static void addWorker(int n)
 /* all under gPastLock */
 static struct btsleep gSleep;
 static IOUSBHostDevice *gOut;           /* the adapter the service has, retained: one at a time, the service takes one */
-static bool gGuard, gPull;              /* the thread below runs; it shall take gOut away and answer gAck */
-static void *gAck;
+static bool gGuard, gPull, gPulling;    /* the thread below runs; it shall take gOut away; it is at it */
+static void *gAck;                      /* macOS waits for that with the sleep */
 enum { kAckMs = 5000, kPullMs = 2500, kGuardMs = 60000 };
 
-static IOReturn sleepHeard(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t)
+/* told twice: with everyone (`last` null), when a sleep can still be called off, and with the priority clients, when it can't */
+static IOReturn sleepHeard(void *last, void *, UInt32 type, IOService *, void *arg, vm_size_t)
 {
 	if (type != kIOMessageSystemWillSleep && type != kIOMessageSystemWillNotSleep && type != kIOMessageSystemHasPoweredOn)
 		return kIOReturnUnsupported;
@@ -114,11 +115,16 @@ static IOReturn sleepHeard(void *, void *, UInt32 type, IOService *, void *arg, 
 	bool there = gOut && !gOut->isInactive();
 	if (type != kIOMessageSystemWillSleep)
 		btsleep_up(&gSleep, type == kIOMessageSystemHasPoweredOn, there);
-	else if (gGuard && btsleep_down(&gSleep, there, nowMs()) && arg) {
-		auto *note = (IOPowerStateChangeNotification *)arg;
-		gPull = true;
-		gAck = note->powerRef;
-		note->returnValue = kAckMs * 1000;      /* at most: macOS sleeps without our answer then */
+	else if (gGuard)
+		btsleep_down(&gSleep, there, nowMs());
+	if (type == kIOMessageSystemWillSleep && gGuard && last && arg) {
+		if (btsleep_take(&gSleep, true, nowMs()))
+			gPull = true;
+		if (gPull || gPulling) {
+			auto *note = (IOPowerStateChangeNotification *)arg;
+			gAck = note->powerRef;
+			note->returnValue = kAckMs * 1000;      /* at most: macOS sleeps without our answer then */
+		}
 	}
 	IOLockWakeup(gPastLock, &gSleep, false);
 	IOLockUnlock(gPastLock);
@@ -153,21 +159,26 @@ static void takeAway(IOUSBHostDevice *d)
 /* runs while the service has an adapter, and a minute longer; the kext stays loaded that long */
 static void guard(void *, wait_result_t)
 {
-	IONotifier *n = registerSleepWakeInterest(sleepHeard, nullptr);
+	IONotifier *n = registerSleepWakeInterest(sleepHeard, nullptr), *l = registerPrioritySleepWakeInterest(sleepHeard, &gSleep);
 	uint64_t none = 0;
 	IOLockLock(gPastLock);
-	while (n) {
+	while (n && l) {
 		IOUSBHostDevice *d = gOut;
+		if (!gPull && btsleep_take(&gSleep, false, nowMs()))
+			gPull = true;
 		if (gPull || (d && d->isInactive())) {
-			bool pull = gPull;
-			void *ack = gAck;
+			bool pull = gPulling = gPull;
 			gPull = false;
-			gAck = nullptr;
 			gOut = nullptr;
 			IOLockUnlock(gPastLock);
 			if (pull && d)
 				takeAway(d);
-			if (pull)
+			IOLockLock(gPastLock);
+			void *ack = gAck;
+			gAck = nullptr;
+			gPulling = false;
+			IOLockUnlock(gPastLock);
+			if (ack)
 				acknowledgeSleepWakeNotification(ack);
 			OSSafeReleaseNULL(d);
 			IOLockLock(gPastLock);
@@ -180,7 +191,7 @@ static void guard(void *, wait_result_t)
 		else if (nowMs() - none > kGuardMs)
 			break;
 		uint64_t end;
-		clock_interval_to_deadline(gOut ? 30000 : 5000, kMillisecondScale, &end);
+		clock_interval_to_deadline(gSleep.pending ? 200 : gOut ? 30000 : 5000, kMillisecondScale, &end);
 		IOLockSleepDeadline(gPastLock, &gSleep, end, THREAD_UNINT);
 	}
 	gGuard = false;                 /* from here sleepHeard() asks for nothing */
@@ -189,7 +200,9 @@ static void guard(void *, wait_result_t)
 	IOLockUnlock(gPastLock);
 	if (n)
 		n->remove();
-	else
+	if (l)
+		l->remove();
+	if (!n || !l)
 		LOG("not told of sleep, Bluetooth may be dead after one");
 	OSSafeReleaseNULL(d);
 	OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
