@@ -380,7 +380,8 @@ static void test_receive(u32 frames)
 	rx_next = rx_got = rx_wrong = rx_group = in_group = 0;
 	for (u32 idle = 0, was = 0; i < frames && idle < 30000; idle = i == was ? idle + 1 : 0, was = i) {	/* bursts larger than what the card has buffers for; 3 s of the card's time without a single one: they don't come back */
 		rtw_os_lock();
-		for (u32 k = rnd(200); k && i < frames; k--) {
+		one_each = rnd(2);
+		for (u32 k = rnd(packs && !one_each ? 1500 : 300); k && i < frames; k--) {
 			u32 len = data_in(f, i, in_sn, in_pn + 1, false);
 			if (rnd(20) == 0) { f[44 + rnd(len - 44)] ^= 0x40; card_rx_as(f, len, 0x87, key_word(ptk), rnd(2) ? 1 | 4 : 1 | 0x10, false); bad_ones++; continue; }	/* checksum wrong, noise */
 			if (rnd(40) == 0) { u8 g[24 + 8 + 48 + 8] = { 8, 0x42, 0, 0, 255, 255, 255, 255, 255, 255 }; memcpy(g + 10, ap, 6); memcpy(g + 16, ap, 6);
@@ -395,6 +396,7 @@ static void test_receive(u32 frames)
 		rtw_os_unlock();
 		card_time(100);
 	}
+	one_each = false;
 	for (int k = 0; k < 30000 && rx_got < frames; k++) card_time(100);
 	OK(rx_got == frames && !rx_wrong); OK(rx_group == in_group && in_group); OK(no_room > full && bad_ones);
 	printf("  %u frames in, %u for all, %u wrong, %u damaged ones between them, no room %u times\n", rx_got, rx_group, rx_wrong, bad_ones, no_room - full);
@@ -419,6 +421,32 @@ static void test_receive(u32 frames)
 	for (int k = 0; k < 3000 && rx_got < frames + 20; k++) card_time(100);
 	if (rx_got != frames + 20) printf("  frames to us under the group key: %u of 20 of our own came afterwards\n", rx_got - frames);
 	OK(rx_got == frames + 20 && !rx_wrong);
+}
+static void test_index_wrong(void)						/* the card's index is read wrong once, 40 places ahead: nothing old may come a second time, nothing new be lost */
+{
+	static u8 f[1700]; u32 got = 0;
+	rx_next = rx_got = rx_wrong = 0;
+	for (int round = 0; round < 6; round++) {
+		for (int k = 0; k < 60; k++) {
+			rtw_os_lock();
+			if (room() > 1) { card_rx_as(f, data_in(f, got, in_sn, in_pn + 1, false), 0x80, key_word(ptk), 0, false); in_pn++; in_sn = (in_sn + 1) & 0xfff; got++; }
+			rtw_os_unlock();
+			card_time(200);
+		}
+		for (int k = 0; k < 20 && rx_got < got; k++) second();
+		rtw_os_lock();
+		rx_close();
+		*(u16 *)host_dma((u64)R(0x1bc0) << 4, 16) = (u16)((rx_at + 40) % rx_ring()); raise(0x80000008);
+		rtw_os_unlock();
+		second();
+	}
+	OK(got > 300 && rx_got == got && !rx_wrong);
+	rtw_os_lock();				/* the frame counters hide old frames; old answers and transmit reports nothing would hide: no handled buffer may keep any */
+	const u32 *ring = host_dma((u64)R(0x1bc4) << 8, 4 * rx_ring()); u32 kept = 0;
+	for (u32 i = 0; i < rx_ring(); i++) for (u32 at = 0; at < 1024; at += 16) kept += ((const u32 *)host_dma((u64)ring[i] << 8, 4096))[at] != 0;	/* any place a packet can begin */
+	rtw_os_unlock();
+	OK(!kept);
+	printf("  the index read wrong: %u of %u, %u wrong\n", rx_got, got, rx_wrong);
 }
 static void test_status_lost(void)						/* a receive buffer whose report never comes must not stop those behind it */
 {
@@ -783,12 +811,13 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 		signal(14, late); alarm(300);
 		if (!getenv("QUICK")) { test_rom(c); test_no_card(c); test_file(c); test_dies(c); test_odd(c, 40); }
 		alarm(300); fflush(NULL);
+		packs = !getenv("PACKS") || *getenv("PACKS") != 48;		/* PACKS=0: one packet in each buffer, as asked for */
 		if (!found(c)) continue;
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
 		if (begin()) end();
 		const bool all = !getenv("ONLY");
 		if (all && begin()) { test_scan(); end(); }
-		if (all && begin()) { test_join(false); if (joined) { test_transmit(1500); test_reports_lost(); test_receive(1000); test_slow_link(); } end(); }
+		if (all && begin()) { test_join(false); if (joined) { test_transmit(1500); test_reports_lost(); test_receive(1000); test_index_wrong(); test_slow_link(); } end(); }
 		if (begin()) {
 			test_join(true);
 			if (joined) {

@@ -26,6 +26,12 @@ try() {
 }
 rm -f "$M/0.out"
 one 0 'nothing taken out' '/* ---- the cards ---- */' '' > "$M/0.out"; grep -q 'NOT caught' "$M/0.out" || { echo "the driver as it is doesn't pass, no mutant says anything: $(cat "$M/0.out")"; exit 1; }
+S=src/dvm/dvm_hw.c
+try 'handled receive buffers keep their contents' 'dvm_rx_empty(sc, i);	/* all of it is done */' ''
+try 'only the first packet of a receive buffer is read' 'at += (4 + len + DVM_RX_ALIGN - 1) & ~(DVM_RX_ALIGN - 1);' 'break;'
+try 'only the first head of a receive buffer is cleared' 'at < IWN_RBUF_SIZE; at += DVM_RX_ALIGN' 'at < 4; at += DVM_RX_ALIGN'
+wait
+S=src/dvm/dvm_drv.c
 try 'a session starts before older frames are out' 'i < DRAIN_MS && A->up && (t->out ||' 'false && (t->out ||'
 try 'a hole is never told to the access point' "A->t[qid - sc->first_agg_txq].bar = true;	/*" ';	/*'
 try 'a damaged frame is handed on' '(flags & IWN_RX_NOERROR) != IWN_RX_NOERROR || ' ''

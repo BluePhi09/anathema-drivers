@@ -36,6 +36,7 @@
 #define PCI_PCIE_LCSR_ASPM_L0S 1
 #define PCI_PCIE_LCSR_ASPM_L1 2
 #define DVM_CMD_LEN 256			/* struct iwn_tx_cmd is 140 */
+#define DVM_RX_ALIGN 64			/* a packet begins at a multiple of it (as in OpenBSD's iwm: IWM_FH_RSCSR_FRAME_ALIGN) */
 #define DVM_RX_PER (DVM_RX_CHUNK / IWN_RBUF_SIZE)
 static const uint8_t etherbroadcastaddr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
@@ -55,6 +56,20 @@ static const struct iwn_rx_desc *
 dvm_rx_buf(struct iwn_softc *sc, int i)
 {
 	return (void *)((u8 *)sc->rxq.buf_dma[i / DVM_RX_PER].vaddr + (i % DVM_RX_PER) * IWN_RBUF_SIZE);
+}
+
+/*
+ * Length 0 at every place a packet can begin = nothing in the buffer: an index that was once read wrong must not bring old frames and answers
+ * a second time, and what a long frame left behind must not look like a packet after a short one.
+ */
+static void
+dvm_rx_empty(struct iwn_softc *sc, int i)
+{
+	u8 *b = (u8 *)(uintptr_t)dvm_rx_buf(sc, i);
+	int at;
+
+	for (at = 0; at < IWN_RBUF_SIZE; at += DVM_RX_ALIGN)
+		WRITE_ONCE(*(u32 *)(b + at), 0);
 }
 
 static void iwn_prph_write(struct iwn_softc *sc, uint32_t addr, uint32_t data);
@@ -1839,6 +1854,8 @@ iwn_hw_init(struct iwn_softc *sc)
 		return error;
 
 	/* Initialize RX ring. */
+	for (int i = 0; i < IWN_RX_RING_COUNT; i++)
+		dvm_rx_empty(sc, i);
 	if ((error = iwn_nic_lock(sc)) != 0)
 		return error;
 	IWN_WRITE(sc, IWN_FH_RX_CONFIG, 0);
@@ -2227,15 +2244,16 @@ iwn5000_rx_calib_results(struct iwn_softc *sc, const struct iwn_phy_calib *calib
 		return;
 	switch (calib->code) {
 	case IWN5000_PHY_CALIB_DC:
-		if (sc->hw_type == IWN_HW_REV_TYPE_2030 || sc->hw_type == IWN_HW_REV_TYPE_2000 ||
-		    sc->hw_type == IWN_HW_REV_TYPE_135 || sc->hw_type == IWN_HW_REV_TYPE_105)
-			idx = 0;
+		idx = 0;	/* FreeBSD gives it back on the 6235 too */
 		break;
 	case IWN5000_PHY_CALIB_LO:
 		idx = 1;
 		break;
 	case IWN5000_PHY_CALIB_TX_IQ:
 		idx = 2;
+		break;
+	case IWN5000_PHY_CALIB_TX_IQ_PERIODIC:	/* the BSDs drop it on these cards; the firmware measured it, so it gets it back like the others */
+		idx = 3;
 		break;
 	case IWN5000_PHY_CALIB_BASE_BAND:
 		idx = 4;
@@ -2289,13 +2307,11 @@ iwn_rx_statistics(struct iwn_softc *sc, const struct iwn_rx_desc *desc, const st
 }
 
 static void
-dvm_notification(struct iwn_softc *sc, const struct iwn_rx_desc *desc)
+dvm_notification(struct iwn_softc *sc, const struct iwn_rx_desc *desc)	/* its length was looked at by dvm_rx_buffer */
 {
 	const void *p = desc + 1;
 	int len = (int)(letoh32(desc->len) & IWN_RX_DESC_LEN_MASK) - 4;		/* what follows the head */
 
-	if (len < 0 || len > IWN_RBUF_SIZE - (int)sizeof *desc)
-		return;
 	if (!(desc->qid & 0x80))	/* Reply to a command. */
 		dvm_cmd_done(sc, desc);
 	switch (desc->type) {
@@ -2422,6 +2438,28 @@ dvm_causes(struct iwn_softc *sc)
 	return r1;
 }
 
+/*
+ * One receive buffer. We ask for one packet in each (IWN_FH_RX_CONFIG_SINGLE_FRAME), as OpenBSD does, but take all that are there:
+ * a card that packs several would otherwise lose answers without a sign.
+ */
+static void
+dvm_rx_buffer(struct iwn_softc *sc, int i)
+{
+	const u8 *b = (const u8 *)dvm_rx_buf(sc, i);
+	int at = 0;
+
+	while (at < IWN_RBUF_SIZE && !sc->gone) {
+		const struct iwn_rx_desc *desc = (const void *)(b + at);
+		int len = (int)(letoh32(READ_ONCE(desc->len)) & IWN_RX_DESC_LEN_MASK);	/* without this word itself */
+
+		if (len < 4 || len > IWN_RBUF_SIZE - at - 4)
+			break;
+		dvm_notification(sc, desc);
+		at += (4 + len + DVM_RX_ALIGN - 1) & ~(DVM_RX_ALIGN - 1);
+	}
+	dvm_rx_empty(sc, i);	/* all of it is done */
+}
+
 void
 dvm_look(struct iwn_softc *sc)
 {
@@ -2436,7 +2474,7 @@ dvm_look(struct iwn_softc *sc)
 			break;
 		rmb();
 		while (sc->rxq.cur != hw) {
-			dvm_notification(sc, dvm_rx_buf(sc, sc->rxq.cur));
+			dvm_rx_buffer(sc, sc->rxq.cur);
 			sc->rxq.cur = (sc->rxq.cur + 1) % IWN_RX_RING_COUNT;
 			budget--;
 		}

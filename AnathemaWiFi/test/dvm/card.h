@@ -39,7 +39,8 @@ static void raise(u32 bits)
 	}
 }
 static bool line(void) { return !dead && !no_irq && isr & R(0x0c); }
-static u32 room(void) { return R(0x1c00) >> 31 ? (R(0x1bc8) - rx_at) & 63 : 0; }
+static u32 rx_ring(void) { return 1u << (R(0x1c00) >> 20 & 15); }
+static u32 room(void) { return R(0x1c00) >> 31 ? (R(0x1bc8) - rx_at) & (rx_ring() - 1) : 0; }
 static void nonsense(u32 *t, int words)					/* one word, or all of them */
 {
 	int all = rnd(8) == 0;
@@ -47,20 +48,29 @@ static void nonsense(u32 *t, int words)					/* one word, or all of them */
 	for (int i = 0, one = (int)rnd((u32)words); i < words; i++)
 		if (all || i == one) t[i] = rnd(6) ? (u32)rnd(0x8000) << 17 ^ (u32)rnd(0x8000) << 8 ^ rnd(0x8000) : ~0u;
 }
+static u32 rx_off; static bool packs, one_each;			/* PACKS: several packets in a buffer, whatever the driver asked for; ONE_EACH: not at the moment */
+static void rx_close(void)			/* the buffer it writes to is full, or nothing more comes for now */
+{
+	u16 *stat = host_dma((u64)R(0x1bc0) << 4, 16);
+	if (!rx_off || !stat) return;
+	rx_off = 0; rx_at = (rx_at + 1) & (rx_ring() - 1);
+	__atomic_store_n(stat, (u16)(odd && rnd(200) == 0 ? rnd(0x8000) : rx_at), __ATOMIC_RELEASE);
+	raise(0x80000008);
+}
 static bool rx_post(u8 type, u8 qid, u8 idx, const void *a, u32 an, const void *b, u32 bn)
 {
-	const u32 *ring = host_dma((u64)R(0x1bc4) << 8, 256); u8 *buf; u16 *stat = host_dma((u64)R(0x1bc0) << 4, 16);
+	const u32 *ring = host_dma((u64)R(0x1bc4) << 8, 4 * rx_ring()), all = 8 + an + bn; u8 *buf;
+	if (rx_off + all > 4096) rx_close();
 	if (!room()) return false;
 	if (!host_master) { FAULT("receives without the bus"); return false; }
-	if (!ring || !stat || !(buf = host_dma((u64)ring[rx_at] << 8, 4096))) { FAULT("receive buffer %u is no memory", rx_at); return false; }
-	struct iwn_rx_desc *d = (void *)buf;
+	if (!ring || !host_dma((u64)R(0x1bc0) << 4, 16) || !(buf = host_dma((u64)ring[rx_at] << 8, 4096))) { FAULT("receive buffer %u is no memory", rx_at); return false; }
+	struct iwn_rx_desc *d = (void *)(buf + rx_off);
 	d->len = 4 + an + bn; d->type = type; d->flags = 0; d->qid = qid; d->idx = idx;
 	if (an) memcpy(d + 1, a, an);
 	if (bn) memcpy((u8 *)(d + 1) + an, b, bn);
-	if (odd) nonsense((u32 *)(void *)buf, (int)(8 + an + bn) / 4);
-	rx_at = (rx_at + 1) & 63;
-	__atomic_store_n(stat, (u16)(odd && rnd(200) == 0 ? rnd(0x8000) : rx_at), __ATOMIC_RELEASE);
-	raise(0x80000008);
+	if (odd) nonsense((u32 *)(void *)d, (int)all / 4);
+	rx_off += (all + 63) & ~63u;
+	if (!packs || one_each || rnd(6) == 0) rx_close();
 	return true;
 }
 static void note(u8 type, u8 qid, u8 idx, const void *p, u32 n)		/* as soon as there is a buffer, and in order */
@@ -78,7 +88,7 @@ static void card_state(void);
 static void off_with_you(void)						/* what a reset forgets */
 {
 	if (running == 2 && getenv("SHOW")) card_state();
-	running = ready_in = nnotes = rx_at = ict_at = isr = text_n = data_n = 0; powered = false; rxon_filter = 0; rxon_chan = 0;
+	running = ready_in = nnotes = rx_at = rx_off = ict_at = isr = text_n = data_n = 0; powered = false; rxon_filter = 0; rxon_chan = 0;
 	memset(sched, 0, sizeof sched); memset(sram, 0, sizeof sram); memset(nodes, 0, sizeof nodes); memset(rated, 0, sizeof rated); memset(&scan, 0, sizeof scan);
 	memset(wptr, 0, sizeof wptr); memset(aggr_of, 0, sizeof aggr_of); stuck &= stuck_for_good; memset(cmds, 0, sizeof cmds); sent_back = 0;
 }
@@ -220,7 +230,7 @@ static void card_scan(void)
 	scan.until = now_turns() + scan.ms[scan.at++] * 10u;
 }
 static struct iwn_phy_calib_made { struct iwn_phy_calib h; u8 d[28]; } made(u8 code) { struct iwn_phy_calib_made m = { .h = { code, 0, 1, 1 } }; for (int i = 0; i < 28; i++) m.d[i] = (u8)(code * 7 + i); return m; }
-static const u8 results[] = { IWN5000_PHY_CALIB_DC, IWN5000_PHY_CALIB_LO, IWN5000_PHY_CALIB_TX_IQ, IWN5000_PHY_CALIB_BASE_BAND };
+static const u8 results[] = { IWN5000_PHY_CALIB_DC, IWN5000_PHY_CALIB_LO, IWN5000_PHY_CALIB_TX_IQ, IWN5000_PHY_CALIB_BASE_BAND, IWN5000_PHY_CALIB_TX_IQ_PERIODIC };
 static void statistics(u8 type, u8 qid, u8 idx)
 {
 	struct iwn_stats s = { .flags = rxon_five ? 0 : 2 };
@@ -242,15 +252,15 @@ static void card_command(void)
 	switch (c[0]) {
 	case IWN5000_CMD_CALIB_CONFIG:
 		if (running != 1) break;					/* the running one is told to go on with it, and says nothing */
-		for (u32 i = 0; i < 4; i++) { struct iwn_phy_calib_made m = made(results[i]); note(IWN5000_CALIBRATION_RESULT, 0x80, 0, &m, sizeof m); }
+		for (u32 i = 0; i < 5; i++) { struct iwn_phy_calib_made m = made(results[i]); note(IWN5000_CALIBRATION_RESULT, 0x80, 0, &m, sizeof m); }
 		note(IWN5000_CALIBRATION_DONE, 0x80, 0, &answer, 4);
 		break;
 	case IWN_CMD_PHY_CALIB:
-		for (u32 i = 0; i < 4 && running == 2; i++) if (p[0] == results[i]) { struct iwn_phy_calib_made m = made(p[0]); if (n != sizeof m || memcmp(p, &m, n)) FAULT("calibration %u comes back changed", p[0]); else sent_back |= 1u << i; }
+		for (u32 i = 0; i < 5 && running == 2; i++) if (p[0] == results[i]) { struct iwn_phy_calib_made m = made(p[0]); if (n != sizeof m || memcmp(p, &m, n)) FAULT("calibration %u comes back changed", p[0]); else sent_back |= 1u << i; }
 		break;
 	case IWN_CMD_RXON: {
 		const struct iwn_rxon *r = (const void *)p;
-		if (running != 2 || sent_back != (srev == 11 << 4 ? 14 : 15))	/* the DC part only on those with one antenna */
+		if (running != 2 || sent_back != 31)
 			 FAULT("goes on the air without its calibration (%x)", sent_back);
 		if (!(cmds[155 / 32] >> 155 % 32 & 1) || !(cmds[152 / 32] >> 152 % 32 & 1)) FAULT("on the air without Bluetooth's or the antennas' settings");
 		if (n != IWN5000_RXONSZ || !r->chan || !r->rxchain || memcmp(r->myaddr, me, 6)) FAULT("settings of the radio that make no sense");
@@ -435,8 +445,8 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 			if (a >= 0xa02c68 && a < 0xa02cb8) { const int q = (int)(a - 0xa02c68) / 4; *w = (u8)v; memset(&aggr_of[q], 0, sizeof aggr_of[q]); wptr[q] = (u8)v; }
 		} return;
 	case 0x460: { const u32 q = v >> 8; if (q >= 20) { FAULT("bell of queue %u", q); return; } if (q == CMDQ) for (u8 i = wptr[q]; i != (u8)v; i++) cmd_at[i] = now_turns(); wptr[q] = (u8)v; return; }
-	case 0x1bc8: if (v & ~63u || v & 7) FAULT("receive buffers up to %u", v); break;
-	case 0x1c00: if (!(v >> 31)) rx_at = 0; break;
+	case 0x1bc8: if (v >= rx_ring() || v & 7) FAULT("receive buffers up to %u", v); break;
+	case 0x1c00: if (!(v >> 31)) rx_at = rx_off = 0; break;
 	case 0x1d00 + 32 * 9: R(off) = v; if (v >> 31) load_piece(); return;
 	}
 	regs[off / 4] = v;
@@ -451,5 +461,6 @@ static void card_turn(void)
 	card_ready();
 	if (running && faulty_chip && running == 2 && rxon_chan && rnd(50) == 0) { faulty_chip -= faulty_chip != ~0u; running = 0; raise(1u << (rnd(2) ? 25 : 29)); }
 	if (hot && running == 2) { hot = false; raise(1 << 6); }
+	rx_close();
 	card_command(); card_scan(); card_tx(); card_notes();
 }

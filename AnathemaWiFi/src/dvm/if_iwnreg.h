@@ -20,7 +20,7 @@
 #define IWN_TX_RING_COUNT	256
 #define IWN_TX_RING_LOMARK	192
 #define IWN_TX_RING_HIMARK	224
-#define IWN_RX_RING_COUNT_LOG	6
+#define IWN_RX_RING_COUNT_LOG	8	/* OpenBSD: 6; more room when macOS is late, and the only size the simulated cards know */
 #define IWN_RX_RING_COUNT	(1 << IWN_RX_RING_COUNT_LOG)
 
 #define IWN4965_NTXQUEUES		16
