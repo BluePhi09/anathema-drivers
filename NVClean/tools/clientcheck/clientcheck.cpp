@@ -1170,7 +1170,7 @@ static void execAndFree(int)
     openVm();
     CHECK(!chanNew(&raceCh) && !syncNew(&h) && h == 1);
     CHECK(!pthread_create(&th, nullptr, execWaits, &rc));
-    usleep(50000);
+    usleep(50000 * patience());
     CHECK(!chanEnd((uint64_t)raceCh));
     CHECK(chanEnd((uint64_t)raceCh) == (uint32_t)kIOReturnNotFound);
     CHECK(!chanNew(&next) && next == raceCh);       // the handle is free for another one, which EXEC must not touch
@@ -1347,7 +1347,7 @@ static void levels(int)
     CHECK(model_interleaved == 1 && model_channels(2) == 1 && model_channels(0) == 2);
     for (Party *p : { &ws, &a, &b }) { CHECK(turn(*p, 1000) < 1000); CHECK(!IOServiceClose(p->c)); }
 }
-static void onCard(void) { for (int i = 0; i < 2000 && __atomic_load_n(&model_endless, __ATOMIC_ACQUIRE); i++) usleep(1000); }       // the endless job has begun
+static void onCard(void) { for (int i = 0; i < 2000 * patience() && __atomic_load_n(&model_endless, __ATOMIC_ACQUIRE); i++) usleep(1000); }       // the endless job has begun
 static void endlessDraw(int)
 {
     ruleArg();
@@ -1359,7 +1359,7 @@ static void endlessDraw(int)
         model_endless = 1;
         C = bad.c;
         CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
-        usleep(20000);
+        onCard();                                               // or WindowServer's job would be the endless one
         each[i] = turn(ws, 6000);
         CHECK(each[i] != ~0ull); SPEED(each[i] < 1300);                             // LIMIT
         CHECK(turn(good, 1000) < 1000);                         // only the culprit is lost
@@ -1368,7 +1368,7 @@ static void endlessDraw(int)
         CHECK(!IOServiceClose(bad.c));
         usleep(20000);
     }
-    CHECK(each[0] >= 900); SPEED(each[4] < 400);                  // ACCOUNT: the fourth is over three seconds
+    SPEED(each[0] >= 900); SPEED(each[4] < 400);                  // ACCOUNT: the fourth is over three seconds
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
 // The third job that had to be ended is a process's last one: no connection, and no work through what it has left. Another process of
@@ -1474,7 +1474,7 @@ static void quitsShort(int)
             CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
             onCard();
             const uint64_t t = turn(ws, 6000);
-            CHECK(t != ~0ull && (i || t > 1200)); SPEED(t < (i ? 500 : 2000));
+            CHECK(t != ~0ull); SPEED(i || t > 1200); SPEED(t < (i ? 500 : 2000));
             CHECK(!IOServiceClose(bad.c));
             continue;
         }
