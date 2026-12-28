@@ -27,6 +27,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include "selftest.h"
+#include "../lkpi/xkpi_buffer.h"
+
+u_long xkpi_pages_live(void);	/* lx_page.c */
 
 static void
 test_memory(void)
@@ -79,6 +82,22 @@ test_memory(void)
 			}
 		}
 		__free_pages(p, 2);
+	}
+
+	/* a buffer in one piece, as TTM gets it */
+	{
+		struct page *pages[8];
+		u_long live = xkpi_pages_live();
+		size_t have = 0;
+
+		ST(xkpi_buffer_alloc(8, pages) != NULL && xkpi_pages_live() == live + 8);
+		ST(xkpi_buffer_handle(pages[0], &have) != NULL && have == 8 && xkpi_buffer_handle(pages[1], &have) == NULL);
+		xkpi_buffer_free(pages[0]);
+		ST(xkpi_pages_live() == live);
+		/* so many pages that their list is longer than malloc's largest block. Refused, not a write to address 0 */
+		have = (64 << 20) / sizeof(struct vm_page) + 1;
+		printf("xkpi: a buffer of %zu MiB\n", have >> 8);
+		ST(xkpi_buffer_alloc(have, pages) == NULL && xkpi_pages_live() == live);
 	}
 }
 
