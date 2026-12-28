@@ -472,6 +472,7 @@ public:
 #endif
 	void setBit(uint32_t r, uint32_t m) { wr(r, rd(r) | m); }
 	bool poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us);
+	virtual int sendScanAbort(bool last);
 	virtual bool grabNic();
 	virtual void releaseNic();
 	virtual bool readRfId();
@@ -2861,8 +2862,7 @@ int IwlBackend::finishScan(uint64_t scanStart)
 	uint32_t got = waitScan(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
 	scanning = false;
 	if (!(got & EV_SCAN_DONE)) {
-		iwl_umac_scan_abort ab = { scanUid, 0 };
-		sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
+		sendScanAbort(true);
 		return kWiFiErrTimeout;
 	}
 	/* no names or addresses here: the kernel log goes into bug reports, and these are the neighbours' */
@@ -4492,6 +4492,12 @@ int IwlBackend::startScan(const WiFiScanRequest &q)
 int IwlBackend::abortScan()
 {
 	if (!up || !scanning) return kWiFiOK;
+	return sendScanAbort(false);
+}
+
+/* last: nobody waits for the scan's end any more */
+int IwlBackend::sendScanAbort(bool)
+{
 	iwl_umac_scan_abort ab = { scanUid, 0 };
 	return sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
 }
