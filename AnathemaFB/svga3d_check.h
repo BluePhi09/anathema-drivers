@@ -425,7 +425,7 @@ template <class Host> struct S3Check {
 		return range(buf, off, (uint64_t)slice * (b.d - 1) + (uint64_t)pitch * (rows - 1) + row);
 	}
 
-	// ctx may be null: only surface commands then. true: send the copy, then commit(); false: *e says why, nothing has changed.
+	// ctx may be null: only surface commands then. true: send the copy, then commit(), or rollback() if it can't be sent; false: *e says why, nothing has changed.
 	bool stream(S3Ctx *ctx, uint32_t *w, uint32_t bytes, uint64_t number, S3Error *e)
 	{
 		x = ctx; seq = number; undos = 0; why = 0;
@@ -435,11 +435,13 @@ template <class Host> struct S3Check {
 			if (left < 8 || (len & 3) || len > left - 8) no(ANSVGA_WHY_SIZE);
 			else if (command(cmd, w + at / 4 + 2, len)) { at += 8 + len; continue; }
 			*e = { at, cmd, why };
-			while (undos) { S3Undo &u = undo[--undos]; S3Obj *o = u.s->o; *u.s = u.was; unref(o); }
+			rollback();
 			return false;
 		}
 		return true;
 	}
+	// after stream() said true and the copy could not be queued: as if it had never been looked at (need stays: larger tables do no harm)
+	void rollback() { while (undos) { S3Undo &u = undo[--undos]; S3Obj *o = u.s->o; *u.s = u.was; unref(o); } }
 	void commit() { for (uint32_t i = 0; i < undos; i++) unref(undo[i].was.o); undos = 0; }
 
 	void end(S3Ctx *c)                                       // the context is gone from the card: let go of everything

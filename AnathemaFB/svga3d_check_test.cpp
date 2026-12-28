@@ -281,7 +281,7 @@ int main()
 		for (auto &i : t) CHECK(i.got == i.want, "surface line %zu: %llu, wanted %llu", (size_t)(&i - t), (unsigned long long)i.got, (unsigned long long)i.want);
 	}
 	{	// 8. random streams out of the table's lines, words changed at random, objects made and dropped between them
-		std::mt19937 g(20261227); long let = 0, refused = 0;
+		std::mt19937 g(20261227); long let = 0, refused = 0, back = 0;
 		const int rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 300;
 		for (int round = 0; round < rounds; round++) {
 			Rig r;
@@ -296,6 +296,17 @@ int main()
 				if (!(g() % 30) && !w.empty()) w[g() % w.size()] = g();
 				if (!(g() % 10)) r.host.allocsLeft = g() % 2; else r.host.allocsLeft = -1;
 				auto before = r.slots(); auto alive = r.host.alive;
+				if (!(g() % 3)) {	// right, but the queue is full: nothing of it stays, and the same stream goes through later
+					V copy = w; const long left = r.host.allocsLeft;
+					if (r.c.stream(&r.x, copy.data(), (uint32_t)copy.size() * 4, ++r.n, &r.e)) {
+						r.c.rollback(); back++;
+						auto after = r.slots();
+						if (before.size() == after.size()) CHECK(same(before, after), "a stream that was not sent changed a slot");
+						CHECK(r.host.alive == alive, "a stream that was not sent ended an object");
+						r.counts(); r.c.commit(); r.c.rollback(); r.counts();        // nothing left over for either
+						if (left < 0) { V again = w; CHECK(r.c.stream(&r.x, again.data(), (uint32_t)again.size() * 4, ++r.n, &r.e) && again == copy, "not the same the second time"); r.c.rollback(); }
+					}
+				}
 				if (r.raw(w)) let++;
 				else {
 					refused++;
@@ -308,8 +319,8 @@ int main()
 				if (!(g() % 40) && r.host.h[S3_BO].count(BO)) r.drop(S3_BO, BO);
 			}
 		}
-		printf("random streams: %ld let through, %ld refused\n", let, refused);
-		CHECK(let > rounds * 3 && refused > rounds * 3, "one side is hardly tested");
+		printf("random streams: %ld let through, %ld refused, %ld taken back\n", let, refused, back);
+		CHECK(let > rounds * 3 && refused > rounds * 3 && back > rounds, "one side is hardly tested");
 	}
 	printf(fails ? "%d FAILED\n" : "svga3d_check: all good\n", fails);
 	return fails != 0;
