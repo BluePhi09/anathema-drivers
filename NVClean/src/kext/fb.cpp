@@ -430,7 +430,9 @@ bool NVCleanFB::start(IOService *provider)
     // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
     screen_start_pending(true);
     if (nvc_heads() > 1) named();
-    if (nvc_mock_injected("fb_start") || !IOFramebuffer::start(provider)) {
+    const bool failed = nvc_mock_injected("fb_start");
+    if (failed) mk_thread_start([](void *) { for (;;) IOSleep(250); }, nullptr);        // and a thread nobody ends: only keep_unload is in an unload's way then
+    if (failed || !IOFramebuffer::start(provider)) {
         screen_start_pending(false);
         mk_log("IOFramebuffer::start failed");
         return false;
