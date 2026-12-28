@@ -883,7 +883,7 @@ void NVCleanFB::crcWatch(void *ctx)
     State *s = fb->s;
     uint32_t was[3] = {}, v[3] = {};
     unsigned looks = 0;
-    for (unsigned said = 0; !s->stopped && said < 1000;) {
+    for (unsigned said = 0; !s->stopped && said < 4000;) {
         const bool plain = fb->drawsPlain() && !s->powerOff;
         IOSleep(plain ? 30 : 500);
         if (!plain) continue;

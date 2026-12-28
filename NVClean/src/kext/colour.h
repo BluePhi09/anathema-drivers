@@ -11,7 +11,7 @@ class CardColours {
     bool left;                      // the pictures come through the pipe: they have their colours already
     volatile bool over;
     volatile UInt32 watches;        // a thread waits for a black table's time to be up
-    unsigned said;
+    unsigned said, most;            // lines in the log
 
     static uint64_t nowUS() { return mk_now_ns() / 1000; }
     void put(const char *why)       // with the lock
@@ -21,7 +21,7 @@ class CardColours {
         if (!on && !shown) return;
         const int rc = nvc_display_colours(on ? t.v[0] : nullptr);
         if (rc >= 0) shown = on;
-        if (said < 40) {
+        if (said < most) {
             said++;
             mk_log("colours: %s: %s, black %04x %04x %04x, white %04x %04x %04x: %s", why, on ? "a table" : "plain", t.v[0][0], t.v[1][0], t.v[2][0],
                    t.v[0][1023], t.v[1][1023], t.v[2][1023], rc == 0 ? "the card shows it" : rc > 0 ? "kept for the next mode set" : "the card did not take it");
@@ -53,6 +53,7 @@ public:
     bool init(OSObject *o)
     {
         fb = o;
+        most = mk_boot_arg("nvc_crc", 0) ? 1000 : 40;
         lock = mk_mutex_alloc();
         rules = (AnaColourRules<AnaRamp> *)IOMallocZero(sizeof(*rules));
         if (rules) rules->init();
@@ -65,7 +66,7 @@ public:
         left = false;
         const bool ok = rules->set(channels, count, width, data, current_task() == kernel_task, nowUS());
         if (ok) { put("macOS"); guard(); }
-        else if (said < 40) { said++; mk_log("colours: a table of %u x %u, %u bits refused", channels, count, width); }
+        else if (said < most) { said++; mk_log("colours: a table of %u x %u, %u bits refused", channels, count, width); }
         mk_mutex_unlock(lock);
         return ok;
     }

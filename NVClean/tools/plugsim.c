@@ -118,8 +118,8 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     if (c->flags.activeChanged || c->flags.olutChanged) {       /* nvkms-kapi.c: a mode set always says it, a flip only when asked */
         const struct made *lu = (const void *)c->modeSetConfig.olut.lutSurface;
         if (c->modeSetConfig.olut.enabled && (!lu || lu->magic != 0x107 || c->modeSetConfig.olut.lutEntries > lut_len)) { printf("plugsim: a colour table that is gone\n"); bad++; return 0; }
-        if (c->modeSetConfig.olut.enabled && lut_no) { r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; return 0; }
         if (c->modeSetConfig.olut.enabled && !c->flags.activeChanged && lut_in_use(lu, mk_now_ns())) { printf("plugsim: the shown colour table was written\n"); bad++; }
+        if (c->modeSetConfig.olut.enabled && lut_no) { r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; return 0; }
         if (commit) { lut_on = c->modeSetConfig.olut.enabled; lut_su = lut_on ? lu : NULL; lut_says++; lut_next(lut_su, c->modeSetConfig.mode.timings.refreshRate); }
         if (!c->flags.activeChanged) {
             lut_flips++;
