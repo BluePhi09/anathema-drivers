@@ -337,3 +337,53 @@ Mesa 26.3.1: RADV on macOS over AnathemaRadeon.kext, through libdrm with libdrm-
        fprintf(stderr, "radv/amdgpu: Failed to allocate a buffer:\n");
        fprintf(stderr, "radv/amdgpu:    size      : %" PRIu64 " bytes\n", size);
        fprintf(stderr, "radv/amdgpu:    alignment : %u bytes\n", alignment);
+--- a/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
++++ b/src/amd/vulkan/winsys/amdgpu/radv_amdgpu_cs.c
+@@ -1178,6 +1178,33 @@
+    return result;
+ }
+ 
++/* AnathemaRadeon: the waits of a submission without command buffers, joined inside the kernel. The way through sync files
++ * needs file descriptors, which the kext refuses (macOS has none for fences), and every failure there loses the device.
++ * As in vk_drm_syncobj_transfer_payloads: the points of a new timeline, whose whole chain then becomes the queue's fence.
++ */
++static int
++radv_amdgpu_cs_join_waits(struct radv_amdgpu_ctx *ctx, uint32_t queue_syncobj, const struct radv_winsys_sem_info *sem_info)
++{
++   ac_drm_device *dev = ctx->ws->dev;
++   const unsigned binary_count = sem_info->wait.syncobj_count;
++   const unsigned count = binary_count + sem_info->wait.timeline_syncobj_count;
++   uint32_t joined;
++   int ret = ac_drm_cs_create_syncobj2(dev, 0, &joined);
++   if (ret < 0)
++      return ret;
++
++   ret = ac_drm_cs_syncobj_transfer(dev, joined, 1, queue_syncobj, 0, 0);
++   for (unsigned i = 0; i < count && ret >= 0; ++i) {
++      const uint64_t point = i < binary_count ? 0 : sem_info->wait.points[i - binary_count];
++      ret = ac_drm_cs_syncobj_transfer(dev, joined, i + 2, sem_info->wait.syncobj[i], point, 0);
++   }
++   if (ret >= 0)
++      ret = ac_drm_cs_syncobj_transfer(dev, queue_syncobj, 0, joined, 0, 0);
++
++   ac_drm_cs_destroy_syncobj(dev, joined);
++   return ret;
++}
++
+ static VkResult
+ radv_amdgpu_cs_submit_zero(struct radv_amdgpu_ctx *ctx, enum amd_ip_type ip_type, int queue_idx,
+                            struct radv_winsys_sem_info *sem_info)
+@@ -1189,7 +1216,12 @@
+    if (!queue_syncobj)
+       return VK_ERROR_OUT_OF_HOST_MEMORY;
+ 
+-   if (sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) {
++   if ((sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) && ctx->ws->info.has_timeline_syncobj) {
++      if (radv_amdgpu_cs_join_waits(ctx, queue_syncobj, sem_info) < 0)
++         return VK_ERROR_DEVICE_LOST;
++
++      ctx->queue_syncobj_wait[hw_ip][queue_idx] = true;
++   } else if (sem_info->wait.syncobj_count || sem_info->wait.timeline_syncobj_count) {
+       int fd;
+       ret = ac_drm_cs_syncobj_export_sync_file(ctx->ws->dev, queue_syncobj, &fd);
+       if (ret < 0)
