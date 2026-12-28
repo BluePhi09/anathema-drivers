@@ -27,6 +27,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <pexpert/pexpert.h>
 #include "sleep_order.h"
 #include "virtio_gpu.h"
+#include "svga3d.h"
 #include "refresh_pace.h"
 #include "colour_screen.h"
 #include "vmrpc_core.h"
@@ -379,6 +380,7 @@ bool AnathemaFB::start(IOService *provider)
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
+	if (hw.kind == kFBSvga) s3dPublish(this, &hw);             // VMware's 3D, with ansvga3d=1 only
 	if (hw.intel && intelInterrupts(&hw)) startInterrupts();
 	if (hw.intel && intelSwitches(&hw) && getWorkLoop() && (darkTimer = IOTimerEventSource::timerEventSource(this, stillDark)) &&
 	    getWorkLoop()->addEventSource(darkTimer) != kIOReturnSuccess) OSSafeReleaseNULL(darkTimer);

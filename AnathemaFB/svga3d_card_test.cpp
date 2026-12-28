@@ -368,7 +368,7 @@ int main()
 	{	// a program's command the card refuses: its connection is over, the other one's work is not
 		World w; w.f.slow = 1;
 		User u(w.card, w.f, &who1), v(w.card, w.f, &who2);
-		uint32_t cu, cv; ansvga_surface_created pu, pv;
+		uint32_t cu = 0, cv = 0; ansvga_surface_created pu, pv;
 		CHECK(u.context(&cu) == S3_OK && v.context(&cv) == S3_OK && u.picture(64, 64, &pu) == S3_OK && v.picture(64, 64, &pv) == S3_OK, "made");
 		u.submit(cu, triangle(pu.sid)); v.submit(cv, triangle(pv.sid)); u.wait(); v.wait();
 		int k = 0; w.f.refuse = [&](uint32_t c) { return c == SVGA_3D_CMD_DX_SET_TOPOLOGY && !k++; };

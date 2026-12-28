@@ -72,6 +72,7 @@ struct FBHW {
 	bool bochsDark;                // woke without the card: what its memory still shows is from before the screen was locked
 	struct AnaPCIBack *bochsBack;  // its config space as it was while the card ran (shared/pci_back.h), may be missing
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
+	void *svga3d;                  // its 3D side (svga3d.cpp), null unless the boot argument turned it on
 	void *amd;                     // AMD: the panel (hw_amd.cpp)
 	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows

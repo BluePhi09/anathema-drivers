@@ -89,8 +89,9 @@ static IOLock aLock;
 static int locks;
 static IOLock *IOLockAlloc() { return no() ? nullptr : (locks++, &aLock); }
 static void IOLockFree(IOLock *) { locks--; }
-static void IOLockLock(IOLock *) {}
-static void IOLockUnlock(IOLock *) {}
+static uint32_t held;
+static void IOLockLock(IOLock *) { held++; }
+static void IOLockUnlock(IOLock *) { held--; }
 struct IOSimpleLock { bool held; };
 static IOSimpleLock aSpin;
 static void (*otherCPU)();           // runs whenever the registers are free
@@ -124,6 +125,13 @@ static void cardWrite(FBHW *h, uint32_t off, uint16_t v)
 }
 #include "edid_make.h"
 #include "svga_core.h"
+#include "svga3d.h"
+// the 3D side is another file with its own test; here: when it is called, and never with the port pair's lock held
+static uint32_t s3dGones, s3dTends, s3dSleeps, s3dLocked;
+void s3dUnpublish(FBHW *) { s3dLocked += held; }
+void s3dTend(FBHW *) { s3dTends++; s3dLocked += held; }
+void s3dGone(FBHW *) { s3dGones++; s3dLocked += held; }
+void s3dSleep(FBHW *) { s3dSleeps++; s3dLocked += held; }
 #include <new>
 struct PE_Video { uint64_t v_baseAddr, v_width, v_height; };
 struct IOPlatformExpert { int getConsoleInfo(PE_Video *) { return 1; } };
@@ -135,7 +143,8 @@ enum { page_size = 4096 };
 static uint32_t cardReg[1024], cardAt;
 static bool cardAway, needsAddresses;       // the second: it answers once its config space is filled in again
 static bool away() { return cardAway && !(needsAddresses && cfg[4] == 0xc0000008 && (cfg[1] & 1)); }
-static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!away()) cardReg[cardAt] = v; } else cardAt = v; }
+static bool staysOn;                         // it takes no "off"
+static void out32(uint16_t p, uint32_t v) { if (p & 1) { if (!away() && !(staysOn && cardAt == kSvgaRegEnable && !v)) cardReg[cardAt] = v; } else cardAt = v; }
 static uint32_t in32(uint16_t) { return away() ? ~0u : cardAt == kSvgaRegStride ? cardReg[kSvgaRegWidth] * 4 : cardReg[cardAt]; }
 #define SVGA_TEST_PORTS
 namespace vmw {
@@ -689,7 +698,14 @@ static void testSvgaAddresses()
 		static uint8_t picture[640 * 480 * 4];
 		memset(picture, 0x55, sizeof(picture));
 		s.vram = picture;
+		// the 3D side switches it off and on: the same picture stands there again, and it hears whether the card was off
+		const uint32_t gones = s3dGones, sleeps = s3dSleeps;
+		CHECK(vmw::svgaReset(&h) && s.card.up && cardReg[kSvgaRegEnable] & 1 && cardReg[kSvgaRegWidth] == 640 && picture[0] == 0x55);
+		staysOn = true;
+		CHECK(!vmw::svgaReset(&h) && s.card.up);
+		staysOn = false;
 		if (asleep) vmw::svgaSleep(&h);
+		CHECK(s3dSleeps == sleeps + asleep);
 		cardReg[kSvgaRegEnable] = cardReg[kSvgaRegWidth] = 0;
 		cardAway = cfgGone = true;
 		cfgUsed = 0;
@@ -705,6 +721,7 @@ static void testSvgaAddresses()
 		if (asleep && !late) CHECK(vmw::svgaWake(&h));
 		for (uint32_t i = 0; i < 130; i++) vmw::svgaRefresh(&h, &sent);        // about 2 s
 		needsAddresses = cardAway = false;
+		CHECK(s3dGones == gones + !asleep && s3dTends && !s3dLocked && !held);
 		CHECK(cfg[4] == 0xc0000008 && cfg[5] == 0xd0000008 && (cfg[1] & 7) == 7);
 		CHECK(s.card.up && cardReg[kSvgaRegWidth] == 640 && cardReg[kSvgaRegEnable] & 1 && !s.wakes && !s.away);
 		CHECK(picture[0] == (asleep && late ? 0 : 0x55) && picture[sizeof(picture) - 1] == picture[0]);

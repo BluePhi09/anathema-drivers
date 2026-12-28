@@ -2,6 +2,7 @@
 // BAR2; registers through an index and a value port in BAR0. The card's rules are in svga_core.h (host test: svga_test.cpp).
 #include "hw.h"
 #include "svga_core.h"
+#include "svga3d.h"
 #include "edid_make.h"
 #include "../shared/pci_back.h"
 #include <IOKit/IOLocks.h>
@@ -256,6 +257,7 @@ bool svgaAnswers(FBHW *h)
 void svgaSleep(FBHW *h)
 {
 	Svga *s = S(h);
+	s3dSleep(h);                   // while the card still answers
 	IOLockLock(s->lock);
 	s->card.up = false;            // no command until svgaWake has made a new ring
 	s->again = s->wakes = 0;
@@ -269,9 +271,11 @@ static uint32_t pause(uint32_t tries) { return tries < 6 ? 60u << tries : 3600; 
 void svgaRefresh(FBHW *h, bool *sent)
 {
 	Svga *s = S(h);
+	bool gone = false;
 	IOLockLock(s->lock);
 	// before the picture is compared: memory that is not on the bus takes seconds to read through in a VM, at every look
 	if (s->card.up && lost(s)) {
+		gone = true;
 		s->card.up = false;
 		s->wakes = 10;
 		s->again = 60;
@@ -310,6 +314,62 @@ void svgaRefresh(FBHW *h, bool *sent)
 		s->st.us += ns / 1000;
 	}
 	IOLockUnlock(s->lock);
+	if (gone) s3dGone(h);
+	s3dTend(h);
+}
+
+// ---- for the 3D side (svga3d.cpp); its commands do not go through the ring
+uint32_t svgaReg(FBHW *h, uint32_t reg)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	const uint32_t v = s->io.rd(reg);
+	IOLockUnlock(s->lock);
+	return v;
+}
+
+void svgaSetReg(FBHW *h, uint32_t reg, uint32_t v)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	s->io.wr(reg, v);
+	IOLockUnlock(s->lock);
+}
+
+uint32_t svgaDevCap(FBHW *h, uint32_t i)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	s->io.wr(52, i);               // SVGA_REG_DEV_CAP: the number goes in, the value comes out
+	const uint32_t v = s->io.rd(52);
+	IOLockUnlock(s->lock);
+	return v;
+}
+
+void svgaCommand(FBHW *h, uint64_t v)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	s->io.barrier();
+	s->io.wr(49, (uint32_t)(v >> 32));     // SVGA_REG_COMMAND_HIGH, then _LOW starts it
+	s->io.wr(48, (uint32_t)v);
+	IOLockUnlock(s->lock);
+}
+
+uint32_t svgaFence(FBHW *h) { return S(h)->io.fifo[6]; }       // SVGA_FIFO_FENCE, in front of the ring's commands
+
+bool svgaReset(FBHW *h)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	const bool was = s->card.up;
+	s->card.off();
+	const uint32_t on = s->io.rd(kSvgaRegEnable);
+	const bool off = on == ~0u || !(on & 1);
+	FB_LOG("svga: switched off and on for the 3D side: %s", on == ~0u ? "no card there" : off ? "done" : "it stays on");
+	if (was && !setMode(h, h->curMode)) { s->wakes = 10; s->again = 60; }
+	IOLockUnlock(s->lock);
+	return off;
 }
 
 // Who looks for changes: the card by itself (it has to be able to), or we by comparing. While running, for measuring one against the other.
@@ -339,6 +399,7 @@ void svgaStop(FBHW *h)
 {
 	Svga *s = S(h);
 	if (!s) return;
+	s3dUnpublish(h);
 	IOLockLock(s->lock);
 	if (!s->card.watch(true) && !s->wasOn) s->card.off();
 	s->card.up = false;
