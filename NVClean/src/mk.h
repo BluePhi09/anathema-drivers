@@ -293,8 +293,9 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
 /* Several monitors on one card (kms.c). Screen 0 is the one nvc_display_start makes; the others start after it, each by itself. */
+enum { NVC_SCREENS = 4 };                   /* the most there can be */
 int nvc_heads(void);                        /* how many screens there may be (boot-arg nvc_heads, 1 without it); the card may have fewer heads */
-int nvc_head_start(int head, nvc_display *out);     /* 0: lit, or out->dark: no monitor for it and no memory taken. Otherwise: not now, the others are as before */
+int nvc_head_start(int head, nvc_display *out);     /* 0: it has its memory, and is lit or out->dark. Otherwise: no memory for it, the others are as before */
 void nvc_display_stop(void);
 int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
 /* Monitors that come and go while the display is up: kms.c */

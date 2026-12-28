@@ -309,7 +309,8 @@ static int kgpus;
 
 /* What belongs to one picture: its monitor, the memory and surfaces it is shown from, the flips under way. The card, its lock and
  * the reports of plugging are there once. heads[n] is macOS's nth screen of this card; which head of the card shows it is khead.
- * The first has its memory from the start, with a monitor or without; each other one gets it with its first monitor. */
+ * Each has its memory from the start, with a monitor or without, and at the same place for as long as macOS runs: macOS asks a framebuffer
+ * only once where its memory is, and goes on drawing there when the answer changes (seen in 26C62, 12-28). */
 enum { NVC_HEADS = NVKMS_KAPI_MAX_HEADS };
 static struct head_state {
     NvKmsKapiDisplay kdisplay;                      /* the monitor, and the card's head that shows it */
@@ -318,6 +319,7 @@ static struct head_state {
     void *kmem_va;
     struct NvKmsKapiSurface *ksurf, *ksurf2;        /* ksurf2 (nvc_pipeflip): in the same memory, surf2_off further */
     NvU64 surf2_off, surf_cap;                      /* surf_cap: bytes there are for each surface */
+    NvU64 cap_first;                                /* several screens: surf_cap of the first start, and so of every start after a sleep; 0: none yet */
     NvU32 surf_w, surf_h, surf_pitch, surf_align;
     int shown2;                                     /* the second surface was the last one asked for */
     struct NvKmsKapiRequestedModeSetConfig *flip_req;
@@ -788,6 +790,7 @@ static int mock_refuses(struct head_state *hs)
 static int mock_light(struct head_state *hs, nvc_display *out)
 {
     if (!hs->mock_va || mock_refuses(hs)) return -1;
+    if (hs != heads && (out->mode.width != hs->surf_w || out->mode.height != hs->surf_h)) hs->surf_pitch = out->mode.width * 4u;
     out->va = hs->mock_va;
     out->phys = mk_mapped_phys(hs->mock_va);
     out->pitch = hs->surf_pitch;
@@ -804,14 +807,13 @@ static int mock_light(struct head_state *hs, nvc_display *out)
 static int mock_head_start(struct head_state *hs, nvc_display *out)
 {
     const int h = (int)(hs - heads);
-    const NvU32 pitch = mock_size[h].w * 4u;
-    const NvU64 one = ((NvU64)pitch * mock_size[h].h + 0xffff) & ~0xffffULL, off = MOCK_FIRST + (NvU64)(h - 1) * MOCK_EACH;
+    const NvU32 most_w = mock_size[h].w > 1920 ? mock_size[h].w : 1920, most_h = mock_size[h].h > 1080 ? mock_size[h].h : 1080;
+    const NvU64 one = ((NvU64)most_w * 4 * most_h + 0xffff) & ~0xffffULL, off = MOCK_FIRST + (NvU64)(h - 1) * MOCK_EACH;
     const NvU64 second = mk_boot_arg("nvc_pipeflip", 0) == 1 ? one : 0;
     nvc_dev *d = nvc_the_dev;
     mk_memset(out, 0, sizeof(*out));
     hs->dark = out->dark = 1;
-    if (!d || !(mock_screens >> h & 1)) return 0;
-    if (mock_refuses(hs)) return -1;
+    if (!d) return -1;
     if (off + one + second > d->desc.bar[1].size || !(hs->mock_va = mk_map_phys(d->desc.bar[1].phys + off, one + second, MK_CACHE_WC))) {
         DLOG("display: mock: no memory for screen %d", h);
         hs->mock_no = 1;
@@ -819,11 +821,21 @@ static int mock_head_start(struct head_state *hs, nvc_display *out)
     }
     hs->mock_second = second;
     mk_memset(hs->mock_va, 0, one + second);
-    hs->surf_pitch = pitch; hs->surf_cap = one;
-    mock_monitor(hs, out, 1);
-    DLOG("display: mock: screen %d, surface at BAR1 offset 0x%llx, pitch %u, %ux%u", h, (unsigned long long)off, pitch, mock_size[h].w, mock_size[h].h);
-    if (!mock_light(hs, out)) return 0;
-    return -1;
+    hs->surf_cap = one;
+    DLOG("display: mock: screen %d, surface at BAR1 offset 0x%llx, %llu bytes", h, (unsigned long long)off, (unsigned long long)one);
+    if (mock_screens >> h & 1) {
+        mock_monitor(hs, out, 1);
+        if (!mock_light(hs, out)) return 0;
+    }
+    /* as display_start: 1920x1080 for nobody */
+    mk_memset(out, 0, sizeof(*out));
+    mock_timing(&out->shown, 1920, 1080);
+    modes_tell(&out->mode, 1920, 1080, &out->shown);
+    hs->surf_w = 1920; hs->surf_h = 1080; hs->surf_pitch = 1920 * 4;
+    out->va = hs->mock_va; out->phys = mk_mapped_phys(hs->mock_va); out->pitch = hs->surf_pitch; out->size = one;
+    out->dark = 1;
+    out->serial = __sync_add_and_fetch(&hs->display_serial, 1);
+    return 0;
 }
 
 int nvc_mock_display_start(nvc_display *out)
@@ -1019,7 +1031,7 @@ static int display_start(struct head_state *hs, nvc_display *out)
     NvU8 compressible = 0;                  /* in: no compression wanted; out: what RM gave. Never NULL. */
     int found = 0, rc = -1, head = 0;
     const int first = hs == heads;
-    int found_at = -1, turned_down = 0;
+    int found_at = -1;
 
     mk_memset(out, 0, sizeof(*out));
     mk_stack_mark();
@@ -1084,7 +1096,6 @@ static int display_start(struct head_state *hs, nvc_display *out)
         hs->khead = (NvU32)__builtin_ctz(st.headMask);
         found = 1;
     }
-    if (!first && !found) { out->dark = 1; rc = 0; goto done; }
     align = res->caps.pitchAlignment ? res->caps.pitchAlignment : 256;
     hs->dark = !found;
     found_at = found ? (int)i - 1 : -1;
@@ -1092,7 +1103,15 @@ static int display_start(struct head_state *hs, nvc_display *out)
     if (found) {
         say_edid(out, dyn);
         DLOG("display: monitor 0x%x on head %u, EDID %u bytes", hs->kdisplay, hs->khead, dyn->edid.bufferSize);
-        found = choose_mode(hs->kdisplay, align, ~0ULL, 0, 0, 0, &best);
+        found = choose_mode(hs->kdisplay, align, heads_n > 1 && hs->cap_first ? hs->cap_first : ~0ULL, 0, 0, 0, &best);
+        if (!found && heads_n > 1 && hs->cap_first) {
+            DLOG("display: no mode of this monitor fits into the memory macOS knows: it is lit later, scaled");
+            hs->dark = 1;
+            found_at = -1;
+            if (first) plug_init(&hs->plug, -1);
+            cta_1080p60(&best);
+            goto surface;
+        }
         if (!found) { DFAIL("display: no valid mode"); goto done; }
         mk_memset(&conn, 0, sizeof(conn));
         conn.type = NVKMS_CONNECTOR_TYPE_UNKNOWN;
@@ -1106,10 +1125,12 @@ static int display_start(struct head_state *hs, nvc_display *out)
     } else {
         /* The PC was started with its monitor off or unplugged. macOS needs a display to draw the login screen on, and one that comes later is lit
          * with what is there then: the pictures are made as always, in surfaces no head shows. */
-        DLOG("display: no monitor in any of %u sockets: 1920x1080 for nobody until one comes", ndisp);
+        if (first) DLOG("display: no monitor in any of %u sockets: 1920x1080 for nobody until one comes", ndisp);
+        else DLOG("display: no monitor for screen %d: 1920x1080 for nobody until one comes", (int)(hs - heads));
         cta_1080p60(&best);
     }
 
+surface:
     /* the surface: X8R8G8B8, pitch layout, in video memory */
     STEP("surface in video memory");
     pitch = plug_pitch(best.timings.hVisible, best.timings.vVisible, align, ~0ULL);
@@ -1119,6 +1140,7 @@ static int display_start(struct head_state *hs, nvc_display *out)
     least = size;
     if (hs->dark && size < DARK_CAP) size = DARK_CAP;
     if (!hs->dark) size = most_bytes(hs->kdisplay, align, size);           /* macOS may choose a larger one later */
+    if (heads_n > 1 && hs->cap_first >= least) size = hs->cap_first;
 again:
     /* nvc_pipeflip: a second surface behind the first, for pictures made while the other is shown */
     total = mk_desktop_offered() && mk_boot_arg("nvc_pipeflip", 1) == 1 ? 2 * size : size;
@@ -1203,6 +1225,7 @@ again:
     /* NVKMS reports only what was asked for */
     if (first && !hs->ksurf2 && (!kapi.declareEventInterest || !kapi.declareEventInterest(kdev, plug_mask)))
         DLOG("display: no reports about monitors: looking now and then only");
+    if (heads_n > 1 && !hs->cap_first) hs->cap_first = size;
     hs->surf_cap = size; hs->surf_w = sp.width; hs->surf_h = sp.height; hs->surf_pitch = pitch; hs->surf_align = align;
     hs->shown2 = 0; hs->next_ok = 0;
     if (hs->ksurf2) hs->flip_req = mk_alloc(sizeof(*hs->flip_req));
@@ -1214,10 +1237,12 @@ again:
     } else {
         if (!set_mode(req, reply, hs->khead, hs->kdisplay, &best, hs->ksurf, hs->surf_w, hs->surf_h, NV_TRUE)) {
             if (first) { DFAIL("display: mode set failed (flip result %d)", (int)reply->flipResult); goto done; }
-            turned_down = (int)reply->flipResult;
-            goto done;                                  /* most likely too much for the card beside what is lit */
-        }
-        if (hs->flip_req) arm_flips(hs, req, hs->khead);
+            /* most likely too much for the card beside what is lit: not again before some monitor was pulled or plugged in */
+            DLOG("display: no room on the card for the monitor in socket %d (0x%x) beside the others (%d): it stays dark", found_at, hs->kdisplay, (int)reply->flipResult);
+            hs->dark = 1;
+            hs->dark_flip_at = 0;
+            leave_dark(found_at);
+        } else if (hs->flip_req) arm_flips(hs, req, hs->khead);
     }
 
     say_mode(out, &best, best.timings.hVisible, best.timings.vVisible);
@@ -1231,7 +1256,7 @@ again:
     out->dark = hs->dark;
     out->serial = __sync_add_and_fetch(&hs->display_serial, 1);
     if (!hs->dark) hs->home = found_at + 1;
-    if (!first) plug_tried(&hs->plug, found_at, 1, now_ms());
+    if (!first && !hs->dark) plug_tried(&hs->plug, found_at, 1, now_ms());
     plug_own = mk_now_ns() + PLUG_OWN_NS;
     if (first) plug_which = 0;
     rc = 0;
@@ -1247,8 +1272,8 @@ done:
     if (rc && !first) {
         head_free(hs);
         hs->dark = 1;
-        if (found_at >= 0) {                            /* not again before some monitor was pulled or plugged in */
-            DLOG("display: no room on the card for the monitor in socket %d (0x%x) beside the others (%d): it stays dark", found_at, hs->kdisplay, turned_down);
+        if (found_at >= 0) {
+            DLOG("display: no memory on the card for the monitor in socket %d (0x%x) beside the others: it stays dark", found_at, hs->kdisplay);
             leave_dark(found_at);
         }
     } else if (rc) {
@@ -1274,8 +1299,8 @@ int nvc_display_start(nvc_display *out)
     return rc;
 }
 
-/* One more screen, after nvc_display_start: 1 to nvc_heads() - 1. 0: lit, or there is no monitor for it (out->dark, and no memory taken).
- * Otherwise it can't be now, and nothing has changed for the others. */
+/* One more screen, after nvc_display_start: 1 to nvc_heads() - 1. 0: it has its memory, and is lit, or dark (out->dark):
+ * no monitor for it, or no room for that. Otherwise there is no memory for it, and nothing has changed for the others. */
 int nvc_head_start(int head, nvc_display *out)
 {
     int rc;
@@ -1454,7 +1479,7 @@ int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz)
     hs->next.scaled = 0;
     if (!ask_display(displays[at], dyn) || !kapi.getStaticDisplayInfo(kdev, displays[at], &st) || !st.headMask ||
         (!choose_mode(displays[at], hs->surf_align, hs->surf_cap, any_size ? 0 : hs->surf_w, hs->surf_h, hs->plug.tries[at] ? 0 : keep_mhz, &hs->next.mode) &&
-         (any_size || !(hs->next.scaled = choose_mode(displays[at], hs->surf_align, ~0ULL, 0, 0, 0, &hs->next.mode))))) {
+         ((any_size && heads_n < 2) || !(hs->next.scaled = choose_mode(displays[at], hs->surf_align, ~0ULL, 0, 0, 0, &hs->next.mode))))) {
         DLOG("display: a monitor in socket %d (0x%x, EDID %u bytes), but no mode for it yet", at, displays[at], dyn->edid.bufferSize);
         plug_tried(&hs->plug, at, 0, now_ms());
         goto out;

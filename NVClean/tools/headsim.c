@@ -48,18 +48,20 @@ static int hook_map(const void *m, NvU64 size, int on)
 
 /* ---- fb.cpp's part: one thread for all screens */
 static nvc_display screen[NVC_HEADS];
+static int told[NVC_HEADS];                 /* macOS knows of its monitor; for one that is new to it the picture may have any size */
 static int round_(void)
 {
     int h, did = 0;
     for (h = 0; h < heads_n; h++) {
         nvc_display d;
-        const int r = nvc_head_look(h, &d, 0, 0);
+        const int r = nvc_head_look(h, &d, !told[h], 0);
         if ((r == 1 && !nvc_head_light(h, &d)) || (r == 2 && !nvc_head_start(h, &d) && !d.dark)) { screen[h] = d; did++; }
     }
+    for (h = 0; h < heads_n; h++) told[h] = nvc_head_seen(h);
     return did;
 }
 static void rounds(int ms) { for (; ms > 0; ms -= 250) { round_(); nap(250); } }
-static int up(void) { int h, r; memset(screen, 0, sizeof(screen)); r = nvc_display_start(&screen[0]); for (h = 1; !r && h < nvc_heads(); h++) nvc_head_start(h, &screen[h]); return r; }
+static int up(void) { int h, r; memset(screen, 0, sizeof(screen)); r = nvc_display_start(&screen[0]); for (h = 1; !r && h < nvc_heads(); h++) nvc_head_start(h, &screen[h]); for (h = 0; h < NVC_HEADS; h++) told[h] = !r && h < heads_n && nvc_head_seen(h); return r; }
 static void down(void) { nvc_display_stop(); memset(card, 0, sizeof(card)); IS(live, 0); IS(mapped, 0); }
 /* the socket whose monitor screen h shows, -1: none; and the card must see it the same way */
 static int shows(int h)
@@ -78,7 +80,7 @@ static void clean(void)
     static const NvU32 any[SOCKETS] = { 0xf, 0xf, 0xf, 0xf, 0xf, 0xf };
     int i;
     for (i = 0; i < SOCKETS; i++) { sock[i].there = 0; sock[i].w = 1920; sock[i].h = 1080; sock[i].more[0] = 0; heads_of[i] = any[i]; }
-    for (i = 0; i < NVC_HEADS; i++) heads[i].home = 0;
+    for (i = 0; i < NVC_HEADS; i++) heads[i].home = 0, heads[i].cap_first = 0;
     budget = window = 0; arg_heads = 4;
 }
 #define SHOWS(a, b, c, d) do { IS(shows(0), a); IS(shows(1), b); IS(shows(2), c); IS(shows(3), d); IS(on_card(), lit()); } while (0)
@@ -95,11 +97,11 @@ int main(int argc, char **argv)
     IS(up(), 0); IS(heads_n, 1); IS(shows(0), 1); rounds(3000); IS(on_card(), 1); IS(has_memory(), 1); n = sets;
     IS(nvc_head_start(1, &screen[1]), -1); plugit(2, 0); plugit(2, 1); rounds(3000); IS(sets, n); down();
 
-    /* room for four, one monitor: the others take no memory and no call that lights */
+    /* room for four, one monitor: the others have their memory, and no call that lights */
     clean(); sock[0].there = 1; n = sets;
-    IS(up(), 0); IS(heads_n, 4); SHOWS(0, -1, -1, -1); rounds(3000); IS(has_memory(), 1); IS(sets, n + 1);
+    IS(up(), 0); IS(heads_n, 4); SHOWS(0, -1, -1, -1); rounds(3000); IS(has_memory(), 4); IS(sets, n + 1);
     /* the second one is plugged in, then the third and the fourth, and a fifth for which there is no head */
-    for (i = 1; i < 4; i++) { plugit(i, 1); rounds(2500); IS(has_memory(), i + 1); IS(lit(), i + 1); }
+    for (i = 1; i < 4; i++) { plugit(i, 1); rounds(2500); IS(has_memory(), 4); IS(lit(), i + 1); }
     SHOWS(0, 1, 2, 3); for (h = 0; h < 4; h++) IS(card[h].sets, 1);
     n = sets; plugit(4, 1); rounds(4000); SHOWS(0, 1, 2, 3); IS(sets, n); IS(refusals, 0);
     /* each one's flips, all at once, with the reports late: nobody takes another's */
@@ -121,7 +123,7 @@ int main(int argc, char **argv)
     plugit(1, 1); rounds(4000); SHOWS(0, 4, 2, 3); plugit(4, 0); rounds(12000); SHOWS(0, 1, 2, 3);
     /* sleep: all is given back, and the four come back as they were, also when one was pulled asleep */
     down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(live, 8);
-    down(); sock[1].there = 0; IS(up(), 0); IS(lit(), 3); IS(shows(0), 0); IS(shows(2), 2); IS(shows(3), 3); IS(shows(1), -1); IS(has_memory(), 3);
+    down(); sock[1].there = 0; IS(up(), 0); IS(lit(), 3); IS(shows(0), 0); IS(shows(2), 2); IS(shows(3), 3); IS(shows(1), -1); IS(has_memory(), 4);
     plugit(1, 1); rounds(3000); SHOWS(0, 1, 2, 3);
     /* another socket's plug has a loose contact; one that is pulled and back before anybody looks is lit again all the same, and only that one */
     down(); IS(up(), 0); SHOWS(0, 1, 2, 3); rounds(2000);
@@ -133,8 +135,18 @@ int main(int argc, char **argv)
     plugit(0, 1); rounds(3000); SHOWS(0, 1, 2, 3);
     /* all pulled asleep, all back at once */
     down(); for (i = 0; i < 4; i++) sock[i].there = 0;
-    IS(up(), 0); IS(lit(), 0); IS(has_memory(), 1); for (i = 0; i < 4; i++) plugit(i, 1);
+    IS(up(), 0); IS(lit(), 0); IS(has_memory(), 4); for (i = 0; i < 4; i++) plugit(i, 1);
     rounds(4000); SHOWS(0, 1, 2, 3); down();
+
+    /* macOS has each screen's memory mapped for good: as much of it after every sleep, also for a larger monitor plugged in meanwhile, which is then
+     * scaled; one that comes while macOS runs has its own size */
+    clean(); sock[0].there = 1; IS(up(), 0);
+    { NvU64 cap[NVC_HEADS]; for (h = 0; h < 4; h++) IS((cap[h] = heads[h].surf_cap) > 0, 1);
+      sock[1].w = 2560; sock[1].h = 1440; plugit(1, 1); rounds(3000); SHOWS(0, 1, -1, -1); IS(screen[1].mode.width, 2560); IS(screen[1].pitch >= 2560 * 4, 1); IS(heads[1].surf_cap == cap[1], 1);
+      down(); sock[2].w = 7680; sock[2].h = 4320; sock[2].more[0] = 0; sock[2].there = 1; sock[0].there = 0; IS(up(), 0);
+      for (h = 0; h < 4; h++) IS(heads[h].surf_cap == cap[h], 1);
+      IS(shows(1), 1); rounds(3000); IS(shows(0), 2); IS(screen[0].mode.width, 1920); IS(screen[0].shown.h, 7680);
+      IS(heads[0].surf_h * (NvU64)heads[0].surf_pitch <= cap[0], 1); down(); }
 
     /* another monitor was plugged in while the PC slept, in a socket that is asked first: macOS's main screen stays where it was */
     clean(); sock[3].there = 1; IS(up(), 0); IS(shows(0), 3); down(); sock[0].there = 1; IS(up(), 0); SHOWS(3, 0, -1, -1);
@@ -149,13 +161,13 @@ int main(int argc, char **argv)
     IS(up(), 0); SHOWS(0, 1, 2, 3); IS(heads[0].khead, 1); IS(heads[1].khead, 0); IS(heads[2].khead, 2); IS(heads[3].khead, 3); down();
     /* two sockets on one head: the second stays dark, and has it once the first is gone */
     clean(); heads_of[0] = heads_of[1] = 0x2; sock[0].there = sock[1].there = sock[2].there = 1;
-    refusals = 0; IS(up(), 0); n = sets; rounds(4000); IS(lit(), 2); IS(shows(0), 0); IS(sets, n); IS(has_memory(), 2); IS(refusals, 1);
+    refusals = 0; IS(up(), 0); n = sets; rounds(4000); IS(lit(), 2); IS(shows(0), 0); IS(sets, n); IS(has_memory(), 4); IS(refusals, 1);
     plugit(0, 0); rounds(4000); IS(lit(), 2); IS(shows(0), 1); IS(heads[0].khead, 1); down();
 
-    /* more than the card can feed: the running ones aren't touched, the last one is dark without its memory, and lit once there is room */
+    /* more than the card can feed: the running ones aren't touched, the last one is dark, and lit once there is room */
     clean(); budget = 2ull * (2080ull * 1120 * 60) + 1000;
     for (i = 0; i < 3; i++) sock[i].there = 1;
-    refusals = 0; IS(up(), 0); SHOWS(0, 1, -1, -1); IS(has_memory(), 2); IS(live, 4); n = sets; rounds(12000); IS(sets, n); IS(refusals, 1); SHOWS(0, 1, -1, -1);
+    refusals = 0; IS(up(), 0); SHOWS(0, 1, -1, -1); IS(has_memory(), 4); IS(live, 8); n = sets; rounds(12000); IS(sets, n); IS(refusals, 1); SHOWS(0, 1, -1, -1);
     IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip(1, 1), 0);
     plugit(1, 0); rounds(6000); IS(shows(0), 0); IS(lit(), 2); IS(shows(1), 2); down();
 
@@ -173,7 +185,7 @@ int main(int argc, char **argv)
 
     /* the simulated card's made-up screens, that macOS is tried with (nvc_mock): plugged, pulled, refused, asleep; no call to NVKMS */
     clean(); sim_mock = 1; arg_heads = 4; the_dev.desc.bar[1].phys = 0x90000000; the_dev.desc.bar[1].size = 256 << 20; n = sets;
-    IS(up(), 0); IS(heads_n, 4); IS(!!sim_switch, 1); IS(screen[0].mode.width, 1280); IS(nvc_head_seen(0), 1); IS(screen[1].dark, 1); IS(!screen[1].va, 1); IS(round_(), 0);
+    IS(up(), 0); IS(heads_n, 4); IS(!!sim_switch, 1); IS(screen[0].mode.width, 1280); IS(nvc_head_seen(0), 1); IS(screen[1].dark, 1); IS(screen[1].va != NULL, 1); IS(screen[1].mode.width, 1920); IS(round_(), 0);
 #define MOCK(v) (*sim_switch = (v), sim_changed(), nvc_display_wait(3000000))
     IS(MOCK(3), 1); IS(round_(), 1); IS(nvc_head_seen(1), 1); IS(screen[1].mode.width, 1920); IS(screen[1].edid_len, 128); IS(screen[1].edid[12], 2); IS(nvc_head_seen(2), 0);
     for (i = h = 0; i < 128; i++) h += screen[1].edid[i];
