@@ -1,0 +1,8 @@
+[    1.000000]: AnathemaWiFi: 8086:24fd: the Intel 8260/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1
+[    1.000000]: AnathemaWiFi: group key 1 installed in the firmware (ok)
+[    1.000000]: AnathemaWiFi: broadcasts under WPA2: the card left one encrypted (status 0x00000203); anxwifi_swgroup=1 has the driver read them
+[    1.000000]: AnathemaWiFi: broadcasts under WPA2 in the first 30 s: 0 decrypted by the card, 7 left encrypted, 0 decrypted by the driver, 0 unreadable
+[    1.000000]: AnathemaWiFi: broadcasts under WPA2: decrypted by the card (status 0x00000a43)
+[    1.000000]: AnathemaWiFi: group key 1 kept in the driver (ok)
+[    1.000000]: AnathemaWiFi: broadcasts under WPA2: decrypted by the driver (status 0x00000203)
+[    1.000000]: AnathemaWiFi: broadcasts under WPA2: the driver couldn't read one (status 0x00000203, 108 bytes, key 1)

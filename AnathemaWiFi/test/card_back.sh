@@ -18,5 +18,9 @@ kept.saved && sameplace(pci) &&|kept.saved &&
 anaPCIBackForget(&kept);|
 if (restore(pci))|if (go(), restore(pci))
 if (!r)|if (r)
+d && d->getLength() == sizeof b.kept|d
+pci->setProperty(kKept, &kept, sizeof kept);|;
+pci->removeProperty(kKept);|;
+b.bar = b.kept.bar;|
 M
 [ $bad = 0 ] && echo "card_back: $n of $n mutants caught"; exit $bad

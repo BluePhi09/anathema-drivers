@@ -14,6 +14,7 @@ Two drivers for Intel Wi-Fi 5, 6 and 6E cards on macOS 27.3. They share one chip
 | Wireless-AC 9260 (discrete, M.2) | 2526 271b 271c | `iwlwifi-9260-th-b0-jf-b0-46` |
 | Wireless-AC 9560, 9462, 9461 in 8th-9th generation laptops and Gemini Lake (CNVi) | 9df0 a370 30dc 31dc | `iwlwifi-9000-pu-b0-jf-b0-46` |
 | the same modules in 10th-11th generation laptops and Jasper Lake | the AX201's seven | by the MAC step: `iwlwifi-Qu-b0-jf-b0-77`, `iwlwifi-Qu-c0-jf-b0-77` or `iwlwifi-QuZ-a0-jf-b0-77` |
+| Wireless-AC 8265 and 8260 (C step only): **never run on a real card**, off without boot-arg `anxwifi_8000=1` | 24fd; 24f3 24f4 | `iwlwifi-8265-36`; `iwlwifi-8000C-36` |
 
 The four with an AX210 or AX211 firmware (`ty`, `so`, `ma`) are the "AX210 generation": another boot (an image loader and a context the device reads by itself), a
 platform NVM file (PNVM) with regulatory and calibration data for the card's SKU, and other ring formats
@@ -158,7 +159,8 @@ firmware; Linux's ath11k passes on it), headless 27.3:
 
 Known limits:
 
-- The chips in the table at the top only; 7000 and 8000 series cards are older than the 9000 and not covered.
+- The chips in the table at the top only; 7000 series cards are not covered. The 8265 and 8260 have only been built
+  and host tested.
 - 9260/9560 on their own ids: the firmware has no rate control of its own, so the driver does it (AMRR): it starts at the
   slowest rate after a join and goes up one step every half second while there is traffic.
 - 2.4 and 5 GHz only: no 6 GHz on the AX210/AX211 (no scan of those channels, and the front ends have no 6 GHz band).

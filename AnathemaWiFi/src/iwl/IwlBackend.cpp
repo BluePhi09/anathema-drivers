@@ -38,6 +38,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 typedef uint64_t IOPMDriverAssertionID;
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <sys/random.h>
@@ -56,6 +57,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/irq_storm_wifi.h"
 #include "../../../shared/thread_end.h"
 #include "../mlme/tx_meter.h"
 #include "../mlme/card_back.h"
@@ -66,8 +68,20 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "../wpa/sae_fails.h"
 #include "../wpa/ccmp_replay.h"
 #include "../wpa/replay_row.h"
+extern "C" {
+#include "../crypto/obsd_compat.h"      /* first: it gives the names that the kernel has too another one */
+#include "../crypto/aes.h"
+}
+#include "../wpa/ccmp_soft.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaWiFi: " fmt "\n", ##__VA_ARGS__)
+
+#ifdef ANX_KIT_REGS
+/* host tests: a fake card stands behind every register access */
+extern uint32_t kitRegRead(uint32_t r);
+extern void kitRegWrite(uint32_t r, uint32_t v);
+extern void kitRegWrite8(uint32_t r, uint8_t v);
+#endif
 
 using namespace anxwifi;
 
@@ -342,6 +356,7 @@ public:
 			return;
 		irqOn = on;
 		__sync_synchronize();
+		stormOver();
 		irqHeld = false;
 		if (on)
 			irqMask(false);         /* also one that a sleep brought back, or a hold just before the switch */
@@ -418,6 +433,15 @@ public:
 	struct anx_ccmp_replay rxPtk = {};
 	struct anx_replay_row row = {};       /* pnLock */
 	struct anx_ccmp_replay rxGtk[4] = {};
+	/* Group frames read by ourselves (iwm(4) never gives a group key to the card): only the 8000 family with
+	 * anxwifi_swgroup=1. The keys are under pnLock, rxSoft belongs to the RX path like rxEth */
+	bool swGroup = false;
+	struct { AES_CTX ctx; bool valid; } softGtk[4] = {};
+	uint8_t rxSoft[2400];
+	/* who decrypted the group frames since the join: the card, nobody (left encrypted), ourselves, and what we couldn't read */
+	struct { uint32_t card, left, soft, unread; } groupRx = {};
+	uint64_t groupToldAt = 0;       /* when the sum of them was logged for this link, 30 s after it came up */
+	uint64_t linkUpMs = 0;
 
 	WiFiStats stats{};
 
@@ -439,6 +463,10 @@ public:
 	uint32_t rd(uint32_t r) const { return fakeRd(r); }
 	void wr(uint32_t r, uint32_t v) { fakeWr(r, v); }
 	void wr8(uint32_t r, uint8_t v) { fakeWr8(r, v); }
+#elif defined(ANX_KIT_REGS)
+	uint32_t rd(uint32_t r) const { return kitRegRead(r); }
+	void wr(uint32_t r, uint32_t v) { kitRegWrite(r, v); }
+	void wr8(uint32_t r, uint8_t v) { kitRegWrite8(r, v); }
 #else
 	uint32_t rd(uint32_t r) const { return *(volatile uint32_t *)(regs + r); }
 	void wr(uint32_t r, uint32_t v) { *(volatile uint32_t *)(regs + r) = v; }
@@ -446,9 +474,20 @@ public:
 #endif
 	void setBit(uint32_t r, uint32_t m) { wr(r, rd(r) | m); }
 	bool poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us);
-	bool grabNic();
-	void releaseNic();
-	bool readRfId();
+	virtual int sendScanAbort(bool last);
+	virtual bool grabNic();
+	virtual void releaseNic();
+	virtual bool readRfId();
+	/* where the 8000 family differs from everything newer (gen1/IwlGen8000.inc); these are the newer ones' answers */
+	virtual bool pre9000() const { return false; }  /* an 8 KiB BAR and no MSI-X */
+	/* true: the causes were in CSR_INT, and are handled. COUNT: the messages that came, 0: a look without one */
+	virtual bool legacyInterrupt(int count) { return false; }
+	/* a card that interrupts without end and has no mask over its messages (the MSI-X cards: irqHeld) */
+	virtual bool stormTick() { return false; }      /* true: it is kept quiet, look again in a millisecond */
+	virtual void stormOver() {}                     /* irqOn has changed: the card may send messages again */
+	virtual void maskRfKill() { wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff); }
+	virtual void listenRfKill() { confMsix(0, MSIX_HW_INT_CAUSES_REG_RF_KILL); }
+	virtual void finishMacCtx(iwl_mac_ctx_cmd &) {}
 	void setLtr();
 	void wrPrph(uint32_t a, uint32_t v);
 	uint32_t rdPrph(uint32_t a);
@@ -478,7 +517,7 @@ public:
 	bool loadFirmware();
 	/* where the device may fill to: inside the ring, in steps of 8 (iwl_pcie_rxq_inc_wr_ptr, iwm, iwx) */
 	uint32_t rxWidx() const { return rxWrite & (kRxQueueSize - 1) & ~7u; }
-	void rxKick()
+	virtual void rxKick()
 	{
 		if (bz)
 			wr(HBUS_TARG_WRPTR, rxWidx() | HBUS_TARG_WRPTR_RX_Q0);
@@ -495,13 +534,16 @@ public:
 	void rxHandle();
 	virtual void handlePacket(const uint8_t *pkt, uint32_t len);
 	void handleRxMpdu(const uint8_t *p, uint32_t len);
+	void deliverMpdu(const uint8_t *f, uint32_t len, uint32_t status, int8_t rssi, uint8_t channel);
+	uint32_t groupFrame(const uint8_t *f, uint32_t len, uint32_t hl, uint32_t status);
 	void handleData(const uint8_t *f, uint32_t len, uint32_t status);
 	void handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_t channel, uint32_t status = 0);
 	bool mgmtBelieved(const uint8_t *&f, uint32_t &len, uint32_t status);
 	virtual void handleTxResp(const uint8_t *p, uint32_t len);
 	void interrupt(IOInterruptEventSource *, int);
 	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
-	bool causesWait() const;
+	void busOn();
+	virtual bool causesWait() const;
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
@@ -562,7 +604,9 @@ public:
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
 	void watchErrors();
 	uint32_t hwErrOn = 0;                 /* the hardware causes that count as a firmware error now */
-	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW); }
+	/* only a card that answers can say so: without its addresses (power lost while asleep) every register may read 0, and
+	 * "switched off" ends the new starts, the only place that writes the addresses back (card_back.h) */
+	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) && rd(CSR_HW_REV); }
 	void fwFailed(const char *what);
 	void dropDevice(int reason);
 	void blockRadio(int why);
@@ -619,9 +663,9 @@ public:
 	/* TX write pointers: the 22000 family's wrap at 256, this generation's at 65536, for every ring size */
 	uint32_t wrPtr(uint32_t count) const { return count & (gen3 ? 0xffff : kWritePtrMod - 1); }
 	void wrUmacPrph(uint32_t a, uint32_t v) { wrPrph(a + (gen3 ? IWL_GEN3_UMAC_PRPH_OFFSET : 0), v); }
-	void rxPut(uint32_t slot, uint32_t vid);
+	virtual void rxPut(uint32_t slot, uint32_t vid);
 	void rxFill();
-	uint32_t rxVid(uint32_t slot) const;
+	virtual uint32_t rxVid(uint32_t slot) const;
 	bool rxFilled(uint32_t vid) const { return le32(rxBufs.va + (size_t)(vid - 1) * kRbSize) != FH_RSCSR_FRAME_INVALID; }
 	uint32_t rxTake(uint32_t slot);
 	bool gen3RxSkip(uint32_t slot, uint32_t off);
@@ -989,7 +1033,7 @@ bool IwlBackend::attach()
 	anaPCIQuiet(pci);
 	pci->setMemoryEnable(true);
 	map = pci->mapDeviceMemoryWithRegister(kIOPCIConfigBaseAddress0);
-	if (!map || map->getLength() < 0x4000) {
+	if (!map || map->getLength() < (pre9000() ? 0x2000u : 0x4000u)) {
 		LOG("no usable BAR0");
 		return false;
 	}
@@ -1039,11 +1083,13 @@ bool IwlBackend::attach()
 		return false;
 	/* transInit() sets the device up for MSI-X. These cards offer plain MSI too, and macOS takes that unless told
 	 * otherwise: then no interrupt would ever come. So ask for MSI-X, and poll if we do not get it */
-	if (pci->configureInterrupts(kIOInterruptTypePCIMessagedX, 1, 1) != kIOReturnSuccess)
-		LOG("MSI-X refused");
+	const bool msi = pre9000();                     /* but the 8000 family, which has MSI only */
+	if (pci->configureInterrupts(msi ? kIOInterruptTypePCIMessaged : kIOInterruptTypePCIMessagedX, 1, 1) !=
+	    kIOReturnSuccess)
+		LOG("%s refused", msi ? "MSI" : "MSI-X");
 	for (int i = 0, type = 0; pci->getInterruptType(i, &type) == kIOReturnSuccess; i++) {
 		LOG("interrupt source %d: type 0x%x", i, type);
-		if ((type & kIOInterruptTypePCIMessagedX) && irqIndex < 0)
+		if ((type & (kIOInterruptTypePCIMessagedX | (msi ? kIOInterruptTypePCIMessaged : 0))) && irqIndex < 0)
 			irqIndex = i;
 	}
 	target = OSTypeAlloc(AnxIwlTarget);
@@ -1056,7 +1102,7 @@ bool IwlBackend::attach()
 		msixAt = 0;
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, 0); },
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, n); },
 		    pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
@@ -1083,7 +1129,7 @@ bool IwlBackend::attach()
 		LOG("no news of sleep and wake: the card will not work after a sleep");
 	LOG("%s (8086:%04x/%04x, %s) hw_rev 0x%08x rf_id 0x%08x, BAR0 %llu KiB, interrupt %s", chipName, dev->device,
 	    subdev, dev->integrated ? "integrated CNVi" : "discrete", hwRev, rfId,
-	    (unsigned long long)map->getLength() / 1024, irq ? "MSI-X" : "none (polling)");
+	    (unsigned long long)map->getLength() / 1024, irq ? (msi ? "MSI" : "MSI-X") : "none (polling)");
 	return true;
 }
 
@@ -1227,14 +1273,20 @@ bool IwlBackend::transInit()
 	return loadFirmware();
 }
 
-/* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
- * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
- * ever left over on the real card so far (it would be logged). Only after a reset, so this is also where the card may
- * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
-void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
+/* From here on the card may use the bus: to fetch what it is told to, and for its interrupt messages. Only after a reset, when
+ * it holds no ring address but the ones it gets from us; transStop() ends it */
+void IwlBackend::busOn()
 {
 	ran = true;
 	anaPCIMaster(pci, !gate.late());
+}
+
+/* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
+ * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
+ * ever left over on the real card so far (it would be logged). */
+void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
+{
+	busOn();
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);
@@ -1409,10 +1461,12 @@ void IwlBackend::rxHandle()
 	}
 }
 
-void IwlBackend::interrupt(IOInterruptEventSource *, int)
+void IwlBackend::interrupt(IOInterruptEventSource *, int count)
 {
 	if (inReset)
 		return;                         /* (the reset clears causes and masks) */
+	if (legacyInterrupt(count))
+		return;
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
 	if (irq)
 		irqCount++;
@@ -1468,6 +1522,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 {
 	if (!up && !regs)
 		return;
+	bool storming = stormTick();
 	if (inReset || (asleep && !gate.busy())) {
 		/* next time */
 	} else if (!irq) {
@@ -1496,7 +1551,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 		irqSeen = n;
 		irqRelease();
 	}
-	t->setTimeoutMS(irq && !pollSoon ? 100 : 5);
+	t->setTimeoutMS(storming ? 1 : irq && !pollSoon ? 100 : 5);
 }
 
 /* does the card wait for somebody to see to a cause that is switched on? */
@@ -1794,16 +1849,22 @@ void IwlBackend::handleRxMpdu(const uint8_t *p, uint32_t len)
 		f = rxPad;
 		mpduLen -= 2;
 	}
+	deliverMpdu(f, mpduLen, status, rssi, chan);
+}
+
+/* a received frame, whichever way the hardware described it: status in the bits of IWL_RX_MPDU_STATUS_* */
+void IwlBackend::deliverMpdu(const uint8_t *f, uint32_t len, uint32_t status, int8_t rssi, uint8_t channel)
+{
 	switch (f[0] & 0x0c) {
 	case 0x00:
-		handleMgmt(f, mpduLen, rssi, chan, status);
+		handleMgmt(f, len, rssi, channel, status);
 		break;
 	case 0x08:
 		if (linkState != kLinkDown && !memcmp(f + 10, cur.r.bssid, 6)) {
 			cur.r.rssi = rssi;
 			stats.rssi = rssi;
 		}
-		handleData(f, mpduLen, status);
+		handleData(f, len, status);
 		break;
 	}
 }
@@ -2057,6 +2118,42 @@ void IwlBackend::announceSwitch(const anx_bss_params &p)
 	}
 }
 
+/* A group frame under WPA2 on the 8000 family, where it isn't known whether the card decrypts them. Says who did, once per
+ * join for each answer, and reads the frame itself if that was asked for. Returns the length to go on with: len for the frame
+ * as it is, less for the plain one in rxSoft, 0 for neither */
+uint32_t IwlBackend::groupFrame(const uint8_t *f, uint32_t len, uint32_t hl, uint32_t status)
+{
+	if ((status & IWL_RX_MPDU_STATUS_DECRYPTED) && (status & IWL_RX_MPDU_STATUS_MIC_OK)) {
+		if (!groupRx.card++)
+			LOG("broadcasts under WPA2: decrypted by the card (status 0x%08x)", status);
+		return len;
+	}
+	if (!swGroup) {
+		if (!groupRx.left++ && !groupRx.card)           /* else it is that frame's fault, not the card's way */
+			LOG("broadcasts under WPA2: the card left one encrypted (status 0x%08x); anxwifi_swgroup=1 has the driver "
+			    "read them", status);
+		return len;                                     /* counted and dropped by the caller, as before */
+	}
+	uint32_t n = 0;
+	if (len >= hl + 16 && len <= sizeof rxSoft) {
+		AES_CTX ctx;
+		uint8_t idx = f[hl + 3] >> 6;
+		IOSimpleLockLock(pnLock);
+		bool have = softGtk[idx].valid;
+		if (have)
+			memcpy(&ctx, &softGtk[idx].ctx, sizeof ctx);
+		IOSimpleLockUnlock(pnLock);
+		if (have)
+			n = anx_ccmp_soft_open(&ctx, f, len, hl, rxSoft);
+	}
+	if (n && !groupRx.soft++)
+		LOG("broadcasts under WPA2: decrypted by the driver (status 0x%08x)", status);
+	else if (!n && !groupRx.unread++)
+		LOG("broadcasts under WPA2: the driver couldn't read one (status 0x%08x, %u bytes, key %u)", status, len,
+		    len > hl + 3 ? f[hl + 3] >> 6 : 0);
+	return n;
+}
+
 /* a data frame from the AP: 802.11 header (+ CCMP header) + LLC/SNAP -> Ethernet II */
 void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 {
@@ -2085,6 +2182,19 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 		return;
 	if (f[0] & 0x40)
 		return;                                         /* null data: no payload */
+	/* before our own ones are dropped: they come back under the group key too, and answer who decrypts in any network */
+	if ((fc & 0x4000) && (f[4] & 1) && pre9000()) {
+		uint32_t n = groupFrame(f, len, hl, status);
+		if (!n) {
+			stats.rxErrors++;
+			return;
+		}
+		if (n != len) {
+			f = rxSoft;
+			len = n;
+			status |= IWL_RX_MPDU_STATUS_DECRYPTED | IWL_RX_MPDU_STATUS_MIC_OK;     /* by us */
+		}
+	}
 	/* our own broadcast, which the AP sends to its whole network, us too: IPv6 would take its own probe for somebody
 	 * else's and give its address up (net80211 ieee80211_inputm, is_rx_mcastecho) */
 	if ((f[4] & 1) && !memcmp(f + 16, mac, 6))
@@ -2603,7 +2713,7 @@ void IwlBackend::stopCard()
 		/* stopped already, listening for the radio switch or cooling down: not any more */
 		blocked = 0;
 		if (regs)
-			wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
+			maskRfKill();
 		irqSwitch(false);
 		anaPCIQuiet(pci);
 	}
@@ -2768,8 +2878,7 @@ int IwlBackend::finishScan(uint64_t scanStart)
 	uint32_t got = waitScan(EV_SCAN_DONE | EV_QUIT, linkState >= kLinkKeying ? 25000 : 10000);
 	scanning = false;
 	if (!(got & EV_SCAN_DONE)) {
-		iwl_umac_scan_abort ab = { scanUid, 0 };
-		sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
+		sendScanAbort(true);
 		return kWiFiErrTimeout;
 	}
 	/* no names or addresses here: the kernel log goes into bug reports, and these are the neighbours' */
@@ -2905,6 +3014,7 @@ int IwlBackend::macContext(uint32_t action, bool assoc)
 			}
 		}
 	}
+	finishMacCtx(m);
 	int r = sendCmd(MAC_CONTEXT_CMD, 0, &m, sizeof m);
 	if (!r)
 		macAssoc = assoc;
@@ -3396,7 +3506,7 @@ void IwlBackend::setLink(uint32_t state, int reason)
 	if (state == kLinkDown)
 		anxWipe(&sae, sizeof sae);
 	if (state == kLinkUp)
-		lastBeaconMs = nowMs();
+		lastBeaconMs = linkUpMs = nowMs();
 	if (state == kLinkKeying)
 		keyingSince = nowMs();
 	txGateFor(state, openNet, keysSet);
@@ -3583,7 +3693,10 @@ int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
 	for (auto &g : rxGtk)
 		anx_ccmp_replay_reset(&g, 0);
 	anx_replay_row_anew(&row);
+	bzero(softGtk, sizeof softGtk);
 	IOSimpleLockUnlock(pnLock);
+	bzero(&groupRx, sizeof groupRx);
+	groupToldAt = 0;
 	if (p.security != kWiFiSecOpen && !externalSupplicant) {
 		memcpy(wpa.spa, mac, 6);
 		if (wpa3) {
@@ -3817,7 +3930,12 @@ int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
 			sendEapol(out, outLen, false);
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {
 			IOSleep(5);   /* let message 4 leave unencrypted before the key is in place */
-			installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
+			int k = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
+			if (k) {                /* nothing the access point sends could be read: that is no link */
+				LOG("the card refused the pairwise key: leaving");
+				doDisconnect(1, true);
+				return k;
+			}
 			IOLockLock(evLock);
 			anx_pmf_keyed(&pmf);
 			IOLockUnlock(evLock);
@@ -4158,6 +4276,12 @@ void IwlBackend::ctlMain(void *arg, wait_result_t)
 /* the TX watchdog (iwx_watchdog): frames wait and the firmware answers none */
 void IwlBackend::periodic()
 {
+	/* silence is an answer too: a card that drops them says nothing at all */
+	if (pre9000() && linkState == kLinkUp && keysSet && !groupToldAt && nowMs() - linkUpMs >= 30000) {
+		groupToldAt = nowMs();
+		LOG("broadcasts under WPA2 in the first 30 s: %u decrypted by the card, %u left encrypted, %u decrypted by the "
+		    "driver, %u unreadable", groupRx.card, groupRx.left, groupRx.soft, groupRx.unread);
+	}
 	if (dataQueue < 0 || !txPending() || txQuiet || nowMs() - txProgressMs <= kTxStuckMs)
 		return;
 	/* one lost report on a quiet link looks the same: a card that is well reports the next frame */
@@ -4349,7 +4473,7 @@ void IwlBackend::blockRadio(int why)
 	/* the reset cleared the interrupt set-up; a stopped card still reports its switch */
 	apmInit();
 	if (wakeMac())
-		confMsix(0, MSIX_HW_INT_CAUSES_REG_RF_KILL);
+		listenRfKill();
 	client->wifiRadioBlocked(why);
 }
 
@@ -4367,7 +4491,7 @@ void IwlBackend::radioSwitch()
 	} else if (blocked == kRadioSwitchedOff && !up) {
 		apmInit();
 		if (wakeMac())
-			confMsix(0, MSIX_HW_INT_CAUSES_REG_RF_KILL);
+			listenRfKill();
 		else
 			LOG("the card does not wake: the switch is noticed at the next start only");
 	}
@@ -4389,6 +4513,12 @@ int IwlBackend::startScan(const WiFiScanRequest &q)
 int IwlBackend::abortScan()
 {
 	if (!up || !scanning) return kWiFiOK;
+	return sendScanAbort(false);
+}
+
+/* last: nobody waits for the scan's end any more */
+int IwlBackend::sendScanAbort(bool)
+{
 	iwl_umac_scan_abort ab = { scanUid, 0 };
 	return sendCmd(WIDE_ID(LONG_GROUP, SCAN_ABORT_UMAC), 0, &ab, sizeof ab);
 }
@@ -4476,6 +4606,8 @@ void IwlBackend::getStats(WiFiStats *s) const
 }
 
 #include "gen1/IwlGen1.inc"
+#include "gen1/IwlGen8000.inc"
+#include "gen1/IwlGen7000.inc"
 
 } /* namespace */
 

@@ -38,4 +38,9 @@ WIFI_REPORT_TEST=report-dvm sh ../../wifi-report.sh "$o" >/dev/null || f=1
 has '8086:0887 rev c4'; has 'card started, firmware iwlwifi-2030-6.ucode, 412 ms'; has 'networks found: 4 in the last'; has 'the card did not start (-110)'
 has 'intel: card 0887, type 12, antennas 1/1, ROM ETSI, (address)'; has 'intel:  error type      = "NMI_INTERRUPT_WDG" (0x00000004)'
 if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
+# an 8265 (made up from the host test's log): off, and who decrypts the broadcasts
+WIFI_REPORT_TEST=report-8265 sh ../../wifi-report.sh "$o" >/dev/null || f=1
+has '8086:24fd: the Intel 8260/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1'; has 'broadcasts under WPA2: the card left one encrypted (status 0x00000203); anxwifi_swgroup=1 has the driver read them'
+has 'broadcasts under WPA2: decrypted by the card (status 0x00000a43)'; has 'group key 1 kept in the driver (ok)'; has 'broadcasts under WPA2: decrypted by the driver (status 0x00000203)'
+has "broadcasts under WPA2: the driver couldn't read one (status 0x00000203, 108 bytes, key 1)"; has 'broadcasts under WPA2 in the first 30 s: 0 decrypted by the card, 7 left encrypted, 0 decrypted by the driver, 0 unreadable'
 [ $f = 0 ] && echo "all passed" || cat "$o"; exit $f
