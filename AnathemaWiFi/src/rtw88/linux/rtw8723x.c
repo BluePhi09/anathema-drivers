@@ -50,8 +50,9 @@ static void __rtw8723x_lck(struct rtw_dev *rtwdev)
 
 	rtw_write_rf(rtwdev, RF_PATH_A, RF_CFGCH, RFREG_MASK, lc_cal | BIT_LCK);
 
+	/* Anathema: FreeBSD gives the RTL8723BE 100 ms and doesn't look */
 	ret = read_poll_timeout(rtw_read_rf, rf_val, rf_val != 0x1,
-				10000, 1000000, false,
+				10000, rtwdev->chip->id == RTW_CHIP_TYPE_8723B ? 200000 : 1000000, false,
 				rtwdev, RF_PATH_A, RF_CFGCH, BIT_LCK);
 	if (ret)
 		rtw_warn(rtwdev, "failed to poll LCK status bit\n");

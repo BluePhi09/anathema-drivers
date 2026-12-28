@@ -5,7 +5,6 @@
  * a macOS start. on_model.sh builds and runs it.
  * QEMU_TEST=PROGRAM, DEV="rtl8723be,...", ID=0xb723, RAM=file, PINGS=number, LOUD=1 for the driver's lines
  * NO_TICK=1: without the kext's look at the card every 100 ms
- * LIKE_SOURCES=1: 0x608 bits 11 and 13 are added on the way, for a model that wants them (the licensed drivers let 0x6a0 and 0x6a4 decide)
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -22,7 +21,7 @@ int bridge_start(int *in, int *out);			/* on_model_qemu.c: starts QEMU */
 #define MSI_AT 0x100000u
 #define BAR_AT 0xc0000000u
 #define FN 0x80002800u					/* 00:05.0 */
-static u8 *ram; static int qin, qout; static u64 stepped; static bool like; static u32 accesses, wrong;
+static u8 *ram; static int qin, qout; static u64 stepped; static u32 accesses, wrong;
 
 static u64 ask(const char *fmt, u32 a, u32 b)
 {
@@ -61,7 +60,6 @@ u32 host_mmio_read(const volatile void *p, int size)
 void host_mmio_write(volatile void *p, int size, u32 v)
 {
 	u32 a = place(p, size);
-	if (like && a == 0x608 && size == 4) v |= 0x2800;
 	poke(a, size, v);
 }
 u32 __wrap_r88_rtw_os_cfg_read(void *os, int off, int size) { u32 v; ask("outl 0xcf8 0x%x\n", FN | ((u32)off & 0xfc), 0); v = (u32)ask("inl 0xcfc\n", 0, 0) >> (off & 3) * 8; return size == 4 ? v : v & ((1u << size * 8) - 1); }
@@ -106,6 +104,7 @@ static void ev_mgmt(void *c, const u8 *f, size_t len, int sig, int ch)
 {
 	if ((f[0] == 0x80 || f[0] == 0x50) && len > 38) {
 		size_t l = f[37]; beacons++;
+		for (size_t i = 36; i + 2 < len; i += 2 + f[i + 1]) if (f[i] == 3 && f[i + 1] == 1) { ch = f[i + 2]; break; }	/* the channel it names, as the kext does: the driver learns of a change a little late */
 		if (!(seen_ch >> ch & 1)) { seen_ch |= 1u << ch; printf("  channel %d: %.*s, %d dBm\n", ch, (int)l, f + 38, sig); }
 		if (l == strlen(net) && !memcmp(f + 38, net, l) && len <= sizeof bss_frame) { memcpy(bss_frame, f, len); bss_ch = ch; bss_len = len; }
 	} else if (len <= sizeof reply && (f[0] == 0xb0 || f[0] == 0x10)) { memcpy(reply, f, len); reply_len = len; }
@@ -128,7 +127,7 @@ int main(void)
 {
 	unsigned long t; int r, pings = getenv("PINGS") ? atoi(getenv("PINGS")) : 200; u16 id = (u16)strtol(getenv("ID") ?: "0xb723", NULL, 16);
 	int fd = open(getenv("RAM"), 2); u8 mac[6]; char fw[32]; unsigned bands; u32 cap;
-	host_fw_dir = getenv("RTW88_FW"); host_quiet = !getenv("LOUD"); net = getenv("NET") ?: "anathema-open"; like = getenv("LIKE_SOURCES") != NULL;
+	host_fw_dir = getenv("RTW88_FW"); host_quiet = !getenv("LOUD"); net = getenv("NET") ?: "anathema-open";
 	ram = mmap(NULL, RAM_SIZE, 3, 1, fd, 0); if (fd < 0 || ram == (void *)-1) { printf("FAIL no RAM file\n"); return 1; }
 	bridge_start(&qin, &qout);
 	for (int i = 0; i < 6; i++) __wrap_r88_rtw_os_cfg_write(NULL, 0x10 + 4 * i, 4, i == 0 ? 0xc001 : i == 2 ? BAR_AT : 0);
@@ -139,7 +138,6 @@ int main(void)
 	{ bool wide = __wrap_r88_rtw_os_cfg_read(NULL, (int)cap + 2, 2) & 0x80;
 	  __wrap_r88_rtw_os_cfg_write(NULL, (int)cap + 4, 4, MSI_AT); if (wide) __wrap_r88_rtw_os_cfg_write(NULL, (int)cap + 8, 4, 0);
 	  __wrap_r88_rtw_os_cfg_write(NULL, (int)cap + (wide ? 12 : 8), 2, 0x41); __wrap_r88_rtw_os_cfg_write(NULL, (int)cap + 2, 2, 1); }
-	if (like) printf("  (bits 11 and 13 of 0x608 are added on the way to the model: not the driver's own word)\n");
 	rtw_lnx_start(); host_threads(); pthread_create(&t, NULL, irq_thread, NULL);
 	r = rtw_sta_probe(NULL, 0x10ec, id, 0x10ec, id, &ev, NULL); if (r) stop("find the card", r);
 	rtw_sta_info(mac, fw, &bands); printf("ok   found: firmware %s, address %02x:%02x:%02x:%02x:%02x:%02x, %u accesses\n", fw, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5], accesses);
@@ -153,7 +151,8 @@ int main(void)
 		printf("%s scan: %u beacons, %u interrupts\n", beacons ? "ok  " : "FAIL", beacons, irqs); if (!bss_len) stop("the network was not heard", 0);
 		struct rtw_sta_bss b = { .channel = (u8)bss_ch, .beacon_int = get_unaligned_le16(bss_frame + 32), .capability = get_unaligned_le16(bss_frame + 34), .ies = bss_frame + 36, .ies_len = bss_len - 36 };
 		memcpy(b.bssid, bss_frame + 16, 6); u8 body[512] = { 0, 0, 1, 0, 0, 0 };
-		r = rtw_sta_join(&b); if (r) stop("join", r);
+		u64 began = rtw_os_now_ns(); r = rtw_sta_join(&b); if (r) stop("join", r);
+		printf("  the way to the channel took %u ms\n", (u32)((rtw_os_now_ns() - began) / 1000000));
 		reply_len = 0; r = rtw_sta_tx_mgmt(0xb0, body, 6); if (r < 0 || !UNTIL(reply_len, 3000) || reply[0] != 0xb0 || reply[28]) stop("authentication", r);
 		r = rtw_sta_authenticated(); if (r) stop("authenticated", r);
 		int len = rtw_sta_assoc_body(body, sizeof body, (const u8 *)net, strlen(net), NULL, 0); if (len < 0) stop("association request", len);

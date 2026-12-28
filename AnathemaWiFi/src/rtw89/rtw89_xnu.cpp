@@ -22,6 +22,7 @@
 #include <string.h>
 
 #include "rtw89_xnu.h"
+#include "../crypto/obsd_compat.h"		/* our own copy's names: the kernel has no SHA256Init */
 extern "C" {
 #include "../crypto/sha2.h"
 }

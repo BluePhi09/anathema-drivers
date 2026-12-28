@@ -1061,6 +1061,11 @@ static void rtw8723b_inform_rfk_status(struct rtw_dev *rtwdev, bool start)
 	if (!start)
 		return;
 
+	/* Anathema: that the PCIe card's firmware answers is not known (only seen on SDIO), and nothing hangs on it: a short wait, no complaint */
+	if (rtw_hci_type(rtwdev) == RTW_HCI_TYPE_PCIE) {
+		read_poll_timeout(rtw_read8, val8, val8 & BIT_RFK_FW_ACK, 2000, 50000, false, rtwdev, REG_RFK_FW_ACK);
+		return;
+	}
 	ret = read_poll_timeout(rtw_read8, val8,
 				val8 & BIT_RFK_FW_ACK,
 				50000, 400000, false,
