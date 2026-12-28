@@ -141,6 +141,9 @@ class NVCleanFB : public IOFramebuffer {
     const nvc_listed *listed(IODisplayModeID id) const { return s->cur == kBootMode ? nullptr : modes_find(s->list, id); }
     Mode mode(IODisplayModeID id) const;
     bool validMode(IODisplayModeID id) const { return id == s->cur || listed(id); }
+    // The monitor before this one had it: macOS asks until it has read the new list, and WindowServer ends itself when it gets no answer
+    const nvc_listed *past(IODisplayModeID id) const { return s->cur == kBootMode || id == s->cur ? nullptr : modes_past(s->list, id); }
+    bool toldMode(IODisplayModeID id) const { return validMode(id) || past(id); }
     struct Shown { uint32_t w, h, mhz, monitor; bool on; };     // monitor: its EDID's sum
     Shown shownNow() const { return { s->native.w, s->native.h, s->now.shown.mhz, crc32(0, s->edid, s->edidLen), s->cur != kBootMode }; }
     void modeAgain(const Shown &was);
@@ -706,6 +709,7 @@ Mode NVCleanFB::mode(IODisplayModeID id) const
 {
     if (id == kBootMode) return s->boot;
     const nvc_listed *l = id == s->cur ? nullptr : listed(id);
+    if (!l) l = past(id);
     if (!l) return s->native;
     Mode m = {};
     nvc_mode told = {};
@@ -1315,7 +1319,7 @@ IODeviceMemory *NVCleanFB::getVRAMRange()
 
 IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info)
 {
-    if (!validMode(id) || !info) return kIOReturnBadArgument;
+    if (!toldMode(id) || !info) return kIOReturnBadArgument;
     const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->nominalWidth = m.w;
@@ -1323,14 +1327,14 @@ IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayMo
     info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz << 16) / 1000);
     info->maxDepthIndex = 0;
     const nvc_listed *l = listed(id);
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (!l || l->preferred ? kDisplayModeDefaultFlag : 0);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((!l && !past(id)) || (l && l->preferred) ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
 IOReturn NVCleanFB::getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
                                         IOPixelInformation *info)
 {
-    if (!validMode(id) || depth || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
+    if (!toldMode(id) || depth || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
     const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->bytesPerRow = m.pitch;
@@ -1399,7 +1403,7 @@ IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 
 IOReturn NVCleanFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info)
 {
-    if (!validMode(id) || !info) return kIOReturnBadArgument;
+    if (!toldMode(id) || !info) return kIOReturnBadArgument;
     const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->appleTimingID = kIOTimingIDInvalid;
