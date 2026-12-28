@@ -127,6 +127,7 @@ struct Chan {
     uint64_t yieldNext;         // not looked at before then; ~0: never (again)
     bool yielding;              // a thread is at it: pollRemove waits for it
     Bo *yields;                 // the memory the card saves its state in, freed after the channel
+    uint64_t early;             // so much of it from the start (earlyLocked); 0: only once a job keeps the card
     // a job that keeps WindowServer waiting (shareThread); pollLock
     bool blocks, off, paid;     // it is one of those that take turns; it is off the runlist; its first time is in the account
     uint64_t owes;              // ns: WindowServer waited so long for the job it is at, whose end isn't seen yet
@@ -473,7 +474,19 @@ static bool pollInit(void)
     return true;
 }
 
-static void pollAdd(Chan *c)
+// Interrupting from a channel's first job on. Else that job, however easy to interrupt, keeps the desktop waiting until it ends or the
+// limit ends it: on a 3070 a compute job of 0.9 s cost 969 ms, one of 2 s its channel; with the buffers there 83 ms and nothing. They take
+// 22 MiB and 22 ms a channel, so all of them together get a sixteenth of the video memory and one program a quarter of that (nvc_early=MiB
+// in all, 0: none). Channels beyond that get theirs as before, once a job keeps the card (chanYield)
+static uint64_t earlyMost;
+static uint64_t earlyLocked(const Program &p, uint64_t size)
+{
+    uint64_t all = size, own = size;
+    for (Chan *x = liveChans; x; x = x->nextLive) { all += x->early; if (!memcmp(x->program.id, p.id, sizeof(p.id))) own += x->early; }
+    return all <= earlyMost && own <= earlyMost / 4 ? size : 0;
+}
+
+static void pollAdd(Chan *c, uint64_t interruptible)
 {
     c->pid = proc_selfpid();
     c->uid = kauth_cred_getuid(kauth_cred_get());
@@ -483,6 +496,7 @@ static void pollAdd(Chan *c)
     c->id = ++chanIds;
     // WindowServer's jobs are short, and to interrupt it helps nobody
     if (c->uid == kWindowServer || !nvc_accel_rule(NVC_RULE_PREEMPT)) c->yieldNext = ~0ull;
+    else if (interruptible) c->early = earlyLocked(c->program, interruptible);
     c->blocks = shareRunning && c->uid != kWindowServer && slowPrograms.has(c->program.id, mk_now_ns());
     c->nextLive = liveChans;
     liveChans = c;
@@ -728,7 +742,7 @@ class NVCleanGPUClient : public IOUserClient {
     IOReturn surfaceWriteFence(const agpu_surface_write_fence *f, uint32_t n);
     IOReturn surfaceTwin(const agpu_surface_twin *t, uint64_t *state);
     friend void yieldThread(void *);
-    uint64_t chanYield(Chan *c);
+    uint64_t chanYield(Chan *c, bool fresh);
     IOReturn chanAlloc(agpu_channel_alloc *a);
     IOReturn chanFree(uint64_t h);
     void chanDrop(Chan *c);
@@ -797,6 +811,7 @@ static bool setLimits(nvc_accel_conn *conn)
     static const char *const all[GL_KINDS] = { "nvc_lim_sys_all", "nvc_lim_vram_all", "nvc_lim_chan_all", "nvc_lim_conn_all", "nvc_lim_hook_all", "nvc_lim_import_all" };
     const uint64_t def[GL_KINDS][2] = { { ram / 4, ram / 2 }, { heap / 4 * 3, heap / 8 * 7 }, { 16, 256 }, { AGPU_CONNECTIONS }, { kHooks[0], kHooks[1] }, { kImports / 4, kImports } };
     uint64_t lim[GL_KINDS][2];
+    earlyMost = mk_boot_arg("nvc_early", heap / 16 >> 20) << 20;
     for (int k = 0; k < GL_KINDS; k++) {
         const uint64_t unit = k == GL_SYSTEM || k == GL_VIDEO ? 1ull << 20 : 1;
         lim[k][0] = mk_boot_arg(one[k], 0) * unit; if (!lim[k][0]) lim[k][0] = def[k][0];
@@ -1511,7 +1526,14 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
         return toIOReturn(e);
     }
     c->client = this;
-    pollAdd(c);                 // before it has a handle: from there on another thread can free it
+    pollAdd(c, nvc_accel_chan_ctx_size(c->nv));     // before it has a handle: from there on another thread can free it
+    if (c->early) {
+        const uint64_t next = chanYield(c, true);
+        IOLockLock(pollLock);
+        c->yieldNext = next;
+        if (!c->yields) c->early = 0;
+        IOLockUnlock(pollLock);
+    }
     IOLockLock(lock);
     uint32_t h = chans.put(c, account);
     IOLockUnlock(lock);
@@ -1520,16 +1542,15 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
     return kIOReturnSuccess;
 }
 
-// A channel whose job keeps the card from the others gets the memory that lets the card interrupt it. Not every channel from the start: 24 MiB
-// each are too much for a small card with thirty programs. In a thread of its own, since the job may take a while to end; the
-// program's calls go on meanwhile. Returns when to look at the channel again. Without memory it stays as it is: the time limit is for that.
-uint64_t NVCleanGPUClient::chanYield(Chan *c)
+// A channel whose job keeps the card from the others gets the memory that lets the card interrupt it, unless it has it from the start (fresh:
+// it has no job yet). In a thread of its own, since the job may take a while to end; the program's calls go on meanwhile. Returns when to look at the channel again. Without memory it stays as it is: the time limit is for that.
+uint64_t NVCleanGPUClient::chanYield(Chan *c, bool fresh)
 {
     const uint64_t kMs = 1000000ull, size = nvc_accel_chan_ctx_size(c->nv);
     if (!size) return ~0ull;
     int on = nvc_accel_chan_on_card(c->nv);
     if (on < 0) return mk_now_ns() + 10000 * kMs;       // a card that doesn't show when it is safe (Turing): the time limit alone
-    if ((on & 3) != 1) return mk_now_ns() + 50 * kMs;   // it only waits for another's job, or nobody waits for its
+    if (!fresh && (on & 3) != 1) return mk_now_ns() + 50 * kMs;   // it only waits for another's job, or nobody waits for its
     Bo *b = nullptr;
     Cost tables = rangeCost(0, size, false);
     if (!takeCost(account, tables)) return mk_now_ns() + 10000 * kMs;
@@ -1557,7 +1578,7 @@ uint64_t NVCleanGPUClient::chanYield(Chan *c)
 void yieldThread(void *p)
 {
     Chan *c = (Chan *)p;
-    const uint64_t next = c->client->chanYield(c);
+    const uint64_t next = c->client->chanYield(c, false);
     IOLockLock(pollLock);
     c->yieldNext = next;
     c->yielding = false;

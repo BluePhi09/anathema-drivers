@@ -508,9 +508,11 @@ static void rm(nvidia_kernel_rmapi_ops_t *o, int kernel)
     case NV04_MAP_MEMORY_DMA: *st = mapDma(o); break;
     case NV04_UNMAP_MEMORY_DMA: {
         int i;
+        NvU64 wide = 0;
+        for (i = 0; i < NOBJ; i++) if (dmas[i].size && dmas[i].client == o->params.unmapMemoryDma.hClient && dmas[i].va == o->params.unmapMemoryDma.dmaOffset) wide = dmas[i].size;
         for (i = 0; i < NCHAN; i++)     /* a channel's buffers go after it */
             CHECK(!chans[i].h || !chans[i].ctx || chans[i].client != o->params.unmapMemoryDma.hClient || o->params.unmapMemoryDma.dmaOffset >= chans[i].ctx + chans[i].ctxSize ||
-                  o->params.unmapMemoryDma.dmaOffset + 0x200000 <= chans[i].ctx);
+                  o->params.unmapMemoryDma.dmaOffset + wide <= chans[i].ctx);
         for (i = 0; i < NOBJ; i++)
             if (dmas[i].size && dmas[i].client == o->params.unmapMemoryDma.hClient && dmas[i].hDma == o->params.unmapMemoryDma.hDma &&
                 dmas[i].va == o->params.unmapMemoryDma.dmaOffset) break;

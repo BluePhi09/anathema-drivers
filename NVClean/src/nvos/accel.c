@@ -1169,7 +1169,7 @@ static NvU64 ctxLayout(nvc_accel_chan *ch, NvU64 *at)
     NvU32 i;
     mk_memset(size, 0, sizeof(size));
     for (i = 0; i < CTX_PARTS; i++) {
-        if (ctxPart[i].graphics ? !ch->graphics : !ch->compute) continue;
+        if (ctxPart[i].graphics && !ch->graphics) continue;     /* the first belongs to every channel, also to one without the compute class */
         if (!ctxBytes[i] && ctxPart[i].id != 0x19) return 0;    /* the card has no setup buffer: 0 is an answer there */
         if (size[ctxPart[i].slot] < ctxBytes[i]) size[ctxPart[i].slot] = ctxBytes[i];
     }
