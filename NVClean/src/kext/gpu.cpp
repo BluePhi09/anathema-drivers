@@ -321,7 +321,7 @@ bool NVCleanGPU::begin(UpFn fn, void *ctx, RecordFn record)
     pci->retain();      // never given back: RM reads the card's config space through it and is not stopped once it runs
     pci->setMemoryEnable(true);
     pci->setBusMasterEnable(true);
-    if (!setUpInterrupt()) { mk_log("no interrupt source"); return false; }
+    if (!setUpInterrupt()) { mk_log("no interrupt source"); persist_not_started("interrupt"); return false; }
     retain();
     // Never given back once the thread runs: RM's threads, timers and the card's writes into memory go on without this object, and
     // an unload would take the code away under them. It is refused instead ("outstanding references").

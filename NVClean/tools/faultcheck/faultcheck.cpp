@@ -60,6 +60,8 @@ uint64_t mk_boot_arg(const char *, uint64_t def) { return def; }
 int mk_thread_start(mk_thread_fn *, void *) { threadHeld = kextHeld; return noThread; }
 static bool nvc_kernel_ok() { return true; }
 static void keep_card(IOPCIDevice *, bool) {}
+static const char *notStartedAt;
+void persist_not_started(const char *at) { notStartedAt = at; }
 static bool classSizesMatch() { return true; }
 static bool nvc_check_device(IOPCIDevice *, nvc_gpu_desc *d)
 {
@@ -152,6 +154,7 @@ static void unload(void)
     CHECK(!g.begin(nullptr, nullptr, nullptr) && !kextHeld, "a start without a thread keeps the kext loaded");
     noThread = false; g.interruptMade = false;
     CHECK(!g.begin(nullptr, nullptr, nullptr) && !kextHeld, "a start without an interrupt keeps the kext loaded");
+    CHECK(notStartedAt && !strcmp(notStartedAt, "interrupt"), "a start without an interrupt leaves no record");
 }
 
 int main(int argc, char **argv)

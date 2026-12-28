@@ -51,6 +51,7 @@ void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 bool screen_wanted(void);       // somebody waits for the framebuffer, or has it (mk.cpp)
 void persist_result(const char *result);
+void persist_not_started(const char *at);       // the start ended before its thread, at this stage (a literal): the record says so
 void persist_restart_reason(const char *why);                       // both for the history line
 void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);
