@@ -221,7 +221,11 @@ static void lights() {                          // who switches them waits for i
     CHECK(port.lights == 0, "off while the controller was gone: lights %d", port.lights);
     w->release(); off->release();
     key(0xe0); key(0x22); CHECK(d->keyboard->last.size() == 3 && d->keyboard->last[0] == 2 && d->keyboard->last[1] == 8, "play key");
-    key(0xe0); key(0xa2); key(0xe0); key(0x5f); CHECK(d->keyboard->last.size() == 3 && d->keyboard->last[2] == 1, "sleep key"); key(0xe0); key(0xdf);
+    key(0xe0); key(0xa2); key(0xe0); key(0x5f); CHECK(d->keyboard->last.size() == 3 && d->keyboard->last[2] == 1, "sleep key");
+    run(100); key(0xe0); key(0xdf); CHECK(d->keyboard->last[2] == 1, "a tap on Sleep is over after 100 ms: a mistake to macOS");
+    run(300); CHECK(d->keyboard->last[2] == 1, "sleep key: up after 400 ms");
+    run(800); CHECK(d->keyboard->last[2] == 0, "sleep key: still down after 1200 ms, macOS shows the dialog");
+    key(0xe0); key(0x5e); run(2000); CHECK(d->keyboard->last[1] == 0x80, "power key held: up by itself"); key(0xe0); key(0xde); CHECK(d->keyboard->last[1] == 0, "power key up");
     port.noLights = true; port.babble = true; sleptMs = 0; busyUs = 0;
     d->keyboard->setReport(m, kIOHIDReportTypeOutput, 0);
     CHECK(sleptMs + busyUs / 1000 < 1000, "beside a mouse that never stops: %lu ms", (unsigned long)(sleptMs + busyUs / 1000));

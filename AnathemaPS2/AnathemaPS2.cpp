@@ -187,6 +187,8 @@ class AnathemaPS2 : public IOService {
     InputWatch watch[2];
     const char *why;                        // it is polled, or did not start
     uint32_t bytes[2];
+    uint16_t stretched;                     // Power, Sleep: still down for macOS, until
+    uint32_t stretchEnd;
 
     AnathemaPS2HID *publish(bool mouse) {
         AnathemaPS2HID *h = OSTypeAlloc(AnathemaPS2HID);
@@ -215,6 +217,7 @@ class AnathemaPS2 : public IOService {
         bzero(&packets.packet, sizeof(packets.packet));
         packets.have = packets.sideButtons = 0;
         bzero(&keys, sizeof(keys));
+        stretched = 0;
         const uint8_t none[9] = {1}, no[3] = {2}, still[4] = {};
         if (keyboard) { keyboard->send(none, sizeof(none)); keyboard->send(no, sizeof(no)); }
         if (pointer) pointer->send(still, sizeof(still));
@@ -275,8 +278,12 @@ class AnathemaPS2 : public IOService {
                 keyboard->send(r, sizeof(r));
             }
             if (what & PS2_CONSUMER && keyboard) {
-                uint8_t r[3] = {2, (uint8_t)keys.consumer, (uint8_t)(keys.consumer >> 8)};
-                keyboard->send(r, sizeof(r));
+                if (const uint16_t fresh = keys.consumer & PS2_HELD_KEYS & ~stretched) {
+                    stretched |= fresh;
+                    stretchEnd = uptime() + PS2_HELD_MS;
+                    if (!polled) timer->setTimeoutMS(PS2_HELD_MS);      // tick() goes on from there
+                }
+                consumer();
             }
         }
         if (plugged && keyboard) keyboard->light();
@@ -284,14 +291,21 @@ class AnathemaPS2 : public IOService {
         if (full) timer->setTimeoutMS(1);
         return from;
     }
+    void consumer() {
+        const uint16_t down = keys.consumer | stretched;
+        const uint8_t r[3] = {2, (uint8_t)down, (uint8_t)(down >> 8)};
+        keyboard->send(r, sizeof(r));
+    }
     /* the timer: every 8 ms when polled, else to watch the interrupts */
     void tick() {
         if (over || asleep) return;             // setPowerState starts it again
         if (down) { setUp(); return; }
         int from = poll();
         if (down) return;
+        int32_t left = stretched ? (int32_t)(stretchEnd - uptime()) : 0;
+        if (stretched && left <= 0) { stretched = 0; if (keyboard) consumer(); }
         if (!polled) {
-            uint32_t next = kWatchMs;
+            uint32_t next = left > 0 && left < kWatchMs ? left : kWatchMs;
             for (int i = 0; i < 2; i++) {
                 if (!source[i]) continue;
                 if (watch_clock(&watch[i], from >> i & 1)) { giveUp(i, "its interrupt does not come"); break; }

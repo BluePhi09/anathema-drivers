@@ -60,6 +60,9 @@ static const struct { uint8_t code, usage; } ps2_consumer[] = {
     {0x22, 0xcd}, {0x24, 0xb7}, {0x19, 0xb5}, {0x10, 0xb6},     /* play or pause, stop, next, previous */
     {0x5e, 0x30}, {0x5f, 0x32},                                 /* power, sleep */
 };
+/* Power and Sleep, as bits. macOS 27.3 (loginwindow) takes less than 350 ms for a mistake and more than 1500 ms for the
+   wish to be asked; a tap on a key made for it is neither, so it looks at least this long */
+enum { PS2_HELD_KEYS = 3 << 7, PS2_HELD_MS = 750 };
 enum { PS2_CONSUMER_KEYS = sizeof(ps2_consumer) / sizeof(ps2_consumer[0]) };
 
 static inline uint8_t ps2_usage_e0(uint8_t c) {
