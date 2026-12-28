@@ -6,6 +6,7 @@ import os, re, subprocess, sys
 from concurrent.futures import ThreadPoolExecutor
 here = os.path.dirname(os.path.abspath(__file__)); out = sys.argv[1]; cxx = sys.argv[2] if len(sys.argv) > 2 else 'clang++'
 src = open(here + '/svga3d_check.h').read()
+ALONE = '>= ~0u /* each wait alone */) isLost("no answer");'      # the test leaves out what only the shared silence can do
 def run(n, text, name='svga3d_check', header=None):
     d = f'{out}/m{n}'; os.makedirs(d, exist_ok=True)
     open(d + f'/{header or name}.h', 'w').write(text)
@@ -13,7 +14,7 @@ def run(n, text, name='svga3d_check', header=None):
     open(d + '/t.cpp', 'w').write(open(here + f'/{name}_test.cpp').read())
     c = subprocess.run([cxx, '-std=gnu++17', '-O0', '-w', '-fsanitize=address,undefined', '-fno-sanitize-recover=all', '-I' + d, '-I' + here, d + '/t.cpp', '-o', d + '/t'], capture_output=True, text=True)
     if c.returncode: return 'BUILD', c.stderr[:300]
-    try: r = subprocess.run([d + '/t'], capture_output=True, text=True, timeout=300, env=dict(os.environ, ROUNDS='40'))
+    try: r = subprocess.run([d + '/t'], capture_output=True, text=True, timeout=300, env=dict(os.environ, ROUNDS='40', **({'ALONE': '1'} if ALONE in text else {})))
     except subprocess.TimeoutExpired: return 'TIME', ''
     f = [l for l in (r.stdout + r.stderr).splitlines() if 'FAIL ' in l or 'runtime error' in l or 'ERROR: AddressSanitizer' in l]
     return ('pass' if r.returncode == 0 else 'caught' if f else 'NO REASON'), (f[0][:150] if f else '')
@@ -59,9 +60,25 @@ for a, b in [('h.unid(S3_BO, o->id);', ''), ('h.unpages(p); h.uncharge(bytes);',
              ('		const uint64_t now = h.done();\n		if (h.refused(number)) return S3_REFUSED;\n', '		if (h.refused(number)) return S3_REFUSED;\n		const uint64_t now = h.done();\n'), ('!lim.surface', '')][:-1]:
     assert obj.count(a) == 1, a
     M.append((f'objects: {a[:50]!r} -> {b[:30]!r}', obj.replace(a, b), 'svga3d_objects'))
+# 7. waits: each one counts the ms its naps took, not the naps
+card = open(here + '/svga3d_card.h').read()
+for text, name in ((obj, 'svga3d_objects'), (card, 'svga3d_card')):
+    waits = list(re.finditer(r'still \+= [^;]*;', text)); assert len(waits) >= 2, name
+    for m in waits:
+        call = re.search(r'\w+\.nap\(\w*\)', m[0])
+        new = text[:m.start()] + (call[0] + '; ' if call else '') + 'still++;' + text[m.end():]
+        # with work under way the card's shared silence ends a wait at the same moment: each wait's own count is tried without it
+        new = new.replace('>= S3_WAIT_MS) isLost("no answer");', ALONE)
+        M.append((f'{name} line {text.count(chr(10), 0, m.start()) + 1}: counts naps, not ms', new, name))
+for a, b in [('>= S3_WAIT_MS) isLost("no answer");', '>= ~0u) isLost("no answer");'), ('if (done != was || done == sent) quiet = 0;', 'if (done == sent) quiet = 0;'),
+             ('gap < S3_NAP_MOST ? (uint32_t)gap : (uint32_t)S3_NAP_MOST', '(uint32_t)gap')]:
+    assert card.count(a) == 1, a
+    M.append((f'card: {a[:50]!r} -> {b[:30]!r}', card.replace(a, b), 'svga3d_card'))
 first = run('ok', src); print('unchanged:', *first)
 second = run('ok2', obj, 'svga3d_objects'); print('unchanged objects:', *second)
-if first[0] != 'pass' or second[0] != 'pass': sys.exit(1)
+third = run('ok3', card, 'svga3d_card'); print('unchanged card:', *third)
+fourth = run('ok4', card.replace('>= S3_WAIT_MS) isLost("no answer");', ALONE), 'svga3d_card'); print('each wait alone:', *fourth)
+if not first[0] == second[0] == third[0] == fourth[0] == 'pass': sys.exit(1)
 with ThreadPoolExecutor(int(os.environ.get('JOBS', '6'))) as ex: res = list(ex.map(lambda t: run(t[0], *t[1][1:]), enumerate(M)))
 bad = 0
 for (name, *_), (r, why) in zip(M, res):

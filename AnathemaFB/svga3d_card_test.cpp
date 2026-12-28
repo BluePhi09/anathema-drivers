@@ -66,6 +66,8 @@ struct Fake {
 	void bigUnlock() { big = 0; }
 	uint64_t clock = 100;
 	uint64_t seconds() { return clock; }
+	uint64_t now = 5000, each = 1;               // ms, and what a nap takes
+	uint64_t ms() { return now; }
 	void barrier() {}
 	int lines = 0; bool loud = false;
 	void say(const char *f, ...) { lines++; if (loud) { va_list a; va_start(a, f); vprintf(f, a); puts(""); va_end(a); } }
@@ -237,6 +239,7 @@ struct Fake {
 	{
 		CHECK(!locked, "a nap with the lock");
 		if (++naps > 3000000) { puts("FAIL a wait without end"); exit(1); }
+		now += each;
 		if (inNap) inNap();
 		if (slow) run(slow);
 	}
@@ -398,11 +401,63 @@ int main()
 		  if (u.on && k > n && fault != 3) CHECK(u.param(ANSVGA_PARAM_LOST) == 1, "fault %d at %ld: not lost", fault, n);
 		  const bool lost = w.card.lost; const long before = w.f.naps; for (int i = 0; i < 50; i++) { uint32_t h; u.bo(4096, &h); u.submit(0, {}); } CHECK(!lost || w.f.naps == before, "fault %d at %ld: a lost card is waited for again, %ld naps", fault, n, w.f.naps - before); }
 		{ User u(w.card, w.f, &who1); }
-		CHECK(w.f.naps < 3 * 2 * S3_WAIT_NAPS + 200, "fault %d at %ld: %ld naps", fault, n, w.f.naps);
+		CHECK(w.f.naps < 3 * 2 * S3_WAIT_MS + 200, "fault %d at %ld: %ld naps", fault, n, w.f.naps);
 		w.f.refuse = nullptr; w.f.noFence = w.f.gone = w.f.deadDevice = w.f.silent = false; w.f.clock += 10;
 		{ User u(w.card, w.f, &who1); uint32_t c; if (!u.on || u.context(&c) != S3_OK) { CHECK(fault == 3, "fault %d at %ld", fault, n); w.f.clock += 10; } }     // a start that was never answered is noticed only now
 		{ User u(w.card, w.f, &who1); draws(u, "after a fault"); }
 		w.over("a fault");
+	}
+	for (uint64_t each : { 1, 2, 7 }) for (int what = 0; what < 6; what++) {       // a card that has stopped is called lost after 10 s (2 s at the start and end), also where a nap of 1 ms takes longer
+		World w; const char *const name[] = { "work", "an object", "a context", "room in the queue", "the start", "the end" }; uint64_t t0, limit = S3_WAIT_MS;
+		if (what == 4) w.f.deadDevice = true;
+		w.f.each = each; t0 = w.f.now;
+		{ User u(w.card, w.f, &who1); uint32_t c = 0, h = 0; ansvga_surface_created p{};
+		if (what == 4) { CHECK(!u.on, "a start without an answer"); limit = S3_END_MS; }
+		else {
+			CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
+			w.f.silent = true; t0 = w.f.now;
+			if (what == 0) { CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent"); t0 = w.f.now; u.wait(); }
+			if (what == 1) CHECK(u.bo(4096, &h) == S3_LOST, "an object");
+			if (what == 2) CHECK(u.context(&h) == S3_LOST, "a context");
+			if (what == 3) { int r = Conn::SENT; for (int i = 0; i < 200 && r == Conn::SENT; i++) { t0 = w.f.now; r = u.submit(c, {}); } CHECK(r != Conn::SENT, "a queue without an end"); }
+			if (what == 5) { u.submit(c, {}); t0 = w.f.now; w.card.end(); limit = S3_END_MS; }
+		}
+		t0 = w.f.now - t0; w.f.silent = w.f.deadDevice = false; }
+		const uint64_t took = t0; w.over("a loss");
+		CHECK(took >= limit && took <= limit + limit / 10 + 20 * each, "%s, naps of %llu ms: given up after %llu ms, not %llu", name[what], (unsigned long long)each, (unsigned long long)took, (unsigned long long)limit);
+	}
+	for (uint64_t each : { 1, 7 }) {      // the end waits 2 s for calls that are still under way, then says lost so that they end
+		World w; { User u(w.card, w.f, &who1); draws(u, "before the end"); }
+		w.f.each = each; w.card.calls = 1; const uint64_t t0 = w.f.now; uint64_t took = 0;
+		w.f.inNap = [&] { if (w.card.lost && w.card.calls) { w.card.calls = 0; took = w.f.now - t0; } };
+		w.card.end(); w.f.inNap = nullptr;
+		CHECK(took >= S3_END_MS && took <= S3_END_MS + 200, "calls under way, naps of %llu ms: lost after %llu ms", (unsigned long long)each, (unsigned long long)took);
+		w.over("calls under way");
+	}
+	if (!getenv("ALONE")) for (uint32_t piece : { 0, 50, 3000, 9000 }) {   // a program that waits in pieces, each with its own end: the card's silence goes on over them
+		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
+		w.f.silent = true; CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent"); const uint64_t t0 = w.f.now; S3Result r = S3_NO_ROOM;
+		while (r == S3_NO_ROOM && w.f.now - t0 < 60000) { const uint64_t from = w.f.now; if (!piece) w.f.now += 5; r = u.c.fenceWait(u.fence, [&] { return w.f.now - from < piece; }); }
+		const uint64_t took = w.f.now - t0;
+		CHECK(r == S3_LOST && took >= S3_WAIT_MS && took <= S3_WAIT_MS + 200, "waits of %u ms: result %d after %llu ms", piece, (int)r, (unsigned long long)took);
+		w.f.silent = false; }
+		w.over("waits in pieces");
+	}
+	{	// six pieces of work, one done every 4 s: 24 s with something always under way, and the card is a good one
+		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
+		w.f.slow = 1; w.f.silent = true; for (int i = 0; i < 6; i++) CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent");
+		const uint64_t t0 = w.f.now; uint64_t next = t0 + 4000; w.f.inNap = [&] { w.f.silent = w.f.now < next; if (!w.f.silent) next += 4000; };
+		const S3Result r = u.wait(); const uint64_t took = w.f.now - t0;
+		CHECK(r == S3_OK && !w.card.lost && took > 2 * S3_WAIT_MS, "a slow card that works: result %d, lost %d after %llu ms", (int)r, w.card.lost, (unsigned long long)took);
+		w.f.silent = false; w.f.slow = 0; w.f.inNap = nullptr; }
+		w.over("a slow card");
+	}
+	{	// the machine stood still for a minute in the middle of a wait: the card gets its time all the same
+		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
+		w.f.silent = true; w.f.slow = 1; int k = 0; w.f.inNap = [&] { if (++k == 20) w.f.now += 60000; if (k == 200) w.f.silent = false; };
+		CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent"); u.wait(); CHECK(!w.card.lost && k >= 200, "a leap of the clock: lost %d after %d naps", w.card.lost, k);
+		w.f.inNap = nullptr; }
+		w.over("a leap");
 	}
 	for (int slow = 0; slow < 2; slow++) for (uint32_t which : { SVGA_3D_CMD_SET_OTABLE_BASE64, SVGA_3D_CMD_DEFINE_GB_MOB64, SVGA_3D_CMD_DEFINE_GB_SURFACE_V4, SVGA_3D_CMD_BIND_GB_SURFACE, SVGA_3D_CMD_DX_DEFINE_CONTEXT, SVGA_3D_CMD_DX_BIND_CONTEXT,
 	     SVGA_3D_CMD_DX_SET_COTABLE, SVGA_3D_CMD_DX_DESTROY_CONTEXT, SVGA_3D_CMD_DESTROY_GB_SURFACE, SVGA_3D_CMD_DESTROY_GB_MOB }) {      // one buffer never fetched while others go on: a later fence doesn't stand for it

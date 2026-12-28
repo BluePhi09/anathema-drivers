@@ -210,7 +210,7 @@ static void testColours()
 	int chip;
 	const struct { FBKind kind; bool intel, metal, memory, want; } cases[] = {
 		{ kFBBochs, false, false, true, true }, { kFBBochs, false, false, false, false }, { kFBIntelHSW, true, false, true, true },
-		{ kFBIntelHSW, true, true, true, false }, { kFBSvga, false, false, true, false },
+		{ kFBIntelHSW, true, true, true, false }, { kFBSvga, false, false, true, false }, { kFBSvga, false, true, true, false },
 	};
 	for (const auto &c : cases) {
 		AnathemaFB fb;

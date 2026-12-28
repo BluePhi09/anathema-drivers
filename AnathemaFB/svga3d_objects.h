@@ -18,31 +18,35 @@ struct S3Pages { void *p; uint64_t bytes; };
 enum S3What : uint32_t { S3_DEFINE_MOB, S3_DEFINE_SURFACE, S3_BIND_SURFACE, S3_DESTROY_SURFACE, S3_DESTROY_MOB };
 // Without any news from the card: a long queue that moves is no silent card. Work may take long (the host builds shaders at the first draw, or is busy itself);
 // for a sleep, an unload and the card's own switches nobody waits that long.
-enum { S3_WAIT_NAPS = 10000, S3_END_NAPS = 2000 };
+enum { S3_WAIT_MS = 10000, S3_END_MS = 2000, S3_NAP_MOST = 100 };
 
-// Counted in naps, not by a clock: a clock that stands still can't make it endless.
-template <class Host> static inline S3Result s3Wait(Host &h, uint64_t number, uint32_t naps = S3_WAIT_NAPS)
+// The ms a nap counts, from a clock: on a busy PC a nap of 1 ms takes longer, and 10000 of them took 20 s. At least 1, so a clock that
+// stands still can't make a wait endless; at most S3_NAP_MOST, so a machine that was stopped for a minute doesn't cost a good card its life.
+static inline uint32_t s3Spent(uint64_t from, uint64_t to) { return to <= from ? 1 : to - from > S3_NAP_MOST ? (uint32_t)S3_NAP_MOST : (uint32_t)(to - from); }
+
+// ms: without news from the card. Host's nap() says how many it took.
+template <class Host> static inline S3Result s3Wait(Host &h, uint64_t number, uint32_t ms = S3_WAIT_MS)
 {
 	uint64_t was = 0;
-	for (uint32_t i = 0;; i++) {
+	for (uint32_t still = 0;;) {
 		if (h.gone()) return S3_LOST;
 		// done first: another program's look may record the refusal between the two questions, and a refused number is passed, too
 		const uint64_t now = h.done();
 		if (h.refused(number)) return S3_REFUSED;
 		if (now >= number) return S3_OK;
-		if (now != was) { was = now; i = 0; }
-		if (i >= naps) return S3_LOST;
-		h.nap();
+		if (now != was) { was = now; still = 0; }
+		if (still >= ms) return S3_LOST;
+		still += h.nap();
 	}
 }
 template <class Host> static inline S3Result s3Send(Host &h, uint32_t what, S3Obj *o, const ansvga_surface_create *c, S3Pages *p)
 {
 	uint64_t number = 0, was = 0;
-	for (uint32_t i = 0; !h.put(what, o, c, p, &number); i++) {
+	for (uint32_t still = 0; !h.put(what, o, c, p, &number);) {
 		const uint64_t now = h.done();
-		if (now != was) { was = now; i = 0; }
-		if (h.gone() || i >= S3_WAIT_NAPS) return S3_LOST;
-		h.nap();
+		if (now != was) { was = now; still = 0; }
+		if (h.gone() || still >= S3_WAIT_MS) return S3_LOST;
+		still += h.nap();
 	}
 	return s3Wait(h, number);
 }

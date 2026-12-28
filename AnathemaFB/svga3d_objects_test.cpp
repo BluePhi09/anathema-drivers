@@ -32,7 +32,7 @@ struct Card {
 	uint64_t done() { return finished; }
 	bool refused(uint64_t n) { return n == bad; }
 	bool gone() { return dead; }
-	void nap() { if (++naps > 100000) { puts("FAIL : a wait without end"); exit(1); } }
+	uint32_t nap() { if (++naps > 100000) { puts("FAIL : a wait without end"); exit(1); } return each; } uint32_t each = 1;
 	void strand(uint64_t b) { stranded += b; }
 	bool clean() { return !charged && !pagesNow && ids.empty() && defined.empty() && !stranded; }
 };
@@ -82,10 +82,10 @@ int main()
 		k = Card(); k.fullFor = 3; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_OK && k.naps == 3, "a full queue is waited for");
 	}
 	{	// 3. a silent, full or gone card: an error in bounded time, and what it may still use is not given to others
-		Card k; k.silentAt = 0; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == S3_WAIT_NAPS, "%ld naps", k.naps);
+		Card k; k.silentAt = 0; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == S3_WAIT_MS, "%ld naps", k.naps);
 		CHECK(k.charged == 4096 && k.pagesNow == 1 && k.ids.size() == 1 && k.stranded == 4096, "taken back from a card that may use it");
-		k = Card(); k.fullFor = NEVER; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == S3_WAIT_NAPS, "%ld naps", k.naps);
-		struct Busy : Card { void nap() { naps++; if (!(naps % 1500) && finished < 100) finished = ++sent; if (finished == 100) fullFor = 0; } } y;      // full for long, but the card works
+		k = Card(); k.fullFor = NEVER; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == S3_WAIT_MS, "%ld naps", k.naps);
+		struct Busy : Card { uint32_t nap() { naps++; if (!(naps % 1500) && finished < 100) finished = ++sent; if (finished == 100) fullFor = 0; return 1; } } y;      // full for long, but the card works
 		y.fullFor = NEVER; CHECK(s3MakeMob(y, l, 4096, &bo, &p) == S3_OK && y.naps == 100 * 1500, "a full queue that moves: %ld naps", y.naps);
 		k = Card(); k.dead = true; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && !k.naps, "gone: no waiting");
 	}
@@ -97,7 +97,7 @@ int main()
 		Card k; CHECK(s3MakeMob(k, l, MB, &bo, &p) == S3_OK, "memory");
 		k.refuseAt = 1 + at; CHECK(s3MakeSurface(k, l, buf(MB), &bo, &s) == S3_REFUSED && k.ids.size() == 1 && k.defined.size() == 1, "step %d refused", at);
 		k.refuseAt = NEVER; CHECK(s3MakeSurface(k, l, buf(MB), &bo, &s) == S3_OK && s.bo == &bo && s.bytes == MB, "after a refusal it works");
-		k = Card(); s3MakeMob(k, l, MB, &bo, &p); k.silentAt = 1 + at; CHECK(s3MakeSurface(k, l, buf(MB), &bo, &s) == S3_LOST && k.naps == S3_WAIT_NAPS && k.ids.size() == 2, "step %d silent", at);
+		k = Card(); s3MakeMob(k, l, MB, &bo, &p); k.silentAt = 1 + at; CHECK(s3MakeSurface(k, l, buf(MB), &bo, &s) == S3_LOST && k.naps == S3_WAIT_MS && k.ids.size() == 2, "step %d silent", at);
 		k = Card(); s3MakeMob(k, l, MB, &bo, &p); k.refuseAt = 2; k.silentAt = 3; if (at) CHECK(s3MakeSurface(k, l, buf(MB), &bo, &s) == S3_LOST && k.ids.size() == 2, "refused, then silent");
 	}
 	{
@@ -107,12 +107,19 @@ int main()
 		k.noIds = 1; CHECK(s3MakeSurface(k, l, buf(4), &bo, &s) == S3_NO_ROOM && k.ids.size() == 1, "numbers");
 	}
 	{	// a long queue that moves is waited for however long it takes; one that stops in the middle isn't
-		struct Between { bool bad = false; bool gone() { return false; } bool refused(uint64_t) { return bad; } uint64_t done() { bad = true; return 5; } void nap() {} } between; // another program's look records the refusal right before ours
+		struct Between { bool bad = false; bool gone() { return false; } bool refused(uint64_t) { return bad; } uint64_t done() { bad = true; return 5; } uint32_t nap() { return 1; } } between; // another program's look records the refusal right before ours
 		CHECK(s3Wait(between, 5) == S3_REFUSED, "a refusal seen by another program's look counts as done");
-		struct Slow { uint64_t at = 0, stop; long naps = 0; bool gone() { return false; } bool refused(uint64_t) { return false; } uint64_t done() { return at; } void nap() { if (++naps % 1500 == 0 && at < stop) at++; } };
+		struct Slow { uint64_t at = 0, stop; long naps = 0; bool gone() { return false; } bool refused(uint64_t) { return false; } uint64_t done() { return at; } uint32_t nap() { if (++naps % 1500 == 0 && at < stop) at++; return 1; } };
 		Slow a{0, 32}, b{0, 5};
 		CHECK(s3Wait(a, 32) == S3_OK && a.naps == 32 * 1500, "%ld naps", a.naps);
-		CHECK(s3Wait(b, 32) == S3_LOST && b.naps == 5 * 1500 + S3_WAIT_NAPS, "%ld naps", b.naps);
+		CHECK(s3Wait(b, 32) == S3_LOST && b.naps == 5 * 1500 + S3_WAIT_MS, "%ld naps", b.naps);
+	}
+	{	// 10 s by the clock, however long a nap takes on a busy PC; a clock that stands still or leaps ends nothing too late or too early
+		for (uint32_t each : { 1u, 2u, 7u, 100u }) for (int full = 0; full < 2; full++) {
+			Card k; k.each = each; if (full) k.fullFor = NEVER; else k.silentAt = 0;
+			CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == (S3_WAIT_MS + each - 1) / each, "naps of %u ms: %ld", each, k.naps);
+		}
+		CHECK(s3Spent(5, 5) == 1 && s3Spent(9, 5) == 1 && s3Spent(5, 7) == 2 && s3Spent(5, 105) == 100 && s3Spent(5, 60005) == 100 && s3Spent(0, ~0ull) == 100, "what a nap counts");
 	}
 	printf(fails ? "%d FAILED\n" : "svga3d_objects: all good\n", fails);
 	return fails != 0;
