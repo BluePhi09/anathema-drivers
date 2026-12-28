@@ -3,6 +3,7 @@
 cd /tmp/metaltests || exit 2
 ./memory; m=$?
 chown root:wheel org.anathema.frame11.plist; rm -f frame.out frame.err
+launchctl bootout system/org.anathema.frame11 2>/dev/null # left by a run that was stopped
 launchctl bootstrap system "$PWD/org.anathema.frame11.plist" || exit 2
 i=0
 while [ $i -lt 100 ] && ! launchctl print system/org.anathema.frame11 | grep -q 'last exit code = [0-9]'; do sleep 1; i=$((i + 1)); done
