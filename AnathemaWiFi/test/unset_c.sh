@@ -49,7 +49,7 @@ for c in ${ONLY:-ath9k ath10k rtw88 rtw89C rtw89A}; do
 	case $c in
 	ath10k)	mutant ath10k 6174 src/ath10k/athk/ath10k/htc.c '/memset(skb->data, 0, size);/d'
 		mutant ath10k 6174old src/ath10k/athk/ath10k/htt_tx.c '/^	ath10k_htt_tx_clear_tail(/d' ;;
-	rtw88)	mutant rtw88 8822c src/rtw88/linux/fw.c 's/skb_put_zero(skb_new, 1)/skb_put(skb_new, 1)/'
+	rtw88)	mutant rtw88 8822c src/rtw88/linux/fw.c 's/skb_put_zero(skb_new, n)/skb_put(skb_new, n)/'
 		mutant rtw88 8822c src/rtw88/linux/tx.c '/memset(skb->data, 0, sizeof(struct ieee80211_hdr_3addr));/d' ;;
 	esac
 done
