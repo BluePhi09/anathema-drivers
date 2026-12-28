@@ -145,7 +145,7 @@ static inline uint64_t apShow(APanel *p, uint32_t at, uint64_t now, bool *busy)
 	if (i >= 0) {
 		const ADResult r = adFlip(&p->d, p->vram + at);
 		if (r == kADBusy) { *busy = true; apStuck(p, now); return 0; }
-		if (r != kADOk) return 0;
+		if (r != kADOk) { p->newest = at; return 0; }           // the card is silent: apBack shows it
 	}
 	p->newest = at;
 	if (i < 0) return 0;
@@ -189,18 +189,42 @@ static inline bool apBehind(APanel *p, uint32_t *from, uint32_t *to)
 
 // The screen off: the lamp, and a black picture for a panel whose lamp has another switch. No blanking of the pipe, no timing, no link. The caller has
 // waited for the flip under way and made the screen at `black` black (apTarget's, if it is one of ours: apBlack). Then look until that is there
-static inline bool apBlack(const APanel *p, uint32_t at) { return !p->stuck && at != p->newest && at != p->home; }
-static inline void apOff(APanel *p, uint32_t black, uint64_t now)
+// The card gives no sense: the frame is kept in a screen that wasn't shown last, for apBack. Never waited for
+static inline bool apSpare(const APanel *p, uint32_t *at)
 {
-	if (p->off) return;
+	if (!p->d.dead || !p->n) return false;
+	int to = -1;
+	for (int i = 0; i < p->n; i++)
+		if (i != p->front && (to < 0 || p->scr[to] == p->newest)) to = i;
+	if (to < 0) return false;
+	*at = p->scr[to];
+	return true;
+}
+
+// Where the black one goes: never over the newest picture, that is to come back
+static inline bool apDark(APanel *p, uint32_t *at)
+{
+	ADState s;
+	if (!apTarget(p, at)) return false;
+	if (p->stuck || *at != p->newest || adState(&p->d, &s) != kADOk) return true;
+	for (int i = 0; i < p->n; i++)
+		if (p->scr[i] != p->newest && s.inUse != p->vram + p->scr[i] && !(p->going && i == p->front)) *at = p->scr[i];
+	return true;
+}
+
+static inline bool apBlack(const APanel *p, uint32_t at) { return !p->stuck && at != p->newest && at != p->home; }
+static inline bool apOff(APanel *p, uint32_t black, uint64_t now)      // false: the lamp is still to be done
+{
+	if (p->off) return true;
 	p->off = true;
 	p->homeNext = false;
 	p->front = -1;
-	adLamp(&p->d, false);
-	if (!apBlack(p, black)) return;
+	const bool dark = adLamp(&p->d, false);
+	if (!apBlack(p, black)) return dark;
 	apAsked(p, now);
 	p->going = true;
 	if (adFlip(&p->d, p->vram + black) == kADBusy) apStuck(p, now);
+	return dark;
 }
 
 // On again, still without the lamp: the newest picture is asked for, whoever drew it meanwhile. Then look until that is there, then adLamp

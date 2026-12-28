@@ -130,12 +130,32 @@ static void odd(const char *only)
 		if (when == 3) { amdPower(&h, false); live(50); amdPower(&h, true); live(50); }
 		amdFlipServer(&h, false); software(20); live(40); amdFlipServer(&h, true); OK(show(9)); live(30);
 		sw("odd=0"); sw("noflip=0");
-		live(2500); OK(show(10)); live(700); OK(seen(10));
+		live(2500); OK(show(10)); live(700); OK(seen(10) && panel().lamp);
 		for (int i = 11; i < 14; i++) { OK(show(i)); live(20); }
 		live(300); OK(seen(13));
 		down();
 	}
 	printf("odd answers: %d cases\n", oddCases);
+}
+
+// the display goes off or on while the chip answers with nonsense or not at all: once the answers are right the lamp is as macOS wants it, within 2 s,
+// and the rest of its register as the firmware had it
+static void lampLater()
+{
+	static const char *const sick[] = {"odd=1", "odd=2", "odd=3", "odd=4", "odd=5", "gone=1"};
+	for (const char *how : sick) for (int when = 0; when < 3; when++) for (int ms : {3, 400, 3000}) {
+		static char name[100]; snprintf(name, sizeof name, "lamp, %s for %d ms when it goes %s", how, ms, when == 0 ? "off" : when == 1 ? "on" : "off and on");
+		OK(up(name)); const uint32_t l0 = panel().lamp, r0 = rd(&h, 0x2883 + 0x34c0); OK(show(1)); live(300);
+		if (when == 1) { amdPower(&h, false); live(300); OK(!panel().lamp); }
+		sw(how); live(ms);
+		if (when != 1) amdPower(&h, false);
+		live(ms); const bool s2 = show(2); if (getenv("SAY")) printf("%s: show(2) %d\n", name, s2);
+		if (when) amdPower(&h, true);
+		live(ms); sw(*how == 'g' ? "gone=0" : "odd=0"); live(2000);
+		if (when) { OK(panel().lamp == l0); OK(show(3)); live(700); OK(seen(3) && rd(&h, 0x2883 + 0x34c0) == r0); }
+		else { OK(!panel().lamp && black()); amdPower(&h, true); live(500); OK(panel().lamp == l0); OK(rd(&h, 0x2883 + 0x34c0) == r0); OK(seen(2)); OK(!seen(1)); OK(!black()); }
+		down();
+	}
 }
 
 // WindowServer goes on drawing while the flips' register answers with nonsense, from the start on or later: the frames go into the picture shown, and
@@ -188,6 +208,7 @@ static void comesBack(int part)              // 1 to 7: one kind of nonsense, 8:
 int main()
 {
 	setvbuf(stdout, nullptr, _IOLBF, 0);
+	if (getenv("LAMP")) { lampLater(); printf("cez panel: %s\n", bad ? "FAILED" : "ok"); return bad != 0; }
 	if (getenv("BACK")) { comesBack(atoi(getenv("BACK"))); printf("cez panel: %s\n", bad ? "FAILED" : "ok"); return bad != 0; }
 	if (getenv("ODD")) { odd(getenv("ODD")); printf("cez panel: %s\n", bad ? "FAILED" : "ok"); return bad != 0; }
 	OK(up("frames")); OK(h.stride == ROW && h.surfOffset == HOME && panel().offset == HOME);

@@ -43,9 +43,14 @@ static uint32_t sr(ADisp *d, uint32_t r)
 
 static uint32_t lamp(ADisp *d)
 {
-	uint32_t v = d->io.rd(d->io.ctx, d->base + kLamp), w;
-	for (int i = 0; i < 8 && (w = d->io.rd(d->io.ctx, d->base + kLamp)) != v; i++) v = w;
-	return v;
+	uint32_t v = d->io.rd(d->io.ctx, d->base + kLamp);
+	for (int i = 0, same = 0; i < 12; i++) {
+		const uint32_t w = d->io.rd(d->io.ctx, d->base + kLamp);
+		same = w == v ? same + 1 : 0;
+		if (same == 3) return v;
+		v = w;
+	}
+	return kGone;                                               // no sense in it
 }
 
 ADResult adTakeOver(ADisp *d)
@@ -269,12 +274,15 @@ void adUnderflowClear(ADisp *d)
 	hw(d, kHubpCntl, c & ~kUnderflowClear);
 }
 
-void adLamp(ADisp *d, bool on)
+bool adLamp(ADisp *d, bool on)
 {
-	if (!d->taken || gone(d)) return;
-	const uint32_t c = lamp(d), ours = kLampOn | kLampOurs;
-	if (c == kGone || d->fwLamp == kGone) return;
-	d->io.wr(d->io.ctx, d->base + kLamp, (c & ~ours) | (on ? d->fwLamp & ours : kLampOurs));
+	if (!d->taken || gone(d)) return false;
+	if (d->fwLamp == kGone) return true;                        // never known: not touched
+	const uint32_t ours = kLampOn | kLampOurs, want = (d->fwLamp & ~ours) | (on ? d->fwLamp & ours : kLampOurs);
+	const uint32_t c = lamp(d);
+	if ((c ^ want) & ~ours) return false;                       // the rest is the firmware's and stands still: an odd answer
+	if (c != want) d->io.wr(d->io.ctx, d->base + kLamp, want);
+	return lamp(d) == want;
 }
 
 ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b)

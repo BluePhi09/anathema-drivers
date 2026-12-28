@@ -42,5 +42,5 @@ void adHome(ADisp *d);                                          // the firmware'
 struct ADState { uint64_t inUse; uint32_t frame; bool blank, running, underflow; };
 ADResult adState(ADisp *d, ADState *s);
 void adUnderflowClear(ADisp *d);
-void adLamp(ADisp *d, bool on);                                 // the backlight off, or as the firmware had it. The level isn't touched
+bool adLamp(ADisp *d, bool on);                                 // the backlight off, or as the firmware had it. The level isn't touched. false: not done, ask again
 ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b);            // of a whole frame as it leaves for the encoder
