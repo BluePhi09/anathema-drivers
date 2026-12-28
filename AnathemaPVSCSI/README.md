@@ -20,9 +20,14 @@ Tests: `tests/run.sh quick` runs the portable part against a made-up controller,
 
 `tests/macos/disk.pl` writes, reads back and compares from inside macOS, asks for bad sectors, flush and unmap, and measures.
 
-State (2026-12-25): works in macOS 27.3 on QEMU's pvscsi device (1 GB written and compared on both sides, six processes at once,
-bad sectors reported, flush arrives). Never run on VMware itself. Not shown in macOS: starting from such a disk, a lost command,
-disks added and removed, sleep, power-off. QEMU answers macOS's unmap (WRITE SAME 16 with
+A controller that answers its registers but doesn't take its rings after a reset is tried again once a second. Commands
+wait for it meanwhile. After 30 seconds a data disk is given up; the disk macOS runs from is tried for as long as it takes.
+
+State (2026-12-28), macOS 27.3 (26C62) on QEMU's pvscsi device: macOS starts from such a disk, restarts, sleeps and wakes with
+files being written, and powers off; 1 GB read back equal after each. As the start disk it got through lost, late and stuck
+interrupts, late answers, a disk silent for 45 s, a controller deaf for 5 s and one whose ring reports were lost for 45 s
+(version 1.0.2 gave the controller up there, and macOS with it). VMware itself ran it once, as a data disk. Not shown in
+macOS: starting from it in VMware, disks added and removed. QEMU answers macOS's unmap (WRITE SAME 16 with
 the "no data" bit) with good status and changes nothing; the same command with 512 zero bytes does zero the disk, so it is QEMU, not us.
 
 Against Apple's own NVMe driver in the same QEMU machine it is no faster: about the same with 4 KB pieces, slower with 1 MB
