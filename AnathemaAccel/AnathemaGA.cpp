@@ -724,6 +724,15 @@ static uintptr_t ga_populateAccelConfig(void *self, uintptr_t config, uintptr_t,
 	c[0x45] = 0;
 	c[0x47] = pipesOffered((AnathemaGA *)self) ? 1 : 0;      // display-pipe user clients (type 4) only where there are pipes
 	*(uint64_t *)(c + 0x48) = 0xf;
+	// How many framebuffers get a display pipe, 1 by default: the family refuses the others (dm.found_framebuffer -> 0). Seen
+	// by trying on 26C62: of the fields that are 1 by default, only this one made it take four.
+	IOPCIDevice *pci = ((AnathemaGA *)self)->st.pci;
+	OSNumber *heads = pci ? OSDynamicCast(OSNumber, pci->getProperty("AnathemaHeads")) : nullptr;
+	const uint32_t n = heads ? heads->unsigned32BitValue() : 1;
+	if (n > 1 && n <= 8 && *(uint32_t *)(c + 0x28) == 1) {
+		*(uint32_t *)(c + 0x28) = n;
+		IOLog("anathema-ga: up to %u display pipes\n", n);
+	}
 	return 0;
 }
 ANA_STUB(ga_configureDevice, "configureDevice", 1)
