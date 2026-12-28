@@ -144,9 +144,23 @@ main(void)
 	T(!andrm_is(fd) && closes == 0);
 	T(andrm_munmap(p, 4096) == 0 && unmaps == 1 && closes == 1);
 	/* other files go to the system */
-	fd = open("/dev/zero", O_RDONLY);
+	/* /dev/zero is readable but need not be mappable on macOS. Use a
+	 * private, sized regular file and check the mapped contents too. */
+	FILE *file = tmpfile();
+	if (!file) { perror("tmpfile"); return 1; }
+	fd = dup(fileno(file));
+	fclose(file);
+	if (fd < 0 || ftruncate(fd, 4096) || pwrite(fd, "R", 1, 0) != 1) {
+		perror("mapping fixture");
+		if (fd >= 0) close(fd);
+		return 1;
+	}
 	p = andrm_mmap(NULL, 4096, PROT_READ, MAP_PRIVATE, fd, 0);
-	T(p != MAP_FAILED && andrm_munmap(p, 4096) == 0 && unmaps == 1);
+	T(p != MAP_FAILED);
+	if (p != MAP_FAILED) {
+		T(*(const char *)p == 'R');
+		T(andrm_munmap(p, 4096) == 0 && unmaps == 1);
+	}
 	fd2 = andrm_dup(fd);
 	T(fd2 >= 0 && !andrm_is(fd2) && andrm_close(fd2) == 0 && andrm_close(fd) == 0);
 	printf("andrm: %s\n", bad ? "FAILED" : "ok");

@@ -101,6 +101,22 @@ int rp_parse_discovery(const uint8_t *bin, size_t len, struct rp_result *out, ch
 			at = next;
 		}
 	}
+	// v3/v4 moved harvesting out of the per-IP nibble. Record exclusions
+	// from the separately checksummed table without dropping the IP version.
+	// No die is encoded here, so conservatively flag every matching pair.
+	const uint16_t hoff = bh->table_list[HARVEST_INFO].offset;
+	if (hoff && ih->version >= 3) {
+		const struct harvest_table *ht = (const struct harvest_table *)(bin + hoff);
+		for (size_t j = 0; j < sizeof(ht->list) / sizeof(ht->list[0]); ++j) {
+			const struct harvest_info *entry = &ht->list[j];
+			if (!entry->hw_id) continue;
+			for (int k = 0; k < out->count; ++k) {
+				struct rp_block *b = &out->block[k];
+				if (b->hw_id == entry->hw_id && b->instance == entry->number_instance)
+					b->harvest = 1;
+			}
+		}
+	}
 	return 0;
 }
 
