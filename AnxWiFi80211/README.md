@@ -277,12 +277,16 @@ Limits, besides those above for all cards:
 - The antenna isn't shared with Bluetooth: on the combined cards (AR9462, QCA9565) Wi-Fi may suffer while Bluetooth is busy.
 - Power saving is off. Neighbours with 802.11b only aren't protected by CTS.
 
-## Realtek RTL8821CE, 8822BE, 8822CE and 8723DE
+## Realtek RTL8821CE, 8822BE, 8822CE, 8723DE and 8723BE
 
-`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 with Wi-Fi 4). The chip code is
+`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 and b723 with Wi-Fi 4). The chip code is
 Realtek's rtw88 from Linux 7.3.8, only files under "GPL-2.0 OR BSD-3-Clause", taken under BSD-3-Clause (`linux/LICENSE.BSD-3-Clause`). The
 station code and the IOKit side are the RTL8852CE's, compiled a second time under other names (`rtw88_names.h`).
-`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin` and `rtw8723d_fw.bin` builds it in.
+`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin` and `rtw8723b_fw.bin` builds it in.
+
+The RTL8723BE is one step older than the others. Linux has its chip in rtw88 since October 2026 (commit a79543c10b20), but only on SDIO. What is
+different on PCI Express, rings with owner bits instead of indexes above all, is ours (`rtw88_linked.h`), with registers and layouts from
+FreeBSD's rtwn(4) (BSD-2-Clause). Bluetooth on the same card shares its antenna; that has been tried nowhere. **Simulated only: no real card.**
 
 **State: it compiles, links, and passes its host test on a made-up card (`test/rtw88/run.sh`). It has not run in macOS, in QEMU or on a real card.**
 

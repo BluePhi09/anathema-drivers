@@ -12,7 +12,7 @@ With `M27_WIFI_MT76=1` on the stick build (or `MT76_FW_DIR=dir` for `build.sh`) 
 MT7922 (AMD RZ608 and RZ616), with the backend in `src/mt76`; see [MediaTek](../AnxWiFi80211/README.md#mediatek-mt7921-and-mt7922).
 With `M27_WIFI_RTW89=1` (or `RTW89_FW_DIR=dir`) it also drives Realtek's RTL8852CE and RTL8852AE, with the backend in `src/rtw89`; see
 [Realtek](../AnxWiFi80211/README.md#realtek-rtl8852ce-and-rtl8852ae). `RTW88_FW_DIR=dir` adds Realtek's Wi-Fi 5 cards (`src/rtw88`), not run in macOS yet;
-see [there](../AnxWiFi80211/README.md#realtek-rtl8821ce-8822be-8822ce-and-8723de).
+see [there](../AnxWiFi80211/README.md#realtek-rtl8821ce-8822be-8822ce-8723de-and-8723be).
 Atheros's Wi-Fi 4 cards of many older laptops (AR9380, AR9485, AR9580, AR9462, AR1111, QCA9565) are always in it, with the backend in
 `src/ath9k`; they need no firmware. **No real card has run it yet**; see [Atheros](../AnxWiFi80211/README.md#atheros-ar9485-and-its-relatives).
 Qualcomm's QCA6174, QCA6164 and QCA9377 are always in it too (`src/ath10k`, firmware from the disk). **No real card has run it yet**; see
