@@ -6,7 +6,7 @@ AX211/AX201/AX203/AX101 of 12th generation and later ones): the chip backend (`s
 front end on the same backend is `../AnxWiFi80211`; its [README](../AnxWiFi80211/README.md) covers both drivers:
 building, firmware, what was tested (one real AX201 passed through to a VM, the rest on emulated cards) and the limits. Licences: THIRD_PARTY.md.
 The backend also drives the Wi-Fi 5 generation, Wireless-AC 9260, 9560, 9462 and 9461 (`src/iwl/gen1`).
-It has code for the Wireless-AC 8265 and 8260 too (24fd, 24f3, 24f4; `IwlGen8000.inc`), **never run on a real card**:
+It has code for the Wireless-AC 8265 and 8260 too (24fd, 24f3, 24f4, and the 4165, 24f5 and 24f6; `IwlGen8000.inc`), **never run on a real card**:
 off unless the boot-arg `anxwifi_8000=1` is set. It isn't known whether this card decrypts broadcasts under
 WPA2. The log says so (`broadcasts under WPA2: ...`), and `anxwifi_swgroup=1` makes the driver do it, as OpenBSD's does.
 

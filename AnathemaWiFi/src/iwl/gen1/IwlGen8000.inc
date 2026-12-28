@@ -43,11 +43,6 @@ bool IwlGen1Backend::readRfId()
 {
 	if (!f8000)
 		return IwlBackend::readRfId();
-	/* the 7265D has the 7265's PCI ids and only its revision tells: another firmware, which this driver does not have */
-	if (f7000 && (hwRev & 0xfff0) == 0x210) {
-		LOG("this is a 7265D (HW_REV 0x%08x), not a 7265: it needs iwlwifi-7265D firmware and is not supported yet", hwRev);
-		return false;
-	}
 	if (!prepareCard8000())
 		return false;
 	if (f7000)
@@ -139,7 +134,7 @@ bool IwlGen1Backend::legacyInterrupt(int count)
 		return false;
 	uint32_t before = rxRead;
 	legacyCauses();
-	if (f7000 && count > 0 && irqOn &&
+	if (count > 0 && irqOn &&
 	    anaStormCount(&storm, nowMs() * 1000000, count, (rxRead - before) & (kRxQueueSize - 1), pci, irq)) {
 		if (storm.times == 1)
 			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
@@ -150,13 +145,13 @@ bool IwlGen1Backend::legacyInterrupt(int count)
 
 bool IwlGen1Backend::stormTick()
 {
-	return f7000 && anaStormTick(&storm, nowMs() * 1000000, pci, irqOn ? irq : nullptr);
+	return f8000 && anaStormTick(&storm, nowMs() * 1000000, pci, irqOn ? irq : nullptr);
 }
 
 /* from the control thread: in the work loop, so that no message is being counted */
 void IwlGen1Backend::stormOver()
 {
-	if (!f7000 || !wl)
+	if (!f8000 || !wl)
 		return;
 	wl->runAction([](OSObject *, void *be, void *, void *, void *) -> IOReturn {
 		auto *b = (IwlGen1Backend *)be;
@@ -320,7 +315,7 @@ void IwlGen1Backend::setAssociated()
 {
 	/* "associated" goes to the firmware with the time of a beacon (iwm_mac_ctxt_cmd_fill_sta always has one). A join
 	 * can be over before the access point's first beacon: two intervals of patience, the session is still ours */
-	for (int ms = 0; f7000 && ms < 250 && !fwDead && !quitting; ms += 5) {
+	for (int ms = 0; f8000 && ms < 250 && !fwDead && !quitting; ms += 5) {
 		IOLockLock(evLock);
 		bool clock = (bcnSeen && bssNow.hasTim) || (events & (EV_DEAUTH | EV_FW_ERROR));
 		IOLockUnlock(evLock);

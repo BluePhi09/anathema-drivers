@@ -1,6 +1,6 @@
 #!/bin/bash
-# mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265) taken away at a time; test/host/test_7260 must notice each,
-# or test_pmf_drv with its 7260. From run.sh: OBJS
+# mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265, 7265D) taken away at a time; test/host/test_7260 must notice each,
+# or test_pmf_drv with its 7260; group 8: test_8265. From run.sh: OBJS
 cd "$(dirname "$0")/.." || exit 1
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
@@ -11,7 +11,7 @@ build() {
 	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/$PROG.cpp" \
 	    "$t/dev.o" $(tr ' ' '\n' <<< "$OBJS" | grep -v iwl_devices) -o "$t/m"
 }
-PROG=test_7260 RUN="optIn dCard images badImages held scans stuckScan badNvm"
+PROG=test_7260 RUN="optIn dCard country images badImages held scans stuckScan badNvm"
 run() { ASAN_OPTIONS=detect_leaks=0 timeout 120 "$t/m" $RUN > "$t/out" 2>&1; }
 try() {         # FILE, the text, what it becomes, [which occurrence]
 	local k=${4:-1} rc
@@ -28,27 +28,32 @@ try() {         # FILE, the text, what it becomes, [which occurrence]
 }
 whole() { build && run || { echo "mutants_7000: $PROG fails without a mutant: $(grep FAIL "$t/out" | head -1)"; exit 1; }; }
 whole
-I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc
+I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc H=src/iwl/gen1/iwl_gen1.h V=src/iwl/iwl_devices.h N=src/iwl/iwl_devices.c
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = M ]; then             # the bus and its messages, for all cards without MSI-X
 RUN="join noMessages beaconFirst goneAtStart groupRefused"
-try $G 'if (r && f7000 && !pairwise && !fwDead) {' 'if (false) {'
-try $E 'f7000 && ms < 250 &&' 'f7000 && ms < 0 &&'
+try $G 'if (r && f8000 && !pairwise && !fwDead) {' 'if (false) {'
+try $E 'f8000 && ms < 250 &&' 'f8000 && ms < 0 &&'
 try $I ' && rd(CSR_HW_REV); }' '; }'
 try $G $'		busOn();                                /* (the others: in confMsix()) */\n' ''
 try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return IwlBackend::causesWait();'
 RUN="storm"
-try $E 'if (f7000 && count > 0 && irqOn &&' 'if (false &&'
+try $E 'if (count > 0 && irqOn &&' 'if (false &&'
 try $E '(rxRead - before) & (kRxQueueSize - 1)' '0'
 try $E '		poller->setTimeoutMS(1);' ''
-try $E 'return f7000 && anaStormTick(' 'return f7000 && false && anaStormTick('
+try $E 'return f8000 && anaStormTick(' 'return f8000 && false && anaStormTick('
 try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''
 RUN="join pairRefused"
 try $I '			if (k) {                /* nothing' '			if (false) {                /* nothing'
-RUN="optIn dCard images badImages held scans stuckScan badNvm"
+RUN="optIn dCard country images badImages held scans stuckScan badNvm"
 fi
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = B ]; then
 try $G '(!PE_parse_boot_argn("anxwifi_7000", &on, sizeof on) || !on)' 'false'
-try $E '(hwRev & 0xfff0) == 0x210' 'false'
+try $V '&& IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_7265D' ''
+try $V '&& IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_7265D' '&& 0'
+try $V ' || device == 0x095b)' ')'
+try $V 'IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_7265D' 'hw_rev == 0x210'
+try $N '? 29 : d->ucode_api' '? 17 : d->ucode_api'
+try $N '"Intel Wireless-AC 7265D"' '"Intel Wireless-AC 7265"'
 try $G $'	if (f7000)\n		apmgStart();' ''
 try $S 'if (oscCard()) {' 'if (f7000) {'
 try $S 'if (oscCard()) {' 'if (false) {'
@@ -81,8 +86,15 @@ fi
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = D ]; then
 try $G $'	if (f7000)\n		return readNvm7000();' ''
 try $S 'hw[2 * NVM_7000_HW_ADDR + (i ^ 1)]' 'hw[2 * NVM_7000_HW_ADDR + i]'
-try $S '22 + (ch - 100) / 4' '21 + (ch - 100) / 4'
-try $S '34 + (ch - 149) / 4' '33 + (ch - 149) / 4'
+try $H '22 + (ch - 100) / 4' '21 + (ch - 100) / 4'
+try $H '34 + (ch - 149) / 4' '33 + (ch - 149) / 4'
+# the country, which only the 7265D's firmware wants
+try $S 'lar = capa(CAPA_LAR_SUPPORT);' 'lar = false;'
+try $S 'lar = capa(CAPA_LAR_SUPPORT);' 'lar = true;'
+try $G '!capa(IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW)' 'false'
+try $G '!capa(IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW)' 'true'
+try $G 'if (f7000) {                                    /* the answer has' 'if (false) {                                    /* the answer has'
+try $G ' && (uint32_t)at < count)' ')'
 try $S '|| nSw < (int)sizeof sw' ''
 try $S 'nHw < 2 * (NVM_7000_HW_ADDR + 3) ||' ''
 try $S 'if (!sure && !macRead)' 'if (false)'
@@ -110,6 +122,23 @@ try $S 'k.ctrl_flags = STA_KEY_FLG_CCM;' ';'
 try $S 'memcpy(k.igtk, key, sizeof k.igtk);' ';'
 try $S 'k.key_id = idx;' ';'
 try $S 'k.receive_seq_cnt = anx_ccmp_pn_le(ipn);' ';'
+fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = 8 ]; then             # what the 8265 and 8260 share with them, on test_8265's card
+PROG=test_8265 RUN=beaconFirst; whole
+try $E 'f8000 && ms < 250 &&' 'f7000 && ms < 250 &&'
+RUN=groupRefused; whole
+try $G 'if (r && f8000 && !pairwise && !fwDead) {' 'if (r && f7000 && !pairwise && !fwDead) {'
+RUN=storm; whole
+try $I 'if (!storming || ++stormLooks % 10 == 0)' 'if (true)'
+try $I 'if (!storming || ++stormLooks % 10 == 0)' 'if (!storming)'
+try $E 'if (count > 0 && irqOn &&' 'if (f7000 && count > 0 && irqOn &&'
+try $E 'return f8000 && anaStormTick(' 'return f7000 && anaStormTick('
+try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''
+RUN=ringFull; whole         # (the timer looks at the causes and at the ring, either is enough here: only without both it is deaf)
+try $I '			interrupt(nullptr, 0);
+			irqCount = n;                   /* (it counts the card'"'"'s own) */
+		} else {
+			rxHandle();' '		} else {'
 fi
 echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
 exit $bad

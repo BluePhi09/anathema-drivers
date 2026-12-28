@@ -18,8 +18,11 @@ enum { kFwLen = 1 << 20 };
 static uint8_t fwFile[kFwLen];
 static char fwFileName[] = "iwlwifi-8265-36.ucode";
 extern "C" {
-const struct anx_iwl_fw_image anx_iwl_fw_images[1] = { { fwFileName, fwFile, kFwLen } };
-const unsigned int anx_iwl_fw_count = 1;
+/* the second and third are Intel's own files, nameless until realFiles() has read them */
+enum { kLen60 = 2425084, kLen65 = 2432528 };
+static uint8_t real60[kLen60], real65[kLen65]; static char name60[32], name65[32];
+extern const struct anx_iwl_fw_image anx_iwl_fw_images[3] = { { fwFileName, fwFile, kFwLen }, { name60, real60, kLen60 }, { name65, real65, kLen65 } };
+extern const unsigned int anx_iwl_fw_count = 3;
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; } bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
 static std::vector<Fake8265::Sect> initList, rtList;
@@ -68,17 +71,19 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false; IwlBackend *b = nullptr;
-	Card()
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false, noTimer = false; IwlGen1Backend *b = nullptr;
+	explicit Card(uint16_t id = 0x24fd, uint32_t hwRev = 0, uint32_t aux = 0)
 	{
 		it() = this;
+		if (hwRev) hw.hwRev = hwRev;
+		hw.auxMisc = aux;
 		hw.init = initList; hw.rt = rtList; hw.nScanChannels = 52;
 		static uint8_t none[0x2000];
 		kitRegs = none; kitRegsLen = sizeof none;       /* the card's BAR is 8 KiB; nothing reads this memory */
 		pci = new IOPCIDevice;
-		pci->configWrite16(kIOPCIConfigVendorID, 0x8086); pci->configWrite16(kIOPCIConfigDeviceID, 0x24fd);
+		pci->configWrite16(kIOPCIConfigVendorID, 0x8086); pci->configWrite16(kIOPCIConfigDeviceID, id);
 		hw.bus = pci; hw.onIrq = [] { it()->irq(); };
-		b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
+		b = (IwlGen1Backend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 		if (b) b->ctlThread = current_thread();         /* the test asks as the driver's own thread does */
 	}
 	~Card() { if (b) b->ctlThread = nullptr; delete b; it() = nullptr; }
@@ -86,7 +91,7 @@ struct Card {
 	{
 		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
 		if (deaf) {                                     /* the message is lost: the timer has to find the cause */
-			if (!b->poller->due || kitNs < b->poller->due) return;
+			if (noTimer || !b->poller->due || kitNs < b->poller->due) return;
 			b->wl->closeGate(); b->pollTick(b->poller); b->wl->openGate();
 			return;
 		}
@@ -178,15 +183,59 @@ static void softCcmp()
 	T(!wrong, "%d frames read wrong", wrong); T(!believed, "%d changed frames believed", believed);
 }
 
+/* Intel's own files (FW8000=folder; never in git): each card takes its own one of the two, whole, and both images start */
+static bool slurp(const char *dir, const char *name, uint8_t *to, size_t len)
+{
+	FILE *f = fopen((std::string(dir) + "/" + name).c_str(), "rb"); if (!f) return false;
+	size_t n = fread(to, 1, len, f); bool end = fgetc(f) == EOF; fclose(f); return n == len && end;
+}
+static void sections(const uint8_t *v, size_t len, std::vector<Fake8265::Sect> &ini, std::vector<Fake8265::Sect> &rt)
+{
+	ini.clear(); rt.clear();
+	for (size_t o = 88; o + 8 <= len;) {
+		uint32_t t, l, a; memcpy(&t, &v[o], 4); memcpy(&l, &v[o + 4], 4); o += 8;
+		if (l > len - o) break;
+		if ((t == 19 || t == 20) && l >= 4) { memcpy(&a, &v[o], 4); (t == 20 ? ini : rt).push_back({ a, &v[o + 4], l - 4 }); }
+		o += (l + 3) & ~3u;
+	}
+}
+static void realFiles()
+{
+	const char *dir = getenv("FW8000");
+	if (!dir) { printf("test_8265: Intel's own files not tried (FW8000=folder)\n"); return; }
+	what = "Intel's own files";
+	if (!slurp(dir, "iwlwifi-8265-36.ucode", real65, kLen65) || !slurp(dir, "iwlwifi-8000C-36.ucode", real60, kLen60)) { T(false, "not in %s, or of another length", dir); return; }
+	auto wasI = initList, wasR = rtList;
+	fwFileName[0] = 'x'; strcpy(name65, "iwlwifi-8265-36.ucode"); strcpy(name60, "iwlwifi-8000C-36.ucode");
+	static const struct { const char *name; uint16_t id; uint32_t rev, aux; bool is65, starts; } k[] = {
+		{ "8265, its own file", 0x24fd, 0x230, 0, true, true }, { "8260 24f3 step C, its own file", 0x24f3, 0x202, 0, false, true },
+		{ "8260 24f4 step C by the AUX bus", 0x24f4, 0x200, 3u << 24, false, true }, { "4165 24f5 step C", 0x24f5, 0x200, 3u << 24, false, true },
+		{ "4165 24f6 of step A", 0x24f6, 0x200, 0, false, false }, { "8260 of step A", 0x24f3, 0x200, 0, false, false } };
+	for (auto &x : k) {
+		what = x.name;
+		sections(x.is65 ? real65 : real60, x.is65 ? kLen65 : kLen60, initList, rtList);
+		Card c(x.id, x.rev, x.aux);
+		if (!c.b) { T(!x.starts, "no backend"); continue; }
+		int r = c.b->powerOn();
+		if (!x.starts) { T(r != kWiFiOK && !c.hw.chunks, "started (%d, %d pieces)", r, c.hw.chunks); continue; }
+		T(r == kWiFiOK && c.hw.alives == 2, "powerOn %d, %d images alive", r, c.hw.alives);
+		size_t all = 0; for (auto *l : { &initList, &rtList }) for (auto &s : *l) if (s.addr != 0xffffcccc && s.addr != 0xaaaabbbb) all++;
+		T(c.hw.chunks >= (int)all, "%d pieces for %zu sections", c.hw.chunks, all);
+		if (r == kWiFiOK) T(c.scan() == kWiFiOK && c.join() == kWiFiOK, "scan and join");
+		c.b->powerOff(); c.rules();
+	}
+	fwFileName[0] = 'i'; name65[0] = name60[0] = 0; initList = wasI; rtList = wasR;
+}
+
 /* a name: that test only, with the driver's log; "list": the names */
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
-		{ "wholeWay", wholeWay }, { "noMessages", noMessages }, { "goneAtStart", goneAtStart }, { "pairRefused", pairRefused }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
+		{ "wholeWay", wholeWay }, { "noMessages", noMessages }, { "goneAtStart", goneAtStart }, { "beaconFirst", beaconFirst }, { "groupRefused", groupRefused }, { "storm", storm }, { "pairRefused", pairRefused }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
 		{ "fwError", fwError }, { "radioSwitch", radioSwitch }, { "longFrame", longFrame }, { "noMemory", noMemory },
 		{ "softCcmp", softCcmp }, { "theLoop", theLoop }, { "groupCard", groupCard }, { "groupLeft", groupLeft }, { "groupSoft", groupSoft },
 		{ "wpa2", wpa2 }, { "wpa2Stripped", wpa2Stripped }, { "wrongPassword", wrongPassword }, { "msg1Twice", msg1Twice },
-		{ "msg4Lost", msg4Lost }, { "msg3Again", msg3Again }, { "msg3Clear", msg3Clear },
+		{ "msg4Lost", msg4Lost }, { "msg3Again", msg3Again }, { "msg3Clear", msg3Clear }, { "ringFull", ringFull }, { "realFiles", realFiles },
 	};
 	int ran = 0;
 	kitQuiet = argc < 2;

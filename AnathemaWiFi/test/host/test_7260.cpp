@@ -1,5 +1,5 @@
 /*
- * The 7260, 3160 and 7265 on a fake card (host test, the driver's own source on kit.h): what differs from the 8265 of
+ * The 7260, 3160, 7265 and 7265D on a fake card (host test, the driver's own source on kit.h): what differs from the 8265 of
  * test_8265.cpp. The rules of the card are fake_8265.h's with fam7000 set, written from OpenBSD's iwm(4) and from what a
  * simulated 7260 was seen to want. No real card has run any of this.
  *
@@ -14,24 +14,25 @@ static int bad;
 static std::string what;
 #define T(c, ...) do { if (!(c)) { bad++; printf("FAIL %s: ", what.c_str()); printf(__VA_ARGS__); printf(" (last line: %s)\n", kitLastLog); } } while (0)
 
-/* the three cards: PCI id, CSR_HW_REV, firmware file, and what the TLVs of that file say */
-struct Kind { const char *name; uint16_t id; uint32_t hwRev; char file[24]; uint32_t api, capa, phySku; };
+/* the four cards: PCI id, CSR_HW_REV, firmware file, and what the TLVs of that file say */
+struct Kind { const char *name; uint16_t id; uint32_t hwRev; char file[24]; uint32_t api, capa, phySku, capa2; unsigned ver; };
 static Kind kinds[] = {
-	{ "7260", 0x08b1, 0x144, "iwlwifi-7260-17.ucode", 0x0d9afcfb, 0x01051010, 0x00330018 },
-	{ "3160", 0x08b3, 0x164, "iwlwifi-3160-17.ucode", 0x0d9afcfb, 0x00009090, 0x00110018 },
-	{ "7265", 0x095a, 0x210 - 0x10 /* GUESS: any but the 7265D's */, "iwlwifi-7265-17.ucode", 0x0d9bfcfb, 0x03051018, 0x00330018 },
+	{ "7260", 0x08b1, 0x144, "iwlwifi-7260-17.ucode", 0x0d9afcfb, 0x01051010, 0x00330018, 0, 17 },
+	{ "3160", 0x08b3, 0x164, "iwlwifi-3160-17.ucode", 0x0d9afcfb, 0x00009090, 0x00110018, 0, 17 },
+	{ "7265", 0x095a, 0x210 - 0x10 /* GUESS: any but the 7265D's */, "iwlwifi-7265-17.ucode", 0x0d9bfcfb, 0x03051018, 0x00330018, 0, 17 },
+	{ "7265D", 0x095a, 0x210, "iwlwifi-7265D-29.ucode", 0x1d9bfffb, 0x0305305a, 0x00330018, 0x00116eca, 29 },
 };
-enum { kKinds = 3, kFwLen = 1 << 19 };
+enum { kKinds = 4, kD = 3, kFwLen = 1 << 19 };
 static uint8_t fwFile[kKinds][kFwLen];
 extern "C" {
-const struct anx_iwl_fw_image anx_iwl_fw_images[3] = {
-	{ kinds[0].file, fwFile[0], kFwLen }, { kinds[1].file, fwFile[1], kFwLen }, { kinds[2].file, fwFile[2], kFwLen } };
-const unsigned int anx_iwl_fw_count = 3;
+const struct anx_iwl_fw_image anx_iwl_fw_images[kKinds] = {
+	{ kinds[0].file, fwFile[0], kFwLen }, { kinds[1].file, fwFile[1], kFwLen }, { kinds[2].file, fwFile[2], kFwLen }, { kinds[3].file, fwFile[3], kFwLen } };
+const unsigned int anx_iwl_fw_count = kKinds;
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; } bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
 static std::vector<Fake8265::Sect> initList[kKinds], rtList[kKinds];
 
-/* the TLVs of the version 17 files in their order; the sections are short and made up, each image ends in a separator */
+/* the TLVs of these files in their order; the sections are short and made up, each image ends in a separator */
 static void makeFile(int k)
 {
 	uint8_t *file = fwFile[k];
@@ -44,15 +45,15 @@ static void makeFile(int k)
 		o += (len + 3) & ~3u;
 	};
 	auto one = [&](uint32_t type, std::initializer_list<uint32_t> v) { w(type); w((uint32_t)v.size() * 4); for (uint32_t x : v) w(x); };
-	uint32_t magic = 0x0a4c5749, ver = 17; memcpy(file + 4, &magic, 4); memcpy(file + 72, &ver, 4);
+	uint32_t magic = 0x0a4c5749, ver = kinds[k].ver; memcpy(file + 4, &magic, 4); memcpy(file + 72, &ver, 4);
 	one(6, { 0x200 }); one(7, {});
-	one(29, { 0, kinds[k].api }); one(30, { 0, kinds[k].capa }); one(30, { 2, 0 }); one(27, { 1 });
+	one(29, { 0, kinds[k].api }); one(30, { 0, kinds[k].capa }); one(30, { 2, kinds[k].capa2 }); one(27, { 1 });
 	for (uint32_t type : { 19, 20 }) {
 		auto &l = type == 19 ? rtList[k] : initList[k];
-		sec(type, 0x800000, 40000, l); sec(type, 0, 150000, l); sec(type, 0xffffcccc, 32, l);
+		sec(type, 0x800000, 40000, l); sec(type, 0, 150000, l); if (k == kD) sec(type, 0x40000, 70000, l); sec(type, 0xffffcccc, 32, l);
 	}
 	one(22, { 0, 0x008c15fb, 0x00001133 }); one(22, { 1, 0x008c15fb, 0 });
-	one(23, { kinds[k].phySku }); one(31, { 40 }); one(36, { 17, 0xbfb58538, 0 });
+	one(23, { kinds[k].phySku }); one(31, { 40 }); one(36, { kinds[k].ver, 0xbfb58538, 0 });
 	w(0xfff); w(kFwLen - o - 4);            /* a kind nobody knows, up to the end */
 }
 
@@ -67,14 +68,14 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false; IwlGen1Backend *b = nullptr; std::string log;
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false, noTimer = false; IwlGen1Backend *b = nullptr; std::string log;
 	explicit Card(int k = 0, uint32_t hwRev = 0, uint16_t id = 0)
 	{
 		it() = this;
 		kitOnLog = [](const char *l) { it()->log += l; };
 		hw.init = initList[k]; hw.rt = rtList[k]; hw.nScanChannels = 40;
 		hw.hwRev = hwRev ? hwRev : kinds[k].hwRev;
-		hw.fam7000 = true; hw.osc = k < 2; hw.makeNvm7000();
+		hw.fam7000 = true; hw.osc = k < 2; hw.lar7 = k == kD; hw.makeNvm7000();
 		static uint8_t none[0x2000];
 		kitRegs = none; kitRegsLen = sizeof none;       /* the card's BAR is 8 KiB; nothing reads this memory */
 		pci = new IOPCIDevice;
@@ -88,7 +89,7 @@ struct Card {
 	{
 		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
 		if (deaf) {                                     /* the message is lost: the timer has to find the cause */
-			if (!b->poller->due || kitNs < b->poller->due) return;
+			if (noTimer || !b->poller->due || kitNs < b->poller->due) return;
 			b->wl->closeGate(); b->pollTick(b->poller); b->wl->openGate();
 			return;
 		}
@@ -105,42 +106,93 @@ struct Card {
 	void rules() { T(hw.violations == 0, "%d rules of the card broken, first: %s", hw.violations, hw.complaints.empty() ? "" : hw.complaints[0].c_str()); }
 };
 
-static int kindNow;                                     /* the joins are done with each of the three */
+static int kindNow;                                     /* the joins are done with each of them */
 #define CARD (kindNow)
 #include "iwl_card_tests.h"
-#include "storm.h"
 
 /* off unless it is asked for, by its own boot argument, and it says so; every id is taken when it is on */
 static void optIn()
 {
 	const char *args = kitBootArgs;
 	const struct { uint16_t id; int k; const char *name; } ids[] = {
-		{ 0x08b1, 0, "7260" }, { 0x08b2, 0, "7260" }, { 0x08b3, 1, "3160" }, { 0x08b4, 1, "3160" }, { 0x095a, 2, "7265" }, { 0x095b, 2, "7265" } };
+		{ 0x08b1, 0, "7260" }, { 0x08b2, 0, "7260" }, { 0x08b3, 1, "3160" }, { 0x08b4, 1, "3160" }, { 0x095a, 2, "7265" }, { 0x095b, 2, "7265" }, { 0x095a, kD, "7265D" }, { 0x095b, kD, "7265D" } };
 	for (auto &i : ids) {
 		what = std::string("the switch, ") + i.name;
 		for (const char *off : { "", "anxwifi_8000=1", "anxwifi_7000=0" }) {
 			kitBootArgs = off;
 			Card c(i.k, 0, i.id);
 			T(!c.b, "on with \"%s\"", off);
-			T(c.log.find(i.name) != std::string::npos && c.log.find("anxwifi_7000=1") != std::string::npos, "doesn't say what was found and how to switch it on: %s", c.log.c_str());
+			T(c.log.find(i.k == kD ? "7265" : i.name) != std::string::npos && c.log.find("anxwifi_7000=1") != std::string::npos, "doesn't say what was found and how to switch it on: %s", c.log.c_str());
 			c.rules();
 		}
 		kitBootArgs = args;
 		Card c(i.k, 0, i.id);
 		T(c.b, "not on with \"%s\"", args);
-		if (c.b) T(strstr(c.b->chipName, i.name) && !strcmp(c.b->fwName, kinds[i.k].file), "%s with %s", c.b->chipName, c.b->fwName);
+		if (c.b) T(!strcmp(c.b->chipName + strlen("Intel Wireless-AC "), i.name) && !strcmp(c.b->fwName, kinds[i.k].file), "%s with %s", c.b->chipName, c.b->fwName);
 		c.rules();
 	}
 	kitBootArgs = args;
 }
-/* the 7265's ids, another card: refused in words before anything is done to it */
+static int scanFor(Card &c, const char *name, std::initializer_list<int> chans, bool passive = false);
+/* the 7265's ids, another card: its revision alone gives it its own firmware, and the 7265 never gets that */
 static void dCard()
 {
 	what = "a 7265D";
-	for (uint32_t rev : { 0x210u, 0x214u }) {
+	for (uint32_t rev : { 0x210u, 0x214u, 0x21cu }) for (uint16_t id : { 0x095a, 0x095b }) {
+		Card c(kD, rev, id);
+		T(c.b && !strcmp(c.b->fwName, "iwlwifi-7265D-29.ucode") && strstr(c.b->chipName, "7265D"), "revision 0x%x: %s", rev, c.b ? c.b->fwName : "not taken");
+		c.rules();
+	}
+	what = "a 7265";
+	for (uint32_t rev : { 0x200u, 0x201u, 0x220u, 0x144u }) {
 		Card c(2, rev);
-		T(!c.b, "taken with revision 0x%x", rev);
-		T(c.log.find("7265D") != std::string::npos && c.log.find("not supported") != std::string::npos, "says: %s", c.log.c_str());
+		T(c.b && !strcmp(c.b->fwName, "iwlwifi-7265-17.ucode") && !strstr(c.b->chipName, "7265D"), "revision 0x%x: %s", rev, c.b ? c.b->fwName : "not taken");
+		c.rules();
+	}
+	what = "a 7265D whose firmware isn't there";
+	kinds[kD].file[0] = 'x';
+	Card c(kD);
+	T(!c.b, "taken");
+	T(c.log.find("iwlwifi-7265D-29.ucode") != std::string::npos, "says: %s", c.log.c_str());
+	kinds[kD].file[0] = 'i';
+	c.rules();
+}
+/* the 7265D's firmware wants a country after every start and answers with its channels, in the order of the NVM */
+static void country()
+{
+	static const uint8_t order[39] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165 };
+	auto may = [&](Card &c) { std::vector<uint8_t> l; for (uint8_t ch : order) if (c.b->channelOk(ch)) l.push_back(ch); return l; };
+	std::vector<uint8_t> own;                       /* the NVM's: all but 14 */
+	for (uint8_t ch : order) if (ch != 14) own.push_back(ch);
+	for (int k = 0; k < kD; k++) {
+		what = std::string("no country for the ") + kinds[k].name;
+		Card c(k); if (!c.b) { T(false, "no backend"); return; }
+		c.b->setCountry("DE");
+		T(!c.b->powerOn() && !c.b->lar && !c.hw.lands && !c.hw.heatLimits && may(c) == own, "%d sent, %d heat limits", c.hw.lands, c.hw.heatLimits);
+		c.rules();
+	}
+	for (int odd = 0; odd < 2; odd++) {
+		what = "each channel by the country's flag";
+		Card c(kD); if (!c.b) { T(false, "no backend"); return; }
+		std::vector<uint8_t> want;
+		for (int i = 0; i < 39; i++) { c.hw.landFlags.push_back((i & 1) == odd ? 0x0b : 0); if ((i & 1) == odd) want.push_back(order[i]); }
+		T(!c.b->powerOn() && c.b->lar && c.hw.lands == 1 && c.hw.heatLimits == 1, "%d countries, %d heat limits", c.hw.lands, c.hw.heatLimits);
+		T(c.hw.land == ('Z' << 8 | 'Z') && c.hw.landSource == MCC_SOURCE_GET_CURRENT, "country 0x%x from source %u", c.hw.land, c.hw.landSource);
+		T(may(c) == want && !c.b->channelOk(68) && !c.b->channelOk(169), "%zu channels, not the %zu", may(c).size(), want.size());
+		std::vector<uint8_t> both; for (uint8_t ch : want) if (ch != 14) both.push_back(ch);
+		T(!scanFor(c, "", {}) && c.hw.scanned == both, "%zu channels scanned, not %zu", c.hw.scanned.size(), both.size());
+		T(!c.b->updateCountry('D' << 8 | 'E', MCC_SOURCE_MCC_API) && c.hw.land == ('D' << 8 | 'E') && may(c) == want, "a country by name");
+		/* answers that are none: the card's own channels again */
+		for (int claims : { 0, 40, 64, 0x40000027, 0x7fffffff }) {
+			c.hw.landClaims = claims;
+			T(c.b->updateCountry('D' << 8 | 'E', MCC_SOURCE_MCC_API) != kWiFiOK && may(c) == own && !c.b->fwDead, "%d channels claimed: %zu", claims, may(c).size());
+		}
+		c.hw.landClaims = 14;                   /* 2.4 GHz only: nothing known of the rest, so not allowed */
+		T(!c.b->updateCountry('D' << 8 | 'E', MCC_SOURCE_MCC_API) && may(c).size() == 7 && !c.b->channelOk(36), "14 channels: %zu", may(c).size());
+		c.hw.landClaims = -1;
+		/* a second start asks again, by the name it was given */
+		c.b->powerOff(); c.b->setCountry("FR");
+		T(!c.b->powerOn() && c.hw.land == ('F' << 8 | 'R') && c.hw.landSource == MCC_SOURCE_MCC_API && may(c) == want, "country 0x%x at the second start", c.hw.land);
 		c.rules();
 	}
 }
@@ -249,7 +301,7 @@ static void held()
 }
 
 /* the whole power-on, then scans: all channels, a name, one band, none allowed */
-static int scanFor(Card &c, const char *name, std::initializer_list<int> chans, bool passive = false)
+static int scanFor(Card &c, const char *name, std::initializer_list<int> chans, bool passive)
 {
 	WiFiScanRequest q; memset(&q, 0, sizeof q);
 	q.ssidLen = (uint8_t)strlen(name); memcpy(q.ssid, name, q.ssidLen); q.passive = passive;
@@ -343,28 +395,6 @@ static void badNvm()
 	c.rules();
 }
 
-/* a card that interrupts without end */
-static void storm()
-{
-	what = "a storm of interrupts";
-	Locked c CARD; if (!c.on() || c.join2()) { T(false, "no link"); return; }
-	c.hw.onIrq = nullptr;                           /* storm.h sends the messages */
-	auto feed = [](int n) { auto &h = Card::it()->hw; while (n--) { h.notify(0xfe, std::vector<uint8_t>(16)); h.step(); } };   /* a buffer each */
-	auto left = [] { auto &h = Card::it()->hw; return (int)h.rxq.size() + !!(h.intStatus & h.intMask); };
-	static decltype(c.b->irq->act) irqAct; static decltype(c.b->poller->act) tickAct;      /* in the work loop, as macOS does it */
-	irqAct = c.b->irq->act; tickAct = c.b->poller->act;
-	c.b->irq->act = [](OSObject *o, IOInterruptEventSource *s, int n) { auto *w = Card::it()->b->wl; w->closeGate(); irqAct(o, s, n); w->openGate(); };
-	c.b->poller->act = [](OSObject *o, IOTimerEventSource *s) { auto *w = Card::it()->b->wl; w->closeGate(); tickAct(o, s); w->openGate(); };
-	int f = stormTest("7000", feed, left, c.pci, c.b->irq, c.b->poller, &c.b->storm); T(!f, "%d rules broken", f);
-	T(c.log.find("interrupts without end") != std::string::npos, "nothing said");
-	/* switched off in the middle of one: the card may send messages again, for whoever comes next */
-	c.pci->configWrite16(0x52, 0x81);
-	auto quiet = [&] { return !(c.pci->cfg[0x52] & 1); };
-	for (int i = 0; i < 1000 && !quiet(); i++) { kitNs += 1000000; c.b->irq->act(c.b->irq->owner, c.b->irq, 20); }
-	T(quiet(), "not quiet in a storm");
-	c.b->powerOff(); T(!quiet() && !c.b->storm.end, "off, and the card still kept quiet");
-	c.rules();
-}
 template <void (*F)()> static void each()
 {
 	for (kindNow = 0; kindNow < kKinds; kindNow++) { const int was = bad; F(); if (bad != was) printf("  (with the %s)\n", kinds[kindNow].name); }
@@ -375,8 +405,8 @@ template <void (*F)()> static void each()
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
-		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
-		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
+		{ "optIn", optIn }, { "dCard", dCard }, { "country", country }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
+		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "ringFull", each<ringFull> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
 		{ "groupCard", each<groupCard> }, { "groupLeft", each<groupLeft> }, { "groupSoft", each<groupSoft> },
 		{ "msg1Twice", each<msg1Twice> }, { "msg4Lost", each<msg4Lost> }, { "msg3Again", each<msg3Again> }, { "msg3Clear", each<msg3Clear> },
 	};

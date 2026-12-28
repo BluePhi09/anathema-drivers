@@ -106,7 +106,7 @@ private:
 	void setIntMask(uint32_t m) { intMask = m; wr(CSR_INT_MASK, m); }
 	bool prepareCard8000();
 	/* the 7000 family's side (IwlGen7000.inc) */
-	bool oscCard() const { return f7000 && dev->device < 0x095a; }  /* 7260 and 3160, not the 7265 */
+	bool oscCard() const { return f7000 && dev->device < 0x095a; }  /* 7260 and 3160, not the 7265s */
 	uint32_t aliveScd = 0;                          /* the scheduler's memory as the ALIVE notice names it */
 	void apmgStart();
 	IOSimpleLock *nicLock = nullptr;
@@ -289,7 +289,7 @@ bool IwlGen1Backend::attach()
 	uint32_t on = 0, sw = 0;
 	if (f7000 && (!PE_parse_boot_argn("anxwifi_7000", &on, sizeof on) || !on)) {
 		LOG("8086:%04x: %s found. Its driver has never run on a real card: off without boot-arg anxwifi_7000=1",
-		    dev->device, iwl_dev_name(dev->device, 0, 0));
+		    dev->device, iwl_dev_name(dev->device, 0, 0, 0));
 		return false;
 	}
 	if (f8000 && !f7000 && (!PE_parse_boot_argn("anxwifi_8000", &on, sizeof on) || !on)) {
@@ -1264,7 +1264,7 @@ int IwlGen1Backend::updateCountry(uint16_t mcc, uint8_t source)
 	uint32_t n = sizeof rsp;
 	int e = sendCmd(MCC_UPDATE_CMD, 0, &mc, sizeof mc, rsp, &n);
 	/* the count is the device's: more than arrived, or none, is no answer */
-	uint32_t count = !e && n >= 16 ? le32(rsp + 12) : 0, flags[64];
+	uint32_t count = !e && n >= 16 ? le32(rsp + 12) : 0, flags[64] = {};
 	if (e || !count || count > (n - 16) / 4 || count > 64) {
 		LOG("LAR: country \"%c%c\" failed (%d, %u bytes, %u channels): the card's own channels, scans may stay passive", mcc >> 8,
 		    mcc & 0xff, e, n, count);
@@ -1272,8 +1272,17 @@ int IwlGen1Backend::updateCountry(uint16_t mcc, uint8_t source)
 		return e ? e : kWiFiErrIO;
 	}
 	LOG("LAR: regulatory domain \"%c%c\" (status %u, source 0x%x), %u channels", rsp[5], rsp[4], le32(rsp), rsp[7], count);
-	for (uint32_t i = 0; i < count; i++)
-		flags[i] = le32(rsp + 16 + 4 * i);
+	if (f7000) {                                    /* the answer has the order of the card's NVM */
+		for (uint32_t i = 0; i < sizeof nvmChannels; i++) {
+			int at = nvm7000Index(nvmChannels[i]);
+			if (at >= 0 && (uint32_t)at < count)
+				flags[i] = le32(rsp + 16 + 4 * at);
+		}
+		count = sizeof nvmChannels;
+	} else {
+		for (uint32_t i = 0; i < count; i++)
+			flags[i] = le32(rsp + 16 + 4 * i);
+	}
 	setChannelMap(flags, count);
 	return kWiFiOK;
 }
@@ -1610,7 +1619,7 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 	}
 	int r = sendCmd(ADD_STA_KEY, 0, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
-	if (r && f7000 && !pairwise && !fwDead) {       /* the card won't have it: from now on the group frames are ours to read */
+	if (r && f8000 && !pairwise && !fwDead) {       /* the card won't have it: from now on the group frames are ours to read */
 		swGroup = true;
 		return installKey(pairwise, idx, key, len, rsc);
 	}

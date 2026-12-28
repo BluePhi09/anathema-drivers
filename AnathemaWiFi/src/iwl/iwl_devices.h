@@ -42,11 +42,12 @@ struct iwl_pci_dev {
 #define IWL_DEV_MLD     0x02      /* the firmware has the MLD API only (MAC/LINK/STA_CONFIG, no MAC_CONTEXT/ADD_STA) */
 #define IWL_DEV_BZ      0x04      /* a Bz or Gl MAC (BE200, BE201) */
 #define IWL_DEV_8000    0x08      /* gen1: the 8000 family (8260, 8265); opt-in, never run on a real card */
-#define IWL_DEV_7000    0x10      /* gen1: the 7000 family (7260, 3160, 7265); opt-in, never run on a real card */
+#define IWL_DEV_7000    0x10      /* gen1: the 7000 family (7260, 3160, 7265, 7265D); opt-in, never run on a real card */
 
 /* CSR_HW_REV: bits 4..15 MAC type, bits 0..3 step (8000 family and later) */
 #define IWL_HW_REV_TYPE(v)      (((v) & 0x000fff0) >> 4)
 #define IWL_HW_REV_STEP(v)      ((v) & 0xf)
+#define IWL_MAC_TYPE_7265D      0x21
 /* CSR_HW_RF_ID */
 #define IWL_HW_RFID_STEP(v)     (((v) & 0x0000f00) >> 8)
 #define IWL_HW_RFID_TYPE(v)     (((v) & 0x0fff000) >> 12)
@@ -93,7 +94,14 @@ const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint3
 /* the PNVM file for this chip, e.g. "iwlwifi-ty-a0-gf-a0.pnvm"; NULL when it has none */
 const char *iwl_pnvm_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t hw_rf_id, char *buf, size_t len);
 /* the product name, e.g. "Intel Wi-Fi 6 AX201" */
-const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id);
+/* the 7265D has the 7265's PCI ids (iwm_attach): only the revision tells, and it takes another firmware */
+static inline int iwl_is_7265d(uint16_t device, uint32_t hw_rev)
+{
+	return (device == 0x095a || device == 0x095b) && IWL_HW_REV_TYPE(hw_rev) == IWL_MAC_TYPE_7265D;
+}
+
+/* hw_rev 0: not read yet */
+const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rev, uint32_t hw_rf_id);
 #ifdef __cplusplus
 }
 #endif
