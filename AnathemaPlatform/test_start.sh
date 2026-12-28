@@ -44,5 +44,9 @@ if (power == kIODisplayPowerStateOff) best = kPanelLightOff; =>
 if (light && power == kIODisplayPowerStateOn) read(); =>
             if (ask(kPanelLightGet, 0, &l) != kIOReturnSuccess) return; =>
 i < 2 ? 100 : i - 2 => i
+                product->setProperty("builtin-battery", &yes, sizeof(yes)); =>
+                product->release(); =>
+        if (first) {\n            // IOPS =>        if (true) {\n            // IOPS
+uint32_t yes = 1; => uint32_t yes = 0;
 M
 echo "every mistake noticed"

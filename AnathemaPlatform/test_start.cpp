@@ -68,13 +68,17 @@ struct OSDictionary : OSObject {
 struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
 struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
 
-struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane;
+struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane, devicePlane, *gIODTPlane = &devicePlane;
 struct IORegistryEntry : OSObject {
     static const IORegistryPlane *getPlane(const char *) { static IORegistryPlane p; return &p; }
     const char *getName() { return "test"; } void setName(const char *) {}
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; } IORegistryEntry *getParentEntry(const IORegistryPlane *) { return nullptr; }
     template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K k) { if constexpr (std::is_convertible_v<K, const char *>) return strcmp(k, "ACPI Tables") ? nullptr : acpiTables; return nullptr; } template <class K> OSObject *copyProperty(K) { return nullptr; }
     template <class K> void removeProperty(K) {}
+    // the device tree's /product, for as long as a test puts one there
+    static inline IORegistryEntry *product; uint32_t battery; int says;
+    static IORegistryEntry *fromPath(const char *path, const IORegistryPlane *p) { if (!product || p != gIODTPlane || strcmp(path, "/product")) return nullptr; product->retain(); return product; }
+    void setProperty(const char *k, uint32_t *v, size_t n) { if (strcmp(k, "builtin-battery")) return; says++; battery = 0; memcpy(&battery, v, n < 4 ? n : 4); }
 };
 static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
 struct IORegistryIterator : OSObject { size_t at; static IORegistryIterator *iterateOver(const IORegistryPlane *, int) { return refused("iterator") ? nullptr : new IORegistryIterator; } IORegistryEntry *getNextObject() { return at < plane.size() ? plane[at++] : nullptr; } };
@@ -95,7 +99,7 @@ struct IOService : IORegistryEntry {
     virtual IOReturn message(UInt32, IOService *, void * = nullptr) { return kIOReturnUnsupported; }
     virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
     virtual IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
-    void registerService() {}
+    int shown; void registerService() { shown = product ? 1 + product->says : 1; }     // 2: /product had been told by then
     void PMinit() { powerTree.insert(this); } void PMstop() { powerTree.erase(this); }
     void joinPMtree(IOService *) {} void makeUsable() {} void registerPowerDriver(IOService *, IOPMPowerState *, unsigned) {}
     unsigned long getPowerState() { return 2; }
@@ -215,6 +219,16 @@ int main()
     every<AnathemaEC>("embedded controller", ec);
     queries = true; every<AnathemaEC>("embedded controller with queries", ec); queries = false;
     every<AnathemaBattery>("battery", battery);
+    {   // /product says "a built-in battery" once the first one is found, before anybody can see its power source, and once only
+        auto check = [&](bool ok, const char *what) { if (!ok) { printf("  FAILED: battery in the device tree: %s\n", what); bad++; } };
+        auto *p = IORegistryEntry::product = new IORegistryEntry; const int had = p->refs;
+        auto *d = new AnathemaBattery; d->start(battery); d->poll();
+        check(!d->source && !p->says, "said without a battery");
+        d->publish(BatteryInfo(), BatteryState(), true); check(p->says == 1 && p->battery == 1, "not said"); check(d->source && d->source->shown == 2, "said after the power source was shown");
+        d->publish(BatteryInfo(), BatteryState(), false); check(p->says == 1, "said again"); check(p->refs == had, "still held");
+        IORegistryEntry::product = nullptr; d = new AnathemaBattery; d->start(battery);
+        d->publish(BatteryInfo(), BatteryState(), true); check(d->source && d->source->shown, "no power source without /product");
+    }
     every<AnathemaLid>("lid", lid);
     every<AnathemaPanel>("panel", panel);
     {   // the display driver's light: only without the firmware's own
