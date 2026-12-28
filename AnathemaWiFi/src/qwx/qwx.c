@@ -320,7 +320,6 @@ qwx_add_sta_key(struct qwx_softc *sc, struct ieee80211_node *ni,
 	struct qwx_node *nq = (struct qwx_node *)ni;
 	struct ath11k_peer *peer;
 	struct qwx_vif *arvif = &sc->sc_vif;
-	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 	int ret = 0;
 	uint32_t flags = 0;
 
@@ -356,15 +355,15 @@ qwx_add_sta_key(struct qwx_softc *sc, struct ieee80211_node *ni,
 		return ret;
 	}
 
-	if (k->k_flags & IEEE80211_KEY_GROUP) {
-		ret = qwx_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
-		    WMI_VDEV_PARAM_DEF_KEYID, k->k_id);
-		if (ret) {
-			printf("%s: failed to set vdev %d def key ID %d: %d\n",
-			    sc->sc_dev.dv_xname, arvif->vdev_id, k->k_id, ret);
-		}
+	/*
+	 * (OpenBSD makes the group key the interface's key for sending as
+	 * well: WMI_VDEV_PARAM_DEF_KEYID, with WMI_KEY_TX_USAGE above. Linux
+	 * does neither. One without the other names a key for sending that is
+	 * none, and a station sends with its pairwise key only.)
+	 */
+	if (k->k_flags & IEEE80211_KEY_GROUP)
 		nq->flags |= QWX_NODE_FLAG_HAVE_GROUP_KEY;
-	} else
+	else
 		nq->flags |= QWX_NODE_FLAG_HAVE_PAIRWISE_KEY;
 
 	return 0;
@@ -15581,6 +15580,10 @@ qwx_dp_tx_process_htt_tx_complete(struct qwx_softc *sc, void *desc,
 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_DROP:
 	case HAL_WBM_REL_HTT_TX_COMP_STATUS_TTL:
 		ts.acked = (wbm_status == HAL_WBM_REL_HTT_TX_COMP_STATUS_OK);
+		if (ts.acked)
+			sc->sc_counts.fw_ok++;
+		else
+			sc->sc_counts.fw_bad++;
 		ts.msdu_id = msdu_id;
 		ts.ack_rssi = FIELD_GET(HTT_TX_WBM_COMP_INFO1_ACK_RSSI,
 		    status_desc->info1);
@@ -15708,6 +15711,7 @@ qwx_dp_tx_complete_msdu(struct qwx_softc *sc, struct dp_tx_ring *tx_ring,
 		}
 	}
 
+	sc->sc_counts.tx[ts->status < nitems(sc->sc_counts.tx) ? ts->status : nitems(sc->sc_counts.tx) - 1]++;
 	if (ts->status != HAL_WBM_TQM_REL_REASON_FRAME_ACKED)
 		sc->sc_ic.ic_if.if_oerrors++;
 
@@ -16258,9 +16262,7 @@ qwx_dp_rx_h_reo_err(struct qwx_softc *sc, struct qwx_rx_msdu *msdu,
     struct qwx_rx_msdu_list *msdu_list)
 {
 	int drop = 0;
-#if 0
-	ar->ab->soc_stats.reo_error[rxcb->err_code]++;
-#endif
+	sc->sc_counts.reo_err[msdu->err_code & 15]++;
 	switch (msdu->err_code) {
 	case HAL_REO_DEST_RING_ERROR_CODE_DESC_ADDR_ZERO:
 		if (qwx_dp_rx_h_null_q_desc(sc, msdu, msdu_list))
@@ -16288,9 +16290,7 @@ qwx_dp_rx_h_rxdma_err(struct qwx_softc *sc, struct qwx_rx_msdu *msdu)
 {
 	struct ieee80211com *ic = &sc->sc_ic;
 	int drop = 0;
-#if 0
-	ar->ab->soc_stats.rxdma_error[rxcb->err_code]++;
-#endif
+	sc->sc_counts.dma_err[msdu->err_code & 15]++;
 	switch (msdu->err_code) {
 	case HAL_REO_ENTR_RING_RXDMA_ECODE_TKIP_MIC_ERR:
 		ic->ic_stats.is_rx_locmicfail++;
@@ -17248,10 +17248,7 @@ try_again:
 		if (push_reason !=
 		    HAL_REO_DEST_RING_PUSH_REASON_ROUTING_INSTRUCTION) {
 			m_freem(m);
-#if 0
-			sc->soc_stats.hal_reo_error[
-			    dp->reo_dst_ring[ring_id].ring_id]++;
-#endif
+			sc->sc_counts.reo_bad++;
 			continue;
 		}
 
@@ -17670,9 +17667,7 @@ qwx_dp_process_rxdma_err(struct qwx_softc *sc, int mac_id, int purge)
 		rxdma_err_code = FIELD_GET(
 		    HAL_REO_ENTR_RING_INFO1_RXDMA_ERROR_CODE,
 		    entr_ring->info1);
-#if 0
-		ab->soc_stats.rxdma_error[rxdma_err_code]++;
-#endif
+		sc->sc_counts.dma_err[rxdma_err_code & 15]++;
 		link_desc_va = qwx_dp_link_desc_va(sc, desc_bank, paddr);
 		if (link_desc_va == NULL)
 			continue;
@@ -24813,6 +24808,13 @@ qwx_dp_peer_rx_pn_replay_config(struct qwx_softc *sc, struct qwx_vif *arvif,
 	uint8_t tid;
 	int ret = 0;
 
+	/*
+	 * Only for the pairwise key, as Linux: group frames are checked by
+	 * the host, and the queues count the pairwise key's packet numbers.
+	 */
+	if (k->k_flags & IEEE80211_KEY_GROUP)
+		return 0;
+
 	cmd.flag |= HAL_REO_CMD_FLG_NEED_STATUS;
 	cmd.upd0 |= HAL_REO_CMD_UPD0_PN |
 		    HAL_REO_CMD_UPD0_PN_SIZE |
@@ -25136,6 +25138,7 @@ qwx_dp_tx(struct qwx_softc *sc, struct qwx_vif *arvif, uint8_t pdev_id,
 
 	tx_data->at = qwx_os_uptime_ns() / 1000000;
 	tx_data->nth = ++sc->sc_tx_nth;
+	sc->sc_counts.given++;
 	tx_data->m = m;
 	tx_data->ni = ni;
 

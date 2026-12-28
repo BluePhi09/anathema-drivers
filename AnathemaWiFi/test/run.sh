@@ -207,8 +207,8 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_rxkey_qwx"
 clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_fuse_qwx.c \
 	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_fuse_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_fuse_qwx"
-# and the places in the rings that the card names, right and wrong ones
-for x in ring mhi; do
+# and the places in the rings that the card names, right and wrong ones; and what the card is told when keys are set
+for x in ring mhi key; do
 	clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_${x}_qwx.c \
 		-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_${x}_qwx"
 	ASAN_OPTIONS=detect_leaks=0 "$t/test_${x}_qwx"
