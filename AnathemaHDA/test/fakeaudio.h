@@ -87,6 +87,7 @@ struct IOService : OSObject { std::string left; void setProperty(const char *k, 
 enum { gIOServicePlane, kIOPCIDeviceOnState = 2, kIOPCIPCIExpressCapability = 0x10 };
 struct IOPCIBridge : IOService {};
 struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
+	int space; UInt16 configRead16(int, int o) { return configRead16(o); } void configWrite16(int, int o, UInt16 v) { configWrite16(o, v); }	// through the bridge
 	// as IOPCIFamily: a driver that lets go leaves a mark, and with it the next look for drivers resets the device first
 	bool marked, flr; int power, resets, asked; int getPowerState() override { return power; }
 	void detachFromChild(IOService *c) override { if (!ending && c->ending) marked = true; IOService::detachFromChild(c); }
