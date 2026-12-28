@@ -35,6 +35,8 @@ try $G 'if (r && f7000 && !pairwise && !fwDead) {' 'if (false) {'
 try $E 'f7000 && ms < 250 &&' 'f7000 && ms < 0 &&'
 try $G $'		busOn();                                /* (the others: in confMsix()) */\n' ''
 try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return IwlBackend::causesWait();'
+RUN="join pairRefused"
+try $I '			if (k) {                /* nothing' '			if (false) {                /* nothing'
 RUN="optIn dCard images badImages held scans stuckScan badNvm"
 fi
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = B ]; then

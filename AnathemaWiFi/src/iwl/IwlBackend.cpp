@@ -3921,7 +3921,12 @@ int IwlBackend::joinOnce(const WiFiJoinParams &p, bool psk)
 			sendEapol(out, outLen, false);
 		if (ev & ANX_WPA_EV_INSTALL_PTK) {
 			IOSleep(5);   /* let message 4 leave unencrypted before the key is in place */
-			installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
+			int k = installKey(true, 0, anx_wpa_tk(&wpa), 16, nullptr);
+			if (k) {                /* nothing the access point sends could be read: that is no link */
+				LOG("the card refused the pairwise key: leaving");
+				doDisconnect(1, true);
+				return k;
+			}
 			IOLockLock(evLock);
 			anx_pmf_keyed(&pmf);
 			IOLockUnlock(evLock);
