@@ -3,7 +3,7 @@
  * firmware download, keys, transmission with and without reports, reception with a ring that fills up and wraps, a scan, and all of it
  * taken down again. The card is strict: it finds memory by bus address only and complains about every access it can't make sense of.
  * Where a register's place matters it is written here as a number, not taken from the driver.
- * CHIP=8821c (default), 8822b, 8822c, 8723d; RTW88_FW=directory with linux-firmware's rtw88/, unpacked.
+ * CHIP=8821c (default), 8822b, 8822c, 8723d, 8723b; RTW88_FW=directory with linux-firmware's rtw88/, unpacked.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -18,15 +18,16 @@ extern u32 rtw88_reports_waiting(struct ieee80211_hw *hw);
 
 static int bad, checks;
 #define OK(c) do { checks++; if (!(c)) { bad++; printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
-static unsigned faults;
+static unsigned faults, lies;
 #define FAULT(f, ...) do { if (faults++ < 30) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
 
 /* ---- the card ---- */
-static const struct chip { const char *name, *fw; u16 id; u32 rf[2], sipi[2], efuse_size, mac_at, rfe_at, tx_desc; u8 report, rfe; bool old, driver_iqk; } chips[] = {
+static const struct chip { const char *name, *fw; u16 id; u32 rf[2], sipi[2], efuse_size, mac_at, rfe_at, tx_desc; u8 report, rfe; bool old, driver_iqk, linked; } chips[] = {
 	{ "8821c", "rtw8821c_fw.bin", 0xc821, { 0x2800, 0x2c00 }, { 0xc90, 0xe90 }, 512, 0xd0, 0xca, 48, 3, 2 },
 	{ "8822b", "rtw8822b_fw.bin", 0xb822, { 0x2800, 0x2c00 }, { 0xc90, 0xe90 }, 1024, 0xd0, 0xca, 48, 3, 2 },
 	{ "8822c", "rtw8822c_fw.bin", 0xc822, { 0x3c00, 0x4c00 }, { 0x1808, 0x4108 }, 512, 0x120, 0xca, 48, 0xf, 1, false, true },
 	{ "8723d", "rtw8723d_fw.bin", 0xd723, { 0, 0 }, { 0x840, 0x844 }, 512, 0xd0, 0xca, 40, 3, 2, true, true },
+	{ "8723b", "rtl8723befw_36.bin", 0xb723, { 0, 0 }, { 0x840, 0x844 }, 512, 0xd0, 0xca, 40, 3, 2, true, true, true },
 }, *C = chips;
 #define BAR 0x10000			/* this much is all the driver asks for */
 #define R(a) (*(u32 *)(card + (a)))
@@ -35,9 +36,13 @@ static u8 card[0x10000] __aligned(4), efuse[2048], txbuf[2048 * 128 + 8192], fwm
 /* the queues: address, number of descriptors, index, bit in the interrupt cause */
 static const struct { u16 base, num, idx; u8 irq; const char *name; } txr[7] = { { 0x330, 0x38a, 0x3ac, 5, "bk" }, { 0x328, 0x388, 0x3a8, 4, "be" },
 	{ 0x320, 0x386, 0x3a4, 3, "vi" }, { 0x318, 0x384, 0x3a0, 2, "vo" }, { 0x310, 0x380, 0x3b0, 6, "mg" }, { 0x340, 0x38c, 0x3b8, 7, "hi" }, { 0x1320, 0x1328, 0x132c, 16, "h2c" } };
-#define RXBASE 0x338
+#define RXBASE (C->linked ? 0x340u : 0x338u)
 #define RXNUM 0x382
 #define RXIDX 0x3b4
+/* The 8723BE's rings have no index: descriptors with an owner bit, each naming the next. Where the card is, and its "look at this queue" bits.
+ * (FreeBSD: sys/dev/rtwn/rtl8723b/pci) */
+static const struct { u16 base; u8 kick; } lnk[7] = { { 0x338, 0 }, { 0x330, 1 }, { 0x328, 2 }, { 0x320, 3 }, { 0x318, 6 }, { 0x310, 7 } };
+static u32 txat[7], rxat, forget_rx, forget_tx;		/* forget_: that many finished places are not said to be finished */
 static u32 txhw[7], rxhw, rxtag, index_lie;		/* index_lie: 0x1000 | what the next question about the receive index gets */
 static struct { u32 fw_bytes, downloads, h2c, boxes, frames, rx_full, irqs, reports, pages, cam; } n;
 static u32 old_at;				/* 8723D: the next byte of the firmware */
@@ -49,10 +54,60 @@ static struct { u8 q, rpt; u32 len, w[10]; u16 chan; u8 d[1700]; } sent[2048]; s
 
 static bool irq_line(void) { return on && (R(0xb4) & R(0xb0) || R(0xbc) & R(0xb8) || R(0x10bc) & R(0x10b8)); }
 
+static u8 page_next[256]; static bool page_known[256];
+/* one chain from page 0 to the first reserved page (0x209), that ends, and a circle through all the others */
+static bool pages_linked(void)
+{
+	u32 first = card[0x209], i, p;
+	for (i = p = 0; i < 256 && page_known[p] && page_next[p] != 0xff; i++) p = page_next[p];
+	if (i != first - 1 || !page_known[p]) return false;
+	for (i = 0, p = first; i < 256 - first; i++) { if (!page_known[p] || (!i != (p == first))) return false; p = page_next[p]; }
+	return p == first;
+}
+static u32 txbase(int q) { return R(C->linked ? lnk[q].base : txr[q].base); }
+/* has the driver given this queue something the card has not fetched? */
+static bool tx_waits(int q)
+{
+	if (!C->linked) return txhw[q] != (R16(txr[q].idx) & 0xfff);
+	const u8 *d = q == 6 ? NULL : host_dma(txat[q], 64);
+	return d && get_unaligned_le32(d) >> 31;
+}
+/* frames received and not yet fetched by the driver */
+static u32 rx_left(void)
+{
+	u32 left = 0;
+	if (!C->linked) return (rxhw + (R16(RXNUM) & 0xfff) - (R16(RXIDX) & 0xfff)) % (R16(RXNUM) & 0xfff);
+	for (int i = 0; i < 512; i++) { const u8 *d = host_dma(R(RXBASE) + i * 32, 32); left += d && !(get_unaligned_le32(d) >> 31); }
+	return left;
+}
+static bool lnk_rx(u32 w0, u32 w1, u32 w2, u32 w3, const void *p, u32 len)
+{
+	u32 desc[5] = { (w0 & 0x0fffc000) | 3u << 28 | len, w1, w2, w3, 0 }, own, size;
+	u8 *d, *buf;
+	if (!on || !(R(0x100) & 2) || !host_master || card[0x301] || !rxat)
+		return false;
+	if (!(d = host_dma(rxat, 32))) { FAULT("receive: descriptor at %x isn't in memory", rxat); return false; }
+	own = get_unaligned_le32(d);
+	if (!(own >> 31)) { n.rx_full++; R(0xb4) |= 2; return false; }
+	size = own & 0x3fff;
+	if (get_unaligned_le32(d + 28) || len > size || !(buf = host_dma(get_unaligned_le32(d + 24), size)) || (own >> 30 & 1) != (rxhw == 511)) {
+		FAULT("receive: place %u, %08x, %u bytes for %u", rxhw, own, size, len);
+		return false;
+	}
+	memset(buf, 0xee, len + 8 < size ? len + 8 : size);
+	memcpy(buf, p, len); memcpy(d + 4, desc + 1, 16); put_unaligned_le32(0x12345678, d + 20);
+	if (forget_rx) forget_rx--; else put_unaligned_le32(desc[0] | (own & 1u << 30), d);
+	rxhw = own >> 30 & 1 ? 0 : rxhw + 1; rxat = R(RXBASE) + rxhw * 32;
+	R(0xb4) |= 1;
+	return true;
+}
+
 static bool card_rx(u32 w0, u32 w1, u32 w2, u32 w3, const void *p, u32 len)
 {
 	u32 host = R16(RXIDX) & 0xfff, count = R16(RXNUM) & 0xfff, next = count ? (rxhw + 1) % count : 0, desc[6] = { w0 | len, w1, w2, w3, 0, 0 };
 	u8 *bd, *buf; u16 size;
+	if (C->linked)
+		return lnk_rx(w0, w1, w2, w3, p, len);
 	if (!on || !(R(0x100) & 2) || !host_master || !count)
 		return false;
 	if (next == host) {
@@ -87,6 +142,32 @@ static void card_report(void)
 			return;
 		repout++; n.reports++;
 	}
+}
+
+/* one frame of a queue of linked descriptors: checked, copied to head and data, and the place given back */
+static u32 lnk_fetch(int q, u32 *at, u8 head[40], const u8 **data)
+{
+	u8 *d = host_dma(*at, 64); u32 w0 = d ? get_unaligned_le32(d) : 0, len = w0 & 0xffff;
+	if (!host_master || !d || !(w0 >> 31)) return 0;
+	sentLook("descriptor", d, 64);
+	if ((w0 >> 26 & 3) != 3 || (w0 >> 16 & 0xff) != 40 || !len || get_unaligned_le16(d + 28) != len || get_unaligned_le32(d + 44) || get_unaligned_le32(d + 52)
+	 || !(*data = host_dma(get_unaligned_le32(d + 40), len)) || !host_dma(get_unaligned_le32(d + 48), 64)) {
+		FAULT("queue %d: descriptor at %x: %08x, %u bytes at %x, next %x", q, *at, w0, get_unaligned_le16(d + 28), get_unaligned_le32(d + 40), get_unaligned_le32(d + 48));
+		return 0;
+	}
+	memcpy(head, d, 40);
+	if (q < 7 && forget_tx) forget_tx--; else put_unaligned_le32(w0 & ~(1u << 31), d);
+	*at = get_unaligned_le32(d + 48);
+	return len;
+}
+static void lnk_page(void)
+{
+	u32 at = (R(0x208) >> 8 & 0xff) * 128, from = R(0x308), len; const u8 *b; u8 head[40];
+	if (!(len = lnk_fetch(7, &from, head, &b)) || len < 24 || at + 40 + len > sizeof txbuf || from != R(0x308)) { FAULT("beacon queue: %u bytes to page %x, next %x", len, at / 128, from); return; }
+	sentLook("page", b, len);
+	memcpy(txbuf + at, head, 40); memcpy(txbuf + at + 40, b, len);
+	n.pages++;
+	if (fw_fault != 3) R(0x208) |= 1u << 16;
 }
 
 /* the reserved pages: one descriptor of the beacon queue into the packet memory */
@@ -213,16 +294,29 @@ static void slow_request(const u8 *d)
 }
 static void card_tx(int q)
 {
-	u32 host = R16(txr[q].idx) & 0xfff, count = R16(txr[q].num) & 0xfff;
+	u32 w0len, len, w[10];
+	u32 host = C->linked ? 0 : R16(txr[q].idx) & 0xfff, count = C->linked ? 1 : R16(txr[q].num) & 0xfff;
 	if (host >= count || !on || !(R(0x100) & 1)) {
 		FAULT("queue %s: index %u of %u, CR %x", txr[q].name, host, count, R(0x100));
 		return;
 	}
 	if (stuck && q != 6)					/* it answers, but fetches no frame any more */
 		return;
-	while (txhw[q] != host && !(slow.on && q < 4 && slow.in - slow.out >= 30)) {
-		const u8 *bd = host_dma(R(txr[q].base) + txhw[q] * 16, 16), *d, *p;
-		u32 len = bd ? get_unaligned_le16(bd + 8) : 0, w[10];
+	if (C->linked && card[0x301]) return;
+	if (C->linked && !pages_linked()) { FAULT("queue %d: a frame, but the pages are not linked", q); return; }
+	while (tx_waits(q) && !(slow.on && q < 4 && slow.in - slow.out >= 30)) {
+		const u8 *bd, *d, *p; u8 head[40];
+		if (C->linked) {
+			u32 len = lnk_fetch(q, &txat[q], head, &p), at = nsent % 2048;
+			if (!len || len > sizeof sent[0].d) { FAULT("queue %d: %u bytes", q, len); return; }
+			txhw[q] = (txat[q] - txbase(q)) / 64;
+			sentLook("frame", p, len);
+			memcpy(sent[at].d, p, len); memcpy(sent[at].w, head, 40);
+			d = head; w0len = len;
+			goto taken;
+		}
+		bd = host_dma(R(txr[q].base) + txhw[q] * 16, 16);
+		len = bd ? get_unaligned_le16(bd + 8) : 0;
 		if (!host_master || !bd || get_unaligned_le16(bd) != C->tx_desc || !(d = host_dma(get_unaligned_le32(bd + 4), C->tx_desc)) || !len || !(p = host_dma(get_unaligned_le32(bd + 12), len))) {
 			FAULT("queue %s: descriptor %u, %u bytes", txr[q].name, txhw[q], len);
 			return;
@@ -240,9 +334,11 @@ static void card_tx(int q)
 			if (len >= 8 && p[0] == 1 && p[1] == 0xff && p[2] == 0xe && !hung) R(C->rf[0] + 4 * 8) = 0xabcde;	/* calibrated */
 			continue;
 		}
-		u32 at = nsent % 2048;
-		memcpy(sent[at].d, p, len); memcpy(sent[at].w, w, 40);
-		sent[at].q = (u8)q; sent[at].len = len; sent[at].rpt = w[2] >> 19 & 1;
+		memcpy(sent[nsent % 2048].d, p, len); memcpy(sent[nsent % 2048].w, w, 40);
+		w0len = len;
+	taken:;
+		u32 at = nsent % 2048; memcpy(w, sent[at].w, 40);
+		sent[at].q = (u8)q; sent[at].len = w0len; sent[at].rpt = w[2] >> 19 & 1;
 		nsent++; n.frames++;
 		if (sent[at].rpt) rep[nrep++ % 256] = (u8)w[6];
 		if (slow.on && q < 4) {
@@ -251,7 +347,7 @@ static void card_tx(int q)
 		}
 		if (slow.on && p[0] == 0xd0 && p[24] == 3 && p[25] == 0) slow_request(p);
 	}
-	R16(txr[q].idx + 2) = (u16)txhw[q];
+	if (!C->linked) R16(txr[q].idx + 2) = (u16)txhw[q];
 	if (q == 6) R(0x10bc) |= 1u << 16; else if (!lose) R(0xb4) |= 1u << txr[q].irq;
 	card_report();
 }
@@ -263,12 +359,26 @@ static bool pcie(u32 a) { return a < 0x100 || (a >= 0x300 && a < 0x400) || (a >=
 #define LDO25_ON (C->id == 0xc822 ? 1u << 8 : 1u << 31)
 static void reset_card(void)
 {
-	running = false; nrep = repout = 0; fws.on = false; old_at = 0;
+	running = false; nrep = repout = 0; fws.on = false; old_at = 0; memset(page_known, 0, sizeof page_known);
 	for (u32 a = 0; a < sizeof card; a += 4) if (!pcie(a)) R(a) = 0;
 	R16(0x80) = 0;
 }
 static void card_wrote(u32 a, u32 old)
 {
+	if (C->linked && a >= 0x300 && a < 0x400) {
+		if (a == 0x300) {
+			u32 look = R(a) & 0xff;
+			if (R(a) >> 20 & 1) FAULT("the 8723BE has no such bit: %08x", R(a));
+			card[0x300] = 0;
+			if (look & 1 << 4) lnk_page();
+			for (int q = 0; q < 6; q++) if (look >> lnk[q].kick & 1) card_tx(q);
+		} else if (a >= 0x308 && a <= 0x340) {
+			if ((host_master && card[0x301] != 0xff) || a % 8) FAULT("ring address %x written while the card uses it", a);
+			for (int q = 0; q < 6; q++) if (a == lnk[q].base) { txat[q] = R(a); txhw[q] = 0; }
+			if (a == RXBASE) { rxat = R(a); rxhw = 0; }
+		} else if (a >= 0x344 && a < 0x3f0 && a != 0x384) FAULT("the 8723BE has no register %x", a);
+		return;
+	}
 	for (int q = 0; q < 7; q++)
 		if (a == txr[q].idx) { R16(a + 2) = (u16)txhw[q]; card_tx(q); return; }
 	for (int p = 0; p < 2; p++)
@@ -287,10 +397,11 @@ static void card_wrote(u32 a, u32 old)
 	case 0x80: if (running) R16(a) |= 0x8000; break;
 	case 0xb4: case 0xbc: case 0x10bc: R(a) = old & ~R(a); break;		/* write one to clear */
 	case 0x1cc: R(a) = old; break;
-	case 0x1d0: case 0x1d4: case 0x1d8: case 0x1dc:			/* a mailbox */
+	case 0x1d0: case 0x1d4: case 0x1d8: case 0x1dc:			/* a mailbox (while answers are wrong, this one may be: "empty") */
 		if (!running) FAULT("mailbox %u without firmware", (a - 0x1d0) / 4);
-		if (R(0x1cc) >> (a - 0x1d0) / 4 & 1) FAULT("mailbox %u written while it is full", (a - 0x1d0) / 4);
+		if (R(0x1cc) >> (a - 0x1d0) / 4 & 1 && !lies) FAULT("mailbox %u written while it is full", (a - 0x1d0) / 4);
 		n.boxes++;
+		if (C->linked && (R(a) & 0xff) == 0x6d) card[0x1e7] = R(a) >> 8 & 1;		/* a calibration begins: the firmware agrees */
 		R(0x1cc) |= 1u << (a - 0x1d0) / 4;
 		break;
 	case 0x200:						/* pages for each queue, and all of them free */
@@ -298,7 +409,8 @@ static void card_wrote(u32 a, u32 old)
 		break;
 	case 0x204: if (C->old) R16(a) = (u16)old; else R(a) = (R(a) & ~0x8000u) | (old & ~R(a) & 0x8000); break;
 	case 0x208: if (!C->old) R(a) &= ~1u; else R(a) = (R(a) & ~0x10000u) | (old & ~R(a) & 0x10000); break;
-	case 0x224: R(a) &= ~0x10000u; break;
+	case 0x224: if (!C->linked) R(a) &= ~0x10000u; break;		/* the 8723BE's pages are linked by hand */
+	case 0x1e0: if (C->linked && R(a) >> 30 == 1) { page_next[R(a) >> 8 & 0xff] = (u8)R(a); page_known[R(a) >> 8 & 0xff] = on; R(a) &= 0x3fffffff; } break;
 	case 0x22c: for (int i = 0; i < 5; i++) R16(0x232 + 4 * i) = R16(0x230 + 4 * i); break;
 	case 0x380: if (R(a) >> 24 & 0x10) { R(a) &= ~0x10000000u; card_page(); } break;
 	case 0x39c: for (int q = 0; q < 6; q++) { txhw[q] = 0; R(txr[q].idx) = 0; } rxhw = 0; R(RXIDX) = 0; R(a) = 0; break;
@@ -324,7 +436,7 @@ static void slow_step(void)
 		const u8 *f = sent[slow.q[slow.out++ % 64]].d;
 		u16 sn = get_unaligned_le16(f + 22) >> 4;
 		if (f[0] == 0x88) { slow.gaps += slow.frames && sn != ((slow.last + 1) & 0xfff); slow.last = sn; slow.frames++; }
-		for (int q = 0; q < 4; q++) if (txhw[q] != (R16(txr[q].idx) & 0xfff)) card_tx(q);
+		for (int q = 0; q < 4; q++) if (tx_waits(q)) card_tx(q);
 	}
 	/* pages reserved and free: one less in the first class that has any, while something is left */
 	bool some = slow.in != slow.out;
@@ -337,13 +449,14 @@ static void *slow_air(void *x)
 	return x;
 }
 
-static u32 polled_at, polls, lies, lie, ring_lies; static bool deaf_reg, two_radios;
+static u32 polled_at, polls, lie, ring_lies; static bool deaf_reg, two_radios;
+static bool switch_off; static int switch_lie;		/* the RTL8723BE's pin with the machine's radio switch; so many wrong answers about it */
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
 	if (!host_locked())
 		FAULT("read of %x without the lock", a);
-	if (a >= BAR || a % (u32)size) {
+	if (a >= (C->linked ? 0x4000 : BAR) || a % (u32)size) {	/* the 8723BE has 16 KB */
 		FAULT("read of %d bytes at %x", size, a);
 		return ~0u;
 	}
@@ -355,6 +468,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 		return 0x5bd1e995;
 	if (deaf_reg && a == RXBASE)
 		return 0;
+	if (C->linked && a == 0x60 && size == 1) return (u32)(switch_lie > 0 && switch_lie-- ? switch_off : !switch_off) << 1;
 	if ((a & ~3u) == polled_at) polls++; else polled_at = a & ~3u, polls = 0;
 	if (!on && !pcie(a))
 		return a == 0x100 ? 0xea : 0xeaeaeaeau >> (32 - 8 * size);
@@ -375,7 +489,7 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	u32 a = (u32)((volatile char *)p - host_bar), old;
 	if (!host_locked())
 		FAULT("write of %x without the lock", a);
-	if (a >= BAR || a % (u32)size) {
+	if (a >= (C->linked ? 0x4000 : BAR) || a % (u32)size) {	/* the 8723BE has 16 KB */
 		FAULT("write of %d bytes at %x", size, a);
 		return;
 	}
@@ -421,7 +535,7 @@ static u32 frames_wait(void)
 	for (int i = 0; i < 20; i++) {
 		rtw_os_lock();
 		for (int r = rtw_lnx_interrupt(1); r & RTW_LNX_MORE;) { rtw_os_unlock(); rtw_os_lock(); r = rtw_lnx_interrupt(0); }
-		left = (rxhw + (R16(RXNUM) & 0xfff) - (R16(RXIDX) & 0xfff)) % (R16(RXNUM) & 0xfff);
+		left = rx_left();
 		rtw_os_unlock();
 		if (!left) break;
 		usleep(1000);
@@ -483,13 +597,14 @@ static void make_efuse(void)
 {
 	u32 o = 0;
 	memset(efuse, 0xff, sizeof efuse);
+	if (C->linked) efuse_put(&o, 0, (const u8[]){ 0x29, 0x81 }, 2);
 	efuse_put(&o, C->rfe_at, &C->rfe, 1);
 	efuse_put(&o, C->mac_at, mymac, 6);
 }
 struct ieee80211_sta *rtw88_station(void);
 static int probe(void)
 {
-	on = false; memset(card, 0, sizeof card); reset_card(); memset(txhw, 0, sizeof txhw); rxhw = 0;
+	on = false; memset(card, 0, sizeof card); reset_card(); memset(txat, 0, sizeof txat); rxat = 0; memset(txhw, 0, sizeof txhw); rxhw = 0;
 	R(0xf0) = 1u << 12 | (u32)two_radios << 27; R(0x04) = 1u << 17;
 	return rtw_sta_probe(NULL, 0x10ec, C->id, 0x10ec, C->id, &ev, NULL);
 }
@@ -501,10 +616,18 @@ static void on_master(int m)
 {
 	m ? master_on++ : master_off++;
 	for (int i = 0; i < 8 && (m || R(RXBASE)); i++) {		/* (they are in before the card has power) */
-		u32 base = i == 7 ? RXBASE : txr[i].base;
 		if (i == 6 && C->old) continue;
+		u32 base = i == 7 ? RXBASE : C->linked ? lnk[i].base : txr[i].base;
 		if (!host_dma(R(base), 8)) { bad++; printf("FAIL: bus mastering %s, ring 0x%x is no memory of ours\n", m ? "on" : "off too late", base); return; }
 		if (i >= 6 || m) continue;
+		if (C->linked) {
+			u32 at = txat[i];
+			for (const u8 *d; (d = host_dma(at, 64)) && get_unaligned_le32(d) >> 31; at = get_unaligned_le32(d + 48)) {
+				waiting++;
+				if (!host_dma(get_unaligned_le32(d + 40), get_unaligned_le16(d + 28))) { bad++; printf("FAIL: bus mastering off too late, a frame of queue %s is gone\n", txr[i].name); return; }
+			}
+			continue;
+		}
 		for (u32 at = txhw[i], host = R16(txr[i].idx) & 0xfff, count = R16(txr[i].num) & 0xfff; at != host && host < count; at = (at + 1) % count) {
 			const u8 *bd = host_dma(R(base) + at * 16, 16);
 			waiting++;
@@ -614,6 +737,15 @@ static void test_transmit(void)
  * sent before, and nothing but a new key ends that. rtw_sta_numbers_lost() has to say so, once, and not for a few old frames */
 static bool feed;
 static void *air(void *x);
+/* one frame comes in, and the driver's thread has looked at it (how long that takes on a busy PC is not the question here) */
+static u64 looked_at(void) { rtw_os_lock(); u64 k = rx_got + S.st.rx_replayed + S.st.rx_twice; rtw_os_unlock(); return k; }
+static void comes_in(u8 *f)
+{
+	u64 before = looked_at(); u32 ms = 0;
+	rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock();
+	while (looked_at() == before && ms++ < 20000) usleep(1000);
+	OK(looked_at() == before + 1);
+}
 static void numbers_go_wrong(u8 *f, u32 pn)
 {
 	static const u8 key[16] = { 7, 7, 1, 2, 3 };
@@ -623,7 +755,7 @@ static void numbers_go_wrong(u8 *f, u32 pn)
 		for (int k = 0; k < (bad == 9 ? 60 : 5); k++) {
 			bool wrong = bad < 9 && !k; u64 at = ++pn | (wrong ? 1ull << (30 + bad) : 0);
 			put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)at; f[27] = (u8)(at >> 8); f[29] = 0x20; put_unaligned_le32((u32)(at >> 16), f + 30);
-			rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(1000);
+			comes_in(f);
 			if (bad == 9 && k == 7) { for (int s = 0; s < 8; s++) rtw_sta_poll(); OK(!rtw_sta_numbers_lost()); }	/* twelve refused: too few */
 		}
 	usleep(5000); got = rx_got - got;
@@ -631,8 +763,7 @@ static void numbers_go_wrong(u8 *f, u32 pn)
 	OK(!rtw_sta_numbers_lost());
 	while (seconds < 20 && !rtw_sta_numbers_lost()) {	/* the genuine frames go on, one a second */
 		pn++; put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)pn; f[27] = (u8)(pn >> 8); put_unaligned_le32(pn >> 16, f + 30);
-		rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(2000);
-		rtw_sta_poll(); seconds++;
+		comes_in(f); rtw_sta_poll(); seconds++;
 	}
 	printf("  wrong bits in packet numbers: %u of 105 frames taken, said to be lost after %u s\n", got, seconds);
 	OK(got < 60); OK(seconds == 4 || seconds == 5);	/* (the frames before count as one second, if they were enough) */ OK(!rtw_sta_numbers_lost());
@@ -683,6 +814,7 @@ static void old_frames_again(u8 *f)
 {
 	static const u8 key[16] = { 7, 7, 1, 2, 3 };
 	u32 i = 0, had, full = 0;
+	if (C->linked) return;				/* it has no index that could be read wrong */
 	OK(rtw_sta_set_key(1, 0, key, NULL) == 0); rtw_os_lock(); had = rx_got; index_lie = 0x1000 | (rxhw + 300) % 512; R(0xb4) |= 1; rtw_os_unlock();
 	for (int k = 0; k < 2000 && index_lie; k++) usleep(100);
 	OK(!index_lie); usleep(20000);
@@ -783,6 +915,22 @@ static void test_interrupts_lost(void)
 	printf("  %u frames sent without an interrupt, back after %u looks\n", out, seconds);
 	OK(S.in_flight == 0 && seconds <= 5 && !died);
 	lose = false;
+}
+
+/* the card has finished a place, and its word for it never reaches memory: the next place tells that it is past it */
+static void test_places_lost(void)
+{
+	u8 b[sizeof beacon + 4] = { 0 }, eth[60] = { 2, 0, 0, 0, 0, 9, 0, 0xe0, 0x4c, 0x12, 0x34, 0x56, 8, 0, 0x45 };
+	u32 seconds = 0, seen = mgmt_seen, out;
+	if (!C->linked) return;
+	memcpy(b, beacon, sizeof beacon);
+	rtw_os_lock(); forget_rx = 1; for (int i = 0; i < 11; i++) OK(card_rx(0, 0, 0, 4, b, sizeof b)); rtw_os_unlock();
+	usleep(20000); OK(!forget_rx && mgmt_seen == seen + 10 && !rx_left());
+	rtw_os_lock(); forget_tx = 1; rtw_os_unlock();
+	for (int i = 0; i < 20; i++) rtw_sta_tx(eth, 60);
+	usleep(20000); rtw_os_lock(); out = S.in_flight; rtw_os_unlock(); OK(!forget_tx);
+	for (seconds = 0; S.in_flight && seconds < 20; seconds++) a_second();
+	OK(!S.in_flight && seconds < 5 && !died); printf("  places never reported done: %u sent frames waited, for %u looks\n", out, seconds);
 }
 
 static void second(void) { rtw_os_lock(); rtw_os_delay_us(1000000); rtw_os_unlock(); usleep(3000); rtw_sta_poll(); }
@@ -947,7 +1095,7 @@ int main(void)
 			bool found = false;				/* the key lies in the card's table */
 			for (int i = 0; i < 256; i += 8) found |= !memcmp(&cam[i + 2], key, 16) && (cam[i] >> 16 | cam[i + 1] << 16) == get_unaligned_le32(ap);
 			OK(n.cam > before && found);
-			if (round == 2) { test_transmit(); test_scan(true); test_receive(); { u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 }; memcpy(f + 34, "\xaa\xaa\x03\0\0\0\x08\0", 8); old_frames_again(f); } test_interrupts_lost(); test_ap_silent(); test_hang(); }
+			if (round == 2) { test_transmit(); test_scan(true); test_receive(); { u8 f[1640] = { 0x88, 0x42, 0, 0, 0x00, 0xe0, 0x4c, 0x12, 0x34, 0x56, 2, 0, 0, 0, 0, 1, 2, 0, 0, 0, 0, 9 }; memcpy(f + 34, "\xaa\xaa\x03\0\0\0\x08\0", 8); old_frames_again(f); } test_interrupts_lost(); test_places_lost(); test_ap_silent(); test_hang(); }
 			else if (round == 3) test_session();
 			else if (round == 4) test_stuck();
 			else stuck = true;

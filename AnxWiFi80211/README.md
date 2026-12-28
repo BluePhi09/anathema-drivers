@@ -170,7 +170,9 @@ Known limits:
   for it). The QCA2066 (also 17cb:1103) is recognised and refused. OpenBSD has the QCA6390 switched off, so that chip is
   the less proven one.
 - Legacy rates only (11a/b/g, at most 54 Mb/s): the association carries no HT/VHT/HE capabilities.
-- WPA2-PSK (CCMP) and open only: no WPA3/SAE, 802.1X, TKIP or PMF. No power save, no background scanning, roaming
+- WPA2-PSK, WPA3-Personal (SAE) and protected management frames, all with CCMP, and open networks. No 802.1X, TKIP or GCMP. Atheros ath9k
+  and ath10k cards: WPA2 and open only, a WPA3-only network can't be joined with them. A network that offers WPA2 AND WPA3 is joined with
+  WPA2 for ten minutes after WPA3 failed twice; one that offers WPA3 only never is. No power save, no background scanning, roaming
   only after link loss. An access point that moves to another channel of the same band is followed; to the other band,
   the link is dropped and joined again.
 - The country comes from `anxwifi_country=XX`, `sysctl net.anxwifi.country` (AnathemaWiFi) or macOS (AnxWiFi80211), or from
@@ -279,14 +281,23 @@ Limits, besides those above for all cards:
 - The antenna isn't shared with Bluetooth: on the combined cards (AR9462, QCA9565) Wi-Fi may suffer while Bluetooth is busy.
 - Power saving is off. Neighbours with 802.11b only aren't protected by CTS.
 
-## Realtek RTL8821CE, 8822BE, 8822CE and 8723DE
+## Realtek RTL8821CE, 8822BE, 8822CE, 8723DE and 8723BE
 
-`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 with Wi-Fi 4). The chip code is
+`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 and b723 with Wi-Fi 4). The chip code is
 Realtek's rtw88 from Linux 7.3.8, only files under "GPL-2.0 OR BSD-3-Clause", taken under BSD-3-Clause (`linux/LICENSE.BSD-3-Clause`). The
 station code and the IOKit side are the RTL8852CE's, compiled a second time under other names (`rtw88_names.h`).
-`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin` and `rtw8723d_fw.bin` builds it in.
+`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin`, and its `rtlwifi/rtl8723befw_36.bin`, builds it in.
 
-**State: it compiles, links, and passes its host test on a made-up card (`test/rtw88/run.sh`). It has not run in macOS, in QEMU or on a real card.**
+The RTL8723BE is one step older than the others. Linux has its chip in rtw88 since October 2026 (commit a79543c10b20), but only on SDIO. What is
+different on PCI Express, rings with owner bits instead of indexes above all, is ours (`rtw88_linked.h`), with registers and layouts from
+FreeBSD's rtwn(4) (BSD-2-Clause). Bluetooth on the same card shares its antenna; that has been tried nowhere. **Simulated only: no real card.**
+
+**WPA3.** All five chips encrypt data in the card and nothing else: management frames are sealed, opened and checked by the driver, for groups
+too (BIP). GCMP and 256-bit ciphers are not offered. `test/rtw88/wpa3.sh` runs WPA3, the way back to WPA2, new keys, forged and repeated
+frames and a card pulled out on each chip; `test/rtw88/mutants_wpa3.sh` checks that these tests notice mistakes.
+
+**State: simulated only, nobody has run it on a real card.** In macOS on simulated cards: RTL8822CE and RTL8821CE with WPA2, WPA3 and protected
+WPA2, RTL8723BE with WPA2 (its simulated network has no WPA3). RTL8822BE and RTL8723DE only in the host tests (`test/rtw88/run.sh`).
 
 ## Qualcomm QCA6174, QCA6164 and QCA9377
 

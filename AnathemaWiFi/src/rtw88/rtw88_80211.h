@@ -101,9 +101,20 @@ static inline void rtw88_random_addr(u8 *a)
 { u32 r[2] = { get_random_u32(), get_random_u32() }; memcpy(a, r, 6); a[0] = (u8)((a[0] & 0xfe) | 2); }	/* not a group, locally given */
 #define is_valid_ether_addr(a) (!is_multicast_ether_addr(a) && !is_zero_ether_addr(a))
 int strncmp(const char *a, const char *b, size_t n);
-/* the files are in the kext or on the disk already: nothing to wait for */
+/* the files are in the kext or on the disk already, both without linux-firmware's folder ("rtw88/", or "rtlwifi/" for the
+ * 8723BE's): nothing to wait for */
 static inline int rtw88_firmware_now(const char *name, struct device *d, void *ctx, void (*done)(const struct firmware *, void *))
-{ const struct firmware *fw = NULL; if (request_firmware(&fw, strncmp(name, "rtw88/", 6) ? name : name + 6, d)) fw = NULL; done(fw, ctx); return 0; }
+{
+	const struct firmware *fw = NULL;
+	const char *file = name;
+	for (const char *c = name; *c; c++)
+		if (*c == '/')
+			file = c + 1;
+	if (request_firmware(&fw, file, d))
+		fw = NULL;
+	done(fw, ctx);
+	return 0;
+}
 #define request_firmware_nowait(m, uevent, name, d, g, ctx, done) rtw88_firmware_now(name, d, ctx, done)
 /* one antenna only, for the sake of Bluetooth: the station code has no action frame for it, and the rates see to it */
 enum { IEEE80211_SMPS_OFF, IEEE80211_SMPS_STATIC };
@@ -117,7 +128,7 @@ struct rtw88_mac_ops {
 	RTW88_SAME(remove_interface); RTW88_SAME(change_interface); RTW88_SAME(configure_filter); RTW88_SAME(start_ap); RTW88_SAME(stop_ap);
 	RTW88_SAME(conf_tx); RTW88_SAME(set_tim); RTW88_SAME(set_key); RTW88_SAME(ampdu_action); RTW88_SAME(sw_scan_start); RTW88_SAME(sw_scan_complete);
 	RTW88_SAME(set_rts_threshold); RTW88_SAME(sta_statistics); RTW88_SAME(flush); RTW88_SAME(set_bitrate_mask); RTW88_SAME(set_antenna);
-	RTW88_SAME(get_antenna); RTW88_SAME(reconfig_complete); RTW88_SAME(hw_scan); RTW88_SAME(cancel_hw_scan); RTW88_SAME(link_sta_rc_update);
+	RTW88_SAME(get_antenna); RTW88_SAME(reconfig_complete); RTW88_SAME(hw_scan); RTW88_SAME(rfkill_poll); RTW88_SAME(cancel_hw_scan); RTW88_SAME(link_sta_rc_update);
 	RTW88_SAME(set_sar_specs);
 	void (*bss_info_changed)(struct ieee80211_hw *, struct ieee80211_vif *, struct ieee80211_bss_conf *, u64 changed);
 	int (*sta_add)(struct ieee80211_hw *, struct ieee80211_vif *, struct ieee80211_sta *);

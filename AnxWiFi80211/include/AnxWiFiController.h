@@ -127,6 +127,7 @@ private:
 	void onScanResult(const anxwifi::WiFiScanResult &r, const uint8_t *ies, size_t iesLen);
 	void onScanDone(int status);
 	void onLink(uint32_t state, int reason);
+	void joinBegins();
 	void backLook();
 	void backMove();
 	void joinTimeout(IOTimerEventSource *);
@@ -207,6 +208,8 @@ private:
 	uint64_t lookingMs = 0, movingMs = 0;
 	enum JoinPhase { kIdle, kJoining, kAssociated, kConnected } phase = kIdle;
 	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
+	uint32_t backendLink = 0;       /* what the card's driver said last (kLinkDown: 0) */
+	bool oldLink = false;           /* it has not yet said that the link before this join is down */
 	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0;
 	AnxBeacon beacon{};                  /* the last one of the network we are in, for request 346 */
 	uint8_t curChannel = 0, lastChannel = 6;

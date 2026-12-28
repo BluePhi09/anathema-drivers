@@ -891,11 +891,29 @@ void AnxWiFiController::postJoinFailure(uint16_t status, int linkDownReason)
 	iface->post(kEvConnectComplete, &c, sizeof c);
 }
 
+/* The card's driver leaves a network in its own thread: what it says about that can come after macOS has asked for the next
+ * one, and is no answer to it. (It was taken for one: macOS heard "failed" while the card joined, and so with every join after.) */
+void AnxWiFiController::joinBegins()
+{
+	oldLink = backendLink != kLinkDown;
+	sent211 = false;
+	leaving = false;
+	phase = kJoining;
+	joinTimer->setTimeoutMS(15000);   /* WCL gives us 17 s (03 §3.10) */
+}
+
 void AnxWiFiController::onLink(uint32_t state, int reason)
 {
 	ALOG("backend link state %u reason %d (phase %d)", state, reason, phase);
+	const bool old = oldLink;
+	backendLink = state;
+	oldLink = false;
 	if (!iface)
 		return;
+	if (state == kLinkDown && old) {
+		ALOG("that was the link before this join: the join goes on");
+		return;
+	}
 	if (state == kLinkDown) {
 		if (moving && phase == kConnected)
 			reason = 4;     /* 802.11: inactivity, what the card reports for lost beacons */
@@ -1114,11 +1132,8 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 	bzero(joinBssid, 6);
 	joinSecured = p.security != kWiFiSecOpen;
 	joinSAE = p.security == kWiFiSecWPA3SAE;
-	sent211 = false;
-	leaving = false;
 	testJoined = true;
-	phase = kJoining;
-	joinTimer->setTimeoutMS(15000);
+	joinBegins();
 }
 
 void AnxWiFiController::testLinkUpCall(void *self, void *)
@@ -1565,9 +1580,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	joinNameLen = p.ssidLen;
 	joinSecured = p.security != kWiFiSecOpen;
 	joinSAE = p.security == kWiFiSecWPA3SAE;
-	sent211 = false;
-	phase = kJoining;
-	joinTimer->setTimeoutMS(15000);   /* WCL gives us 17 s (03 §3.10) */
+	joinBegins();
 	return kIOReturnSuccess;
 }
 

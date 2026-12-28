@@ -19,7 +19,7 @@
 
 static int bad;
 static const char *what = "";
-#define T(c, ...) do { if (!(c)) { bad++; if (getenv("STOP")) { fflush(stdout); _exit(1); } printf("FAIL %s: ", what); printf(__VA_ARGS__); putchar('\n'); } } while (0)
+#define T(c, ...) do { if (!(c)) { bad++; printf("FAIL %s: ", what); printf(__VA_ARGS__); putchar('\n'); if (getenv("STOP")) { fflush(stdout); _exit(1); } } } while (0)
 
 typedef std::string Bytes;
 static Bytes B(std::initializer_list<int> l) { Bytes s; for (int i : l) s += (char)i; return s; }

@@ -189,6 +189,7 @@ public:
 	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c, const struct rtw89_card *k = &rtw89_cards[0]) : pci(p), client(c), card(k) { bzero(&wpa, sizeof wpa); }
 	~Rtw89Backend() override;
 	bool attach();
+	bool protects = ANX_RTW_PROTECTS;	/* before attach() */
 
 	int powerOn() override;
 	void powerOff() override;
@@ -708,7 +709,7 @@ int Rtw89Backend::sendEapol(const uint8_t *eapol, size_t len)
 
 bool Rtw89Backend::attach()
 {
-	w3.allow(ANX_RTW_PROTECTS);
+	w3.allow(protects);
 	evLock = IOLockAlloc();
 	txLock = IOLockAlloc();
 	pushLock = IOLockAlloc();
@@ -992,6 +993,12 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
+/* A network that can't be joined with WPA2 */
+static bool onlyWPA3(uint32_t sec)
+{
+	return (sec & kWiFiSecWPA3SAE) && !(sec & kWiFiSecWPA2PSK);
+}
+
 const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 {
 	const Bss *best = nullptr;
@@ -1001,7 +1008,9 @@ const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 			continue;
 		if (memcmp(p.bssid, zeroMac, 6) && memcmp(p.bssid, b.r.bssid, 6))
 			continue;
-		if (!best || b.r.rssi > best->r.rssi)
+		/* (of several access points of one name one that takes WPA3 only is the last choice, unless WPA3 is what we join with) */
+		const int less = !best || p.security == kWiFiSecWPA3SAE ? 0 : onlyWPA3(best->r.security) - onlyWPA3(b.r.security);
+		if (!best || less > 0 || (!less && b.r.rssi > best->r.rssi))
 			best = &b;
 	}
 	return best;
@@ -1613,6 +1622,9 @@ void Rtw89Backend::ctlLoop()
 				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons", cur->r.channel, s.width_mhz,
 				    s.signal, s.tx_rate_100k / 10, s.tx_rate_100k % 10, s.tx_ok + s.tx_fail, s.tx_fail, s.rx_frames,
 				    s.rx_dropped, s.rx_replayed, s.beacons);
+				if (s.rx_dropped + s.rx_replayed)
+					LOG("so far %llu frames received, %llu not taken: %u sent twice, %llu replayed, %u unencrypted, %u in pieces, %u ahead of the keys",
+					    s.rx_frames, s.rx_dropped + s.rx_replayed, s.rx_twice, s.rx_replayed, s.rx_clear, s.rx_pieces, s.rx_early);
 			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
 			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
@@ -1799,6 +1811,10 @@ void Rtw89Backend::getStats(WiFiStats *out) const
 	*out = stats;
 	out->txErrors += s.tx_fail;
 	out->rxDropped += s.rx_dropped + s.rx_replayed + notesLost;
+	out->dropTwice += s.rx_twice;
+	out->dropReplayed += (uint32_t)s.rx_replayed;
+	out->dropClear += s.rx_clear;
+	out->dropPieces += s.rx_pieces;
 }
 
 } /* namespace */

@@ -189,6 +189,29 @@ int main()
 		if (k.asks) T(air.auths == 1 && air.assocs == 1 && o.r != kWiFiErrUnsupported, "result %d, asked %d + %d times", o.r, air.auths, air.assocs);
 		else T(o.r == kWiFiErrUnsupported && !air.auths && o.known, "result %d, asked %d times", o.r, air.auths);
 	}
+	/* joined with WPA2: a network with WPA3 alone is refused at once, one with both is joined, and of two access points the one that can be had, but the
+	 * stronger one if that has both. Joined with WPA3: always the stronger one */
+	static const uint32_t kAsks[3] = { kWiFiSecWPA3SAE, kWiFiSecWPA3SAE | kWiFiSecWPA2PSK, kWiFiSecWPA2PSK };
+	static const uint8_t kRsn[3][28] = {
+		{ 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 8, 0xc0, 0 },
+		{ 48, 24, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 2, 0, 0, 0x0f, 0xac, 2, 0, 0x0f, 0xac, 8, 0x80, 0 },
+		{ 48, 20, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 4, 1, 0, 0, 0x0f, 0xac, 2, 0, 0 } };
+	static const int kWho[5][2] = { { 0, -1 }, { 1, -1 }, { 2, -1 }, { 0, 2 }, { 1, 2 } }, kTaken[5] = { -1, 0, 0, 1, 0 };
+	for (int k = 0; k < 5; k++) {
+		air = {}; what = "WPA3"; b->up = true; memset(b->bss, 0, 2 * sizeof(Bss));
+		for (int i = 0; i < 2 && kWho[k][i] >= 0; i++) {
+			auto &r = b->bss[i].r; const int w = kWho[k][i]; b->bss[i].valid = true; b->bss[i].seenAt = nowMs(); memcpy(r.bssid, "\x0a\xaa\xaa\xaa\xaa\xaa", 6); r.bssid[5] = (uint8_t)i;
+			r.ssidLen = 4; memcpy(r.ssid, "home", 4); r.channel = 11; r.rssi = (int8_t)(-40 - 20 * i); r.beaconInterval = 100; r.security = kAsks[w];
+			r.iesLen = 2u + kRsn[w][1]; memcpy(b->bss[i].ies, kRsn[w], r.iesLen); r.ies = b->bss[i].ies;
+		}
+		WiFiJoinParams p; bzero(&p, sizeof p); p.ssidLen = 4; memcpy(p.ssid, "home", 4); p.security = kWiFiSecWPA3SAE;
+		const Bss *w3best = b->findBss(p); T(w3best && !w3best->r.bssid[5], "case %d: with WPA3 not the stronger access point", k);
+		p.security = kWiFiSecWPA2PSK; p.flags = kJoinExternalSupplicant;
+		kitOnSleep = tick; int r = b->doJoin(p); kitOnSleep = nullptr;
+		if (kTaken[k] < 0) T(r == kWiFiErrUnsupported && !air.auths, "a WPA3 network: result %d, asked %d times", r, air.auths);
+		else T(!r && air.joined && b->cur->r.bssid[5] == kTaken[k], "case %d: result %d, joined %d, access point %d", k, r, air.joined, b->cur->r.bssid[5]);
+	}
+	puts("  WPA3 alone refused, WPA2 beside it joined, the right one of two");
 #endif
 	printf(jtBad ? "%d FAILED\n" : "test_join_tries: ok\n", jtBad);
 	return jtBad != 0;

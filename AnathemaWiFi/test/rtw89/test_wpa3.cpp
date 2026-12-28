@@ -6,8 +6,13 @@
  */
 #include "../host/kit.h"
 #include "../host/wpa3_ap.h"
+#ifdef CARD_RTW88		/* the Wi-Fi 5 cards: the same backend compiled again, on ../rtw88/wpa3_card.c */
+#include "../../src/rtw88/Rtw88Backend.cpp"
+#define BACKEND Rtw88Backend
+#else
 #include "../../src/rtw89/Rtw89Backend.cpp"
 #define BACKEND Rtw89Backend
+#endif
 #include "../host/wpa3_cases.h"
 #ifdef CARD_8852A
 enum { DEVICE = 0x8852 };
@@ -23,6 +28,9 @@ extern uint64_t (*host_clock)(void); extern void (*host_on_worker_sleep)(void); 
 int card_begin(void); void card_anew(void); void card_time(unsigned n); void card_on_sleep(void (*)(void)); void card_hears(const uint8_t *f, unsigned len, bool dec);
 unsigned card_ies(const uint8_t **); void card_events(const struct rtw_sta_events *e, void *ctx);
 extern int host_mem_fail; extern __thread bool host_mem_spare;
+#ifdef CARD_RTW88
+unsigned long long rtw_os_now_ns(void); unsigned card_channel(void); unsigned card_device(void); unsigned card_faults(void); void card_pull(bool out); extern bool card_failed;
+#endif
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
@@ -51,7 +59,12 @@ static void rigNetwork()
 	s.valid = true;
 	memcpy(s.r.bssid, AP.mac, 6);
 	memcpy(s.r.ssid, "net", 3); s.r.ssidLen = 3;
-	s.r.channel = 36; s.r.band = kWiFiBand5GHz; s.r.rssi = -50; s.r.security = kWiFiSecWPA2PSK; s.r.beaconInterval = 100; s.r.capability = 0x11;
+#ifdef CARD_RTW88
+	s.r.channel = (uint8_t)card_channel(); s.r.band = s.r.channel > 14 ? kWiFiBand5GHz : kWiFiBand2GHz;
+#else
+	s.r.channel = 36; s.r.band = kWiFiBand5GHz;
+#endif
+	 s.r.rssi = -50; s.r.security = kWiFiSecWPA2PSK; s.r.beaconInterval = 100; s.r.capability = 0x11;
 	Bytes r = AP.rsn() + AP.xe + AP.ies;
 	memcpy(s.ies, r.data(), r.size()); s.r.iesLen = (uint16_t)r.size();
 	s.seenAt = nowMs();
@@ -64,11 +77,23 @@ static void rigNew()
 {
 	if (!B0) {
 		static IOPCIDevice pci;
+#ifdef CARD_RTW88
+		for (const Card &c : cards) if (c.id == card_device()) B0 = new Rtw88Card(&pci, &CL, c);
+		KIT_CHECK(B0, "a card of the table");
+#else
 		B0 = new Rtw89Backend(&pci, &CL, rtw89_card_find(DEVICE));
+#endif
 		KIT_CHECK(B0->attach(), "attach");
+		KIT_CHECK(B0->w3.saeCan && B0->w3.pmfCan, "WPA3 is on with this card");	/* (the cases switch it themselves) */
 		card_events(&staEvents, B0);
+#ifdef CARD_RTW88
+		kitNs = rtw_os_now_ns();		/* this card has started already: what it has planned comes due */
+#endif
 		kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
-		card_sent = [](const uint8_t *f, unsigned n, bool enc) { onAir.push_back({ Bytes((const char *)f, n), enc }); };
+		card_sent = [](const uint8_t *f, unsigned n, bool enc) {
+			T((f[0] & 0x0c) != 8 || !(f[1] & 0x40) || enc, "a data frame marked as protected goes out in clear");
+			onAir.push_back({ Bytes((const char *)f, n), enc });
+		};
 		memcpy(B0->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
 		memcpy(AP.us, B0->mac, 6); memcpy(AP.mac, "\2\0\0\0\0\1", 6);
 		const uint8_t *p; unsigned n = card_ies(&p); AP.ies = Bytes((const char *)p, n);
@@ -83,11 +108,63 @@ static void rigNew()
 	B0->startAnew = false; B0->up = true; B0->events = 0;
 }
 
+#ifdef CARD_RTW88
+/* the card hands up frames whose check value is wrong and marks them (RCR has "accept ICV errors" set). One of them, with a high packet
+ * number, must neither be taken nor shut out what comes after it */
+static uint64_t replayed() { struct rtw_sta_state st; rtw_sta_get(&st); return st.rx_replayed; }
+static void unverified(const char *name, int akm, Net net)
+{
+	static const uint8_t wrong[16] = { 1 };
+	begin(name, false, net, 0, akm);
+	T(go() == kWiFiOK && joined(), "no join: %s", kitLastLog);
+	const uint64_t was = rigDropped(), old = replayed();
+	Bytes d = AP.frame(0x08, B({ 0x50, 0xc3, 0, 0x20, 0, 0, 0, 0 }) + B({ 0xaa, 0xaa, 3, 0, 0, 0, 8, 0 }) + Bytes(60, 5) + Bytes(8, 9), nullptr, 0x42);
+	card_failed = true; AP.to(d, true); card_failed = false;
+	run(50);
+	T(rigDropped() == was + 1, "a data frame that is not verified was taken");
+	lives("after a data frame that is not verified");
+	T(replayed() == old, "%llu good frames refused after it", (unsigned long long)(replayed() - old));
+	if (net) {
+		card_failed = true; AP.to(AP.sealed(0xc0, kBye7, AP.pn + 50, true, wrong), true); card_failed = false;
+		run(200); lives("after a farewell that is not verified");
+		AP.ours(0xc0, kBye7); run(200); T(!joined(), "a real farewell after it");
+	}
+	leave(); run(20);
+}
+
+/* the card is pulled out (every register reads ones): in the middle of the exchange, or of a link. It ends in time and leaves no key */
+static void pulled(bool linked)
+{
+	begin(linked ? "pulled out of a link" : "pulled out in the middle of the exchange", false, kRequired, linked ? 0 : (int)kNoConfirm);
+	if (!linked) rigIn(300, [] { card_pull(true); });
+	int r = go();
+	T(linked ? r == kWiFiOK : r < 0, "%d", r);
+	if (linked) {
+		card_pull(true);
+		for (int i = 0; i < 300 && !(B0->events & EV_FW_ERROR); i++) { run(100); rtw_sta_poll(); }
+		T(B0->events & EV_FW_ERROR, "nobody notices");
+	}
+	const uint64_t t = nowMs();
+	leave();
+	T(!joined() && nowMs() - t < 2000 && took() < 40000, "%llu ms, leaving %llu", took(), (unsigned long long)(nowMs() - t));
+	clean();
+	card_pull(false); B0->events = 0;
+}
+#endif
+
 int main()
 {
 	kitQuiet = !getenv("LOUD");
 	if (!card_begin()) { puts("test_wpa3: not run (RTW89_FW not set)"); return 0; }
+#ifdef CARD_RTW88
+	if (getenv("PULL_LINK") && *getenv("PULL_LINK")) { pulled(true); printf("test_wpa3: %s\n", bad ? "FAILED" : "ok"); return !!bad; }
+#endif
 	allWpa3();
+#ifdef CARD_RTW88
+	unverified("WPA3, an unverified frame", 8, kRequired); unverified("WPA2, an unverified frame", 2, kPlain);
+	what = "the card"; T(!card_faults(), "%u complaints", card_faults());
+	pulled(false);		/* (a card that was out needs a new start: the last one; PULL_LINK=1 does the other) */
+#endif
 	printf(bad ? "test_wpa3: %d FAILED\n" : "test_wpa3: ok\n", bad);
 	fflush(stdout); _exit(bad != 0);
 }

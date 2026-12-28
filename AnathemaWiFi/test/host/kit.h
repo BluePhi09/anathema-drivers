@@ -156,6 +156,7 @@ struct IOService : OSObject {
 	std::map<std::string, OSObject *> props;
 	bool inactive = false; bool isInactive() const { return inactive; }
 	static IOService *getPlatform() { static IOService *p = new IOService; return p; }
+	IOService *getProvider() { return nullptr; }
 	void removeProperty(const char *k) { auto i = props.find(k); if (i != props.end()) { i->second->release(); props.erase(i); } }
 	bool setProperty(const char *k, OSObject *o) { o->retain(); removeProperty(k); props[k] = o; return true; }
 	OSObject *copyProperty(const char *k) { auto i = props.find(k); if (i == props.end()) return nullptr; i->second->retain(); return i->second; }
@@ -225,6 +226,7 @@ struct IODMACommand : OSObject {
 struct IOMemoryMap : OSObject {
 	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; } uint64_t getPhysicalAddress() { return 0xf0000000; }
 };
+struct OSString : OSObject { const char *getCStringNoCopy() { return ""; } unsigned getLength() { return 0; } };
 struct OSData : OSObject { uint8_t *bytes = nullptr; unsigned n = 0; ~OSData() override { ::free(bytes); } const void *getBytesNoCopy() { return bytes; } unsigned getLength() { return n; } };
 struct IORegistryEntry : OSObject { static IORegistryEntry *fromPath(const char *, const void *) { return nullptr; } OSObject *getProperty(const char *) { return nullptr; } OSObject *copyProperty(const char *) { return nullptr; } };
 inline const void *gIODTPlane; static inline void thread_wakeup(event_t) {}

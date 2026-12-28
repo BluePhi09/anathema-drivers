@@ -1924,6 +1924,7 @@ static int rtw_chip_parameter_setup(struct rtw_dev *rtwdev)
 	const struct rtw_chip_info *chip = rtwdev->chip;
 	struct rtw_hal *hal = &rtwdev->hal;
 	struct rtw_efuse *efuse = &rtwdev->efuse;
+	int try;
 
 	switch (rtw_hci_type(rtwdev)) {
 	case RTW_HCI_TYPE_PCIE:
@@ -1943,8 +1944,19 @@ static int rtw_chip_parameter_setup(struct rtw_dev *rtwdev)
 		return -EINVAL;
 	}
 
-	hal->chip_version = rtw_read32(rtwdev, REG_SYS_CFG1);
-	hal->cut_version = BIT_GET_CHIP_VER(hal->chip_version);
+	/* ANX: asked once for as long as the card is there. One wrong answer would leave out every step of the power
+	 * sequences (they know revisions 0 to 6) and still call it done: no start works until the kext is loaded again
+	 */
+	for (try = 0; try < 10; try++) {
+		hal->chip_version = rtw_read32(rtwdev, REG_SYS_CFG1);
+		hal->cut_version = BIT_GET_CHIP_VER(hal->chip_version);
+		if (hal->cut_version <= 6 && rtw_read32(rtwdev, REG_SYS_CFG1) == hal->chip_version)
+			break;
+	}
+	if (try == 10) {
+		rtw_err(rtwdev, "the chip's revision makes no sense (%08x)\n", hal->chip_version);
+		return -ENODEV;
+	}
 	hal->mp_chip = (hal->chip_version & BIT_RTL_ID) ? 0 : 1;
 	/* ANX: not for a chip that has only one: its second radio has no tables */
 	if (hal->chip_version & BIT_RF_TYPE_ID && chip->rf_tbl[RF_PATH_B]) {
@@ -2117,10 +2129,7 @@ static int rtw_chip_efuse_info_setup(struct rtw_dev *rtwdev)
 	efuse->ext_pa_5g = efuse->pa_type_5g & BIT(0) ? 1 : 0;
 	efuse->ext_lna_5g = efuse->lna_type_5g & BIT(3) ? 1 : 0;
 
-	if (!is_valid_ether_addr(efuse->addr)) {
-		eth_random_addr(efuse->addr);
-		dev_warn(rtwdev->dev, "efuse MAC invalid, using random\n");
-	}
+	/* Anathema: an unusable address gets a lasting one from station_address() (../../rtw89/rtw89_sta.c), not a new one each time */
 
 out_disable:
 	rtw_chip_efuse_disable(rtwdev);

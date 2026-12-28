@@ -21,7 +21,7 @@ static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
 
 /* what a register reads as */
 const char *__ubsan_default_options(void) { return "halt_on_error=1:print_stacktrace=1"; }	/* a wrong place in a table is a failure, wherever it lies */
-static enum { TRUE_WORD, FLIPPED, RANDOM, ONES, ZEROS, FROZEN, SLOW } odd; static u32 odd_every, odd_reads, odd_only, slow_looks;
+static enum { TRUE_WORD, FLIPPED, RANDOM, ONES, ZEROS, FROZEN, SLOW } odd; static u32 odd_every, odd_reads, odd_only, odd_left, slow_looks;
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -29,6 +29,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	v = card_read(p, size);
 	if (odd == SLOW && a == 0x30 && slow_looks++ % 50000 != 49999) return v & 0x7fffffff;		/* each byte of the fuses takes 50 ms */
 	if (odd == TRUE_WORD || odd >= FROZEN || (odd_only && (a & ~3u) != odd_only) || rnd() % odd_every) return v;
+	if (odd_left && !--odd_left) { u32 bad = ~0u >> (32 - 8 * size); odd = TRUE_WORD; odd_reads++; return bad; }	/* the last of a few */
 	odd_reads++;
 	switch (odd) {
 	case FLIPPED: v ^= 1u << rnd() % (8 * (u32)size); break;
@@ -120,7 +121,7 @@ static bool fetches(void)
 	u8 b[sizeof beacon + 4] = { 0 }; bool done = false;
 	memcpy(b, beacon, sizeof beacon);
 	for (int i = 0; i < 20; i++) { rtw_os_lock(); card_rx(0, 0, 0, 4, b, sizeof b); rtw_os_unlock(); usleep(200); }
-	for (int i = 0; i < 20000 && !done; i++) { rtw_os_lock(); done = (R(0x3b4) & 0xfff) == rxhw; rtw_os_unlock(); usleep(100); }
+	for (int i = 0; i < 20000 && !done; i++) { rtw_os_lock(); done = !rx_left(); rtw_os_unlock(); usleep(100); }
 	return done;
 }
 /* found and started while some answers are wrong; once they are right, off and on is enough, and it hears the air again */
@@ -136,9 +137,38 @@ static void odd_starts(void)
 		if (r) { odd = TRUE_WORD; gone(__LINE__); OK(probe() == 0); }
 		else { found++; if (!TIMED("start", rtw_sta_start(NULL))) { up++; fetches(); traffic(20); look(3); } }
 		lines = host_logs; well();
-		if (!fetches()) { OK(!"frames are fetched"); deaf++; printf("  starts %d: deaf after off and on, card %u, driver %u, %s", i, rxhw, R(0x3b4) & 0xfff, host_last); }
+		if (!fetches()) { OK(!"frames are fetched"); deaf++; printf("  starts %d: deaf after off and on, card at %u, %u wait, %s", i, rxhw, rx_left(), host_last); }
 	}
 	printf("  found %u of 60 times, started %u times; deaf afterwards %u times\n", found, up, deaf);
+}
+
+/* a card whose own settings are blank, damaged or name no address works, says so, and has the same address each time; the radio switch */
+static void odd_settings(void)
+{
+	static const u8 none[6], group[6] = { 0x01, 0, 0x5e, 1, 2, 3 }; u8 a[6], first[6]; char fw[32]; unsigned bands; u32 o;
+	begin("settings");
+	for (int k = 0; k < 4; k++) {
+		on_again(); rtw_sta_remove(); gone(__LINE__); o = 0;
+		if (k < 3) memset(efuse, 0xff, sizeof efuse);
+		if (k < 3 && !C->old) efuse_put(&o, C->rfe_at, &C->rfe, 1);	/* they refuse an unknown kind of board, rightly */
+		if (k == 1) { efuse_put(&o, 0, (const u8[]){ 0x29, 0x81 }, 2); efuse_put(&o, C->mac_at, none, 6); }
+		if (k == 2) { efuse_put(&o, 0, (const u8[]){ 0x12, 0x34 }, 2); efuse_put(&o, C->mac_at, group, 6); }
+		if (k == 3) make_efuse();
+		host_awaits = "own settings are"; host_heard = 0;
+		OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); rtw_sta_info(a, fw, &bands);
+		OK((host_heard > 0) == (C->linked && (k == 0 || k == 2)));
+		host_awaits = NULL;
+		if (!k) memcpy(first, a, 6);
+		if (k < 3) OK(!memcmp(a, first, 6) && (a[0] & 3) == 2); else OK(!memcmp(a, mymac, 6));
+		well();
+	}
+	if (!C->linked) { OK(!rtw_sta_radio_off()); return; }
+	switch_lie = 1; rtw_sta_poll(); OK(!rtw_sta_radio_off());
+	switch_off = true; rtw_sta_poll(); OK(rtw_sta_radio_off());
+	switch_lie = 1; rtw_sta_poll(); OK(rtw_sta_radio_off());
+	switch_off = false; rtw_sta_poll(); OK(!rtw_sta_radio_off());
+	on_again(); rtw_sta_remove(); gone(__LINE__); switch_off = true; OK(probe() == 0); OK(rtw_sta_radio_off());
+	switch_off = false; rtw_sta_poll(); OK(!rtw_sta_radio_off()); OK(rtw_sta_start(NULL) == 0); well();
 }
 
 /* a wrong answer while it was found says there are two radios: a chip with one has no table for the second.
@@ -147,6 +177,9 @@ static void odd_paths(void)
 {
 	static const u32 at[] = { 0x9b0, 0x1a2c };
 	on_again(); rtw_sta_remove(); gone(__LINE__); begin("paths"); two_radios = true;
+	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = false; odd_reads = 0; odd_every = 1; odd_only = 0xf0; odd_left = 1; odd = ONES;	/* the revision, asked once: one wrong answer must not stay */
+	OK(probe() == 0); OK(odd_reads == 1); well(); odd_reads = 0;
+	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = true;
 	OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
 	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = false; OK(probe() == 0); OK(rtw_sta_start(NULL) == 0);
 	if (C->id != 0xc822) return;
@@ -193,6 +226,13 @@ static void odd_indexes(void)
 	for (u32 i = 0; i < 3000; i++) {
 		traffic(3);
 		rtw_os_lock();
+		if (C->linked) {		/* no indexes; places that say nonsense, and interrupts for nothing */
+			u8 *d = host_dma(rxat, 32); u32 junk[6]; for (int k = 0; k < 6; k++) junk[k] = rnd();
+			if (d && rnd() % 4 == 0 && get_unaligned_le32(d) >> 31) { junk[0] = (junk[0] & 0x3fffffff) | (rxhw == 511 ? 1u << 30 : 0); memcpy(d, junk, 24); rxhw = (rxhw + 1) % 512; rxat = R(RXBASE) + rxhw * 32; }
+			R(0xb4) |= rnd() & 0xff;
+			rtw_os_unlock(); if (i % 16 == 0) usleep(200);
+			continue;
+		}
 		int q = rnd() % 7; u32 count = R16(txr[q].num) & 0xfff;
 		if (!(C->old && q == 6)) { R16(txr[q].idx + 2) = (u16)(rnd() % 3 ? rnd() % (count + 1) : rnd()); if (q == 6) R(0x10bc) |= 1u << 16; else R(0xb4) |= 1u << txr[q].irq; }
 		if (rnd() % 4 == 0) { R16(RXIDX + 2) = (u16)(rnd() % 2 ? rnd() % 513 : rnd()); R(0xb4) |= 1; }
@@ -335,7 +375,7 @@ static void odd_short(void)
 int main(void)
 {
 	static const struct { const char *name; void (*run)(void); } parts[] = { { "messages", odd_messages }, { "frames", odd_frames }, { "indexes", odd_indexes },
-		{ "registers", odd_registers }, { "starts", odd_starts }, { "paths", odd_paths }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
+		{ "registers", odd_registers }, { "starts", odd_starts }, { "paths", odd_paths }, { "settings", odd_settings }, { "scan", odd_scan }, { "fuses", odd_fuses }, { "frozen", odd_frozen }, { "slow", odd_slow }, { "lost", odd_lost }, { "short", odd_short }, { "memory", odd_memory } };
 	const char *want = getenv("CHIP"), *only = getenv("ODD"); unsigned long t;
 	host_fw_dir = getenv("RTW88_FW");
 	if (!host_fw_dir) { printf("rtw88: no RTW88_FW, nothing tested\n"); return 2; }

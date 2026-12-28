@@ -26,6 +26,7 @@ has '10ec:8852 rev 01'; has 'card started, firmware 0.13.36.2'
 # Realtek's Wi-Fi 5 cards and Atheros's: the same code under other names
 WIFI_REPORT_TEST=report-realtek-wifi5 sh ../../wifi-report.sh "$o" >/dev/null || f=1
 has '10ec:c821 rev 01'; has 'realtek: Firmware version 24.11.0'; has 'card started, firmware 24.11.0, 712 ms'; has 'networks found: 4 in the last'
+has 'realtek: calibration: the oscillator finished, 12 ms'; has 'realtek: calibration: the firmware did not answer, going on without, 50 ms'; has 'it asks for WPA3'; has '100 not taken: 99 sent twice'
 has 'realtek: something about (address) here'; has 'atheros: no answer from the chip'
 if grep -niE 'Geheim|Nachbar|([0-9a-f]{2}:){2}[0-9a-f]{2}' "$o"; then echo "FAIL a name or an address is in the report"; f=1; else echo "ok   no name, no address"; fi
 # Qualcomm's: the same again

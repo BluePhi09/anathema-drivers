@@ -285,7 +285,8 @@ static void mlme_worker(struct wiphy *w, struct wiphy_work *x);
 static void scan_worker(struct wiphy *w, struct wiphy_work *x);
 
 /* A card whose memory is blank or damaged names no address of one station (all ones, all zeros, a group's): with it a network is
- * joined, but answers never arrive or go to everybody. It gets a made-up one, the same until the kext is loaded again */
+ * joined, but answers never arrive or go to everybody. It gets a made-up one, always the same on this machine (without a name of the
+ * machine: until the kext is loaded again) */
 static void station_address(u8 *a)
 {
 	static u8 made_up[6];
@@ -293,7 +294,8 @@ static void station_address(u8 *a)
 		return;
 	if (is_zero_ether_addr(made_up)) {
 		u32 r[2] = { get_random_u32(), get_random_u32() };
-		memcpy(made_up, r, 6);
+		if (!rtw_os_machine(made_up, 6))
+			memcpy(made_up, r, 6);
 		made_up[0] = (u8)((made_up[0] & 0xfc) | 2);	/* one station's, given locally */
 	}
 	rtw_os_log("AnathemaWiFi: the card's own address is unusable (%02x:%02x:%02x:%02x:%02x:%02x), it gets a made-up one\n",
@@ -975,6 +977,7 @@ static void to_host(const u8 *da, const u8 *sa, const u8 *p, u32 n)
 	}
 	if (!S.authorized && (eth[12] != 0x88 || eth[13] != 0x8e)) {
 		S.st.rx_dropped++;
+		S.st.rx_early++;
 		return;
 	}
 	S.st.rx_frames++;
@@ -1009,6 +1012,7 @@ static void deliver(struct sk_buff *s)
 		hl += 8;
 		skb_trim(s, s->len - 8);
 	} else if (S.secure) {
+		S.st.rx_clear++;
 		drop(s);				/* in clear text, on a network with keys */
 		return;
 	}
@@ -1048,6 +1052,8 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 		return true;
 	if (!ieee80211_has_protected(h->frame_control) || !(IEEE80211_SKB_RXCB(s)->flag & RX_FLAG_DECRYPTED) || s->len < hl + 16) {
 		S.st.rx_dropped++;
+		if (!ieee80211_has_protected(h->frame_control))
+			S.st.rx_clear++;
 		return false;
 	}
 	/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
@@ -1060,7 +1066,12 @@ static bool genuine(const struct sk_buff *s, u64 *pn)	/* (it counts what it refu
 	*pn = anx_ccmp_hdr_pn(iv);
 	if (c >= 0 && *pn > r->last[c])
 		return true;
-	S.st.rx_replayed++;
+	if (c >= 0 && *pn == r->last[c] && (h->frame_control & 0x0800)) {
+		S.st.rx_dropped++;			/* the newest one again, and it says so: our Ack was lost, nobody's attack */
+		S.st.rx_twice++;
+	} else {
+		S.st.rx_replayed++;
+	}
 	anx_replay_row_note(&S.row, r, h->addr1[0] & 1, c, *pn, 0);
 	return false;
 }
@@ -1120,6 +1131,8 @@ static void reorder(u8 tid, struct sk_buff *s, u64 pn)
 	if (at != ANX_REORDER_DROP)
 		b->behind = 0;
 	if (at == ANX_REORDER_DROP) {
+		if (((struct ieee80211_hdr *)(void *)s->data)->frame_control & 0x0800)
+			S.st.rx_twice++;
 		drop(s);				/* it came already, or too late */
 		return;
 	}
@@ -1371,6 +1384,7 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struc
 		return;
 	}
 	if ((h->seq_ctrl & 0x000f) || (fc & 0x0400)) {	/* a fragment: no access point of today sends them */
+		S.st.rx_pieces++;
 		drop(s);
 		return;
 	}
@@ -1390,6 +1404,7 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *sta, struc
 			return;
 		}
 		if ((fc & 0x0800) && S.last_sc[tid] == h->seq_ctrl) {	/* sent again because our Ack was lost [10.3.2.14] */
+			S.st.rx_twice++;
 			drop(s);
 			return;
 		}

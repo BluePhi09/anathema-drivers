@@ -8,7 +8,7 @@
 #ifndef RTW88_NAMES_H
 #define RTW88_NAMES_H
 #define RTW_LOG_NAME "rtw88"
-#define ANX_RTW_PROTECTS false			/* protected management frames and WPA3: not tried with these cards yet */
+#define ANX_RTW_PROTECTS false			/* WPA3 and protected management frames: the table in Rtw88Backend.cpp says which cards */
 #define rtw_sta_protect r88_rtw_sta_protect
 #define rtw_sta_set_mgmt_key r88_rtw_sta_set_mgmt_key
 #define rtw89_fw_images r88_rtw89_fw_images
@@ -46,6 +46,7 @@
 #define rtw_os_log r88_rtw_os_log
 #define rtw_os_now_ns r88_rtw_os_now_ns
 #define rtw_os_random r88_rtw_os_random
+#define rtw_os_machine r88_rtw_os_machine
 #define rtw_os_self r88_rtw_os_self
 #define rtw_os_sleep_us r88_rtw_os_sleep_us
 #define rtw_os_unlock r88_rtw_os_unlock

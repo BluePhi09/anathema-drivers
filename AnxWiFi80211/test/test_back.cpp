@@ -12,6 +12,7 @@
 #include "wifi_backend.h"
 #include "join_key.h"
 #include "anx_scan_plan.h"
+#include "anx_station_mac.h"
 #include "anx_back_to_strong.h"
 #include "anx_station_mac.h"
 #include "fatal.inc"
@@ -61,6 +62,7 @@ struct Card {
 	void abortScan() { aborted = true; }
 	int join(const WiFiJoinParams &p);
 	int disconnect(uint16_t r);
+	int setMacAddress(const uint8_t *) { return in ? kWiFiErrBusy : 0; }
 	void work();
 	void scanEnds();
 	void step(int left) { after(10, [this, left] { if (aborted || left <= 1) scanEnds(); else step(left - 1); }); }
@@ -80,6 +82,7 @@ struct AnxWiFiController {
 	Card card, *be = &card; Interface i, *iface = &i; IOTimerEventSource jt, lt, *joinTimer = &jt, *lqmTimer = &lt;
 	bool radioOn = true, scanActive = false, scanWaits = false, looking = false, moving = false, testJoined = false;
 	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
+	uint32_t backendLink = kLinkDown; bool oldLink = false; AnxStationMac stationMac; void joinBegins(); int giveStationMac();
 	uint64_t lookingMs = 0, movingMs = 0; uint32_t lqmCount = 0; WiFiStats lqmPrev{}; void *testCall = nullptr;
 	static void testLinkUpCall(void *, void *) {}
 	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0, curChannel = 0, lastChannel = 6;

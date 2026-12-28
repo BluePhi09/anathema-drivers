@@ -40,6 +40,7 @@ static void __rtw8723x_lck(struct rtw_dev *rtwdev)
 	u32 lc_cal;
 	u8 val_ctx, rf_val;
 	int ret;
+	ktime_t t;
 
 	val_ctx = rtw_read8(rtwdev, REG_CTX);
 	if ((val_ctx & BIT_MASK_CTX_TYPE) != 0)
@@ -50,10 +51,19 @@ static void __rtw8723x_lck(struct rtw_dev *rtwdev)
 
 	rtw_write_rf(rtwdev, RF_PATH_A, RF_CFGCH, RFREG_MASK, lc_cal | BIT_LCK);
 
+	t = ktime_get();
+	/* Anathema: FreeBSD gives the RTL8723BE 100 ms and doesn't look */
 	ret = read_poll_timeout(rtw_read_rf, rf_val, rf_val != 0x1,
-				10000, 1000000, false,
+				10000, rtwdev->chip->id == RTW_CHIP_TYPE_8723B ? 200000 : 1000000, false,
 				rtwdev, RF_PATH_A, RF_CFGCH, BIT_LCK);
-	if (ret)
+	if (rtwdev->chip->id == RTW_CHIP_TYPE_8723B) {
+		static int before = -1;		/* said once, and again when it changes: nobody has measured it on a real card */
+		if (before != !!ret) {
+			before = !!ret;
+			rtw_info(rtwdev, "calibration: the oscillator %s, %u ms\n", ret ? "did not finish, going on" : "finished",
+				 (u32)((ktime_get() - t) / 1000000));
+		}
+	} else if (ret)
 		rtw_warn(rtwdev, "failed to poll LCK status bit\n");
 
 	rtw_write_rf(rtwdev, RF_PATH_A, RF_CFGCH, RFREG_MASK, lc_cal);
@@ -250,7 +260,7 @@ static const u8 rtw8723x_txpwr_idx_table[] = {
 	0x2D, 0x2D, 0x2D, 0x2D, 0x2D, 0x02
 };
 
-static int __rtw8723x_read_efuse(struct rtw_dev *rtwdev, u8 *log_map)
+static int __rtw8723x_read_efuse(struct rtw_dev *rtwdev, u8 *log_map, u8 *phy_map)
 {
 	struct rtw_efuse *efuse = &rtwdev->efuse;
 	u8 *pwr = (u8 *)efuse->txpwr_idx_table;
@@ -260,6 +270,10 @@ static int __rtw8723x_read_efuse(struct rtw_dev *rtwdev, u8 *log_map)
 
 	map = (struct rtw8723x_efuse *)log_map;
 	efuse_debug_dump(rtwdev, map);
+	/* Anathema: seen on the RTL8723BE; blank fields get the defaults below */
+	if (rtwdev->chip->id == RTW_CHIP_TYPE_8723B && le16_to_cpu(map->rtl_id) != 0x8129)
+		rtw_warn(rtwdev, "the card's own settings are %s (%04x): it runs with general ones and may be weak or deaf\n",
+			 le16_to_cpu(map->rtl_id) == 0xffff ? "blank" : "damaged", le16_to_cpu(map->rtl_id));
 
 	efuse->rfe_option = 0;
 	efuse->rf_board_option = map->rf_board_option;
