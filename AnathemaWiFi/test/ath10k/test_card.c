@@ -594,13 +594,14 @@ static void test_wants(void)
 	static const struct { u32 says, units, size; bool good; } w[] = { { 1, 10, 1000, true }, { 1, 1, 1 << 20, true }, { 1, 1, 1u << 30, false }, { 1, 1, 0xffffffff, false },
 		{ 1, 0x40000001, 4, false }, { 1, 0xffffffff, 0xfffffffc, false }, { 1, 5, 0, false }, { 2, 10, 1000, false }, { 16, 10, 1000, false } };
 	for (u32 i = 0; i < ARRAY_SIZE(w); i++) {
+		u64 t0 = rtw_os_now_ns(); alarm(60);	/* each by itself: a refused start waits 10 s for the firmware, seven of them came close to 80 s */
 		memset(&card_sw, 0, sizeof card_sw); card_power_on();
 		card_sw.wants.says = w[i].says; card_sw.wants.units = w[i].units; card_sw.wants.size = w[i].size;
 		int r = rtw_sta_probe(NULL, 0x168c, card_type->id, card_type->subvendor, card_type->subdevice, &ev, NULL);	/* (probe() makes a sound card of it) */
-		printf("  %u requests, %u x %u bytes: probe %d\n", w[i].says, w[i].units, w[i].size, r);
+		printf("  %u requests, %u x %u bytes: probe %d after %u ms\n", w[i].says, w[i].units, w[i].size, r, ms_of(t0));
 		OK(w[i].good ? r == 0 : r < 0);
 		if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); }
-		gone(__LINE__);
+		gone(__LINE__); alarm(0);
 	}
 	memset(&card_sw, 0, sizeof card_sw); card_power_on();
 }
@@ -612,7 +613,7 @@ static void one_case(const char *c)
 	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
 	if (IS("nomem")) { test_nomem(); return; }
 	if (IS("refill")) { test_refill(); return; }
-	if (IS("wants")) { alarm(80); test_wants(); alarm(0); return; }
+	if (IS("wants")) { test_wants(); return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
 	if (IS("noboard")) { static struct card_type x; x = *card_type; x.subvendor = 0x1234; x.subdevice = 0x5678; card_type = &x; host_awaits = "subsystem-vendor=1234,subsystem-device=5678"; }
