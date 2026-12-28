@@ -178,7 +178,7 @@ struct Chip {
 		const u32 was = r.count(a) ? r[a] : 0;
 		{ char b[40]; snprintf(b, sizeof b, "%06x=%08x", a, v); wrote.push_back(b); }
 		for (u32 p = 0; p < 3; p++) if (guard & 1u << p && (v ^ was) & ofPipe(p, a)) say("pipe %u's register %05x: %08x -> %08x", p, a, was, v);
-		if ((a == 0x46040 || a == 0x46060) && v != was) for (int s = 0; s < 5; s++) if (sel(s) == (a == 0x46040 ? 4u : 5u)) say("PLL %05x changed while port %c points to it", a, 'A' + s);
+		if (a == 0x46040 || a == 0x46060) for (int s = 0; s < 5; s++) if (sel(s) == (a == 0x46040 ? 4u : 5u) && (v != was || r[0x64000 + 0x100 * (u32)s] & kOn)) say("PLL %05x written while port %c points to it", a, 'A' + s);
 		for (u32 s = 1; s < 4; s++) if (a == 0x46100 + 4 * s && v != was && r[0x64000 + 0x100 * s] & kOn) say("port %u's clock changed while it is on", s);
 		if (a == 0x44040) { r[a] = was & ~v; return; }
 		for (u32 i = 0; i < 3; i++) if (a == 0x45108 + 4 * i) {
@@ -363,6 +363,7 @@ static void memory()
 	p.plug(7);
 	CHECK(p.big(0, 297000) && p.big(1, 297000) && p.big(2, 297000) && p.all() && !p.said("stays as it is"), "three at 4K30\n%s", p.c.log.c_str());
 	CHECK(p.big(0, 533000) && p.big(1, 330000) && p.all(), "1160 MHz\n%s", p.c.log.c_str());
+	CHECK(p.big(2, 325000) && p.all() && !p.said("stays as it is"), "1188 MHz, the most\n%s", p.c.log.c_str());
 	const auto before = p.c.r;
 	for (int i = 0; i < 3; i++) CHECK(!p.big(2, 330000), "1193 MHz");
 	CHECK(p.c.r == before && p.said("memory is sure") == 1 && p.all(), "the mode before stays\n%s", p.c.log.c_str());
