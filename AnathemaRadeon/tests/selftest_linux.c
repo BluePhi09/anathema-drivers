@@ -27,6 +27,9 @@
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include "selftest.h"
+#include "../lkpi/xkpi_buffer.h"
+
+u_long xkpi_pages_live(void);	/* lkpi/lx_page.c */
 
 static void
 test_memory(void)
@@ -86,6 +89,7 @@ test_memory(void)
 		enum { MANY = 20000 };
 		struct page **many = kvmalloc(MANY * sizeof(*many), GFP_KERNEL | __GFP_ZERO);
 		int wrong = 0, n = 0;
+		vm_paddr_t pa = 0;
 
 		ST(many != NULL);
 		while (many != NULL && n < MANY && (many[n] = alloc_pages(GFP_KERNEL, 0)) != NULL)
@@ -94,9 +98,40 @@ test_memory(void)
 		for (i = 0; i < n; i++)
 			wrong += virt_to_page(page_address(many[i])) != many[i];
 		ST(wrong == 0);
+		if (n == MANY)
+			pa = page_to_phys(many[0]);
 		for (i = 0; i < n; i++)
 			__free_pages(many[i], 0);
+
+		/* a frame that had a page made on demand gives the same one again after it was ours for a while; the frame of the
+		 * last page freed usually comes back, and if none does there is nothing to see */
+		if (n == MANY) {
+			struct page *made = PHYS_TO_VM_PAGE(pa), *mine = NULL;
+
+			ST(made != NULL && page_to_phys(made) == pa && PHYS_TO_VM_PAGE(pa) == made);
+			for (n = 0; n < MANY && (many[n] = alloc_pages(GFP_KERNEL, 0)) != NULL; n++)
+				if (page_to_phys(many[n]) == pa)
+					mine = many[n];
+			printf("xkpi: the frame with a page made on demand %s\n", mine != NULL ? "came back" : "did not come back");
+			if (mine != NULL)
+				ST(PHYS_TO_VM_PAGE(pa) == mine);
+			while (n > 0)
+				__free_pages(many[--n], 0);
+			ST(PHYS_TO_VM_PAGE(pa) == made);
+		}
 		kvfree(many);
+	}
+
+	/* a buffer in one piece, as TTM gets it: the whole of it goes back by its first page */
+	{
+		struct page *pages[8];
+		u_long live = xkpi_pages_live();
+		size_t have = 0;
+
+		ST(xkpi_buffer_alloc(8, pages) != NULL && xkpi_pages_live() == live + 8);
+		ST(xkpi_buffer_handle(pages[0], &have) != NULL && have == 8 && xkpi_buffer_handle(pages[1], &have) == NULL);
+		xkpi_buffer_free(pages[0]);
+		ST(xkpi_pages_live() == live);
 	}
 }
 
