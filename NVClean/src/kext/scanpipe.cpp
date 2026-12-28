@@ -678,15 +678,24 @@ IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
     if (!task || task != theServer) rc = kIOReturnNotPrivileged;
     else if (!seq) rc = kIOReturnBadArgument;
     else {
-        // every screen gets the mark: which of them is handed the surface shows only later
+        // every screen gets the mark: which of them is handed the surface shows only later. But one of them must have shown it
+        // lately (AnaBusyMarks.h: nothing holds back a program that reads any other surface); a window is mostly on one alone
         uint32_t n = 0, marked = 0;
+        bool shown = !start;
+        for (int i = 0; !shown && i < SCAN_PIPES; i++) {
+            ScanPipe *p = pipes[i];
+            if (!p) continue;
+            IOLockLock(p->lock);
+            shown = p->busy.isShown(sid, mk_now_ns(), kBusyStaleNs);
+            IOLockUnlock(p->lock);
+        }
         for (int i = 0; i < SCAN_PIPES; i++) {
             ScanPipe *p = pipes[i];
             if (!p) continue;
             n++;
             IOLockLock(p->lock);
             if (!start) p->busy.remove(sid, seq);
-            else if (p->busy.add(sid, seq, mk_now_ns(), kBusyStaleNs)) marked |= 1u << i;
+            else if (shown && p->busy.put(sid, seq, mk_now_ns(), kBusyStaleNs)) marked |= 1u << i;
             else rc = kIOReturnNoResources;
             IOLockUnlock(p->lock);
         }

@@ -252,13 +252,16 @@ static void severalScreens(const void *server)
     scan_twin_gone(server);
     for (int i = 0; i < 4; i++) CHECK(!screens[i].twin);
 
-    /* marks: on every screen or on none */
+    /* marks: on every screen or on none; none for a surface no screen has shown, and one screen that has is enough */
+    CHECK(scan_busy(server, 7, 1, true) == kIOReturnNoResources);
+    for (int i = 0; i < 4; i++) CHECK(!p[i]->busy.busy(7, &(mark = 99), mk_now_ns(), kBusyStaleNs));
+    CHECK(!scan_surface_busy(p[1], 7, &(mark = 0)));
     CHECK(scan_busy(server, 7, 1, true) == kIOReturnSuccess);
     for (int i = 0; i < 4; i++) CHECK(scan_surface_busy(p[i], 7, &(mark = 0)) && mark == 1);
     CHECK(scan_busy(server, 7, 1, false) == kIOReturnSuccess);
     for (int i = 0; i < 4; i++) CHECK(!scan_surface_busy(p[i], 7, &(mark = 0)));
     IOLockLock(p[2]->lock);
-    for (uint32_t i = 0; i < 64; i++) CHECK(p[2]->busy.add(9, 100 + i, mk_now_ns(), kBusyStaleNs));
+    for (uint32_t i = 0; i < 64; i++) CHECK(p[2]->busy.put(9, 100 + i, mk_now_ns(), kBusyStaleNs));
     IOLockUnlock(p[2]->lock);
     CHECK(scan_busy(server, 7, 2, true) == kIOReturnNoResources);
     for (int i = 0; i < 4; i++) CHECK(!scan_surface_busy(p[i], 7, &(mark = 0)));

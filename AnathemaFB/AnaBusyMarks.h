@@ -43,7 +43,11 @@ struct AnaBusyMarks {
 	// false: not a surface of the display, or no room (the caller waits for its GPU instead)
 	bool add(uint32_t sid, uint64_t seq, uint64_t now, uint64_t stale)
 	{
-		if (!isShown(sid, now, stale)) return false;
+		return isShown(sid, now, stale) && put(sid, seq, now, stale);
+	}
+	// without asking whether it is shown: for a driver with marks per display, where another display has shown it. false: no room
+	bool put(uint32_t sid, uint64_t seq, uint64_t now, uint64_t stale)
+	{
 		for (uint32_t i = 0; i < kN; i++)
 			if (!live(i, now, stale)) {
 				m[i] = {sid, seq, now};
