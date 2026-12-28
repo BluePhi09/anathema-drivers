@@ -28,6 +28,7 @@ build() { # build TREE CARD: OUT/t
 		for f in $(ls src/ath9k/hal/ah.c src/ath9k/hal/ah_regdomain.c src/ath9k/hal/ar9300/*.c src/ath9k/ath9k_hal_glue.c | grep -v '_sim.c\|tx99\|raw_adc\|txbf\|_mci.c\|_aic.c\|spectral\|_radar.c\|_paprd.c'); do add "$D" $f; done
 		for f in $S/rtw89_lnx.c test/rtw89/os_host.c src/ath9k/ath9k_{drv,rate}.c test/ath9k/test_card.c; do add "$N" $f; done ;;
 	esac
+	for f in crypto/{aes,ccmp,cmac,sha2} wpa/pmf; do add "-Isrc/crypto" src/$f.c; done # the glue seals management frames itself
 	add "" test/host/unset.c
 	xargs -P "${J:-6}" -I% sh -c '% || exit 255' < "$O/list" && nice -n 39 clang $M "$O"/*.o $L -lpthread -o "$O/t"; }
 one() { # one CARD VARIANT; exit code 0: every byte written, the card content
