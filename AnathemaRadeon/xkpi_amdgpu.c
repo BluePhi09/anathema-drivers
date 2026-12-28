@@ -13,6 +13,7 @@
 #include "xb/xb.h"
 #include "lkpi/xkpi_steps.h"
 #include "xkpi_chip.h"
+#include "xkpi_guard_read.h"
 #include "xkpi_smu_rules.h"
 
 int xkpi_init(int verbose);
@@ -335,6 +336,7 @@ xkpi_main(void *dev, const char *mode)
 	}
 	pause("radeon", 3 * hz);	/* amdgpu's delayed init work runs the IB tests after 2 s */
 	xkpi_trace_end();
+	screens_kept = picture_whole = gate_open = 0;
 	summary();
 	picture_whole = !unload && xkpi_guard_check("after the stage");
 	if (unload)
@@ -345,7 +347,8 @@ xkpi_main(void *dev, const char *mode)
 		xkpi_guard_check("after unload");
 	}
 	/* radeonapps=1 (or 2, no check of who asks): programs may use the GPU from here on (AnathemaRadeon.cpp's user client, xkpi_gate.c) */
-	if (!unload && (xb_boot_arg("radeonapps", any, sizeof(any)) > 0 ? any[0] == '1' || any[0] == '2' : xkpi_apps_default)) {
+	if (xkpi_guard_can_submit(screens_kept, picture_whole, unload) &&
+	    (xb_boot_arg("radeonapps", any, sizeof(any)) > 0 ? any[0] == '1' || any[0] == '2' : xkpi_apps_default)) {
 		xkpi_step("apps");
 		r = gate_open = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
 		/* the copy engine also takes the desktop's frames to the screens (xkpi_present.c). radeonpresent=0: the processor does */
