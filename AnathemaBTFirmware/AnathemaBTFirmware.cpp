@@ -8,7 +8,8 @@
  *    anew. It comes back as a standard Bluetooth controller, which start() then lets go.
  * The bytes on the wire are btfw*.c, tested on the host; here is only what IOKit wants.
  *
- * It also takes a finished adapter away from the service before a sleep in which the port would lose it (btsleep.h).
+ * It also takes a finished adapter away from the service before a sleep in which the port would lose it (btsleep.h), and
+ * ends an idle service once that leaves an adapter unopened (btwatch.h).
  *
  * Who closes: the thread that loads, or didTerminate() when the device goes away. Closing makes every transfer return, so
  * nobody waits for anybody; the thread keeps this object, the device and the pipes alive until it has ended. */
@@ -28,12 +29,20 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include <kern/clock.h>
 #include <kern/thread.h>
 #include <libkern/OSKextLib.h>
+#include <sys/fcntl.h>
+#include <sys/proc.h>
+#include <sys/signal.h>
+#include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/vnode.h>
 #include "../shared/anx_off.h"
 #include "../shared/fw_file.h"
 #include "btfw.h"
 #include "btid.h"
 #include "btname.h"
 #include "btsleep.h"
+#include "btswitch.h"
+#include "btwatch.h"
 
 #define LOG(fmt, ...) IOLog("AnathemaBTFirmware: " fmt "\n", ##__VA_ARGS__)
 
@@ -104,19 +113,29 @@ static struct btsleep gSleep;
 static IOUSBHostDevice *gOut;           /* the adapter the service has, retained: one at a time, the service takes one */
 static bool gGuard, gPull, gPulling;    /* the thread below runs; it shall take gOut away; it is at it */
 static void *gAck;                      /* macOS waits for that with the sleep */
+static bool gSleeping, gWatching;       /* neither was switched off */
+static uint64_t gUp;                    /* the last sleep ended then, 0: none yet */
+static bool gDown;                      /* macOS is going down */
 enum { kAckMs = 5000, kPullMs = 2500, kGuardMs = 60000 };
 
 /* told twice: with everyone (`last` null), when a sleep can still be called off, and with the priority clients, when it can't */
 static IOReturn sleepHeard(void *last, void *, UInt32 type, IOService *, void *arg, vm_size_t)
 {
+	if (type == kIOMessageSystemWillPowerOff || type == kIOMessageSystemWillRestart) {
+		IOLockLock(gPastLock);
+		gDown = true;
+		IOLockUnlock(gPastLock);
+	}
 	if (type != kIOMessageSystemWillSleep && type != kIOMessageSystemWillNotSleep && type != kIOMessageSystemHasPoweredOn)
 		return kIOReturnUnsupported;
 	IOLockLock(gPastLock);
 	bool there = gOut && !gOut->isInactive();
-	if (type != kIOMessageSystemWillSleep)
+	if (type != kIOMessageSystemWillSleep) {
 		btsleep_up(&gSleep, type == kIOMessageSystemHasPoweredOn, there);
+		gUp = nowMs();
+	}
 	else if (gGuard)
-		btsleep_down(&gSleep, there, nowMs());
+		btsleep_down(&gSleep, there && gSleeping, nowMs());
 	if (type == kIOMessageSystemWillSleep && gGuard && last && arg) {
 		if (btsleep_take(&gSleep, true, nowMs()))
 			gPull = true;
@@ -156,6 +175,151 @@ static void takeAway(IOUSBHostDevice *d)
 	LOG("adapter %s before the sleep, %llu ms", d->isInactive() ? "taken away" : "still there", nowMs() - t);
 }
 
+/* ---- an adapter nobody uses (btwatch.h) ---- */
+
+static struct btwatch gWatch;           /* under gPastLock, about gOut */
+
+static int servicePid()                 /* it keeps a client open there, with or without an adapter; 0: it doesn't run */
+{
+	int pid = 0;
+	OSDictionary *m = IOService::serviceMatching("IOBluetoothHCIController");
+	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+	while (OSObject *o = it && !pid ? it->getNextObject() : nullptr) {
+		auto *s = OSDynamicCast(IOService, o);
+		OSIterator *in = s ? s->getClientIterator() : nullptr;
+		while (OSObject *c = in && !pid ? in->getNextObject() : nullptr) {
+			auto *e = OSDynamicCast(IORegistryEntry, c);
+			OSObject *by = e ? e->copyProperty("IOUserClientCreator") : nullptr;
+			OSString *t = OSDynamicCast(OSString, by);
+			if (t)
+				pid = btname_service(t->getCStringNoCopy());
+			OSSafeReleaseNULL(by);
+		}
+		OSSafeReleaseNULL(in);
+	}
+	OSSafeReleaseNULL(it);
+	OSSafeReleaseNULL(m);
+	return pid;
+}
+
+extern "C" vnode_t proc_getexecutablevnode(proc_t p);   /* XNU bsd/kern/kern_proc.c: with an iocount, for vnode_put() */
+
+/* ends the service `pid`, and only that: a name anybody can take, so it must run Apple's file on the sealed system volume,
+ * have been started by launchd, and be no other than the one that has the Bluetooth driver open (servicePid()). A normal
+ * SIGTERM; launchd starts it again. The reference keeps the number from going to another process meanwhile */
+static bool endService(int pid)
+{
+	char path[64] = "";
+	int len = sizeof path;
+	proc_t p = pid > 1 ? proc_find(pid) : nullptr;
+	if (!p)
+		return false;
+	vnode_t v = proc_getexecutablevnode(p);
+	bool is = v && !vn_getpath(v, path, &len) && !strcmp(path, "/usr/sbin/bluetoothd") && proc_ppid(p) == 1 && servicePid() == pid;
+	if (v)
+		vnode_put(v);
+	if (is)
+		proc_signal(pid, SIGTERM);
+	else
+		LOG("process %d (%s) is not the Bluetooth service, left alone", pid, path);
+	proc_rele(p);
+	return is;
+}
+
+/* btswitch.h. A file that is there and can't be read is no yes */
+static enum btswitch userSwitch()
+{
+	vfs_context_t c = vfs_context_create(nullptr);
+	if (!c)
+		return BTSWITCH_UNKNOWN;
+	vnode_t v = nullptr;
+	int e = vnode_open(BTSWITCH_FILE, FREAD | O_NOFOLLOW | O_NONBLOCK, 0, 0, &v, c);
+	enum btswitch is = e == ENOENT ? BTSWITCH_UNSET : BTSWITCH_UNKNOWN;
+	auto *b = e ? nullptr : (uint8_t *)IOMallocData(BTSWITCH_MAX);
+	if (b && vnode_vtype(v) == VREG) {
+		int left = 0;
+		e = vn_rdwr(UIO_READ, v, (caddr_t)b, BTSWITCH_MAX, 0, UIO_SYSSPACE, 0, vfs_context_ucred(c), &left, vfs_context_proc(c));
+		if (!e && left > 0 && left <= BTSWITCH_MAX)     /* 0: longer than we read */
+			is = btswitch_read(b, BTSWITCH_MAX - left);
+	}
+	if (b)
+		IOFreeData(b, BTSWITCH_MAX);
+	if (v)
+		vnode_close(v, FREAD, c);
+	vfs_context_rele(c);
+	return is;
+}
+
+static uint64_t serviceAge(int pid)
+{
+	struct timeval then = {}, t;
+	proc_t p = pid > 1 ? proc_find(pid) : nullptr;
+	if (!p)
+		return 0;
+	int e = proc_starttime(p, &then);
+	proc_rele(p);
+	microtime(&t);
+	return e || t.tv_sec <= then.tv_sec ? 0 : (uint64_t)(t.tv_sec - then.tv_sec) * 1000;
+}
+
+/* who has the device to himself: "pid N, NAME" for a program */
+static bool openedBy(IOUSBHostDevice *d, bool service)
+{
+	OSObject *o = d->copyProperty(kUSBHostPropertyExclusiveOwner);
+	OSString *t = OSDynamicCast(OSString, o);
+	bool is = t && (service ? btname_service(t->getCStringNoCopy()) != 0 : strncmp(t->getCStringNoCopy(), "AnathemaBT", 10) != 0);
+	OSSafeReleaseNULL(o);
+	return is;
+}
+
+static bool usesAnother(IOUSBHostDevice *d)
+{
+	bool is = false;
+	OSDictionary *m = IOService::serviceMatching("IOUSBHostDevice");
+	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
+	while (OSObject *o = it && !is ? it->getNextObject() : nullptr) {
+		auto *e = OSDynamicCast(IOUSBHostDevice, o);
+		is = e && e != d && openedBy(e, true);
+	}
+	OSSafeReleaseNULL(it);
+	OSSafeReleaseNULL(m);
+	return is;
+}
+
+static void watch(IOUSBHostDevice *d)
+{
+	int pid = servicePid();
+	bool open = openedBy(d, false), other = !open && usesAnother(d);
+	uint64_t age = serviceAge(pid);
+	IOLockLock(gPastLock);
+	auto look = [&] {               /* under the lock: sleep and shutdown are told under it */
+		if (gOut != d || d->isInactive())
+			return BTWATCH_WAIT;
+		bool calm = !gDown && !gSleep.asleep && (!gUp || nowMs() - gUp >= BTWATCH_WOKE_MS);
+		return btwatch_look(&gWatch, nowMs(), open, other, !calm, pid, age);
+	};
+	enum btwatch_next n = look();
+	bool tried = gWatch.tried, was = gWatch.off;
+	uint64_t ms = nowMs() - gWatch.last;
+	IOLockUnlock(gPastLock);
+	if (n == BTWATCH_USED && tried)
+		LOG("the adapter is used, %llu ms after the Bluetooth service was ended", ms);
+	else if (n == BTWATCH_UNUSED)
+		LOG("the adapter is still not used, left as it is");
+	if (n != BTWATCH_ASK)
+		return;
+	enum btswitch sw = userSwitch();
+	open = openedBy(d, false), other = !open && usesAnother(d);     /* reading may have taken its time */
+	IOLockLock(gPastLock);
+	bool end = look() == BTWATCH_ASK && btwatch_may(&gWatch, nowMs(), sw == BTSWITCH_ON || sw == BTSWITCH_UNSET);
+	bool off = gWatch.off;
+	IOLockUnlock(gPastLock);
+	if (off && !was)
+		LOG("nobody uses the adapter: %s, left alone", sw == BTSWITCH_OFF ? "Bluetooth is switched off" : "can't tell whether Bluetooth is switched off");
+	if (end && endService(pid))
+		LOG("nobody uses the adapter: Apple's Bluetooth service (pid %d, runs for %llu s) is ended once, launchd starts it again", pid, age / 1000);
+}
+
 /* runs while the service has an adapter, and a minute longer; the kext stays loaded that long */
 static void guard(void *, wait_result_t)
 {
@@ -184,6 +348,15 @@ static void guard(void *, wait_result_t)
 			IOLockLock(gPastLock);
 			continue;
 		}
+		if (gOut && gWatching && !gWatch.over) {
+			d->retain();
+			IOLockUnlock(gPastLock);
+			watch(d);
+			d->release();
+			IOLockLock(gPastLock);
+			if (gPull || gOut != d || d->isInactive())
+				continue;
+		}
 		if (gOut || gSleep.asleep)
 			none = 0;
 		else if (!none)
@@ -191,7 +364,7 @@ static void guard(void *, wait_result_t)
 		else if (nowMs() - none > kGuardMs)
 			break;
 		uint64_t end;
-		clock_interval_to_deadline(gSleep.pending ? 200 : gOut ? 30000 : 5000, kMillisecondScale, &end);
+		clock_interval_to_deadline(gSleep.pending ? 200 : gOut && gWatching && !gWatch.over ? 1000 : gOut ? 30000 : 5000, kMillisecondScale, &end);
 		IOLockSleepDeadline(gPastLock, &gSleep, end, THREAD_UNINT);
 	}
 	gGuard = false;                 /* from here sleepHeard() asks for nothing */
@@ -209,14 +382,26 @@ static void guard(void *, wait_result_t)
 	addWorker(-1);
 }
 
-/* before the service may look at it */
-static void given(IOUSBHostDevice *d)
+/* before the service may look at it. `ours`: we handed it over. One whose own number the service knows is never in our hands,
+ * but pulled and plugged in it is overlooked just the same: it is only watched, a sleep stays as it is for it, and it never
+ * takes the place of another adapter (nor its own a second time: matching may ask more than once) */
+static void given(IOUSBHostDevice *d, bool ours)
 {
-	if (anxOff("btsleep"))
+	bool sleep = ours && !anxOff("btsleep"), look = !anxOff("btwatch");
+	if (!sleep && !look)
 		return;
 	d->retain();
 	IOLockLock(gPastLock);
-	btsleep_given(&gSleep);
+	if (!ours && gOut && !gOut->isInactive()) {
+		IOLockUnlock(gPastLock);
+		d->release();
+		return;
+	}
+	gSleeping = sleep;
+	gWatching = look;
+	btwatch_new(&gWatch);
+	if (ours)
+		btsleep_given(&gSleep);
 	IOUSBHostDevice *old = gOut;
 	gOut = d;
 	bool first = !gGuard;
@@ -467,8 +652,11 @@ IOService *AnathemaBTFirmware::probe(IOService *provider, SInt32 *score)
 		return nullptr;
 	/* the personalities for a class are there for Realtek's and MediaTek's own ids, the others have one each */
 	uint16_t vendor = OSSwapLittleToHostInt16(dd->idVendor);
-	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek)
+	if (getProperty("AnathemaOwnIdsOnly") && vendor != kVendorRealtek && vendor != kVendorMediaTek) {
+		if (btid_untouched(vendor) && !d->getProperty(kReady) && !anxOff("btfirmware"))
+			given(d, false);
 		return nullptr;
+	}
 	if (getProperty("AnathemaLookInside") && vendor != kVendorMediaTek)
 		return nullptr;         /* this personality is offered every device with several functions, webcams too */
 	if (getProperty("AnathemaLookInside") && !bluetoothFirst(d)) {
@@ -639,28 +827,6 @@ static void namesBack(IOUSBHostDevice *d)
 	OSSafeReleaseNULL(own[1]);
 }
 
-static bool serviceRuns()               /* it keeps a client open there, with or without an adapter */
-{
-	bool is = false;
-	OSDictionary *m = IOService::serviceMatching("IOBluetoothHCIController");
-	OSIterator *it = m ? IOService::getMatchingServices(m) : nullptr;
-	while (OSObject *o = it && !is ? it->getNextObject() : nullptr) {
-		auto *s = OSDynamicCast(IOService, o);
-		OSIterator *in = s ? s->getClientIterator() : nullptr;
-		while (OSObject *c = in && !is ? in->getNextObject() : nullptr) {
-			auto *e = OSDynamicCast(IORegistryEntry, c);
-			OSObject *by = e ? e->copyProperty("IOUserClientCreator") : nullptr;
-			OSString *t = OSDynamicCast(OSString, by);
-			is = t && btname_service(t->getCStringNoCopy());
-			OSSafeReleaseNULL(by);
-		}
-		OSSafeReleaseNULL(in);
-	}
-	OSSafeReleaseNULL(it);
-	OSSafeReleaseNULL(m);
-	return is;
-}
-
 static void nameWatch(void *p, wait_result_t)
 {
 	auto *d = (IOUSBHostDevice *)p;
@@ -669,7 +835,7 @@ static void nameWatch(void *p, wait_result_t)
 	while ((n = btname_next(d->isInactive(), stored(0), stored(1), ran)) == BTNAME_WAIT) {
 		IOSleep(500);
 		ms = nowMs();
-		ran = btname_ran(ran, serviceRuns(), ms - last);
+		ran = btname_ran(ran, servicePid() != 0, ms - last);
 		last = ms;
 	}
 	ms = nowMs() - t;
@@ -865,7 +1031,7 @@ bool AnathemaBTFirmware::start(IOService *provider)
 			remember({ location, ids, 0, 0, 0 });
 			showAs();
 			nameAs();
-			given(dev);
+			given(dev, true);
 		}
 		giveBack();
 		super::stop(provider);
@@ -993,7 +1159,7 @@ void AnathemaBTFirmware::work()
 		dev->setProperty(kReady, kOSBooleanTrue);
 		showAs();
 		nameAs();
-		given(dev);
+		given(dev, true);
 		giveBack();
 		if (!endLoad() && terminate(kIOServiceSynchronous))
 			dev->registerService();
