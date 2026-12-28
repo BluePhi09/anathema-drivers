@@ -102,7 +102,7 @@ static inline int dw_transfer(DWBus *b, const uint8_t *w, size_t wn, uint8_t *r,
         if (sent == total && got == rn && !(dw_r(b, DW_STATUS) & 1)) return 1;
         const uint32_t before = moved ? 0 : waited;
         waited = moved ? 0 : dw_wait(b, waited);
-        all += moved ? DW_SPIN_US : waited - before;
+        all += moved ? (uint32_t)DW_SPIN_US : waited - before;
     }
     b->stuck = true;
     return 0;
@@ -137,7 +137,7 @@ static inline int pause_read(BusPause *p, BusAnswer answer) {
     p->stuck += answer == kBusStuck;
     p->lost |= answer != kBusRefuses;
     if (++p->run < kPauseTries) return 0;
-    p->ms = p->ms ? p->ms * 2 : kPauseFirstMs;
+    p->ms = p->ms ? p->ms * 2 : (uint32_t)kPauseFirstMs;
     if (p->ms > most) p->ms = most;
     if (p->run == kPauseTries) return ++p->silences <= kPauseSays ? kPauseSay : 0;
     /* 0xffff for a length: nobody is listening there. Refusals and a stuck bus would not take the commands */
