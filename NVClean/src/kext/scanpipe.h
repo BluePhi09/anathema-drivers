@@ -19,6 +19,11 @@ void scan_look(ScanPipe *p, uint32_t *points);
 // The pipe is over in this start: the first surface goes back onto the screen, the one the framebuffer's aperture shows and a plain desktop
 // draws into, and no frame is shown any more. false: the card does not do it, so what is drawn from here on would not be seen.
 bool scan_home(ScanPipe *p);
+// Another size of the lit surface. scan_rest: the first surface is on the screen and no frame is copied until scan_resume; false: the card does
+// not do it. The newest frame waits meanwhile. scan_resize: between the two.
+bool scan_rest(ScanPipe *p);
+void scan_resize(ScanPipe *p, uint32_t width, uint32_t height, uint32_t pitch);
+void scan_resume(ScanPipe *p);
 bool scan_begun(ScanPipe *p);                       // a picture that is not just black has been shown: the login screen
 void scan_release(ScanPipe *p);
 IOReturn scan_events(ScanPipe *p, AnaScanoutEventFn *fn, void *arg);

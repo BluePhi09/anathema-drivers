@@ -56,6 +56,35 @@ template <class F> struct ScanQ {
     }
 };
 
+// The frames that were late, each counted once: the accelerator asks about one again and again. For the log, which gets the first kSay of
+// them one by one and after that one a minute.
+struct ScanLate {
+    static const uint64_t kSay = 5, kEvery = 60000000000ULL;
+    uint64_t seq, givenUp, shown, worstNs, saidAt;
+    bool say(uint64_t now)
+    {
+        if (givenUp + shown > kSay && now - saidAt < kEvery) return false;
+        saidAt = now;
+        return true;
+    }
+    // frame s was called done before it was on the screen. true: the first time it is said
+    bool giveUp(uint64_t s)
+    {
+        if (s <= seq) return false;
+        seq = s;
+        givenUp++;
+        return true;
+    }
+    // a frame is on the screen ns after it came. true: that was late
+    bool show(uint64_t ns)
+    {
+        if (ns < kScanGiveUpNs) return false;
+        shown++;
+        if (ns > worstNs) worstNs = ns;
+        return true;
+    }
+};
+
 // 'BGRA', 'BGRX' and 0 (CoreDisplay's unnamed 32-bit format) as they are; 'l10r' and 'w30r' (ARGB2101010) cut to 8 bits
 static inline bool scan_ten(uint32_t fmt) { return fmt == 0x6c313072u || fmt == 0x77333072u; }
 static inline bool scan_format(uint32_t fmt) { return fmt == 0x42475241u || fmt == 0x42475258u || !fmt || scan_ten(fmt); }

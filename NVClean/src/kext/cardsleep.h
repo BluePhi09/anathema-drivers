@@ -47,6 +47,19 @@ template <class Io> struct CardSleep {
     // Somebody else's question to the card (plugWatch: is there a monitor?). One that is stopped, away or lost is not asked: false.
     template <class Ask> bool asks(Ask ask) const { return state == kCardAwake && ask(); }
 
+    // plugWatch's round. Lighting a monitor and telling macOS of it are one, with the gate held that a sleep holds from one end to the
+    // other: a sleep takes the surface away, and a wake shows a new one, which tell() must not undo. true: one was lit.
+    // Watch: bool look(), bool gated(what), bool leaving(), bool light(), void tell()
+    template <class Watch> bool monitors(Watch &w) const
+    {
+        if (!asks([&w] { return w.look(); })) return false;
+        return w.gated([this, &w] {
+            if (w.leaving() || !asks([&w] { return w.light(); })) return false;
+            w.tell();
+            return true;
+        });
+    }
+
     // true: the display is lit again
     bool up(Io &io)
     {

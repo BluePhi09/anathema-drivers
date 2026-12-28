@@ -52,6 +52,16 @@ static bool desktopCard;                 // offerPipe, for the whole start
 int mk_desktop_offered(void) { return desktopOffered; }
 bool nvc_desktop_card(void) { return desktopCard; }
 static IOPCIDevice *desktopPci;         // retained for good: a connection may ask at any time
+void nvc_link_now(uint32_t *gen, uint32_t *lanes)
+{
+    *gen = *lanes = 0;
+    IOByteCount at = 0;
+    if (!desktopPci || !desktopPci->extendedFindPCICapability(kIOPCICapabilityIDPCIExpress, &at) || !at) return;
+    const uint16_t s = desktopPci->configRead16((IOByteCount)at + 0x12);      // Link Status
+    if (s == 0xffff) return;                                    // it doesn't answer
+    *gen = s & 15;
+    *lanes = s >> 4 & 63;
+}
 extern "C" int nvc_fw_needs_files(int family);
 extern "C" int nvc_fw_preload(int family);
 extern "C" int nvc_desktop_by_default(int family);
@@ -66,12 +76,15 @@ struct Mode {
 class NVCleanFB : public IOFramebuffer {
     OSDeclareDefaultStructors(NVCleanFB)
     friend struct SleepIo;
+    friend struct PlugIo;
     struct State {
         IOPCIDevice *pci;
         nvc_gpu_desc desc;
         NVCleanGPU *gpu;
-        Mode boot, native;
-        IODisplayModeID cur;
+        Mode boot, native;              // native: what is lit now
+        IODisplayModeID cur;            // kBootMode until then
+        nvc_modelist *list;             // what may be chosen, and every number given; changed as cur is
+        nvc_display now;
         uint8_t edid[512];
         uint32_t edidLen;
         bool offerPipe;                 // the desktop is to be drawn on the card
@@ -99,8 +112,11 @@ class NVCleanFB : public IOFramebuffer {
         volatile bool looking;          // comeBack runs
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
-    const Mode &mode(IODisplayModeID id) const { return id == kNativeMode ? s->native : s->boot; }
-    bool validMode(IODisplayModeID id) const { return id == s->cur; }
+    static void fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys);
+    const nvc_listed *listed(IODisplayModeID id) const { return s->cur == kBootMode ? nullptr : modes_find(s->list, id); }
+    Mode mode(IODisplayModeID id) const;
+    bool validMode(IODisplayModeID id) const { return id == s->cur || listed(id); }
+    void modeAgain(uint32_t w, uint32_t h, uint32_t mhz);
     // IOFramebuffer's connection-change handler, which it hands us through registerForInterruptType
     IOFBInterruptProc connectProc;
     OSObject *connectTarget;
@@ -110,6 +126,7 @@ class NVCleanFB : public IOFramebuffer {
     void displayUp(const nvc_display &d);
     void displayChanged();
     void tellFamily(IOIndex event, bool there);
+    void monitorCame(const nvc_display &d);
     void offerDisplay(const nvc_display &d);
     void offerCard(const char *when);
     void nameAccelerator();
@@ -145,8 +162,8 @@ public:
     IODeviceMemory *getApertureRange(IOPixelAperture aperture) override;
     IODeviceMemory *getVRAMRange() override;
     const char *getPixelFormats() override { return IO32BitDirectPixels "\0"; }
-    IOItemCount getDisplayModeCount() override { return 1; }
-    IOReturn getDisplayModes(IODisplayModeID *ids) override { ids[0] = s->cur; return kIOReturnSuccess; }
+    IOItemCount getDisplayModeCount() override;
+    IOReturn getDisplayModes(IODisplayModeID *ids) override;
     IOReturn getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info) override;
     UInt64 getPixelFormatsForDisplayMode(IODisplayModeID, IOIndex) override { return 0; }
     IOReturn getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
@@ -261,6 +278,8 @@ bool NVCleanFB::start(IOService *provider)
     if (!pci) return false;
     s = (State *)IOMallocZero(sizeof(State));
     if (!s) return false;
+    s->list = (nvc_modelist *)IOMallocZero(sizeof(nvc_modelist));
+    if (!s->list) return false;
     s->pci = pci;
     if (!nvc_check_device(pci, &s->desc)) return false;
     // The driver never moves a BAR: where macOS's PCI layer put them is where they stay. A BAR outside the host
@@ -416,8 +435,31 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
     fb->release();
 }
 
+struct PlugIo {
+    NVCleanFB *fb;
+    nvc_display *d;
+    uint64_t worst;                 // the longest look so far, ns
+    bool look()
+    {
+        const uint64_t t0 = mk_now_ns();
+        const int found = nvc_display_look(d, 0, fb->s->now.shown.mhz);     // a monitor that comes back keeps the rate that was chosen
+        const uint64_t took = mk_now_ns() - t0;
+        if (took > worst + worst / 2) { worst = took; mk_log("looking at the monitors took %llu us", took / 1000); }
+        return found;
+    }
+    template <class Do> bool gated(Do go)
+    {
+        const auto run = [](OSObject *, void *a, void *, void *, void *) -> IOReturn { return (*(Do *)a)() ? kIOReturnSuccess : kIOReturnNotReady; };
+        IOWorkLoop *gate = fb->getControllerWorkLoop();         // none: not opened yet
+        return (gate ? gate->runAction(run, fb, &go) : run(fb, &go, nullptr, nullptr, nullptr)) == kIOReturnSuccess;
+    }
+    bool leaving() { return fb->s->stopped; }
+    bool light() { return nvc_display_light(d) == 0; }
+    void tell() { fb->monitorCame(*d); }
+};
+
 // Monitors that are switched on or plugged in later, and one that was pulled and comes back: they get the picture there is, in the size it has.
-// NVKMS reports a change. In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
+// NVKMS reports a change (nvc_display_wait: once it is quiet again). In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
 // nothing moves, as reading a monitor's EDID holds up the flips.
 void NVCleanFB::plugWatch(void *ctx)
 {
@@ -433,24 +475,10 @@ void NVCleanFB::plugWatch(void *ctx)
             if (n != scan_shown(s->pipe)) continue;
         }
         if (s->stopped) break;
-        const uint64_t t0 = mk_now_ns();
-        const int found = s->sleep.asks([d] { return nvc_display_look(d, 0) != 0; });
-        const uint64_t took = mk_now_ns() - t0;
-        if (took > worst + worst / 2) { worst = took; mk_log("looking at the monitors took %llu us", took / 1000); }
-        if (!found) continue;
-        // with the gate held: a sleep takes the surface away, and a wake shows a new one, which displayUp must not undo
-        auto light = [](OSObject *o, void *a, void *, void *, void *) -> IOReturn {
-            NVCleanFB *fb = (NVCleanFB *)o;
-            State *s = fb->s;
-            nvc_display *d = (nvc_display *)a;
-            if (s->stopped || !s->sleep.asks([d] { return nvc_display_light(d) == 0; })) return kIOReturnNotReady;
-            const bool other = d->edid_len != s->edidLen || memcmp(d->edid, s->edid, d->edid_len);
-            fb->displayUp(*d);
-            if (other) fb->displayChanged();
-            return kIOReturnSuccess;
-        };
-        IOWorkLoop *gate = fb->getControllerWorkLoop();
-        if ((gate ? gate->runAction(light, fb, d) : light(fb, d, nullptr, nullptr, nullptr)) != kIOReturnSuccess) continue;
+        PlugIo io = { fb, d, worst };
+        const bool lit = s->sleep.monitors(io);
+        worst = io.worst;
+        if (!lit) continue;
         persist_lit(d->mode.width, d->mode.height, d->mode.refresh_mhz);
         mk_console("nvclean: a monitor came: %ux%u lit on the NVIDIA card", d->mode.width, d->mode.height);
     }
@@ -458,25 +486,67 @@ void NVCleanFB::plugWatch(void *ctx)
     fb->release();
 }
 
+// With the gate held, like the lighting before it (CardSleep::monitors).
+void NVCleanFB::monitorCame(const nvc_display &d)
+{
+    const bool other = d.edid_len != s->edidLen || memcmp(d.edid, s->edid, d.edid_len);
+    displayUp(d);
+    if (other) displayChanged();
+}
+
+void NVCleanFB::fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys)
+{
+    n.w = m.width; n.h = m.height; n.pitch = pitch; n.phys = phys;
+    n.refreshMilliHz = m.refresh_mhz; n.pclkKHz = m.pclk_khz;
+    n.hActive = m.h_active; n.hBlank = (uint16_t)(m.h_total - m.h_active);
+    n.hSyncOff = (uint16_t)(m.h_sync_start - m.h_active);
+    n.hSyncW = (uint16_t)(m.h_sync_end - m.h_sync_start);
+    n.vActive = m.v_active; n.vBlank = (uint16_t)(m.v_total - m.v_active);
+    n.vSyncOff = (uint16_t)(m.v_sync_start - m.v_active);
+    n.vSyncW = (uint16_t)(m.v_sync_end - m.v_sync_start);
+    n.hSyncPos = m.h_sync_pos; n.vSyncPos = m.v_sync_pos;
+}
+
+// Every mode's picture lies at the start of the same memory.
+Mode NVCleanFB::mode(IODisplayModeID id) const
+{
+    if (id == kBootMode) return s->boot;
+    const nvc_listed *l = id == s->cur ? nullptr : listed(id);
+    if (!l) return s->native;
+    Mode m = {};
+    nvc_mode told = {};
+    modes_tell(&told, l->w, l->h, &l->t);
+    fill(m, told, l->pitch, s->native.phys);
+    return m;
+}
+
+// After a sleep the card starts with the monitor's own choice.
+void NVCleanFB::modeAgain(uint32_t w, uint32_t h, uint32_t mhz)
+{
+    const nvc_listed *l = modes_lit(s->list, w, h, mhz);
+    if (l && l->id != s->cur) setDisplayMode(l->id, 0);
+}
+
 void NVCleanFB::displayUp(const nvc_display &d)
 {
-    Mode &n = s->native;
-    n.w = d.mode.width; n.h = d.mode.height; n.pitch = d.pitch; n.phys = d.phys;
-    n.refreshMilliHz = d.mode.refresh_mhz; n.pclkKHz = d.mode.pclk_khz;
-    n.hActive = d.mode.h_active; n.hBlank = (uint16_t)(d.mode.h_total - d.mode.h_active);
-    n.hSyncOff = (uint16_t)(d.mode.h_sync_start - d.mode.h_active);
-    n.hSyncW = (uint16_t)(d.mode.h_sync_end - d.mode.h_sync_start);
-    n.vActive = d.mode.v_active; n.vBlank = (uint16_t)(d.mode.v_total - d.mode.v_active);
-    n.vSyncOff = (uint16_t)(d.mode.v_sync_start - d.mode.v_active);
-    n.vSyncW = (uint16_t)(d.mode.v_sync_end - d.mode.v_sync_start);
-    n.hSyncPos = d.mode.h_sync_pos; n.vSyncPos = d.mode.v_sync_pos;
+    fill(s->native, d.mode, d.pitch, d.phys);
+    const Mode &n = s->native;
+    s->now = d;
+    const uint64_t t0 = mk_now_ns();
+    const int count = nvc_display_modes(s->list, &d);
+    const nvc_listed *lit = modes_lit(s->list, n.w, n.h, d.shown.mhz);
+    mk_log("display: %d modes to choose from (%llu us)", count, (mk_now_ns() - t0) / 1000);
+    for (uint32_t i = 0; i < s->list->n; i++) {
+        const nvc_listed &l = s->list->m[i];
+        mk_log("display: mode %d: %ux%u, %u.%03u Hz%s%s", (int)l.id, l.w, l.h, l.t.mhz / 1000, l.t.mhz % 1000, l.preferred ? ", the monitor's own" : "", &l == lit ? ", lit" : "");
+    }
 
     memcpy(s->edid, d.edid, d.edid_len);
     s->edidLen = d.edid_len;
     // Last, and without the graphics family's gate: normally nobody has opened the framebuffer yet. An open that is
     // waiting in enableController holds that gate, and reads the mode only after it goes on.
     __sync_synchronize();
-    s->cur = kNativeMode;
+    s->cur = lit ? lit->id : kNativeMode;
     setProperty("NVCleanNativeMode", n.w << 16 | n.h, 32);
 
     // The kernel's console follows at the release, at the surface's kernel mapping. If the framebuffer is open,
@@ -691,6 +761,7 @@ void NVCleanFB::serverOpens()
 void NVCleanFB::systemWillShutdown(IOOptionBits spec)
 {
     if (s) s->stopped = true;       // the watch must not take a card that is being switched off for a lost one
+    if (s && s->cur != kBootMode) nvc_display_leave();
     IOFramebuffer::systemWillShutdown(spec);
 }
 
@@ -874,7 +945,7 @@ IOReturn NVCleanFB::opTiming(IOService *fb, AnaScanoutTiming *t)
 {
     NVCleanFB *f = self(fb);
     if (!f || !t) return kIOReturnBadArgument;
-    const Mode &m = f->mode(f->s->cur);
+    const Mode m = f->mode(f->s->cur);
     *t = AnaScanoutTiming();
     t->width = m.w; t->height = m.h;
     t->pixelClock = (uint64_t)m.pclkKHz * 1000;
@@ -923,13 +994,14 @@ void NVCleanFB::displayChanged()
 void NVCleanFB::stop(IOService *provider)
 {
     if (s) s->stopped = true;
+    if (s && s->cur != kBootMode) nvc_display_leave();    // plugWatch lets go of this object at once, or the kext could not be unloaded for a while
     if (s && s->gpu) { s->gpu->end(); s->gpu->detach(provider); OSSafeReleaseNULL(s->gpu); }
     IOFramebuffer::stop(provider);
 }
 
 void NVCleanFB::free()
 {
-    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); IOFree(s, sizeof(State)); s = nullptr; }
+    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); if (s->list) IOFree(s->list, sizeof(nvc_modelist)); IOFree(s, sizeof(State)); s = nullptr; }
     IOFramebuffer::free();
 }
 
@@ -986,7 +1058,7 @@ IOReturn NVCleanFB::enableController()
 IODeviceMemory *NVCleanFB::getApertureRange(IOPixelAperture aperture)
 {
     if (aperture != kIOFBSystemAperture) return nullptr;
-    const Mode &m = mode(s->cur);
+    const Mode m = mode(s->cur);
     return IODeviceMemory::withRange(m.phys, round_page((uint64_t)m.pitch * m.h));
 }
 
@@ -995,13 +1067,14 @@ IODeviceMemory *NVCleanFB::getVRAMRange() { return getApertureRange(kIOFBSystemA
 IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info)
 {
     if (!validMode(id) || !info) return kIOReturnBadArgument;
-    const Mode &m = mode(id);
+    const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->nominalWidth = m.w;
     info->nominalHeight = m.h;
     info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz << 16) / 1000);
     info->maxDepthIndex = 0;
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | kDisplayModeDefaultFlag;
+    const nvc_listed *l = listed(id);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (!l || l->preferred ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
@@ -1009,7 +1082,7 @@ IOReturn NVCleanFB::getPixelInformation(IODisplayModeID id, IOIndex depth, IOPix
                                         IOPixelInformation *info)
 {
     if (!validMode(id) || depth || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
-    const Mode &m = mode(id);
+    const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->bytesPerRow = m.pitch;
     info->bytesPerPlane = m.pitch * m.h;
@@ -1033,16 +1106,51 @@ IOReturn NVCleanFB::getCurrentDisplayMode(IODisplayModeID *id, IOIndex *depth)
     return kIOReturnSuccess;
 }
 
-// One mode at a time: the boot mode until the native mode is lit, then the native mode.
+// The boot mode alone until the monitor's own is lit, then what NVKMS finds good for this monitor.
+IOItemCount NVCleanFB::getDisplayModeCount() { return s->cur != kBootMode && s->list->n ? s->list->n : 1; }
+
+IOReturn NVCleanFB::getDisplayModes(IODisplayModeID *ids)
+{
+    if (!ids) return kIOReturnBadArgument;
+    ids[0] = s->cur;
+    if (s->cur != kBootMode) for (uint32_t i = 0; i < s->list->n; i++) ids[i] = s->list->m[i].id;
+    return kIOReturnSuccess;
+}
+
+// IOFramebuffer has told everybody and hidden the pointer, and reads the mode again afterwards, also when this fails: then the one before is still there.
 IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 {
-    return validMode(id) && !depth ? kIOReturnSuccess : kIOReturnUnsupportedMode;
+    if (depth || !validMode(id)) return kIOReturnUnsupportedMode;
+    if (id == s->cur) return kIOReturnSuccess;
+    const nvc_listed *l = listed(id);
+    if (!l) return kIOReturnUnsupportedMode;
+    if (!s->sleep.asks([] { return true; })) {      // it sleeps, or it is away: nothing is asked of it
+        mk_log("display: mode %d not set: the card is not awake", (int)id);
+        return kIOReturnNotReady;
+    }
+    // Another size: nothing may be drawn with the old one while the memory changes hands
+    const bool sized = l->w != s->native.w || l->h != s->native.h;
+    if (sized && !scan_rest(s->pipe)) {
+        scan_resume(s->pipe);
+        mk_log("display: mode %d not set: the display pipe does not stop", (int)id);
+        return kIOReturnIOError;
+    }
+    const int rc = nvc_display_set(&s->now, s->list, l);
+    if (sized && !rc) scan_resize(s->pipe, s->now.mode.width, s->now.mode.height, s->now.pitch);
+    if (sized) scan_resume(s->pipe);
+    if (rc) {
+        mk_log("display: mode %d not set (%d), mode %d stays", (int)id, rc, (int)s->cur);
+        return rc == -1 ? kIOReturnUnsupportedMode : rc == -3 ? kIOReturnTimeout : kIOReturnIOError;
+    }
+    fill(s->native, s->now.mode, s->now.pitch, s->native.phys);
+    s->cur = id;
+    return kIOReturnSuccess;
 }
 
 IOReturn NVCleanFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info)
 {
     if (!validMode(id) || !info) return kIOReturnBadArgument;
-    const Mode &m = mode(id);
+    const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->appleTimingID = kIOTimingIDInvalid;
     info->flags = kIODetailedTimingValid;
@@ -1092,7 +1200,7 @@ struct SleepIo {
     bool lit()
     {
         for (unsigned i = 0; !s->startOver && i < 1200; i++) IOSleep(100);     // the start has a time limit of its own
-        return s->startOver && s->cur == kNativeMode && s->gpu && s->gpu->isUp();
+        return s->startOver && s->cur != kBootMode && s->gpu && s->gpu->isUp() && nvc_display_free();
     }
     void hold() { mk_screen_hold_asleep(); }
     void release() { mk_screen_release(); }
@@ -1104,7 +1212,13 @@ struct SleepIo {
     bool cardStart() { return s->gpu->startAgain(); }
     bool displayOn() { return nvc_display_start(&d) == 0; }
     bool mayRetry() { return !nvc_start_late(); }
-    void redraw() { fb->displayUp(d); fb->displayChanged(); }
+    void redraw()
+    {
+        const uint32_t w = s->native.w, h = s->native.h, mhz = s->now.shown.mhz;
+        fb->displayUp(d);
+        fb->modeAgain(w, h, mhz);
+        fb->displayChanged();
+    }
     void away()
     {
         mk_log("wake: the card does not answer; the screen stays dark until it does");

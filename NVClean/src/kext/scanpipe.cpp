@@ -44,13 +44,17 @@ struct ScanPipe {
     // mapNs: the part of the copy that maps the surface's pages. restNs: from a finished frame to the next one handed over,
     // i.e. WindowServer's own work, its drawing on the card and the wait for the vertical blank
     uint64_t mapNs, restNs, rests, finishedAt;
-    uint64_t refused, late;
+    uint64_t refused;
+    ScanLate late;
+    const char *doing;                  // what the copy thread is at, since when; for the log
+    uint64_t doingAt;
     CardCopy *card;                                     // the copy thread's; nvc_pipecopy
     uint64_t shownAll;
     bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
-    bool goHome, home;                  // scan_home: asked for, and done (atSecond says how it went)
+    bool goHome, home;                  // scan_home, scan_rest: asked for, and done (atSecond says how it went)
+    bool over;                          // scan_home: for good
     bool atSecond;                      // which is shown; pictures are made in the other one
     ScanFlip flip;
     uint64_t asks, askedAgain;          // flips asked for again on a quiet desktop: since the last frame, since the start
@@ -173,6 +177,12 @@ static bool copy(ScanPipe *p, const AnaScanoutFrame &f, uint64_t to)
     return true;
 }
 
+static void doing(ScanPipe *p, const char *what)
+{
+    __atomic_store_n(&p->doingAt, mk_now_ns(), __ATOMIC_RELAXED);
+    __atomic_store_n(&p->doing, what, __ATOMIC_RELAXED);
+}
+
 static void say(ScanPipe *p, uint64_t now)              // under the lock
 {
     if (!p->copied || now - p->saidAt < kSayNs) return;
@@ -202,12 +212,12 @@ static void worker(void *ctx)
             uint64_t t;
             if (p->atSecond && p->flip.on) blank(p, &t);
             if ((p->atSecond || flipOpen(p)) && nvc_display_flip(0) == 0) p->atSecond = false;
-            p->flip.on = false;
             IOLockLock(p->lock);
-            p->home = true;
+            p->home = p->goHome;                        // scan_resume may have been quicker: scan_rest had waited long enough
             IOLockWakeup(p->lock, &p->home, false);
             continue;
         }
+        if (p->home && !p->over) { IOLockSleep(p->lock, &p->q, THREAD_UNINT); continue; }     // scan_rest: the newest frame waits
         if (!p->q.take(&p->cur)) {
             // The desktop may stay quiet from here: if the last picture's flip never happens, nobody would see that picture. Asked for again
             // after a second, three times at most
@@ -224,9 +234,11 @@ static void worker(void *ctx)
             continue;
         }
         p->asks = 0;
+        const bool home = p->home;                      // a frame begun before scan_rest ends as it began
         IOLockUnlock(p->lock);
         ScanFrame &c = p->cur;
         const uint64_t t0 = mk_now_ns();
+        doing(p, "waiting for its drawing");
         const bool wait = c.fence.n != 0, before = p->begun;
         bool gaveUp = false;
         if (wait && sfr_wait(&c.fence, kFenceWaitNs) != kIOReturnSuccess) {
@@ -234,7 +246,8 @@ static void worker(void *ctx)
             gaveUp = true;
         }
         const uint64_t t1 = mk_now_ns();
-        if (!p->cardAsked) {
+        doing(p, "copying it");
+        if (!p->cardAsked && !home) {
             p->cardAsked = true;
             if (mk_boot_arg("nvc_pipecopy", 1) == 1) {
                 CardCopy *cc = card_copy_create(p->w, p->h, p->pitch);
@@ -248,7 +261,7 @@ static void worker(void *ctx)
         }
         bool twin = false;
         uint64_t blanked = 0;
-        bool card = p->card && !p->home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
+        bool card = p->card && !home && c.f.w >= p->w && c.f.h >= p->h && !scan_ten(c.f.format) && !card_copy_dead(p->card);
         const uint64_t shown = p->atSecond ? p->second : 0, other = p->second - shown;     // the same without a second one: 0
         if (card) {
             const bool hidden = hiddenFree(p, &blanked);
@@ -272,13 +285,20 @@ static void worker(void *ctx)
             }
         }
         const bool stale = !card && p->card && card_twin_stale(p->card, c.f.sid);      // the last picture stays instead
-        const bool ok = !p->dark && !p->home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
+        const bool ok = !p->dark && !home && (card || (!stale && copy(p, c.f, shown) && (!flipOpen(p) || copy(p, c.f, other))));
         const uint64_t t2 = mk_now_ns();
         const bool hold = card && !p->begun && p->held;
+        uint64_t awayNs = 0;
+        char who[96] = "";
+        const uint64_t longNs = p->card ? card_copy_long(p->card, &awayNs, who, sizeof(who)) : 0;
+        doing(p, "between two frames");
         if (ok && !hold && !p->begun) p->begun = true;
         drop(&c);
         IOLockLock(p->lock);
-        const uint64_t seq = p->q.finish();
+        const uint64_t seq = p->q.finish(), cameAt = p->q.copyAt;
+        const bool late = p->late.show(t2 - cameAt), sayLate = late && p->late.say(t2);
+        const ScanLate lates = p->late;
+        const uint64_t dropped = p->dropped;
         p->finishedAt = t2;
         static bool first, bad;
         const bool sayFirst = ok && !hold && !first, sayBad = !ok && !stale && !bad, sayKept = stale && !p->kept;
@@ -304,6 +324,16 @@ static void worker(void *ctx)
         if (p->begun && !before && p->held) mk_log("display pipe: %llu black frames in %llu ms were not shown", p->held, (t1 - p->heldSince) / 1000000);
         if (sayFirst) mk_console("nvclean: the first frame of the display pipe is on the screen (%llu us)", (t2 - t1) / 1000);
         if (sayBad) mk_log("display pipe: frame %llu could not be read: not shown", seq);
+        if (sayLate) {
+            uint32_t gen, lanes;
+            nvc_link_now(&gen, &lanes);
+            mk_log("display pipe: frame %llu came late, after %llu ms: %llu ms until the thread took it, %llu for its drawing, %llu for the flip before, %llu for the rest; "
+                   "%s copy of %llu ms (its thread away for %llu at most; on the card: %s); link gen %u x%u",
+                   seq, (t2 - cameAt) / 1000000, (t0 - cameAt) / 1000000, (t1 - t0) / 1000000, blanked / 1000000, (t2 - t1 - blanked) / 1000000,
+                   card ? "the card's" : "no", longNs / 1000000, awayNs / 1000000, longNs ? who : "not asked", gen, lanes);
+            mk_log("display pipe: since the start %llu frames late, the worst %llu ms, %llu given up before they were shown; %llu replaced by a newer one since the last summary",
+                   lates.shown, lates.worstNs / 1000000, lates.givenUp, dropped);
+        }
         if (sayKept) mk_log("display pipe: surface %u's pages are older than its picture: the last one stays on the screen", c.f.sid);
         tell(p, seq);
         IOLockLock(p->lock);
@@ -402,9 +432,12 @@ uint64_t scan_shown(ScanPipe *p) { return p ? __atomic_load_n(&p->shownAll, __AT
 
 void scan_look(ScanPipe *p, uint32_t *points)
 {
+    IOLockLock(p->lock);
+    const uint32_t w = p->w, h = p->h, pitch = p->pitch;        // of one size (scan_resize)
+    IOLockUnlock(p->lock);
     for (uint32_t i = 0; i < SCAN_POINTS; i++) {
-        const uint32_t x = (2 * (i % 32) + 1) * p->w / 64, y = (2 * (i / 32) + 1) * p->h / 36;
-        points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * p->pitch + x * 4) & 0xffffff;
+        const uint32_t x = (2 * (i % 32) + 1) * w / 64, y = (2 * (i / 32) + 1) * h / 36;
+        points[i] = *(volatile const uint32_t *)((const uint8_t *)p->va + (uint64_t)y * pitch + x * 4) & 0xffffff;
     }
 }
 
@@ -417,19 +450,47 @@ bool scan_begun(ScanPipe *p)
     return begun;
 }
 
-bool scan_home(ScanPipe *p)
+static bool goHome(ScanPipe *p, bool over)
 {
-    if (!p) return true;
     // Longer than the two copies the thread may have under way: a copy that waits behind a program's draw is no dead card, and the PC is
     // restarted when this fails (fb.cpp, cardLost).
     uint64_t until;
     clock_interval_to_deadline((uint32_t)(2 * card_copy_limit_ns() / 1000000) + 1000, 1000000, &until);
     IOLockLock(p->lock);
     p->goHome = true;
+    p->over |= over;
     IOLockWakeup(p->lock, &p->q, false);
     while (!p->home && IOLockSleepDeadline(p->lock, &p->home, until, THREAD_UNINT) != THREAD_TIMED_OUT) { }
     const bool ok = p->home && !p->atSecond;
     IOLockUnlock(p->lock);
+    return ok;
+}
+
+bool scan_rest(ScanPipe *p) { return !p || goHome(p, false); }
+
+void scan_resize(ScanPipe *p, uint32_t width, uint32_t height, uint32_t pitch)
+{
+    if (!p) return;
+    IOLockLock(p->lock);
+    p->w = width; p->h = height; p->pitch = pitch;
+    CardCopy *card = p->card;
+    IOLockUnlock(p->lock);
+    card_copy_resize(card, width, height, pitch);       // its lock isn't taken under the pipe's anywhere else either
+}
+
+void scan_resume(ScanPipe *p)
+{
+    if (!p) return;
+    IOLockLock(p->lock);
+    if (!p->over) p->goHome = p->home = false;
+    IOLockWakeup(p->lock, &p->q, false);
+    IOLockUnlock(p->lock);
+}
+
+bool scan_home(ScanPipe *p)
+{
+    if (!p) return true;
+    const bool ok = goHome(p, true);
     mk_log("display pipe: over; the framebuffer's own surface is %s", ok ? "on the screen" : "NOT on the screen");
     return ok;
 }
@@ -440,9 +501,13 @@ bool scan_done(ScanPipe *p, uint64_t seq)
     bool late;
     IOLockLock(p->lock);
     const bool done = p->q.done(seq, mk_now_ns(), &late);
-    const bool first = late && !p->late++;
+    const uint64_t now = mk_now_ns();
+    const bool say = late && p->late.giveUp(seq) && p->late.say(now), waiting = p->q.waiting, copying = p->q.copying && seq == p->q.copySeq;
+    const uint64_t n = p->late.givenUp, at = __atomic_load_n(&p->doingAt, __ATOMIC_RELAXED);
+    const char *what = __atomic_load_n(&p->doing, __ATOMIC_RELAXED);
     IOLockUnlock(p->lock);
-    if (first) mk_log("display pipe: frame %llu not shown after %llu ms: given up", seq, kScanGiveUpNs / 1000000);
+    if (say) mk_log("display pipe: frame %llu not shown after %llu ms: given up (number %llu); the thread is at %s, %s for %llu ms, %s", seq, kScanGiveUpNs / 1000000, n,
+                    copying ? "this one" : "an older one", what ? what : "nothing yet", at && now > at ? (now - at) / 1000000 : 0, waiting ? "a frame waits behind it" : "none waits");
     return done;
 }
 

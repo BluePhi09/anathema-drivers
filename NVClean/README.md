@@ -178,8 +178,13 @@ screen, or twice within a day: off until the user presses "Try again" in the com
 monitor that comes is lit with that picture. It keeps 1920x1080 until the next start, even if it could do more. A PC whose other graphics chip shows a picture, or that has one
 at all, keeps using that one: `no usable boot screen` in the log, and the card is left alone for that start.
 
+**A monitor that is pulled, plugged in again or swapped**: the driver asks NVIDIA's modesetting core for its reports about the sockets. Half a second after the last one it looks, and lights the monitor again
+with the picture macOS has kept drawing. A pull so short that the monitor was never seen missing counts too. One without a mode of the running size gets the picture scaled into its best mode, in
+proportion, until the next start. A loose cable gets one mode set a second at first, then every 2, 4 and 8 s, never more. One monitor at a time: a second one stays dark. `tools/plugsim.c` runs
+`src/nvos/kms.c` on the build machine against sockets that misbehave; it proves nothing about a card.
+
 `NVC_TEST_MONITOR=1 bash build.sh` builds a driver for test machines without a monitor (`src/nvos/testmon.h`): `nvc_testmon=S` hands NVIDIA's display core a made-up EDID
-S seconds after the display starts (0: it is there from the start), `nvc_testmon_off=S` pulls that monitor S seconds later for 20 s, `nvc_testmon_1440=1` lets it prefer 2560x1440. Every start of such a build says `TEST BUILD`. Never ship it.
+S seconds after the display starts (0: it is there from the start), `nvc_testmon_off=S` pulls that monitor S seconds later for 20 s, `nvc_testmon_1440=1` lets it prefer 2560x1440. `nvc_testmon_again`, `_swap` and `_storm`: see that file. Every start of such a build says `TEST BUILD`. Never ship it.
 
 On a system whose shared cache or `com.apple.CoreDisplay.plist` keeps WindowServer on the processor, it opens the pipe all the same and draws without it. The driver sees
 that in the lit surface, leaves it alone, and nothing counts against the card.
@@ -219,7 +224,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
 | `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA104 and GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |
 | `nvc_perflog=S` | card without outputs: performance level, power source and temperature to the log every S seconds, when they changed |
-| `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start. Off by default |
+| `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start, `nvc_mock_modes=1` offers 59.94, 120 and 144 Hz beside 60, `nvc_mock_nomode=HZ` refuses that one, `nvc_mock_hangmode=HZ` answers for that one only after `nvc_mock_hangs=S` (20), `nvc_mock_edid=MM` gives the monitor data of its own, MM millimetres wide. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
 | `nvc_anykernel=1` | skip the kernel version check (built for Darwin 27.3) |
 | `nvc_dbg=N` | NVIDIA resource manager log level (0 everything, 4 errors only; default 3, warnings) |
