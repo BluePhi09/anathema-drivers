@@ -315,7 +315,13 @@ int main(int argc, char **argv)
         down(); for (h = 0; h < 4; h++) { IS(oluts[h].va == NULL, 1); IS(nvc_head_crc(h, w3, is), 0); }
         IS(up(), 0); nap(70); for (h = 0; h < 4; h++) { uint32_t t[2]; nvc_head_table(h, t); IS(t[0] != 0, h != 3); IS(nvc_head_crc(h, w3, is), 7); }
     }
-    IS(sets, n); down(); sim_mock = 0;
+    IS(sets, n); down();
+    /* monitors that change places while it sleeps with nvc_sleep=2: the same ones are lit at once, others are looked at first and never lit at the old size */
+    clean(); sim_mock = 1; arg_swap = 1; arg_heads = 2; IS(up(), 0); MOCK(0x240003); round_(); IS(screen[0].mode.width, 3840); IS(screen[1].mode.width, 1920);
+    IS(nvc_display_rest(), 0); IS(nvc_display_wake(), 0); IS(heads[0].dark + heads[1].dark, 0);
+    IS(nvc_display_rest(), 0); *sim_switch = 0x40420003; sim_changed(); IS(nvc_display_wake(), 0); IS(heads[0].dark + heads[1].dark, 2);
+    round_(); IS(screen[0].mode.width, 1920); IS(screen[1].mode.width, 3840); IS(heads[0].dark + heads[1].dark, 0);
+    down(); arg_swap = 0; sim_mock = 0;
 
     printf(bad ? "headsim: %d FAILED\n" : "headsim: ok (%d)\n", bad ? bad : sets);
     return bad != 0;

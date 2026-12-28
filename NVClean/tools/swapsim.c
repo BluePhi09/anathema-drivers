@@ -77,6 +77,11 @@ int main(void)
     /* no room for 4K: the start goes on with less, and a larger one that comes gets a mode or the picture there is */
     nvc_display_stop(); hs->cap_first = 0; monitor(1, 1920, 1080); mem_max = 2 * 1920 * 1080 * 4 + 0x20000; IS(nvc_display_start(&on), 0); IS(on.mode.width, 1920); nvc_display_modes(&list, &on);
     calm(); swap(2560, 1440); IS(wait_lit(9000), 1); SHOWS(1920, 1080, 2560); mem_max = 0;
+    /* nvc_sleep=2: the same monitor after the sleep is lit at once, another one gets its own mode, never the old one's */
+    nvc_display_stop(); hs->cap_first = 0; monitor(1, 3840, 2160); IS(nvc_display_start(&on), 0); nvc_display_modes(&list, &on); calm();
+    { int n = sets; IS(nvc_display_rest(), 0); IS(nvc_display_wake(), 0); IS(sets - n, 1); IS(last_sw, 3840); }
+    calm(); { int n = sets; IS(nvc_display_rest(), 0); monitor(1, 1920, 1080); IS(nvc_display_wake(), 0); IS(sets - n, 0); }
+    IS(wait_lit(9000), 1); SHOWS(1920, 1080, 1920); IS(list.m[0].w, 1920);
     nvc_display_stop(); IS(live, 0); (void)d;
     printf(bad ? "swapsim: %d FAILED\n" : "swapsim: ok (%d)\n", bad ? bad : sets);
     return bad != 0;

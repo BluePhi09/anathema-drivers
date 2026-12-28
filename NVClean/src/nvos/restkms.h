@@ -31,10 +31,29 @@ int nvc_display_rest(void)
     return bad;
 }
 
+/* Another monitor in the socket than before the sleep. One that gives no EDID counts as the old one: the look after the wake asks again */
+static int other_monitor(struct head_state *hs)
+{
+    NvU32 sum = 0;
+    if (hs->mock_va) {
+        nvc_display *seen = mk_alloc(sizeof(*seen));
+        if (seen && mock_screens >> (hs - heads) & 1) sum = mock_kind_edid(hs, seen);
+        if (seen) mk_free(seen, sizeof(*seen));
+    } else {
+        struct NvKmsKapiDynamicDisplayParams *dyn = mk_alloc(sizeof(*dyn));
+        if (dyn && ask_display(hs->kdisplay, dyn)) sum = edid_sum(dyn);
+        if (dyn) mk_free(dyn, sizeof(*dyn));
+    }
+    if (!sum || !hs->lit_sum || sum == hs->lit_sum) return 0;
+    mk_log("wake: screen %d has another monitor than before the sleep: looked at like a new one", (int)(hs - heads));
+    return 1;
+}
+
 /* The mode a head had, on the surface that was last asked for. 0: lit */
 static int head_again(struct head_state *hs, struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply)
 {
     struct NvKmsKapiDisplayMode mode;
+    if (other_monitor(hs)) return -1;
     if (hs->mock_va) {
         const int second = hs->shown2;
         if (nvc_mock_at("pm_head")) return -1;
@@ -70,6 +89,11 @@ int nvc_display_wake(void)
         mk_mutex_unlock(kms_lock);
         nvKmsKapiSuspendResume(NV_FALSE);
         nvc_gate_set(&kms_gate, NVC_GATE_OPEN);
+    }
+    if (mock_word >> 30 & 1) {                      /* the simulated card: monitors changed while the machine slept */
+        mock_word &= 0xbfffffffu;
+        mock_screens = mock_word;
+        for (hs = heads; hs < heads + NVC_HEADS; hs++) hs->mock_no = hs->mock_asked = 0;
     }
     plug_own = ~0ULL;
     for (hs = heads; hs < heads + heads_n; hs++) {
