@@ -86,7 +86,8 @@ template <class Os> struct S3Card {
 	S3Mem ot[6][2] = {};
 	Buffer buf[S3_BUFFERS] = {};
 	uint8_t free[S3_BUFFERS], queue[S3_BUFFERS];
-	uint32_t frees = 0, queued = 0, refusedAt = 0, stalls = 0;
+	uint32_t frees = 0, queued = 0, refusedAt = 0, stalls = 0, quiet = 0;
+	uint64_t looked = 0;
 	uint64_t reached = 0;                                // by the card's fence; done: and every buffer up to it was reported finished
 	uint64_t refusals[256] = {};
 	S3Ids mobs, surfaces, contexts;
@@ -255,6 +256,12 @@ template <class Os> struct S3Card {
 		const uint64_t most = queued ? buf[queue[0]].number - 1 : sent;
 		if (reached > done) done = reached < most ? reached : most;
 		if (done != was) stalls = 0;
+		// The card's silence, whoever looks: a program that waits in short pieces starts each wait anew and would never see the loss.
+		// A long gap between two looks counts for little: the whole machine may have stood still.
+		const uint64_t now = os.ms(), gap = now - looked;
+		looked = now;
+		if (done != was || done == sent) quiet = 0;
+		else if ((quiet += gap < S3_NAP_MOST ? (uint32_t)gap : (uint32_t)S3_NAP_MOST) >= S3_WAIT_MS) isLost("no answer");
 	}
 	void tick() { uint32_t i; if (start(&i)) finish(i, 0, SVGA3D_INVALID_ID, nullptr); }   // a fence alone
 	// without the lock
@@ -362,7 +369,7 @@ template <class Os> struct S3Card {
 		done = sent;
 		state = RUN;
 		lost = false;
-		refusedAt = stalls = 0;
+		refusedAt = stalls = quiet = 0;
 		memset(refusals, 0xff, sizeof refusals);
 		// the ring word may still have an old number: ours go on from there, a jump can't be taken for progress
 		sent = done = reached = (sent & ~0xffffffffull) + os.fence() + (1ull << 32);

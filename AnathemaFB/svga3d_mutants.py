@@ -66,6 +66,10 @@ for text, name in ((obj, 'svga3d_objects'), (card, 'svga3d_card')):
     for m in waits:
         call = re.search(r'\w+\.nap\(\w*\)', m[0])
         M.append((f'{name} line {text.count(chr(10), 0, m.start()) + 1}: counts naps, not ms', text[:m.start()] + (call[0] + '; ' if call else '') + 'still++;' + text[m.end():], name))
+for a, b in [('>= S3_WAIT_MS) isLost("no answer");', '>= ~0u) isLost("no answer");'), ('if (done != was || done == sent) quiet = 0;', 'if (done == sent) quiet = 0;'),
+             ('gap < S3_NAP_MOST ? (uint32_t)gap : (uint32_t)S3_NAP_MOST', '(uint32_t)gap')]:
+    assert card.count(a) == 1, a
+    M.append((f'card: {a[:50]!r} -> {b[:30]!r}', card.replace(a, b), 'svga3d_card'))
 first = run('ok', src); print('unchanged:', *first)
 second = run('ok2', obj, 'svga3d_objects'); print('unchanged objects:', *second)
 third = run('ok3', card, 'svga3d_card'); print('unchanged card:', *third)

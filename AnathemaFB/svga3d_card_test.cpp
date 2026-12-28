@@ -432,6 +432,15 @@ int main()
 		CHECK(took >= S3_END_MS && took <= S3_END_MS + 200, "calls under way, naps of %llu ms: lost after %llu ms", (unsigned long long)each, (unsigned long long)took);
 		w.over("calls under way");
 	}
+	for (uint32_t piece : { 0, 50, 3000, 9000 }) {   // a program that waits in pieces, each with its own end: the card's silence goes on over them
+		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
+		w.f.silent = true; CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent"); const uint64_t t0 = w.f.now; S3Result r = S3_NO_ROOM;
+		while (r == S3_NO_ROOM && w.f.now - t0 < 60000) { const uint64_t from = w.f.now; if (!piece) w.f.now += 5; r = u.c.fenceWait(u.fence, [&] { return w.f.now - from < piece; }); }
+		const uint64_t took = w.f.now - t0;
+		CHECK(r == S3_LOST && took >= S3_WAIT_MS && took <= S3_WAIT_MS + 200, "waits of %u ms: result %d after %llu ms", piece, (int)r, (unsigned long long)took);
+		w.f.silent = false; }
+		w.over("waits in pieces");
+	}
 	{	// the machine stood still for a minute in the middle of a wait: the card gets its time all the same
 		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
 		w.f.silent = true; w.f.slow = 1; int k = 0; w.f.inNap = [&] { if (++k == 20) w.f.now += 60000; if (k == 200) w.f.silent = false; };
