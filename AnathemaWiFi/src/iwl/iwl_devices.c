@@ -56,7 +56,7 @@ static const struct iwl_pci_dev iwl_pci_devs[] = {
 	{ 0x24f3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	{ 0x24f4, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	/* the 7000 family (OpenBSD if_iwm.c iwm_attach): 7260, 3160, 7265; the last file made for all three is version 17
-	 * (the 7265D among the 095a and 095b takes 29: fw_api) */
+	 * (the 7265D among the 095a and 095b takes 29: iwl_fw_file_name) */
 	{ 0x08b1, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
 	{ 0x08b2, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
 	{ 0x08b3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
