@@ -14,7 +14,7 @@
 #include "../../src/qwx/QwxBackend.cpp"         /* first, so that it brings its own headers */
 #include "wpa3_ap.h"
 #define BACKEND QwxBackend
-#define RIG_NO_BLOCKACK         /* this driver agrees to none */
+#define CARD_ANSWERS_BLOCK_ACK  /* the driver agrees to none; asked for in clear: own() */
 #define startAnew up = true, B0->events &= ~EV_FW_ERROR, B0->macDirty
 #include "wpa3_cases.h"
 
@@ -159,6 +159,10 @@ static void rigNew()
 /* what is this card's own */
 static void own()
 {
+	for (int k = 0; k < 2; k++) {
+		begin("block ack asked for in clear", k); T(go() == kWiFiOK, "%s", kitLastLog); run(20); unsigned n = AP.count(0xd0); AP.clear(0xd0, B({ 3, 0, 9, 2, 0x10, 0, 0, 0x10, 0 })); run(100);
+		T(AP.count(0xd0) == n, "answered"); lives("a block ack in clear");
+	}
 	/* a card that takes its time with management frames: ours at the end still goes out, before the key does */
 	begin("a slow card", false); T(go() == kWiFiOK, "%s", kitLastLog); run(20);
 	card.slowMs = 60; card.gone = 0; leave();
