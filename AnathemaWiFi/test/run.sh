@@ -26,6 +26,8 @@ clang $CF src/iwl/bss_params.c test/test_bss_params.c -o "$t/test_bss_params"
 "$t/test_bss_params"
 clang $CF test/test_rx_frame.c -o "$t/test_rx_frame"
 "$t/test_rx_frame"
+clang $CF test/test_rx_legacy.c -o "$t/test_rx_legacy"
+"$t/test_rx_legacy"
 clang++ -std=gnu++17 $CF test/test_scan_channel.cpp -o "$t/test_scan_channel"
 "$t/test_scan_channel"
 clang $CF -c src/iwl/fw.c -o "$t/fw_versions.o"
@@ -84,6 +86,15 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_header"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_bounds.cpp $O -o "$t/test_bounds"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_bounds"
+# the fake access point's WPA2 and CCMP against published vectors
+clang++ -std=gnu++17 $CF test/host/test_fake_wpa2.cpp -o "$t/test_fake_wpa2"
+"$t/test_fake_wpa2"
+# the 8265 on a fake card written from iwm(4) by somebody who didn't see the driver: start, scan, join, frames, trouble
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_8265.cpp $O -o "$t/test_8265"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_8265"
+# the kit for the first real 8265
+sh test/test_kit.sh
 # the tester report: no names, no addresses
 sh test/test_report.sh
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)

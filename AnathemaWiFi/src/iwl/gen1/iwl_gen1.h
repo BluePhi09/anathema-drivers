@@ -32,6 +32,7 @@
 #define ANX_IWL_GEN1_H
 #include <stdint.h>
 #include "../iwl_api.h"
+#include "../rx_legacy.h"
 
 /* ---- CSR (iwl-csr.h) */
 #define CSR_GIO_REG                     0x03c
@@ -534,5 +535,108 @@ struct iwl_scan_req_umac_v8 {
 } IWL_PACKED;
 static_assert(__builtin_offsetof(struct iwl_scan_req_umac_v8, channels) == 52, "scan request v8");
 static_assert(__builtin_offsetof(struct iwl_scan_req_umac_v8, direct_scan) == 1008, "scan request v8 tail");
+
+/* ---- the 8000 family: what the 9000 family does another way (if_iwmreg.h) */
+#define CSR_INT_BIT_ALIVE               IWL_BIT(0)
+#define CSR_INT_BIT_SW_RX               IWL_BIT(3)
+#define CSR_INT_BIT_CT_KILL             IWL_BIT(6)
+#define CSR_INT_BIT_RF_KILL             IWL_BIT(7)
+#define CSR_INT_BIT_SW_ERR              IWL_BIT(25)
+#define CSR_INT_BIT_FH_TX               IWL_BIT(27)
+#define CSR_INT_BIT_RX_PERIODIC         IWL_BIT(28)
+#define CSR_INT_BIT_HW_ERR              IWL_BIT(29)
+#define CSR_INT_BIT_FH_RX               IWL_BIT(31)
+#define CSR_INT_BIT_WAKEUP              IWL_BIT(1)
+#define CSR_INI_SET_MASK                (CSR_INT_BIT_FH_RX | CSR_INT_BIT_HW_ERR | CSR_INT_BIT_FH_TX | CSR_INT_BIT_SW_ERR | \
+                                         CSR_INT_BIT_RF_KILL | CSR_INT_BIT_CT_KILL | CSR_INT_BIT_SW_RX | \
+                                         CSR_INT_BIT_WAKEUP | CSR_INT_BIT_ALIVE | CSR_INT_BIT_RX_PERIODIC)
+#define CSR_FH_INT_RX_MASK              (IWL_BIT(30) | IWL_BIT(17) | IWL_BIT(16))
+#define CSR_FH_INT_TX_MASK              (IWL_BIT(1) | IWL_BIT(0))
+#define CSR_INT_PERIODIC_REG            0x005
+#define CSR_INT_PERIODIC_DIS            0x00
+#define CSR_INT_PERIODIC_ENA            0xff
+#define CSR_DBG_LINK_PWR_MGMT_REG       0x250
+#define CSR_RESET_LINK_PWR_MGMT_DISABLED 0x80000000u
+#define CSR_HW_IF_CONFIG_REG_ENABLE_PME 0x10000000
+/* the one receive ring (FH channel 0) */
+#define FH_RSCSR_CHNL0_STTS_WPTR_REG    0x1bc0
+#define FH_RSCSR_CHNL0_RBDCB_BASE_REG   0x1bc4
+#define FH_RSCSR_CHNL0_WPTR             0x1bc8
+#define FH_RSCSR_CHNL0_RDPTR            0x1bcc
+#define FH_MEM_RCSR_CHNL0_CONFIG_REG    0x1c00
+#define FH_MEM_RCSR_CHNL0_RBDCB_WPTR    0x1c08
+#define FH_MEM_RCSR_CHNL0_FLUSH_RB_REQ  0x1c10
+#define FH_MEM_RSSR_RX_STATUS_REG       0x1c44
+#define FH_RSSR_CHNL0_RX_STATUS_CHNL_IDLE 0x01000000
+/* enabled, never stop for a full FIFO, interrupt the host after 0x11 units, 4 KiB buffers, 256 of them */
+#define FH_RCSR_RX_CONFIG_8000          (0x80000000u | 0x00000004 | 0x00001000 | 0x11 << 4 | 8 << 20)
+/* the MAC's step, which the AUX bus knows better than CSR_HW_REV (iwm_attach) */
+#define WFPM_CTRL_REG                   0xa03030
+#define ENABLE_WFPM                     0x80000000u
+#define AUX_MISC_REG                    0xa200b0
+#define HW_STEP_LOCATION_BITS           24
+#define SILICON_C_STEP                  2u
+
+#define REPLY_RX_PHY_CMD                0xc0
+#define TIME_QUOTA_CMD                  0x2c
+#define IWL_MAX_QUOTA                   128
+#define IWL_MAX_BINDINGS                4
+/* TIME_QUOTA_CMD with the low latency field (API 38, which the -36 files have) */
+struct iwl_time_quota_cmd {
+	struct { uint32_t id_and_color, quota, max_duration, low_latency; } quotas[IWL_MAX_BINDINGS];
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_time_quota_cmd) == 64, "time quota");
+
+#define CAPA_DS_PARAM_SET_IE_SUPPORT    9
+#define CAPA_WFA_TPC_REP_IE_SUPPORT     10
+#define CAPA_SOC_LATENCY_SUPPORT        37
+#define CAPA_ULTRA_HB_CHANNELS          48
+
+/* PHY_CONTEXT_CMD of a firmware without ULTRA_HB_CHANNELS: the channel in four bytes */
+struct iwl_phy_context_cmd_8000 {
+	uint32_t id_and_color;
+	uint32_t action;
+	uint32_t apply_time;
+	uint32_t tx_param_color;
+	uint8_t band, channel, width, ctrl_pos;
+	uint32_t txchain_info;
+	uint32_t rxchain_info;
+	uint32_t acquisition_data;
+	uint32_t dsp_cfg_flags;
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_phy_context_cmd_8000) == 36, "phy context, 8000");
+
+/* SCAN_REQ_UMAC version 7 (adaptive dwell, API 32 without 42 and 58: iwm_umac_scan) */
+#define IWL_UMAC_SCAN_GEN_FLAGS_RRM_ENABLED     IWL_BIT(8)
+#define IWL_SCAN_PRIORITY_HIGH                  2
+struct iwl_scan_req_umac_v7 {
+	uint32_t flags;
+	uint32_t uid;
+	uint32_t ooc_priority;
+	uint16_t general_flags;
+	uint8_t reserved;
+	uint8_t scan_start_mac_id;
+	uint8_t active_dwell;
+	uint8_t passive_dwell;
+	uint8_t fragmented_dwell;
+	uint8_t adwell_default_n_aps;
+	uint8_t adwell_default_n_aps_social;
+	uint8_t reserved3;
+	uint16_t adwell_max_budget;
+	uint32_t max_out_time[2];
+	uint32_t suspend_time[2];
+	uint32_t scan_priority;
+	uint8_t channel_flags;
+	uint8_t channel_count;
+	uint16_t channel_reserved;
+	struct iwl_scan_channel_cfg_umac_v1 channels[IWL_SCAN_V8_MAX_CHANNELS];
+	struct iwl_scan_umac_schedule schedule[IWL_MAX_SCHED_SCAN_PLANS];
+	uint16_t delay;
+	uint16_t tail_reserved;
+	struct iwl_scan_probe_req_v1 preq;
+	struct iwl_ssid_ie direct_scan[PROBE_OPTION_MAX];
+} IWL_PACKED;
+static_assert(__builtin_offsetof(struct iwl_scan_req_umac_v7, channels) == 48, "scan request v7");
+static_assert(sizeof(struct iwl_scan_req_umac_v7) == 48 + 52 * 8 + 1220, "scan request v7 size");
 
 #endif

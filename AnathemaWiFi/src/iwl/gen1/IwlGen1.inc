@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: BSD-3-Clause AND ISC */
 /*
- * The 9000 family (Wireless-AC 9260; 9560, 9462, 9461 as CNVi) on the Intel backend. Included by IwlBackend.cpp at
+ * The 9000 family (Wireless-AC 9260; 9560, 9462, 9461 as CNVi) on the Intel backend, and the 8000 family (8260, 8265),
+ * which shares all of it but what is in IwlGen8000.inc (flag f8000; never run on a real card). Included by IwlBackend.cpp at
  * the end of its anonymous namespace: IwlGen1Backend replaces the parts of IwlBackend this older generation does
  * differently and keeps the rest (control thread, scan results, authentication and association, 802.11 framing,
  * WPA2, the front-end interface).
@@ -69,7 +70,41 @@ public:
 	void periodic() override;
 	void getLinkInfo(WiFiLinkInfo *info) const override;
 
+	/* the 8000 family's side (IwlGen8000.inc); each hands on to IwlBackend for the 9000 family */
+	bool readRfId() override;
+	bool pre9000() const override { return f8000; }
+	bool legacyInterrupt() override;
+	void maskRfKill() override;
+	void listenRfKill() override;
+	void rxPut(uint32_t slot, uint32_t vid) override;
+	uint32_t rxVid(uint32_t slot) const override { return f8000 ? slot + 1 : IwlBackend::rxVid(slot); }
+	void rxKick() override;
+	void finishMacCtx(iwl_mac_ctx_cmd &m) override;
+	void setAssociated() override;
+	int macContext(uint32_t action, bool assoc) override;
+
 private:
+	const bool f8000 = (dev->flags & IWL_DEV_8000) != 0;
+	bool cStep = false;                             /* 8000: the MAC is of step C */
+	uint32_t intMask = 0;                           /* 8000: CSR_INT_MASK as it should be */
+	bool quotaOn = false;                           /* 8000: the association has its TIME_QUOTA */
+	struct anx_rx_legacy_phy lastPhy = {};          /* 8000: of the frames that follow (RX path) */
+
+	bool capa(unsigned bit) const { return fw.capa[bit / 32] >> (bit % 32) & 1; }
+	void setIntMask(uint32_t m) { intMask = m; wr(CSR_INT_MASK, m); }
+	bool prepareCard8000();
+	void stopRxDma8000();
+	bool rxInit8000();
+	void stopCard8000();
+	void stopCard9000();
+	bool rxInitMq();
+	void rxLegacy(const uint8_t *p, uint32_t n);
+	int scan8000(const WiFiScanRequest &q);
+	unsigned scanChannels(const WiFiScanRequest &q, iwl_scan_channel_cfg_umac_v1 *c);
+	void scanProbe(iwl_scan_probe_req_v1 &preq);
+	int timeQuota(bool running);
+	bool useAntB() const { return (validTx & 2) && !(f8000 && (validTx & 1)); }  /* 8000: B is Bluetooth's too */
+
 	enum : uint32_t { EV_CHUNK = 1u << 24 };        /* a firmware chunk is in (next to IwlBackend.cpp's EV_*) */
 	enum {
 		kDataQueueId = IWL_MVM_DQA_MIN_MGMT_QUEUE, /* management and (non-QoS) data, as iwm(4) */
@@ -164,7 +199,7 @@ private:
 				return r;
 		return kRates[cur.r.channel > 14 ? 3 : 0];      /* 6 or 1 Mb/s */
 	}
-	uint32_t antenna() const { return (validTx & 2) ? RATE_MCS_ANT_B_MSK_V1 : RATE_MCS_ANT_A_MSK_V1; }
+	uint32_t antenna() const { return useAntB() ? RATE_MCS_ANT_B_MSK_V1 : RATE_MCS_ANT_A_MSK_V1; }
 };
 
 IwlGen1Backend::~IwlGen1Backend()
@@ -224,6 +259,14 @@ bool IwlGen1Backend::parseInit(const uint8_t *d, uint32_t n)
 
 bool IwlGen1Backend::attach()
 {
+	/* before anything touches the card: code that no real one has run stays off unless it is asked for */
+	uint32_t on = 0, sw = 0;
+	if (f8000 && (!PE_parse_boot_argn("anxwifi_8000", &on, sizeof on) || !on)) {
+		LOG("8086:%04x: the Intel 8260/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1",
+		    dev->device);
+		return false;
+	}
+	swGroup = f8000 && PE_parse_boot_argn("anxwifi_swgroup", &sw, sizeof sw) && sw;
 	if (!IwlBackend::attach())
 		return false;
 	const uint8_t *img;
@@ -268,54 +311,8 @@ bool IwlGen1Backend::clearPersistence9000()
 	return true;
 }
 
-/* iwm_start_hw, iwm_apm_init, iwm_start_fw up to the download: a clean device with its clocks on, the interrupts,
- * one RX queue and the TX rings set up (iwm_nic_init) */
-bool IwlGen1Backend::nicInit()
+bool IwlGen1Backend::rxInitMq()
 {
-	setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
-	if (!poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, 50000)) {
-		setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE);
-		if (!poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
-		    150000)) {
-			LOG("NIC not ready (HW_IF_CONFIG 0x%08x)", rd(CSR_HW_IF_CONFIG_REG));
-			return false;
-		}
-	}
-	setBit(CSR_MBOX_SET_REG, CSR_MBOX_SET_REG_OS_ALIVE);    /* for the management engine: an OS has the card */
-	if (!clearPersistence9000())
-		return false;
-	wr(CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
-	wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
-	wr(CSR_INT, 0xffffffff);
-	swReset();
-	apmInit();
-	if (!wakeMac()) {
-		LOG("MAC clock not ready (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
-		return false;
-	}
-	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN);         /* the radio switch may wake the link */
-	fwDead = false;
-	/* the firmware download needs the service channel's cause too */
-	confMsix(MSIX_FH_INT_CAUSES_Q0 | MSIX_FH_INT_CAUSES_D2S_CH0_NUM | MSIX_FH_INT_CAUSES_FH_ERR,
-	    MSIX_HW_INT_CAUSES_REG_ALIVE | MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_CT_KILL |
-	    MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
-	if (radioOff()) {
-		/* the INIT image cannot calibrate then (iwm_run_init_mvm_ucode) */
-		LOG("the radio is switched off (RF-kill): waiting for the switch");
-		return false;
-	}
-
-	/* the radio and step the firmware file was made for (iwm_nic_config, iwl_mvm_nic_config) */
-	uint32_t phy = fw.phy_sku, cfg = rd(CSR_HW_IF_CONFIG_REG);
-	cfg &= ~(CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH | CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE |
-	    CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP | CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH |
-	    CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI | CSR_HW_IF_CONFIG_REG_BIT_MAC_SI);
-	cfg |= (hwRev & CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH) |
-	    FW_PHY_CFG_RADIO_TYPE(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE |
-	    FW_PHY_CFG_RADIO_STEP(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_STEP |
-	    FW_PHY_CFG_RADIO_DASH(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_DASH;
-	wr(CSR_HW_IF_CONFIG_REG, cfg);
-
 	/* RX queue 0 (iwm_nic_rx_mq_init): IwlBackend's rings, which rxHandle() serves, programmed by us */
 	if (!allocRings()) {
 		LOG("no memory for the rings");
@@ -340,6 +337,71 @@ bool IwlGen1Backend::nicInit()
 	wr8(CSR_INT_COALESCING, IWL_HOST_INT_TIMEOUT_DEF);
 	rxWrite = kRxQueueSize - 8;
 	wr(RFH_Q0_FRBDCB_WIDX_TRG, rxWrite & ~7u);
+	return true;
+}
+
+/* iwm_start_hw, iwm_apm_init, iwm_start_fw up to the download: a clean device with its clocks on, the interrupts,
+ * one RX queue and the TX rings set up (iwm_nic_init) */
+bool IwlGen1Backend::nicInit()
+{
+	if (f8000 && !prepareCard8000())
+		return false;
+	setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY);
+	if (!poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, 50000)) {
+		setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE);
+		if (!poll(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY, CSR_HW_IF_CONFIG_REG_BIT_NIC_READY,
+		    150000)) {
+			LOG("NIC not ready (HW_IF_CONFIG 0x%08x)", rd(CSR_HW_IF_CONFIG_REG));
+			return false;
+		}
+	}
+	setBit(CSR_MBOX_SET_REG, CSR_MBOX_SET_REG_OS_ALIVE);    /* for the management engine: an OS has the card */
+	if (!f8000 && !clearPersistence9000())
+		return false;
+	if (f8000) {
+		setIntMask(0);
+		wr(CSR_FH_INT_STATUS, 0xffffffff);
+	} else {
+		wr(CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
+		wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
+	}
+	wr(CSR_INT, 0xffffffff);
+	swReset();
+	apmInit();
+	if (!wakeMac()) {
+		LOG("MAC clock not ready (GP_CNTRL 0x%08x)", rd(CSR_GP_CNTRL));
+		return false;
+	}
+	fwDead = false;
+	if (f8000) {
+		setIntMask(CSR_INT_BIT_RF_KILL);        /* iwm_enable_rfkill_int */
+	} else {
+		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN); /* the radio switch may wake the link */
+		/* the firmware download needs the service channel's cause too */
+		confMsix(MSIX_FH_INT_CAUSES_Q0 | MSIX_FH_INT_CAUSES_D2S_CH0_NUM | MSIX_FH_INT_CAUSES_FH_ERR,
+		    MSIX_HW_INT_CAUSES_REG_ALIVE | MSIX_HW_INT_CAUSES_REG_RF_KILL | MSIX_HW_INT_CAUSES_REG_CT_KILL |
+		    MSIX_HW_INT_CAUSES_REG_SW_ERR | MSIX_HW_INT_CAUSES_REG_HW_ERR);
+	}
+	if (radioOff()) {
+		/* the INIT image cannot calibrate then (iwm_run_init_mvm_ucode) */
+		LOG("the radio is switched off (RF-kill): waiting for the switch");
+		return false;
+	}
+
+	/* the radio and step the firmware file was made for (iwm_nic_config, iwl_mvm_nic_config) */
+	uint32_t phy = fw.phy_sku, cfg = rd(CSR_HW_IF_CONFIG_REG);
+	cfg &= ~(CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH | CSR_HW_IF_CONFIG_REG_MSK_PHY_TYPE |
+	    CSR_HW_IF_CONFIG_REG_MSK_PHY_STEP | CSR_HW_IF_CONFIG_REG_MSK_PHY_DASH |
+	    CSR_HW_IF_CONFIG_REG_BIT_RADIO_SI | CSR_HW_IF_CONFIG_REG_BIT_MAC_SI);
+	/* the 8000 family's CSR_HW_REV has the step in its two low bits; the register wants it two bits up, the dash 0 */
+	cfg |= (f8000 ? (cStep ? SILICON_C_STEP : hwRev & 3) << 2 : hwRev & CSR_HW_IF_CONFIG_REG_MSK_MAC_STEP_DASH) |
+	    FW_PHY_CFG_RADIO_TYPE(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_TYPE |
+	    FW_PHY_CFG_RADIO_STEP(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_STEP |
+	    FW_PHY_CFG_RADIO_DASH(phy) << CSR_HW_IF_CONFIG_REG_POS_PHY_DASH;
+	wr(CSR_HW_IF_CONFIG_REG, cfg);
+
+	if (f8000 ? !rxInit8000() : !rxInitMq())
+		return false;
 
 	/* TX (iwm_nic_tx_init): the scheduler off, the keep-warm page, the TFD rings. Queues never enabled point at
 	 * an idle ring. */
@@ -370,6 +432,8 @@ bool IwlGen1Backend::nicInit()
 	wr(CSR_INT, 0xffffffff);
 	wr(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
 	wr(CSR_UCODE_DRV_GP1_CLR, CSR_UCODE_SW_BIT_RFKILL);
+	if (f8000)
+		setIntMask(CSR_INT_BIT_FH_TX);          /* iwm_enable_fwload_interrupt */
 	return true;
 }
 
@@ -456,6 +520,8 @@ bool IwlGen1Backend::loadImage()
 	wrPrph(RELEASE_CPU_RESET, RELEASE_CPU_RESET_BIT);
 	if (!loadSections(sec, n, 1, &first) || !loadSections(sec, n, 2, &first))
 		return false;
+	if (f8000)
+		setIntMask(CSR_INI_SET_MASK);           /* iwm_load_firmware_8000: now ALIVE and the rest may come */
 	return true;
 }
 
@@ -467,10 +533,8 @@ bool IwlGen1Backend::transInit()
 	return loadImage();
 }
 
-void IwlGen1Backend::transStop()
+void IwlGen1Backend::stopCard9000()
 {
-	if (!regs)
-		return;
 	wr(CSR_MSIX_FH_INT_MASK_AD, 0xffffffff);
 	wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff);
 	/* iwm_stop_device, iwm_apm_stop: the scheduler and the TX channels off, the RX DMA off and idle, no more bus
@@ -488,7 +552,19 @@ void IwlGen1Backend::transStop()
 	stopMaster();
 	wr(CSR_GP_CNTRL, rd(CSR_GP_CNTRL) & ~CSR_GP_CNTRL_REG_FLAG_INIT_DONE);
 	swReset();
+}
+
+void IwlGen1Backend::transStop()
+{
+	if (!regs)
+		return;
+	if (f8000)
+		stopCard8000();
+	else
+		stopCard9000();
 	anaPCIQuiet(pci);
+	quotaOn = false;
+	lastPhy.valid = 0;
 	alive = false;
 	dataQueueOn = false;
 	IOSimpleLockLock(txLock);
@@ -506,6 +582,8 @@ bool IwlGen1Backend::postAlive()
 	writeSram(scdBase + SCD_CONTEXT_MEM_LOWER_BOUND, nullptr,
 	    (SCD_TRANS_TBL_MEM_UPPER_BOUND - SCD_CONTEXT_MEM_LOWER_BOUND) / 4);
 	wrPrph(SCD_DRAM_BASE_ADDR, (uint32_t)(scdBc.pa >> 10));
+	if (f8000)
+		wrPrph(SCD_CHAINEXT_EN, 0);             /* iwm_post_alive */
 	enableCmdQueue();
 	wrPrph(SCD_TXFACT, 0xff);
 	if (!grabNic())
@@ -655,6 +733,18 @@ void IwlGen1Backend::handlePacket(const uint8_t *pkt, uint32_t len)
 		const uint8_t *p = pkt + 4;
 		uint32_t n = len - 4;
 		switch (WIDE_ID(pkt[1], pkt[0])) {
+		case WIDE_ID(LEGACY_GROUP, REPLY_RX_PHY_CMD):
+			if (f8000) {
+				anx_rx_legacy_take_phy(&lastPhy, p, n);
+				return;
+			}
+			break;
+		case WIDE_ID(LEGACY_GROUP, REPLY_RX_MPDU_CMD):
+			if (f8000) {
+				rxLegacy(p, n);
+				return;
+			}
+			break;
 		case WIDE_ID(LEGACY_GROUP, UCODE_ALIVE_NTFY):
 			/* version 3: one LMAC (48 bytes from byte 4), then the UMAC's versions and error table */
 			IwlBackend::handlePacket(pkt, len);
@@ -854,7 +944,8 @@ int IwlGen1Backend::nvmSection(uint16_t sec, uint8_t *out, uint32_t max)
 bool IwlGen1Backend::findMac(const uint8_t *mo, int nMo)
 {
 	uint8_t m[6];
-	bool sure = macFrom(CSR_MAC_ADDR0_STRAP, CSR_MAC_ADDR1_STRAP, m) || macFrom(CSR_MAC_ADDR0_OTP, CSR_MAC_ADDR1_OTP, m);
+	/* the strap and OTP registers are the 9000 family's; the 8000 family has something else there */
+	bool sure = !f8000 && (macFrom(CSR_MAC_ADDR0_STRAP, CSR_MAC_ADDR1_STRAP, m) || macFrom(CSR_MAC_ADDR0_OTP, CSR_MAC_ADDR1_OTP, m));
 	if (!sure && nMo >= 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM + 6) {
 		memcpy(m, mo + 2 * MAC_ADDRESS_OVERRIDE_EXT_NVM, 6);
 		sure = macOk(m);
@@ -1042,6 +1133,10 @@ int IwlGen1Backend::setupRuntime()
 	};
 	int bad = 0;
 	for (auto &c : setup) {
+		/* iwm_init_hw sends these two only to a firmware that says it takes them */
+		if (f8000 && ((c.id == WIDE_ID(SYSTEM_GROUP, SOC_CONFIGURATION_CMD) && !capa(CAPA_SOC_LATENCY_SUPPORT)) ||
+		    (c.id == WIDE_ID(PHY_OPS_GROUP, TEMP_REPORTING_THRESHOLDS_CMD) && !capa(IWL_UCODE_TLV_CAPA_CT_KILL_BY_FW))))
+			continue;
 		int e = c.d ? sendCmd(c.id, 0, c.d, c.n) : smartFifo(SF_INIT_OFF, SF_W_MARK_MIMO2);
 		if (e) {
 			LOG("%s refused by the firmware (%d): continuing", c.what, e);
@@ -1152,6 +1247,52 @@ int IwlGen1Backend::fwInit()
 
 /* ---- scan ------------------------------------------------------------------------------------------------------ */
 
+/* the channels to scan: those allowed here, or those of them that were asked for */
+unsigned IwlGen1Backend::scanChannels(const WiFiScanRequest &q, iwl_scan_channel_cfg_umac_v1 *out)
+{
+	unsigned n = 0;
+	for (unsigned i = 0; i < nChan && n < IWL_SCAN_V8_MAX_CHANNELS; i++) {
+		if (!channelOk(chan[i]))
+			continue;                       /* not in this country */
+		if (q.nChannels) {
+			bool want = false;
+			for (int k = 0; k < q.nChannels && k < kWiFiMaxScanChannels; k++)
+				want |= q.channels[k] == chan[i];
+			if (!want)
+				continue;
+		}
+		iwl_scan_channel_cfg_umac_v1 &c = out[n++];
+		c.channel_num = chan[i];
+		c.iter_count = 1;
+		c.flags = q.passive ? 0 : 1;            /* probe with direct_scan[0] (empty: a broadcast probe) */
+	}
+	return n;
+}
+
+void IwlGen1Backend::scanProbe(iwl_scan_probe_req_v1 &preq)
+{
+	/* the probe request the firmware sends: our address, then the SSID (which it fills in), then per band the
+	 * rates and, on 2.4 GHz, the DS parameter element it sets to the channel */
+	uint8_t *t = preq.buf;
+	wle16(t, 0x0040);
+	memset(t + 4, 0xff, 6);
+	memcpy(t + 10, mac, 6);
+	memset(t + 16, 0xff, 6);
+	uint32_t o = 24;
+	t[o++] = 0; t[o++] = 0;
+	preq.mac_header.len = (uint16_t)o;
+	static const uint8_t r24[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c,
+	    3, 1, 0 };
+	static const uint8_t r5[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
+	preq.band_data[0].offset = (uint16_t)o;
+	preq.band_data[0].len = sizeof r24;
+	memcpy(t + o, r24, sizeof r24);
+	o += sizeof r24;
+	preq.band_data[1].offset = (uint16_t)o;
+	preq.band_data[1].len = sizeof r5;
+	memcpy(t + o, r5, sizeof r5);
+}
+
 /* iwm_umac_scan with SCAN_REQ_UMAC version 8 (adaptive dwell v2) */
 int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 {
@@ -1162,6 +1303,8 @@ int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 		}
 		return kWiFiErrBusy;
 	}
+	if (f8000)
+		return scan8000(q);
 	static_assert(sizeof(iwl_scan_req_umac_v8) <= sizeof(iwl_scan_req_umac_v17), "shares scanCmd");
 	iwl_scan_req_umac_v8 &s = *(iwl_scan_req_umac_v8 *)&scanCmd;
 	uint64_t scanStart = nowMs();
@@ -1183,22 +1326,7 @@ int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 	s.scan_priority = IWL_SCAN_PRIORITY_EXT_6;
 	if (linkState >= kLinkKeying)                   /* back to our AP's channel between hops (iwm_umac_scan, bgscan) */
 		s.max_out_time[0] = s.suspend_time[0] = 120;
-	unsigned n = 0;
-	for (unsigned i = 0; i < nChan && n < IWL_SCAN_V8_MAX_CHANNELS; i++) {
-		if (!channelOk(chan[i]))
-			continue;                       /* not in this country */
-		if (q.nChannels) {
-			bool want = false;
-			for (int k = 0; k < q.nChannels && k < kWiFiMaxScanChannels; k++)
-				want |= q.channels[k] == chan[i];
-			if (!want)
-				continue;
-		}
-		iwl_scan_channel_cfg_umac_v1 &c = s.channels[n++];
-		c.channel_num = chan[i];
-		c.iter_count = 1;
-		c.flags = q.passive ? 0 : 1;            /* probe with direct_scan[0] (empty: a broadcast probe) */
-	}
+	unsigned n = scanChannels(q, s.channels);
 	if (!n) {
 		LOG("scan: none of the asked channels is in the NVM's list");
 		return kWiFiErrInval;
@@ -1209,26 +1337,7 @@ int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 		s.direct_scan[0].len = q.ssidLen;
 		memcpy(s.direct_scan[0].ssid, q.ssid, q.ssidLen);
 	}
-	/* the probe request the firmware sends: our address, then the SSID (which it fills in), then per band the
-	 * rates and, on 2.4 GHz, the DS parameter element it sets to the channel */
-	uint8_t *t = s.preq.buf;
-	wle16(t, 0x0040);
-	memset(t + 4, 0xff, 6);
-	memcpy(t + 10, mac, 6);
-	memset(t + 16, 0xff, 6);
-	uint32_t o = 24;
-	t[o++] = 0; t[o++] = 0;
-	s.preq.mac_header.len = (uint16_t)o;
-	static const uint8_t r24[] = { 1, 8, 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24, 50, 4, 0x30, 0x48, 0x60, 0x6c,
-	    3, 1, 0 };
-	static const uint8_t r5[] = { 1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c };
-	s.preq.band_data[0].offset = (uint16_t)o;
-	s.preq.band_data[0].len = sizeof r24;
-	memcpy(t + o, r24, sizeof r24);
-	o += sizeof r24;
-	s.preq.band_data[1].offset = (uint16_t)o;
-	s.preq.band_data[1].len = sizeof r5;
-	memcpy(t + o, r5, sizeof r5);
+	scanProbe(s.preq);
 
 	scanning = true;
 	IOLockLock(evLock);
@@ -1261,7 +1370,14 @@ int IwlGen1Backend::phyContext(uint32_t action, uint8_t channel)
 	phy.rxchain_info = validRx << PHY_RX_CHAIN_VALID_POS | chains << PHY_RX_CHAIN_CNT_POS |
 	    chains << PHY_RX_CHAIN_MIMO_CNT_POS;
 	phy.txchain_info = validTx;
-	int r = sendCmd(PHY_CONTEXT_CMD, 0, &phy, sizeof phy);
+	int r;
+	if (f8000 && !capa(CAPA_ULTRA_HB_CHANNELS)) {   /* iwm_phy_ctxt_cmd: the narrow channel description */
+		iwl_phy_context_cmd_8000 p = { phy.id_and_color, action, 0, 0, (uint8_t)phy.ci.band, channel,
+		    IWL_PHY_CHANNEL_MODE20, 0 /* control channel below */, phy.txchain_info, phy.rxchain_info, 0, 0 };
+		r = sendCmd(PHY_CONTEXT_CMD, 0, &p, sizeof p);
+	} else {
+		r = sendCmd(PHY_CONTEXT_CMD, 0, &phy, sizeof phy);
+	}
 	if (!r) {
 		phyAdded = true;
 		phyChannel = channel;
@@ -1398,7 +1514,22 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 		anx_ccmp_replay_reset(&rxPtk, 0);
 	else
 		anx_ccmp_replay_reset(&rxGtk[idx & 3], rsc ? anx_ccmp_pn_le(rsc) : 0);
+	if (!pairwise && swGroup)
+		softGtk[idx & 3].valid = false;
 	IOSimpleLockUnlock(pnLock);
+	if (!pairwise && swGroup) {                     /* as iwm(4): the card never gets it, and leaves the frames as they are */
+		AES_CTX ctx;
+		bool ok = len >= 16 && !AES_Setkey(&ctx, key, 16);
+		IOSimpleLockLock(pnLock);
+		if (ok) {
+			memcpy(&softGtk[idx & 3].ctx, &ctx, sizeof ctx);
+			softGtk[idx & 3].valid = true;
+		}
+		IOSimpleLockUnlock(pnLock);
+		LOG("group key %u kept in the driver (%s)", idx, ok ? "ok" : "failed");
+		keyTaken(pairwise, idx, key, len, ok);
+		return ok ? kWiFiOK : kWiFiErrIO;
+	}
 	int r = sendCmd(ADD_STA_KEY, 0, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
 	keyTaken(pairwise, idx, key, len, !r);
@@ -1464,7 +1595,7 @@ int IwlGen1Backend::sendRateTable(unsigned first)
 	q.flags = bssTold.erpProtect ? LQ_FLAG_USE_RTS_MSK : 0;
 	for (unsigned i = 0; i < LINK_QUAL_MAX_RETRY_NUM; i++)
 		q.rs_table[i] = rateFlags(kRates[rates[first > i ? first - i : 0]]);
-	q.single_stream_ant_msk = (validTx & 2) ? 2 : 1;
+	q.single_stream_ant_msk = useAntB() ? 2 : 1;
 	q.dual_stream_ant_msk = 3;
 	q.agg_time_limit = LINK_QUAL_AGG_TIME_LIMIT_DEF;
 	q.agg_disable_start_th = LINK_QUAL_AGG_DISABLE_START_DEF;

@@ -28,7 +28,7 @@ typedef int IOReturn; typedef UInt32 IOOptionBits; typedef unsigned long vm_size
 inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
-inline char kitLastLog[512];
+inline char kitLastLog[512]; inline void (*kitOnLog)(const char *) = nullptr;
 inline char kitAllLog[8192];                    /* the lines since a test last emptied it */
 inline int kitLogs = 0;                          /* lines the driver has logged */
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
@@ -45,15 +45,19 @@ static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 
 static inline void IOLog(const char *fmt, ...)
 {
 	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a); kitLogs++;
+	if (kitOnLog) kitOnLog(kitLastLog);
 	strncat(kitAllLog, kitLastLog, sizeof kitAllLog - 1 - strlen(kitAllLog));
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
 /* the boot arguments of the made-up PC: none, unless a test names one with a number */
+inline const char *kitBootArgs = "anxwifi_8000=1";     /* a list of name=number; the untried 8000 family is on for the tests */
 inline const char *kitBootArg = nullptr; inline uint32_t kitBootVal = 0;
 inline const char *kitBootArg2 = nullptr;       /* a second one, always 1 */
 static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
 {
 	if (kitBootArg2 && !strcmp(n, kitBootArg2) && len == 4) { *(uint32_t *)v = 1; return true; }
+	for (const char *p = kitBootArgs; len == 4 && (p = strstr(p, n)); p += strlen(n))
+		if ((p == kitBootArgs || p[-1] == ' ') && p[strlen(n)] == '=') { *(uint32_t *)v = (uint32_t)strtoul(p + strlen(n) + 1, nullptr, 0); return true; }
 	if (!kitBootArg || strcmp(n, kitBootArg) || len != 4) return false;
 	memcpy(v, &kitBootVal, 4); return true;
 }

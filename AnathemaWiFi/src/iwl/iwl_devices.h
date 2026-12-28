@@ -37,10 +37,11 @@ struct iwl_pci_dev {
 	uint8_t flags;            /* IWL_DEV_* */
 };
 
-/* iwl_pci_dev.flags (gen3) */
+/* iwl_pci_dev.flags (IMR, MLD: gen3) */
 #define IWL_DEV_IMR     0x01      /* the platform has an IMR region (iwl_mac_cfg.imr_enabled) */
 #define IWL_DEV_MLD     0x02      /* the firmware has the MLD API only (MAC/LINK/STA_CONFIG, no MAC_CONTEXT/ADD_STA) */
 #define IWL_DEV_BZ      0x04      /* a Bz or Gl MAC (BE200, BE201) */
+#define IWL_DEV_8000    0x08      /* gen1: the 8000 family (8260, 8265); opt-in, never run on a real card */
 
 /* CSR_HW_REV: bits 4..15 MAC type, bits 0..3 step (8000 family and later) */
 #define IWL_HW_REV_TYPE(v)      (((v) & 0x000fff0) >> 4)

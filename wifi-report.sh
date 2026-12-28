@@ -49,6 +49,9 @@ facts() { awk '
 /^NVM version 0x[0-9a-f]+, SKU 0x[0-9a-f]+, tx\/rx antennas 0x[0-9a-f]+\/0x[0-9a-f]+, [0-9]+ channels, LAR (on|off), MAC / { sub(/, MAC .*/, ""); say($0); next }
 /^(LAR: country|LAR: regulatory domain) "[A-Z0-9][A-Z0-9]"[ a-z0-9(),]*$/ { say($0); next }
 /^so far [0-9]+ frames received, [0-9]+ not taken: [0-9a-z ,]+$/ { sofar = $0; next }
+/^8086:[0-9a-f]+: the Intel 8260\/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1$/ { say($0); next }
+/^broadcasts under WPA2(:| in the first 30 s:) [0-9a-zA-Z ,;_=().\x27]+$/ { say($0); next }
+/^group key [0-3] kept in the driver \((ok|failed)\)$/ { say($0); next }
 /^link up \(WPA2-PSK, CCMP keys in the firmware\)$/ { ups++; say("joined, channel " ch ": " $0); next }
 /^(4-way handshake|EAPOL-Key from|association |associated, AID|authentication |authenticated$|external supplicant|data queue|command [0-9a-f]+[.][0-9a-f]+|SCD_QUEUE|TLC: |rates: |PNVM|MAC clock|MSI-X|NIC not|INIT image|no (MSI|MAC address in|usable|INIT|beacon|news|access)|the (AP goes|AP.s network|card|radio|INIT|image loader|OTP|NVM|persistence|bus master|receive DMA)|firmware (REPLY|chunk|paging|reports)|critical|cooled|smart FIFO|time event|temperature|multicast|runtime|leaving:|draining|cannot (use|allocate)|backend stopped|restart of|followed the AP|message 3|scan: |(Intel|Killer) [-A-Za-z0-9 ]+ needs iwl)[^"]*$/ {
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); say(substr($0, 1, 170)); next }
