@@ -216,7 +216,7 @@ int main()
 		// the firmware's own number, whatever this processor's clock says; not when it can't be true, isn't in use, or is an odd answer
 		uint32_t *dto = &c.r[0x140 + 4 * p];
 		dto[0] = 0x10; dto[1] = 148500000; dto[2] = 598875000;
-		for (c.skew = 88; c.skew <= 112; c.skew++) CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz == 148500 && d.measuredKHz > 1470 * 88 && d.measuredKHz < 1500 * 114);
+		for (c.skew = 70; c.skew <= 145; c.skew++) CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz == 148500 && d.measuredKHz * (uint64_t)c.skew > 14700000 && d.measuredKHz * (uint64_t)c.skew < 15000000);
 		c.skew = 100; dto[1] = 74250000; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
 		dto[1] = 148000000; dto[0] = 0; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148100);
 		dto[0] = 0x10; dto[2] = 100000000; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148100);

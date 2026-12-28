@@ -169,9 +169,10 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 	const uint64_t px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank), kHz = px * 1000000 / period;
 	if (kHz < 10000 || kHz > 2000000) return kADStuck;
 	d->measuredKHz = d->mode.pclkKHz = (uint32_t)kHz;
-	// Exact, and no clock of ours is needed for it: that one can be wrong too (a virtual machine on a busy host: 12 %). The frames only have to agree roughly
+	// Exact, and no clock of ours is needed for it: that one can be wrong too (a virtual machine on a busy host: 12 and 17 % seen). The frames only have to
+	// tell it from a pipe with two pixels a clock, so up to one and a half times either way
 	const uint32_t k = asked(d);
-	if (k && kHz * 100 > k * 85ull && kHz * 100 < k * 115ull) d->mode.pclkKHz = k;
+	if (k && kHz * 3 > k * 2ull && kHz * 2 < k * 3ull) d->mode.pclkKHz = k;
 	return kADOk;
 }
 
