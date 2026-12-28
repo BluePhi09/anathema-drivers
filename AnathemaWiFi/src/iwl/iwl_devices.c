@@ -55,6 +55,9 @@ static const struct iwl_pci_dev iwl_pci_devs[] = {
 	{ 0x24fd, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	{ 0x24f3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	{ 0x24f4, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	/* the AC 4165, sold with the 8260's silicon (ids: OpenBSD and NetBSD pcidevs; if_iwm.c doesn't list them) */
+	{ 0x24f5, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	{ 0x24f6, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
 	/* the 7000 family (OpenBSD if_iwm.c iwm_attach): 7260, 3160, 7265; the last file made for all three is version 17
 	 * (the 7265D among the 095a and 095b takes 29: iwl_fw_file_name) */
 	{ 0x08b1, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
@@ -231,6 +234,8 @@ const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rev, u
 		return "Intel Wireless-AC 8265";
 	if (device == 0x24f3 || device == 0x24f4)
 		return "Intel Wireless-AC 8260";
+	if (device == 0x24f5 || device == 0x24f6)
+		return "Intel Wireless-AC 4165";
 	if (device == 0x08b1 || device == 0x08b2)
 		return "Intel Wireless-AC 7260";
 	if (device == 0x08b3 || device == 0x08b4)

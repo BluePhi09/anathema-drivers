@@ -209,7 +209,8 @@ static void realFiles()
 	fwFileName[0] = 'x'; strcpy(name65, "iwlwifi-8265-36.ucode"); strcpy(name60, "iwlwifi-8000C-36.ucode");
 	static const struct { const char *name; uint16_t id; uint32_t rev, aux; bool is65, starts; } k[] = {
 		{ "8265, its own file", 0x24fd, 0x230, 0, true, true }, { "8260 24f3 step C, its own file", 0x24f3, 0x202, 0, false, true },
-		{ "8260 24f4 step C by the AUX bus", 0x24f4, 0x200, 3u << 24, false, true }, { "8260 of step A", 0x24f3, 0x200, 0, false, false } };
+		{ "8260 24f4 step C by the AUX bus", 0x24f4, 0x200, 3u << 24, false, true }, { "4165 24f5 step C", 0x24f5, 0x200, 3u << 24, false, true },
+		{ "4165 24f6 of step A", 0x24f6, 0x200, 0, false, false }, { "8260 of step A", 0x24f3, 0x200, 0, false, false } };
 	for (auto &x : k) {
 		what = x.name;
 		sections(x.is65 ? real65 : real60, x.is65 ? kLen65 : kLen60, initList, rtList);

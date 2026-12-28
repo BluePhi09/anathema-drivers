@@ -140,8 +140,8 @@ int main(void)
 		fw(g1[i], 0x312, 0x10a100, NULL);                               /* HR radio: no such firmware */
 	}
 	/* the 8000 family: no radio id register, so the PCI id alone names the file and the product */
-	static const uint16_t g8[] = { 0x24fd, 0x24f3, 0x24f4 };
-	for (unsigned i = 0; i < 3; i++) {
+	static const uint16_t g8[] = { 0x24fd, 0x24f3, 0x24f4, 0x24f5, 0x24f6 };
+	for (unsigned i = 0; i < 5; i++) {
 		const struct iwl_pci_dev *d = iwl_pci_lookup(g8[i]);
 		if (!d || d->gen != IWL_GEN1 || d->integrated || d->flags != IWL_DEV_8000 || d->ucode_api != 36) {
 			printf("FAIL table %04x\n", g8[i]);
@@ -149,8 +149,8 @@ int main(void)
 		}
 		fw(g8[i], 0x230, 0, i ? "iwlwifi-8000C-36.ucode" : "iwlwifi-8265-36.ucode");
 		fw(g8[i], 0x201, 0xffffffff, i ? "iwlwifi-8000C-36.ucode" : "iwlwifi-8265-36.ucode");
-		name(g8[i], 0x0010, 0, i ? "Intel Wireless-AC 8260" : "Intel Wireless-AC 8265");
-		name(g8[i], 0x1550, 0, i ? "Intel Wireless-AC 8260" : "Intel Wireless-AC 8265");
+		name(g8[i], 0x0010, 0, i > 2 ? "Intel Wireless-AC 4165" : i ? "Intel Wireless-AC 8260" : "Intel Wireless-AC 8265");
+		name(g8[i], 0x1550, 0, i > 2 ? "Intel Wireless-AC 4165" : i ? "Intel Wireless-AC 8260" : "Intel Wireless-AC 8265");
 	}
 	/* the 7000 family: the same, whatever the step and the radio id say */
 	static const struct { uint16_t id; const char *file, *name; } g7[] = {
