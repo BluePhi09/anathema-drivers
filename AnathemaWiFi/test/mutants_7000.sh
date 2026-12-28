@@ -1,6 +1,6 @@
 #!/bin/bash
 # mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265, 7265D) taken away at a time; test/host/test_7260 must notice each,
-# or test_pmf_drv with its 7260. From run.sh: OBJS
+# or test_pmf_drv with its 7260; group 8: test_8265. From run.sh: OBJS
 cd "$(dirname "$0")/.." || exit 1
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
@@ -31,16 +31,16 @@ whole
 I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc H=src/iwl/gen1/iwl_gen1.h V=src/iwl/iwl_devices.h N=src/iwl/iwl_devices.c
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = M ]; then             # the bus and its messages, for all cards without MSI-X
 RUN="join noMessages beaconFirst goneAtStart groupRefused"
-try $G 'if (r && f7000 && !pairwise && !fwDead) {' 'if (false) {'
-try $E 'f7000 && ms < 250 &&' 'f7000 && ms < 0 &&'
+try $G 'if (r && f8000 && !pairwise && !fwDead) {' 'if (false) {'
+try $E 'f8000 && ms < 250 &&' 'f8000 && ms < 0 &&'
 try $I ' && rd(CSR_HW_REV); }' '; }'
 try $G $'		busOn();                                /* (the others: in confMsix()) */\n' ''
 try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return IwlBackend::causesWait();'
 RUN="storm"
-try $E 'if (f7000 && count > 0 && irqOn &&' 'if (false &&'
+try $E 'if (count > 0 && irqOn &&' 'if (false &&'
 try $E '(rxRead - before) & (kRxQueueSize - 1)' '0'
 try $E '		poller->setTimeoutMS(1);' ''
-try $E 'return f7000 && anaStormTick(' 'return f7000 && false && anaStormTick('
+try $E 'return f8000 && anaStormTick(' 'return f8000 && false && anaStormTick('
 try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''
 RUN="join pairRefused"
 try $I '			if (k) {                /* nothing' '			if (false) {                /* nothing'
@@ -122,6 +122,20 @@ try $S 'k.ctrl_flags = STA_KEY_FLG_CCM;' ';'
 try $S 'memcpy(k.igtk, key, sizeof k.igtk);' ';'
 try $S 'k.key_id = idx;' ';'
 try $S 'k.receive_seq_cnt = anx_ccmp_pn_le(ipn);' ';'
+fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = 8 ]; then             # what the 8265 and 8260 share with them, on test_8265's card
+PROG=test_8265 RUN=beaconFirst; whole
+try $E 'f8000 && ms < 250 &&' 'f7000 && ms < 250 &&'
+RUN=groupRefused; whole
+try $G 'if (r && f8000 && !pairwise && !fwDead) {' 'if (r && f7000 && !pairwise && !fwDead) {'
+RUN=storm; whole
+try $E 'if (count > 0 && irqOn &&' 'if (f7000 && count > 0 && irqOn &&'
+try $E 'return f8000 && anaStormTick(' 'return f7000 && anaStormTick('
+try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''
+RUN=ringFull; whole
+try $I '			rxHandle();
+			if (closed)' '			if (closed)'
+try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return false;'
 fi
 echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
 exit $bad

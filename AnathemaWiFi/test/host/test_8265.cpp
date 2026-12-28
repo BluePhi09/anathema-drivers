@@ -183,35 +183,6 @@ static void softCcmp()
 	T(!wrong, "%d frames read wrong", wrong); T(!believed, "%d changed frames believed", believed);
 }
 
-/*
- * Every message lost while the receive ring fills to the last place: the card has nowhere to put anything and no news to
- * send, so only a timer that looks at the ring gets it going again. First without the timer (nothing may arrive, else
- * this shows nothing), then with it and the messages still lost, then with the messages back.
- */
-static void ringFull()
-{
-	what = "every interrupt lost while the ring fills";
-	Card c; if (!c.b || c.b->powerOn() || c.scan() || c.join()) { T(false, "no link"); return; }
-	uint8_t d[24 + 8 + 60] = { 0x08, 0x02 };
-	memcpy(d + 4, c.b->mac, 6); memcpy(d + 10, c.b->cur.r.bssid, 6); memcpy(d + 16, "\x02\0\0\0\0\7", 6);
-	memcpy(d + 24, "\xaa\xaa\3\0\0\0\x08\0", 8); memset(d + 32, 0x37, 60);
-	int n = 0;
-	auto some = [&](int k) { while (k--) { n++; d[22] = (uint8_t)(n << 4); d[23] = (uint8_t)(n >> 4); c.hw.deliver(d, sizeof d, -50, c.b->cur.r.channel); } };
-	c.hw.packPackets = false; c.cl.rx.clear();
-	c.deaf = c.noTimer = true;
-	some(700); c.idle(500);
-	T(c.hw.rbHead == c.hw.rbWptr && c.hw.rxq.size() > 300, "the ring is not full (%u of %u, %zu wait)", c.hw.rbHead, c.hw.rbWptr, c.hw.rxq.size());
-	T(c.cl.rx.empty(), "%zu frames without message or timer", c.cl.rx.size());
-	c.noTimer = false; c.idle(2000);
-	T(c.cl.rx.size() == 700, "%zu of 700 frames with the timer alone", c.cl.rx.size());
-	some(700); c.idle(2000);
-	T(c.cl.rx.size() == 1400, "%zu of 1400 frames, messages still lost", c.cl.rx.size());
-	c.deaf = false; some(700); c.idle(300);
-	T(c.cl.rx.size() == 2100, "%zu of 2100 frames, messages back", c.cl.rx.size());
-	T(c.scan() == kWiFiOK, "no scan afterwards");
-	c.rules();
-}
-
 /* Intel's own files (FW8000=folder; never in git): each card takes its own one of the two, whole, and both images start */
 static bool slurp(const char *dir, const char *name, uint8_t *to, size_t len)
 {

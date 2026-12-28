@@ -68,7 +68,7 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false; IwlGen1Backend *b = nullptr; std::string log;
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false, noTimer = false; IwlGen1Backend *b = nullptr; std::string log;
 	explicit Card(int k = 0, uint32_t hwRev = 0, uint16_t id = 0)
 	{
 		it() = this;
@@ -89,7 +89,7 @@ struct Card {
 	{
 		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
 		if (deaf) {                                     /* the message is lost: the timer has to find the cause */
-			if (!b->poller->due || kitNs < b->poller->due) return;
+			if (noTimer || !b->poller->due || kitNs < b->poller->due) return;
 			b->wl->closeGate(); b->pollTick(b->poller); b->wl->openGate();
 			return;
 		}
@@ -406,7 +406,7 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "optIn", optIn }, { "dCard", dCard }, { "country", country }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
-		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
+		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "ringFull", each<ringFull> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
 		{ "groupCard", each<groupCard> }, { "groupLeft", each<groupLeft> }, { "groupSoft", each<groupSoft> },
 		{ "msg1Twice", each<msg1Twice> }, { "msg4Lost", each<msg4Lost> }, { "msg3Again", each<msg3Again> }, { "msg3Clear", each<msg3Clear> },
 	};
