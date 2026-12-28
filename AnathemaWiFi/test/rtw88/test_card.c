@@ -163,7 +163,7 @@ static u32 lnk_fetch(int q, u32 *at, u8 head[40], const u8 **data)
 static void lnk_page(void)
 {
 	u32 at = (R(0x208) >> 8 & 0xff) * 128, from = R(0x308), len; const u8 *b; u8 head[40];
-	if (!(len = lnk_fetch(7, &from, head, &b)) || at + 40 + len > sizeof txbuf || from != R(0x308)) { FAULT("beacon queue: %u bytes to page %x, next %x", len, at / 128, from); return; }
+	if (!(len = lnk_fetch(7, &from, head, &b)) || len < 24 || at + 40 + len > sizeof txbuf || from != R(0x308)) { FAULT("beacon queue: %u bytes to page %x, next %x", len, at / 128, from); return; }
 	sentLook("page", b, len);
 	memcpy(txbuf + at, head, 40); memcpy(txbuf + at + 40, b, len);
 	n.pages++;
