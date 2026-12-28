@@ -117,5 +117,5 @@ What `next_mode` in src/nvos/kms.c does; tested with tools/swapsim.c and, in mac
 - **Another one:** the size chosen for it earlier in this run (the last eight monitors), else its own native size and rate. macOS gets the connection
   event and reads the EDID and the mode list again. Over restarts macOS itself keeps the choice, by the EDID.
 - **Larger than 4K:** the largest of its modes that fits; if that is smaller than what is shown now, the present size, scaled.
-- **An EDID that is missing or broken:** the present size, scaled. The driver asks four more times, in case it is only slow.
+- **An EDID that is missing or broken:** the present size, scaled. The driver asks again every two seconds, 15 times, in case it is only slow.
 - **A mode that fails twice:** the present size, scaled, so a monitor never stays dark because of the size chosen here.
