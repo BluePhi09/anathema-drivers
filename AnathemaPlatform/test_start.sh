@@ -7,8 +7,8 @@ S=$(cd "${SRC:-.}" && pwd); O=$(mktemp -d); trap 'rm -rf -- "$O"' EXIT
 mkdir -p "$O/IOKit/pwr_mgt" "$O/IOKit/graphics" "$O/IOKit/hid" "$O/IOKit/acpi" "$O/pexpert"
 for h in $(sed -n 's/^#include <\(.*\)>/\1/p' "$S/AnathemaPlatform.cpp"); do : > "$O/$h"; done
 build() {       # the driver, the program
-    sed -e '/storage_trace.h"/d' -e 's/^private:/public:/' -e '/^static inline .* \(inb_\|outb_\)(/d' -e "s|#include \"\(.*\)\"|#include \"$S/\1\"|" \
-        -e '0,/^static IOACPIPlatformDevice/s//static uint8_t inb_(uint16_t) { return 0; }\nstatic void outb_(uint16_t, uint8_t) {}\n&/' "$1" > "$O/driver.inc"
+    sed -e '/storage_trace.h"/d' -e 's/^private:/public:/' -e '/^static inline .* \(inb_\|outb_\|inw_\|outw_\)(/d' -e "s|#include \"\(.*\)\"|#include \"$S/\1\"|" \
+        -e '0,/^static IOACPIPlatformDevice/s//static uint8_t inb_(uint16_t) { return 0; }\nstatic void outb_(uint16_t, uint8_t) {}\nstatic uint16_t inw_(uint16_t p) { return p == 0x600 ? pm1 : p == 0x602 ? pm1on : 0xffff; }\nstatic void outw_(uint16_t p, uint16_t v) { if (p == 0x600) pm1 \&= ~v; else if (p == 0x602) pm1on = v; }\n&/' "$1" > "$O/driver.inc"
     ${CXX:-clang++} -std=gnu++17 -g -w -fpermissive -fsanitize=address,undefined -fno-sanitize=vptr -I"$O" -o "$2" test_start.cpp
 }
 export ASAN_OPTIONS=detect_leaks=0
@@ -26,5 +26,8 @@ done <<'M'
         OSSafeReleaseNULL(output); =>
             panel->release();\n =>
 { OSSafeReleaseNULL(panel); return false; } => return false;
+        if (asleep) return; =>
+        if (state && asleep) fresh = true; =>
+        fresh = true;\n => 
 M
 echo "every mistake noticed"

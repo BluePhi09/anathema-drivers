@@ -89,6 +89,28 @@ static void checkWatch() {
     assert(polled);
 }
 
+// the keys the table had not: every one down and up, and none answers to another's code
+static void checkMoreKeys() {
+    const struct { uint8_t code, usage; } more[] = {{0x59, 0x67}, {0x64, 0x68}, {0x65, 0x69}, {0x66, 0x6a}, {0x67, 0x6b}, {0x68, 0x6c},
+        {0x69, 0x6d}, {0x6a, 0x6e}, {0x6b, 0x6f}, {0x6c, 0x70}, {0x6d, 0x71}, {0x6e, 0x72}, {0x76, 0x73}, {0x73, 0x87}, {0x70, 0x88},
+        {0x7d, 0x89}, {0x79, 0x8a}, {0x7b, 0x8b}, {0x7e, 0x85}};
+    for (auto &m : more) {
+        PS2Keyboard k = {};
+        assert(ps2_key_byte(&k, m.code) == PS2_KEYS && k.keys[0] == m.usage);
+        assert(ps2_key_byte(&k, m.code | 0x80) == PS2_KEYS && !k.keys[0]);
+    }
+    const struct { uint8_t code, usage; } media[] = {{0x20, 0xe2}, {0x2e, 0xea}, {0x30, 0xe9}, {0x22, 0xcd}, {0x24, 0xb7}, {0x19, 0xb5},
+        {0x10, 0xb6}, {0x5e, 0x30}, {0x5f, 0x32}};
+    PS2Keyboard k = {};
+    for (auto &m : media) {
+        assert(ps2_key_byte(&k, 0xe0) == PS2_NOTHING && ps2_key_byte(&k, m.code) == PS2_CONSUMER && k.consumer);
+        assert(!(k.consumer & (k.consumer - 1)) && ps2_consumer[__builtin_ctz(k.consumer)].usage == m.usage);
+        assert(ps2_key_byte(&k, 0xe0) == PS2_NOTHING && ps2_key_byte(&k, m.code | 0x80) == PS2_CONSUMER && !k.consumer);
+    }
+    ps2_key_byte(&k, 0xe0); ps2_key_byte(&k, 0x30);
+    assert(ps2_key_byte(&k, 0xaa) == (PS2_PLUGGED | PS2_CONSUMER) && !k.consumer);     // pulled out with volume up held
+}
+
 int main() {
     checkAcknowledge();
     checkWatch();
@@ -110,6 +132,7 @@ int main() {
     assert(k.modifiers == 0 && k.keys[0] == 0);
     ps2_key_byte(&k, 0xe0);
     assert(ps2_key_byte(&k, 0x30) == PS2_CONSUMER && k.consumer == 4);        // volume up
+    checkMoreKeys();
 
     checkProbe(0, -1, PS2_BASIC);
     checkProbe(-1, -1, PS2_BASIC);
