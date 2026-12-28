@@ -101,7 +101,7 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
         while (hangs && c->modeSetConfig.mode.timings.refreshRate == hang_mhz) nap(10);
         report(which(c->modeSetConfig.displays[0]));                    /* the link's training stirs up a report of its own */
         if (pull_in_set >= 0) { plugit(pull_in_set, 0); pull_in_set = -1; }
-        if (flips_done != flips_asked) flying_in_set++;
+        if (hs->flips_done != hs->flips_asked) flying_in_set++;
         if (fail_sets || c->modeSetConfig.mode.timings.refreshRate == fail_mhz) return 0;
         {   /* kapi's part: the head fetches the mode's size, whatever the layer has */
             struct NvKmsSetModeParams *s = calloc(1, sizeof(*s));
@@ -270,31 +270,31 @@ int main(int argc, char **argv)
     {
         const int big = l.m[1].id, small = l.m[4].id;
         NvU32 k, lit = 0;
-        nap(9000); IS(live, 2); memset(kmem_va, 0xff, mem_size); n = sets;
+        nap(9000); IS(live, 2); memset(hs->kmem_va, 0xff, mem_size); n = sets;
         IS(nvc_display_set(&d, &l, modes_find(&l, small)), 0); IS(sets, n + 1); nap(100); IS(live, 2); IS(last_sw, 800); IS(last_dw, 800); IS(last_dh, 600); IS(last_mhz, 72000);
         IS(d.mode.width, 800); IS(d.mode.height, 600); IS(d.mode.h_active, 800); IS(d.pitch, 3328); IS(d.shown.mhz, 72000);
-        for (k = 0; k < 3328 * 600; k++) lit += ((unsigned char *)kmem_va)[k] | ((unsigned char *)kmem_va)[surf2_off + k];
-        IS(lit, 0); IS(((struct made *)ksurf)->pitch, 3328); IS(((struct made *)ksurf2)->off, surf2_off);
+        for (k = 0; k < 3328 * 600; k++) lit += ((unsigned char *)hs->kmem_va)[k] | ((unsigned char *)hs->kmem_va)[hs->surf2_off + k];
+        IS(lit, 0); IS(((struct made *)hs->ksurf)->pitch, 3328); IS(((struct made *)hs->ksurf2)->off, hs->surf2_off);
         for (i = 0; i < 4; i++) { IS(nvc_display_flip(i & 1), 0); IS(nvc_display_flip_pending(), 0); }       /* the second one is shown from here on */
         IS(nvc_display_modes(&l, &d), 5); IS(l.m[0].id, small); IS(l.m[1].preferred, 1); IS(l.m[2].id, big); IS(l.m[2].pitch, 7680);
         /* a flip under way is waited for; the first of the new surfaces is the one shown, and stays so when only the rate changes */
         slow_flips = 1; i = flying_in_set; IS(nvc_display_flip(1), 0); IS(nvc_display_set(&d, &l, modes_find(&l, big)), 0); slow_flips = 0; IS(flying_in_set, i); nap(100);
-        IS((void *)last_su == (void *)ksurf, 1); IS(nvc_display_modes(&l, &d), 5);
+        IS((void *)last_su == (void *)hs->ksurf, 1); IS(nvc_display_modes(&l, &d), 5);
         for (i = 0; i < (int)l.n && !(l.m[i].w == d.mode.width && l.m[i].h == d.mode.height && l.m[i].id != big); i++) { }
-        IS(i < (int)l.n, 1); IS(nvc_display_set(&d, &l, &l.m[i]), 0); IS((void *)last_su == (void *)ksurf, 1); nap(100);
+        IS(i < (int)l.n, 1); IS(nvc_display_set(&d, &l, &l.m[i]), 0); IS((void *)last_su == (void *)hs->ksurf, 1); nap(100);
         IS(nvc_display_modes(&l, &d), 5); IS(nvc_display_set(&d, &l, modes_find(&l, small)), 0); nap(100); IS(nvc_display_modes(&l, &d), 5); IS(l.m[0].id, small);
         /* refused, failed, late: the size, the surfaces and the picture of before; macOS would not draw it again */
-        memset(kmem_va, 0x5a, mem_size);
-#define KEPT() do { NvU32 o = 0; for (k = 0; k < 3328 * 600; k++) o += ((unsigned char *)kmem_va)[k] != 0x5a || ((unsigned char *)kmem_va)[surf2_off + k] != 0x5a; IS(o, 0); } while (0)
+        memset(hs->kmem_va, 0x5a, mem_size);
+#define KEPT() do { NvU32 o = 0; for (k = 0; k < 3328 * 600; k++) o += ((unsigned char *)hs->kmem_va)[k] != 0x5a || ((unsigned char *)hs->kmem_va)[hs->surf2_off + k] != 0x5a; IS(o, 0); } while (0)
         no_mhz = 144000; n = sets; IS(nvc_display_set(&d, &l, &l.m[2]), -1); no_mhz = 0; IS(sets, n); nap(100); IS(live, 2); IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(1), 0);
         fail_mhz = 144000; IS(nvc_display_set(&d, &l, &l.m[2]), -2); fail_mhz = 0; IS(sets, n + 2); nap(100); KEPT(); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800);
         IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 0);
-        hang_mhz = 144000; hangs = 1; IS(nvc_display_set(&d, &l, &l.m[2]), -3); KEPT(); hangs = 0; nap(1000); KEPT(); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800); IS(surf_w, 800);
+        hang_mhz = 144000; hangs = 1; IS(nvc_display_set(&d, &l, &l.m[2]), -3); KEPT(); hangs = 0; nap(1000); KEPT(); IS(live, 2); IS(last_sw, 800); IS(last_mhz, 72000); IS(d.mode.width, 800); IS(hs->surf_w, 800);
         IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0);
         /* pulled and back: the size that was chosen */
         keep = 72000; nap(9000); n = lit_count; plugit(1, 0); nap(900); plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1); IS(last_sw, 800); IS(last_dw, 800); IS(lit_w, 800); IS(live, 2);
         nap(9000); d = shown; IS(nvc_display_modes(&l, &d), 5); IS(l.m[0].id, small);
-        IS(nvc_display_set(&d, &l, modes_find(&l, big)), 0); nap(100); IS(live, 2); IS(last_sw, 1920); IS(last_mhz, 144000); IS(d.pitch, 7680); IS(surf_w, 1920);
+        IS(nvc_display_set(&d, &l, modes_find(&l, big)), 0); nap(100); IS(live, 2); IS(last_sw, 1920); IS(last_mhz, 144000); IS(d.pitch, 7680); IS(hs->surf_w, 1920);
         IS(nvc_display_modes(&l, &d), 5); m = modes_find(&l, big); IS(nvc_display_flip(1), 0); nap(9000);
     }
     /* pulled and back: the rate that was chosen, and the numbers are the same */
