@@ -1,11 +1,11 @@
 # AnathemaHSW: the 3D engine of Intel's Haswell graphics (HD 4600)
 
-Status (2026-12-23): runs on a real HD 4600 (8086:0412), from a Linux program through vfio and in macOS 27.3 in a VM with the chip passed through. Not yet tried
-natively. Off unless booted with `anhsw=1`.
+Status (2026-12-28): runs on a real HD 4600 (8086:0412), from a Linux program through vfio and in macOS 27.3 in a VM with the chip passed through. Not yet tried
+natively. On by itself for 8086:0412 only (`../shared/intel_desk.h`), and open to every program of who is logged in (level 3 below): `anhsw=0` turns it off. The other chips need `anhsw=1`.
 - One hour of clients in turn from Linux: 726,529 changes of client, no wrong word, no hang, no IOMMU fault.
 - macOS: eight programs at once at the same addresses, each adding numbers with the execution units and drawing filled rectangles with the 3D pipeline, all right.
 
-**Who may use it** (`anhswclient=`, 0 without it): 1: root, for our own tests. 2: WindowServer's user (88) as well, for test VMs: as user 88 altogether, or as macOS starts WindowServer, with effective user 88, real 0 and saved 0
+**Who may use it** (`anhswclient=`; without it 3 on 8086:0412, else 0): 1: root, for our own tests. 2: WindowServer's user (88) as well, for test VMs: as user 88 altogether, or as macOS starts WindowServer, with effective user 88, real 0 and saved 0
 (`hsw_user.h`). 3: every program of whoever is logged in at the machine, as for our other graphics drivers and as on Linux (the owner's decision of 2026-12-23, once the tests below have passed: this RELAXES the check). WindowServer counts as user 88 for its share of
 the engine and of memory, never as root. The log says at start which it is.
 **What users should know:** any program that may use the chip can send it instructions that Intel's manual doesn't define and that may hang the PC, on purpose or by a fault; on Linux it is the same.
@@ -152,6 +152,7 @@ Transfers from one object to the next aren't counted: a signal goes through 512 
 ## System sleep
 Before it, what runs is finished or stopped, the clients' registers are saved, the engine is reset and let go. After it, all GGTT entries, clock and registers are
 set anew and the waiting jobs run; programs notice nothing but the time. Seen in a VM (the chip loses everything there too): 4 sleeps, 3 under three working clients.
+The picture after a sleep is AnathemaFB's own mode set, so an HD 4600 (8086:0412) whose monitor it drives itself may sleep with this driver running or not. Never tried on a PC that macOS was started on directly.
 
 ## Threads that outlive their job
 The manual says that the thread spawner keeps no books of child threads, so this was tried on the chip (`hgt_vfio child`, 2026-12-23), also with another program's job right behind. Requests that ran, and that hung the engine:

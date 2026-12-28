@@ -10,7 +10,8 @@
 //           sleeps too. NOT TESTED on a real chip. The machine still never sleeps
 //   +128    with +64, Gen9: the firmware's picture gives way to the monitor's own modes and a second monitor (anfb=209); if nothing
 //           comes of them, the firmware's picture comes back and all is as with +64 alone. NOT TESTED on a real chip
-//   +16     Intel: let the machine sleep although the display does not come back after it (for tests over the network)
+//   +16     let the machine sleep although the display may not come back after it (for tests over the network). The HD 4600 of
+//           desktop processors (8086:0412) sleeps without it once its modes are this driver's own: the wake-up sets them anew
 // virtio-gpu: its 3D user client (Vulkan through Venus) comes up where the device offers VIRGL; anvgpu3d=0 turns it off.
 // Any probe failure (unknown chip, no running pipe, tiled plane) leaves the device to IONDRV.
 #include <IOKit/graphics/IOFramebuffer.h>
@@ -107,7 +108,10 @@ class AnathemaFB : public IOFramebuffer {
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
 	// does the picture come back after a system sleep
-	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep); }
+	bool restoresPicture() { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep) || hd4600Wakes(); }
+	// the HD 4600: the picture after a sleep is this driver's own mode set, with the 3D driver running or not (anhsw=0, a failed
+	// start). Not where the firmware's mode stays (VGA, eDP, no usable EDID), and not on the other Intel chips: none of them was tried
+	bool hd4600Wakes() { return hw.kind == kFBIntelHSW && intelDeskDefault(hw.deviceID) && intelSetsModes(&hw); }
 	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW || hw.kind == kFBAmd) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
@@ -182,6 +186,8 @@ public:
 	void free() override;
 
 	IOReturn enableController() override;
+	IOService *accelerator();
+	void showToAccelerator();
 	// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the
 	// function belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
 	IOReturn setPowerState(unsigned long state, IOService *who) override { return IOFramebuffer::setPowerState(state, who); }
@@ -806,13 +812,40 @@ void AnathemaFB::free()
 	IOFramebuffer::free();
 }
 
+// This GPU's accelerator, retained, found as IOFramebuffer::probeAccelerator finds it
+IOService *AnathemaFB::accelerator()
+{
+	OSIterator *it = hw.pci ? IORegistryIterator::iterateOver(hw.pci, gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
+	if (!it) return nullptr;
+	IOService *found = nullptr;
+	while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject()))
+		if (e->metaCast("IOAccelerator") && (found = OSDynamicCast(IOService, e))) { found->retain(); break; }
+	it->release();
+	return found;
+}
+
+// IOGraphics shows an accelerator the GPU's framebuffers (requestProbe) once for each controller. On a real HD 4600 with 3 grouped outputs
+// (IOFBDependentID) the accelerator was never shown any: no display pipe on any output, no flips, black shadows. Asked again from the first
+// open, it got all three in every start so far (6). Why macOS's own attempt misses it there isn't known: an accelerator that comes late is not enough,
+// in a VM with virtio's 3 outputs and an accelerator 4 s late the pipes came without this. A framebuffer alone gets its controller in the
+// first open and is asked for there. This runs in open, where IOGraphics asks too and with the same locks held.
+void AnathemaFB::showToAccelerator()
+{
+	if (hw.head || !getProperty("IOFBDependentID")) return;
+	IOService *accel = accelerator();
+	IOReturn rc = accel ? accel->requestProbe(kIOFBUserRequestProbe) : kIOReturnNotFound;
+	FB_LOG("%u outputs shown to the accelerator -> 0x%x", outputs(), rc);
+	OSSafeReleaseNULL(accel);
+}
+
 IOReturn AnathemaFB::enableController()
 {
+	showToAccelerator();
 	// IOFramebuffer leaves power management to the subclass (IONDRVFramebuffer::initForPM does this): without a
 	// registered power driver the framebuffer and the AppleDisplay under it stay at power state 0, so no display
 	// comes online. It runs from enableController, as in IONDRVFramebuffer: the family's shared state does not exist before the first open. The three states are IONDRVSupport's table for a boot display: off, doze, usable and on.
 	// Its flag kIOPMPreventSystemSleep (the kernel then names us under "System sleep preventers") is for a display that
-	// does not come back after a sleep, which is Intel's here: there only bit 4 of anfb lets the machine sleep.
+	// does not come back after a sleep (restoresPicture): Intel's but for the HD 4600 with modes of our own, and AMD's.
 	static IOPMPowerState canSleep[3] = {
 		{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
 		{kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0},
@@ -1459,8 +1492,8 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
-// Haswell: show() takes every linear 32-bit frame. Its scanoutMemory is one of the pipe's two screens, real pages the
-// family can wire; the accelerator never copies into it, because what show() declines has no 32-bit pixels to copy
+// Haswell: the first output's show() takes every linear 32-bit frame, and its scanoutMemory is one of the pipe's screens, real
+// pages the family can wire. The others' show() declines, and the accelerator copies into their scanoutMemory, software's screen
 const AnaScanoutOps AnathemaFB::intelOps = {
 	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies | kAnaScanoutDeviceMemory,
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
@@ -1478,6 +1511,7 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && fb->hw.kind == kFBAmd && fb->metalOn()) amdFlipPush(&fb->hw);
+	if (fb && fb->hw.kind == kFBIntelHSW) intelCopied(&fb->hw);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }

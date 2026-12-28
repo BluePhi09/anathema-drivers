@@ -1,5 +1,5 @@
 // Host test of AnathemaFB.cpp's own functions: test.sh cuts them out of the file (fb_parts.inc: the bodies, fb_client.inc: who
-// listens to interrupts) and they run here in a class with the same members and as much of IOKit as they touch.
+// listens to interrupts, fb_sleep.inc: who lets the machine sleep) and they run here in a class with the same members and as much of IOKit as they touch.
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +12,8 @@
 #include "irq_client.h"
 #include "../shared/mirror_end.h"
 #endif
+
+#include "../shared/intel_desk.h"
 
 #pragma GCC diagnostic ignored "-Wunused-function"      // of the kit below
 
@@ -27,7 +29,7 @@ enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIORet
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
 enum { kConnectionProbe = 0x70726f62 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
-enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
+enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4, kANFBSleep = 16 };
 // idisp.h
 static uint32_t idEvVblank(uint32_t num) { return num ? 32u << (num - 1) : 1u; }
 enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga, kFBAmd };
@@ -45,13 +47,14 @@ static void *kitNew(size_t n)
 static void kitDelete(void *p) { CHECK(!spinLock); free(p); }
 #define IODelete(p, T, n) kitDelete(p)
 #define bzero(p, n) memset(p, 0, n)
+enum { kIOFBUserRequestProbe = 1, kIOReturnNotFound = (int)0xe00002f0 };
 #define OSSafeReleaseNULL(x) ((x) = nullptr)
 static void IODelay(unsigned us) { usleep(us); }
 static void IOSleep(unsigned) {}
 static uint64_t mach_absolute_time() { return 1; }
 
 struct OSObject {};
-struct IOService : OSObject {};
+struct IOService : OSObject { virtual IOReturn requestProbe(IOOptionBits) { return kIOReturnUnsupported; } };
 typedef void (*IOFBInterruptProc)(OSObject *, void *);
 struct IOInterruptEventSource {};
 struct IOFilterInterruptEventSource : IOInterruptEventSource {};
@@ -65,6 +68,7 @@ struct IOHardwareCursorInfo { int majorVersion; uint32_t cursorWidth, cursorHeig
 struct IOPCIDevice { uint64_t getRegistryEntryID() { return 1; } };
 struct FBHW {
 	FBKind kind;
+	uint16_t deviceID;
 	IOPCIDevice *pci;
 	uint32_t head;
 	void *intel;
@@ -146,6 +150,7 @@ struct AnathemaFB : IOFramebuffer {
 	FBHW hw = {};
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
+#include "fb_sleep.inc"
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	bool hasVblank() { return irqSource || (first && first->irqSource); }
 	AnathemaFB *heads[2] = {}, *first = nullptr;
@@ -209,6 +214,11 @@ struct AnathemaFB : IOFramebuffer {
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;      // virtio's
 	uint32_t curLogN = 0, curLogDone = 0;
 	struct Priv { struct { int width, height; } cursorSize[2]; struct { int x, y; } hotSpot[2]; } *priv = nullptr;
+	bool grouped = true;
+	bool getProperty(const char *key) { return !strcmp(key, "IOFBDependentID") && grouped; }
+	IOFramebuffer *accel = nullptr;              // stands for the accelerator, which has requestProbe as well
+	IOService *accelerator() { return accel; }
+	void showToAccelerator();
 	AnathemaFB() { memset((void *)irqClient, 0, sizeof irqClient); }
 };
 #include "fb_parts.inc"
@@ -658,8 +668,51 @@ static void testTurn()
 	CHECK(fb.requestProbe(0x30u << 16) == kIOReturnSuccess && fb.probes == 3);        // no wish for a rotation without the bit
 }
 
+// an accelerator that came after IOGraphics' only attempt is shown the group in the first open, by its first output
+static void testShown()
+{
+	AnathemaFB fb;
+	fb.hw.head = 0;
+	fb.showToAccelerator();                                 // none yet
+	IOFramebuffer accel;
+	fb.accel = &accel;
+	fb.showToAccelerator();
+	CHECK(accel.probes == 1 && accel.probeOptions == kIOFBUserRequestProbe);
+	fb.hw.head = 1;
+	fb.showToAccelerator();                                 // once for the group
+	fb.hw.head = 0; fb.grouped = false;
+	fb.showToAccelerator();                                 // alone: IOGraphics asks in open
+	CHECK(accel.probes == 1);
+}
+
+// who lets the machine sleep: the HD 4600 of desktop processors with modes of our own, and else exactly who did before
+static void testSleep()
+{
+	static const struct { FBKind kind; uint16_t id; } cards[] = {
+		{kFBNone, 0}, {kFBBochs, 0x1111}, {kFBVirtio, 0x1050}, {kFBSvga, 0x0405}, {kFBAmd, 0x1638},
+		{kFBIntelHSW, 0x0412}, {kFBIntelHSW, 0x0402}, {kFBIntelHSW, 0x0416}, {kFBIntelHSW, 0x041a}, {kFBIntelHSW, 0x0a16}, {kFBIntelHSW, 0x0d12},
+		{kFBIntelGen9, 0x1912}, {kFBIntelGen9, 0x3e92}, {kFBIntelGen9, 0x9bc5}, {kFBIntelGen9, 0x0412}, {kFBAmd, 0x0412},
+	};
+	uint32_t changed = 0, same = 0;
+	for (auto &c : cards) for (uint32_t flags = 0; flags < 256; flags++) for (int own = 0; own < 2; own++) {
+		AnathemaFB f;
+		f.hw.kind = c.kind;
+		f.hw.deviceID = c.id;
+		f.hw.flags = flags;
+		setsModes = own;
+		const bool before = c.kind == kFBBochs || c.kind == kFBVirtio || c.kind == kFBSvga || (flags & 16);
+		const bool desk = c.kind == kFBIntelHSW && c.id == 0x0412 && own;
+		CHECK(f.restoresPicture() == (before || desk));
+		if (f.restoresPicture() != before) changed++; else same++;
+	}
+	setsModes = true;
+	CHECK(changed == 128 && same == sizeof cards / sizeof cards[0] * 512 - 128);
+}
+
 int main()
 {
+	testSleep();
+	testShown();
 	testTurn();
 	testClose();
 	testCursor();

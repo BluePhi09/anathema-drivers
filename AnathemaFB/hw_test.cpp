@@ -176,12 +176,14 @@ static uint8_t monitorIn[4] = {0, 1, 0, 0};      // the EDID's first byte, 0: sa
 static int sets, setsFail;
 static uint32_t setSizes[4];                     // the PIPESRC of the last sets, the newest first
 static bool lightsUp(IDisp *d) { sets++; return d->on = !(setsFail && setsFail--); }
+static int pipesLit = 1, others;                 // by the firmware; 1: the others can be ours, 0: they stay
 bool idProbe(IDisp *d)
 {
 	if (!pipeAtStart) return false;
-	d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; return d->on = true;
+	d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = pipesLit; return d->on = true;
 }
-bool idCanSetModes(const IDisp *) { return true; }
+bool idCanSetModes(const IDisp *d) { return d->cold || d->pipes == 1; }
+bool idFwOnly(IDisp *d, IDisp *work) { CHECK(work && d->on && d->sink.edidLen && !d->out[0]); if (others) d->pipes = 1; return others; }
 static int leaves;                               // while everything is off: 1 the monitor is pulled, 2 it says nothing any more
 bool idColdStart(IDisp *d) { if (leaves) monitorIn[1] = 0; if (leaves == 1) plugged = 0; d->on = false; d->sink = IDSink{}; d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
 static bool answers = true;
@@ -189,19 +191,24 @@ bool idAnswers(IDisp *) { return answers; }
 static bool linkLost;
 bool idLinkLost(IDisp *) { return linkLost; }
 uint32_t idPlugged(IDisp *) { return plugged; }
+static uint32_t joins = 1;                  // further outputs the chip lets in
 bool idJoin(IDisp *d, IDisp *lead)
 {
-	CHECK(lead->cold && !lead->on);
+	CHECK(lead->gen == kIDHaswell ? lead->on || lead->cold : lead->cold && !lead->on);
+	uint32_t n = 1;
+	while (n < kIDOuts && lead->out[n]) n++;
+	if (n == kIDOuts || n > joins) return false;
 	*d = IDisp{};
-	d->io = lead->io; d->gen = lead->gen; d->lead = lead; d->num = 1; d->pipe = d->trans = 1; d->ddi = 1; d->link = kIDDVI; d->cold = true;
+	d->io = lead->io; d->gen = lead->gen; d->lead = lead; d->num = n; d->pipe = d->trans = (int)n; d->ddi = 1; d->link = kIDDVI; d->cold = true;
 	lead->out[0] = lead;
-	lead->out[1] = d;
+	lead->out[n] = d;
 	return true;
 }
 uint32_t idTaken(const IDisp *d)
 {
-	const IDisp *o = idChip(d)->out[1 - d->num];
-	return o && (o->on || o->sink.edidLen) ? 1u << o->ddi : 0;
+	uint32_t m = 0;
+	for (const IDisp *o : idChip(d)->out) if (o && o->num != d->num && (o->on || o->sink.edidLen)) m |= 1u << o->ddi;
+	return m;
 }
 void idDrop(IDisp *d) { d->sink = IDSink{}; }
 const IDPlug *idPlug(const IDisp *) { static const IDPlug p = {}; return &p; }
@@ -297,6 +304,20 @@ static void up(FBHW *h)
 	offered[0] = mode(1920, 1080);
 	offeredN = 1;
 	CHECK(intelProbe(h) && intelStart(h) && intelSetsModes(h) && h->modeCount == 2 && h->hwCursor);
+}
+
+// a WindowServer that starts while the screen is off: the plane has no clock and must not be asked
+static void testFlipWhileOff()
+{
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0) && intelPower(&h, false) && !I(&h)->d.on);
+	const uint32_t at = 0x70184 + (uint32_t)h.pipe * 0x1000, was = reg(at);
+	reg(at) = 64;                                           // what a dead register may answer
+	CHECK(intelFlipMemory(&h));
+	reg(at) = was;
+	intelStop(&h);
+	intelFree(&h);
 }
 
 static void testStop()
@@ -1237,6 +1258,118 @@ static bool two(FBHW *a, FBHW *b)
 	*b = FBHW{};
 	return intelProbe(a) && intelStart(a) && intelHeads(a) == 2 && intelAttachHead(b, a, 1) && intelStart(b);
 }
+// three: each has its own screen, socket and events; one that gets no place leaves two
+static void testThree()
+{
+	FBHW h[3], x = {};
+	CHECK(!locks);
+	joins = 2;
+	socketsAre(0b1110, 1, 5, 7);
+	gen9Cold(&h[0]);
+	CHECK(intelProbe(&h[0]) && intelStart(&h[0]) && intelHeads(&h[0]) == 3);
+	for (uint32_t i = 1; i < 3; i++) { h[i] = FBHW{}; CHECK(intelAttachHead(&h[i], &h[0], i) && intelStart(&h[i]) && h[i].head == i); }
+	CHECK(!intelAttachHead(&x, &h[0], 3) && !intelAttachHead(&x, &h[0], 0) && intelHeads(&h[2]) == 3);
+	for (int i = 0; i < 3; i++) {
+		CHECK(h[i].ddi == i + 1 && h[i].edid[0] == (i ? 3 + 2 * i : 1) && I(&h[i])->d.on && h[i].surfOffset + h[i].surfMax < h[i].apertureLen);
+		for (int k = 0; k < i; k++) CHECK(h[i].surfOffset + h[i].surfMax < h[k].surfOffset || h[k].surfOffset + h[k].surfMax < h[i].surfOffset);
+	}
+	I(&h[0])->d.plugSeen = 8;                      // the third one's socket: every output looks, only that one's link is trained
+	sets = 0;
+	CHECK(intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2 && !sets && intelReplug(&h[2]) == 2 && sets == 1);
+	for (auto &o : h) CHECK(!I(&o)->plugSeen);
+	I(&h[0])->d.plugSeen = 2;                      // the first one's: the third one hears that it wasn't its own
+	sets = 0;
+	CHECK(intelReplug(&h[0]) == 2 && sets == 1 && intelReplug(&h[1]) == 2 && intelReplug(&h[2]) == 2 && sets == 1);
+	// the third one's monitor is pulled and comes back while the others show
+	socketsAre(0b0110, 1, 5, 0);
+	later(20);
+	CHECK(intelReplug(&h[2]) == 4);
+	later(2);
+	CHECK(intelReplug(&h[2]) == 1 && intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2);
+	socketsAre(0b1110, 1, 5, 7);
+	CHECK(intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2 && intelReplug(&h[2]) == 3 && h[2].ddi == 3);
+	for (int i = 2; i >= 0; i--) { intelStop(&h[i]); intelFree(&h[i]); }
+	CHECK(!locks);
+	joins = 1;
+}
+
+// Haswell: beside the firmware's picture, three screens, three cursors and the display pipe's in one aperture
+static void testHaswellThree()
+{
+	FBHW h[3], x = {};
+	uint32_t was[512];
+	CHECK(!locks);
+	joins = 2;
+	halfway = nullptr;
+	pipeAtStart = true;
+	setsFail = 0;
+	offered[0] = mode(1920, 1080);
+	offeredN = 1;
+	for (int flags : {0, (int)kANFBModes}) for (int lit : {1, 2, 3}) for (int give : {0, 1}) {
+		if (lit == 1 && give) continue;
+		pipesLit = lit; others = give;
+		sockets(0b1110, 1, 5, 7);
+		firmware(&h[0], 1024, 768, 4096);
+		h[0].flags = kANFBEnable | flags;
+		const bool ours = flags && (lit == 1 || give);
+		CHECK(intelProbe(&h[0]) && intelStart(&h[0]) && I(&h[0])->d.on && intelSetsModes(&h[0]) == ours && intelHeads(&h[0]) == (ours ? 3 : 1));
+		intelStop(&h[0]); intelFree(&h[0]);
+		CHECK(!locks);
+	}
+	pipesLit = 1; others = 0;
+	pci.mem.len = 128u << 20;
+	sockets(0b1110, 1, 5, 7);
+	firmware(&h[0], 1024, 768, 4096);
+	CHECK(intelProbe(&h[0]) && intelStart(&h[0]) && intelHeads(&h[0]) == 1);
+	intelStop(&h[0]); intelFree(&h[0]);
+	pci.mem.len = 256u << 20;
+
+	firmware(&h[0], 1024, 768, 4096);
+	sets = 0;
+	for (uint32_t i = 0; i < 512; i++) was[i] = reg(0x200000 + (65536 - 512 + i) * 4) = 0x1000 + i;
+	CHECK(intelProbe(&h[0]) && intelStart(&h[0]) && !sets && I(&h[0])->d.on && !I(&h[0])->ours);         // the picture still stands
+	for (uint32_t i = 1; i < 3; i++) { h[i] = FBHW{}; CHECK(intelAttachHead(&h[i], &h[0], i) && intelStart(&h[i]) && I(&h[i])->d.on && h[i].hwCursor && h[i].ddi == (int)i + 1); }
+	CHECK(!intelAttachHead(&x, &h[0], 3) && intelSetMode(&h[0], 1) && I(&h[0])->ours);
+	{	// Metal: every output has memory for its pipe, with a monitor or without. Only the first flips, the others' frames are copied into what they show
+		IOMemoryDescriptor surface;
+		surface.b.resize(1920 * 1080 * 4);
+		AnaScanoutFrame f = {};
+		f.md = &surface; f.w = 1920; f.h = 1080; f.stride = 1920 * 4;
+		for (FBHW &o : h) CHECK(intelFlipMemory(&o));
+		CHECK(I(&h[0])->flip.n);
+		for (int i = 1; i < 3; i++) CHECK(intelFlipMemory(&h[i]) == I(&h[i])->fb && h[i].surfOffset == I(&h[i])->fbGGTT && !I(&h[i])->flip.n && intelFlipShow(&h[i], &f) != kIOReturnSuccess);
+	}
+	CHECK(h[0].surfOffset == 128u << 20 && h[0].curGGTT == (256u << 20) - 64 * 4096);
+	// nobody's place reaches into another's, with what the display engine reads ahead
+	CHECK(intelFlipMemory(&h[0]) == I(&h[0])->flipMem[0]);
+	struct { uint64_t from, to; } at[16];
+	int n = 0;
+	at[n++] = {I(&h[0])->fwSurf, I(&h[0])->fwSurf + I(&h[0])->fwMax};
+	for (auto &o : h) {
+		at[n++] = {o.surfOffset - SCREEN_GUARD * 4096, o.surfOffset + o.surfMax + SCREEN_GUARD * 4096};
+		at[n++] = {o.curGGTT - CUR_GUARD * 4096, o.curGGTT + (CUR_PAGES + CUR_GUARD) * 4096};
+		for (int i = 0; i < I(&o)->flip.n; i++) at[n++] = {I(&o)->flip.addr[i] - SCREEN_GUARD * 4096, I(&o)->flip.addr[i] + I(&o)->flipBytes + SCREEN_GUARD * 4096};
+	}
+	CHECK(n >= 9);
+	for (int i = 0; i < n; i++) { CHECK(at[i].to <= 256u << 20); for (int k = 0; k < i; k++) CHECK(at[i].to <= at[k].from || at[k].to <= at[i].from); }
+	// a frame that was copied is a picture on the later outputs, which have no other; the first one counts what it flips, as ever
+	{ const uint64_t f0 = intelFlipFrames(&h[0]); for (auto &o : h) intelCopied(&o); CHECK(intelFlipFrames(&h[0]) == f0 && intelFlipFrames(&h[1]) == 1 && intelFlipFrames(&h[2]) == 1); }
+	// each its own cursor, on its own pipe
+	for (auto &o : h) intelCursorState(&o, 5, 6, true);
+	for (uint32_t i = 0; i < 3; i++) CHECK(reg(CUR_BASE + 0x1000 * i) == h[i].curGGTT && reg(CUR_CTL + 0x1000 * i) & 0x27);
+	// the third one's monitor is pulled, the others show on
+	sockets(0b0110, 1, 5, 0);
+	later(20);
+	(void)intelReplug(&h[2]);
+	CHECK(I(&h[0])->d.on && I(&h[1])->d.on && h[1].hwCursor);
+	// away in any order: the cursors' entries are back as they were
+	for (int i : {1, 0, 2}) { intelStop(&h[i]); }
+	for (uint32_t i = 0; i < 512; i++) CHECK(reg(0x200000 + (65536 - 512 + i) * 4) == was[i]);
+	intelFree(&h[2]); intelFree(&h[1]); intelFree(&h[0]);
+	CHECK(!locks);
+	joins = 1;
+}
+
 static void off(FBHW *a, FBHW *b) { intelStop(b); intelFree(b); intelStop(a); intelFree(a); CHECK(!locks && !b->intel); }
 
 // two framebuffers on one Gen9 chip
@@ -1337,11 +1470,7 @@ static void testTwo()
 	CHECK(intelReplug(&b) == 3 && !intelNoMonitor(&b) && I(&b)->d.on);
 	off(&a, &b);
 
-	// Haswell, and a chip that shows the firmware's picture: one, as before
-	up(&a);
-	CHECK(intelHeads(&a) == 1 && !intelAttachHead(&x, &a, 1));
-	intelStop(&a);
-	intelFree(&a);
+	// a small aperture: one, as before
 	gen9Cold(&a);
 	socketsAre(2, 1, 0, 0);
 	pci.mem.len = 128u << 20;                               // a small aperture
@@ -1376,7 +1505,10 @@ int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
 	if (!only || only == 22) testTwo();
+	if (!only || only == 25) testThree();
+	if (!only || only == 26) testHaswellThree();
 	if (!only || only == 23) testTake();
+	if (!only || only == 1) testFlipWhileOff();
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();
