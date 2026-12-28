@@ -13,5 +13,9 @@ seen = {}
 for h, d in names.items():
     for n, to in d.items():
         if seen.setdefault(to, h) != h: bad.append(f"{h} and {seen[to]}: both have {to}")
+# without this line the compiler does not ask whether these cards do protected management frames, and they would get rtw89's yes
+for f in sorted(S.glob("*/*.cpp")):
+    t = f.read_text()
+    if "/Rtw89Backend.cpp\"" in t and not re.search(r"^#define RTW_OTHER_CARDS$", t, re.M): bad.append(f"{f.parent.name}/{f.name}: no #define RTW_OTHER_CARDS")
 if len(names) < 3 or len(every) < 60: bad.append(f"only {len(names)} backends and {len(every)} names found")
 print("\n".join(bad) or f"names: {len(every)} in each of {len(names)} backends, ok"); sys.exit(bool(bad))
