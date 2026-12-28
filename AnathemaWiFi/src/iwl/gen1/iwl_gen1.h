@@ -586,7 +586,7 @@ static_assert(__builtin_offsetof(struct iwl_scan_req_umac_v8, direct_scan) == 10
 #define HW_STEP_LOCATION_BITS           24
 #define SILICON_C_STEP                  2u
 
-/* ---- the 7000 family (7260, 3160, 7265) ---- */
+/* ---- the 7000 family (7260, 3160, 7265, 7265D) ---- */
 #define CSR_GIO_CHICKEN_BITS_REG_BIT_DIS_L0S_EXIT_TIMER 0x20000000
 #define IWL_HOST_INT_OPER_MODE          0x80000000u     /* in CSR_INT_COALESCING */
 /* the power management block */
@@ -662,7 +662,14 @@ static_assert(__builtin_offsetof(struct iwl_scan_req_lmac, channels) == 764 && s
 #define NVM_7000_SKU                    2
 #define NVM_7000_CHANNELS               0x20
 #define NVM_7000_N_CHANNELS             39
+/* where a channel is in this family's lists, the NVM's and the country answer's (iwm_nvm_channels); -1: in none */
+static inline int nvm7000Index(uint8_t ch)
+{
+	return ch <= 14 ? ch - 1 : ch <= 64 ? 14 + (ch - 36) / 4 : ch >= 100 && ch <= 144 ? 22 + (ch - 100) / 4 :
+	    ch >= 149 && ch <= 165 ? 34 + (ch - 149) / 4 : -1;
+}
 
+#define CAPA_LAR_SUPPORT                1
 #define CAPA_DS_PARAM_SET_IE_SUPPORT    9
 #define CAPA_WFA_TPC_REP_IE_SUPPORT     10
 #define CAPA_SOC_LATENCY_SUPPORT        37

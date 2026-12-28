@@ -1043,7 +1043,7 @@ bool IwlBackend::attach()
 	subdev = pci->configRead16(kIOPCIConfigSubSystemID);
 	if (!readRfId())
 		return false;
-	chipName = iwl_dev_name(pci->configRead16(kIOPCIConfigDeviceID), subdev, rfId);
+	chipName = iwl_dev_name(pci->configRead16(kIOPCIConfigDeviceID), subdev, hwRev, rfId);
 
 	if (!allocRings())
 		LOG("no memory for the rings yet: the next power-on asks again");

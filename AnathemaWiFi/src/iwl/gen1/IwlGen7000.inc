@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-3-Clause AND ISC */
 /*
- * The 7000 family (Wireless-AC 7260, 3160, 7265) as far as it differs from the 8000 family in IwlGen8000.inc, after
+ * The 7000 family (Wireless-AC 7260, 3160, 7265, 7265D) as far as it differs from the 8000 family in IwlGen8000.inc, after
  * OpenBSD if_iwm.c 1.419 (ISC; its notice is in iwl_gen1.h): the APMG power block, one CPU whose firmware is loaded
  * without a secure boot, the shorter ALIVE notices. NEVER RUN ON A REAL CARD: off without boot-arg anxwifi_7000=1.
  *
@@ -120,7 +120,8 @@ void IwlGen1Backend::alive7000(const uint8_t *p, uint32_t n)
 
 /* ---- the NVM ---------------------------------------------------------------------------------------------------- */
 
-/* iwm_parse_nvm_data for this family: two sections, 16-bit channel flags in its own order, no LAR */
+/* iwm_parse_nvm_data for this family: two sections, 16-bit channel flags in its own order. No word about
+ * LAR in it: a firmware that has it (the 7265D's) always waits for a country (iwm_send_update_mcc_cmd) */
 int IwlGen1Backend::readNvm7000()
 {
 	uint8_t hw[64], sw[2 * (NVM_7000_CHANNELS + NVM_7000_N_CHANNELS)];
@@ -139,9 +140,7 @@ int IwlGen1Backend::readNvm7000()
 
 	uint32_t flags[sizeof nvmChannels] = {};
 	for (unsigned i = 0; i < sizeof nvmChannels; i++) {
-		uint8_t ch = nvmChannels[i];
-		int at = ch <= 14 ? ch - 1 : ch <= 64 ? 14 + (ch - 36) / 4 : ch >= 100 && ch <= 144 ? 22 + (ch - 100) / 4 :
-		    ch >= 149 && ch <= 165 ? 34 + (ch - 149) / 4 : -1;
+		int at = nvm7000Index(nvmChannels[i]);
 		if (at >= 0)
 			flags[i] = le16(sw + 2 * (NVM_7000_CHANNELS + at));
 	}
@@ -151,7 +150,7 @@ int IwlGen1Backend::readNvm7000()
 	for (uint8_t ch : nvmChannels)
 		if (channelOk(ch))
 			chan[nChan++] = ch;
-	lar = false;
+	lar = capa(CAPA_LAR_SUPPORT);
 	if (!nChan) {
 		LOG("the NVM lists no channels");
 		return kWiFiErrIO;
@@ -166,8 +165,9 @@ int IwlGen1Backend::readNvm7000()
 		return kWiFiErrIO;
 	}
 	keepMac(sure ? m : permMac, sure);
-	LOG("NVM version 0x%04x, SKU 0x%x, tx/rx antennas 0x%x/0x%x, %u channels, MAC %02x:%02x:%02x:%02x:%02x:%02x",
-	    le16(sw + 2 * NVM_7000_VERSION), skuFlags, validTx, validRx, nChan, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	LOG("NVM version 0x%04x, SKU 0x%x, tx/rx antennas 0x%x/0x%x, %u channels, LAR %s, MAC %02x:%02x:%02x:%02x:%02x:%02x",
+	    le16(sw + 2 * NVM_7000_VERSION), skuFlags, validTx, validRx, nChan, lar ? "on" : "off", mac[0], mac[1], mac[2],
+	    mac[3], mac[4], mac[5]);
 	return kWiFiOK;
 }
 

@@ -100,9 +100,14 @@ struct Fake8265 {
 	int muteCmd = -1;                       /* group << 8 | opcode that gets no answer */
 	bool packPackets = true;                /* several packets in one receive buffer */
 	uint32_t hwRev = 0x230, auxMisc = 0;
-	/* ---- the 7000 family (7260, 3160, 7265), from iwm(4)'s branches for it ---- */
+	/* ---- the 7000 family (7260, 3160, 7265, 7265D), from iwm(4)'s branches for it ---- */
 	bool fam7000 = false;
 	bool osc = false;                       /* 7260 and 3160: the oscillator and the interrupt mode have to be set */
+	bool lar7 = false;                      /* the 7265D's firmware: silent without a country, heat limits of its own (its capability bits) */
+	std::vector<uint32_t> landFlags;        /* what the country allows, in the order of the NVM's 39; empty: the same as the NVM */
+	int landClaims = -1;                    /* the answer names so many channels, whatever is in it */
+	uint16_t land = 0; int lands = 0, heatLimits = 0;       /* the country it was given; how often that and the limits came */
+	uint8_t landSource = 0;
 	size_t aliveLen = 68;                   /* ALIVE notice, version 1: 44 bytes, 2: 64, 3: 68; else: a form nobody knows */
 	uint32_t aliveStatus = f8265reg::ALIVE_OK;
 	bool scdRegister = true;                /* the scheduler's memory is in its register as well as in ALIVE */
@@ -372,7 +377,7 @@ private:
 		for (auto &x : q) x = Queue();
 		fwState = 0; cpu = 1; secInCpu = 0; pos = 0; off = 0; loadStatus = 0; cpuReleased = secDone = chunkBusy = false;
 		pagingDone = scanCfg = scanning = bound = false; phyDbGot = 0;
-		oscBefore = oscAfter = 0; dmaClockAt = 0; rfkillCleared = false; cmdHeld = cmdOpen = false;
+		land = 0; heatLimits = 0; oscBefore = oscAfter = 0; dmaClockAt = 0; rfkillCleared = false; cmdHeld = cmdOpen = false;
 		memset(phyUp, 0, sizeof phyUp); memset(macUp, 0, sizeof macUp); memset(sta, 0, sizeof sta);
 		for (auto &k : keys) k = Key();
 		memset(staAddr, 0, sizeof staAddr);
@@ -751,7 +756,7 @@ private:
 		}
 		Bytes rsp(4, 0);
 		bool isRt = image == 2;
-		if (fam7000 && (id == SCAN_CFG || id == SCAN_REQ || id == SCAN_ABORT || id == SOC_CFG || id == MCC_UPDATE || id == PAGING))
+		if (fam7000 && (id == SCAN_CFG || id == SCAN_REQ || id == SCAN_ABORT || id == SOC_CFG || (!lar7 && (id == MCC_UPDATE || id == TEMP_THS)) || id == PAGING))
 			violate("command 0x%x: this firmware has none", id);
 		switch (id) {
 		case DQA_ENABLE: if (want("DQA_ENABLE", len, 4) && r32(d) != 0) violate("DQA command queue %u", r32(d)); break;
@@ -778,7 +783,7 @@ private:
 		case SF_CFG: want("SF_CFG", len, 92); break;
 		case BT_CONFIG: want("BT_CONFIG", len, 8); break;
 		case LTR_CONFIG: want("LTR_CONFIG", len, 32); break;
-		case TEMP_THS: want("TEMP_REPORTING_THRESHOLDS", len, 20); break;
+		case TEMP_THS: want("TEMP_REPORTING_THRESHOLDS", len, 20); heatLimits++; break;
 		case THERMAL_BACKOFF: want("THERMAL_BACKOFF", len, 4); break;
 		case POWER_TABLE: want("POWER_TABLE", len, 4); break;
 		case MAC_PM_POWER: want("MAC_PM_POWER_TABLE", len, 40); break;
@@ -891,6 +896,14 @@ private:
 		case TXPATH_FLUSH: want("TXPATH_FLUSH", len, 8); break;
 		case MCC_UPDATE: {
 			if (!want("MCC_UPDATE", len, 28)) break;
+			if (fam7000) {
+				if (!isRt) violate("a country for the INIT image");
+				land = r16(d); landSource = d[2]; lands++;
+				rsp.assign(16 + 4 * 39, 0);
+				w16(&rsp[4], land); w32(&rsp[12], landClaims < 0 ? 39 : (uint32_t)landClaims);
+				for (size_t i = 0; i < 39; i++) w32(&rsp[16 + 4 * i], landFlags.empty() ? r16(&nvm[1][0x40 + 2 * i]) : landFlags[i]);
+				break;
+			}
 			rsp.assign(16 + 4 * 51, 0);                 /* resp v3 */
 			w16(&rsp[4], r16(d)); w32(&rsp[12], 51);
 			for (int i = 0; i < 51; i++) w32(&rsp[16 + 4 * i], r16(&nvm[3][2 * i]));
@@ -1070,6 +1083,7 @@ private:
 		if (!want("SCAN_OFFLOAD_REQUEST", len, 764 + 12 * (size_t)nScanChannels + 528)) return;
 		if (image != 2) violate("scan by the INIT image");
 		if (!sta[1]) violate("scan before the aux station");
+		if (lar7 && (!land || !heatLimits)) violate("scan without a country or heat limits");
 		if (scanning) { violate("scan while one is running"); return; }
 		uint32_t n = d[4], fl = r32(d + 12), out = r32(d + 16), sus = r32(d + 20);
 		if (!n || n > nScanChannels) { violate("scan of %u channels", n); return; }
@@ -1291,6 +1305,7 @@ private:
 		if (scratch != tb0Pa + 12) violate("TX dram_lsb/msb_ptr does not point at the scratch area");
 		if (s >= 16 || !sta[s]) violate("frame for station %u, which does not exist", s);
 		if (!bound) violate("frame sent with no binding");
+		if (lar7 && !land) violate("frame sent without a country");
 		Bytes f(h, h + hl);
 		f.insert(f.end(), b.begin() + 4 + 56 + hl + pad, b.end());
 		bool ccm = t[17] == 2;
