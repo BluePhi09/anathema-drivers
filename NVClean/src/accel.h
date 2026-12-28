@@ -78,7 +78,7 @@ int nvc_accel_sparse(nvc_accel_conn *c, uint64_t va, uint64_t size, int on);
 /* Who gets the card, and for how long (accel.c, "whose turn"). nvc_rules=MASK: the rules in force, all of them by default. */
 enum { NVC_RULE_FIRST = 1, NVC_RULE_PREEMPT = 2, NVC_RULE_LIMIT = 4, NVC_RULE_ACCOUNT = 8, NVC_RULE_RESERVE = 16, NVC_RULE_CLOSE = 32, NVC_RULE_SHARE = 64 };
 int nvc_accel_rule(uint32_t rule);
-#define NVC_LIMIT_MS 1000               /* a job that keeps others off the card longer is ended with its channel (nvc_joblimit=ms) */
+#define NVC_LIMIT_MS 2000               /* a job that keeps others off the card longer is ended with its channel (nvc_joblimit=ms) */
 #define NVC_LIMIT_SHORT_MS 200          /* the same while a user's account of lost time is over (losttime.h) */
 uint32_t nvc_accel_limit_ms(void);      /* the usual one */
 /* SHARE (gpuclient.cpp): a job that can't be interrupted and keeps WindowServer waiting. Looked at from _LOOK, counted from _MS, dear from _LONG */
