@@ -1244,6 +1244,9 @@ static void testThree()
 	sets = 0;
 	CHECK(intelReplug(&h[0]) == 2 && intelReplug(&h[1]) == 2 && !sets && intelReplug(&h[2]) == 2 && sets == 1);
 	for (auto &o : h) CHECK(!I(&o)->plugSeen);
+	I(&h[0])->d.plugSeen = 2;                      // the first one's: the third one hears that it wasn't its own
+	sets = 0;
+	CHECK(intelReplug(&h[0]) == 2 && sets == 1 && intelReplug(&h[1]) == 2 && intelReplug(&h[2]) == 2 && sets == 1);
 	// the third one's monitor is pulled and comes back while the others show
 	socketsAre(0b0110, 1, 5, 0);
 	later(20);

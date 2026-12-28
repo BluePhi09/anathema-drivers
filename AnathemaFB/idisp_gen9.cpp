@@ -426,7 +426,6 @@ const uint32_t kMostPixelsKHz = 1600000;
 
 bool on(IDisp *d)
 {
-	if (!gen9Fits(d, d->cur.pclkKHz)) return false;
 	if (othersOn(d) && !gone(d)) memoryClock(d, true);
 	for (int i = 0; i < 2; i++) {
 		if (gone(d)) return false;
