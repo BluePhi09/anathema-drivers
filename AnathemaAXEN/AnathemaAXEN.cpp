@@ -119,6 +119,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
@@ -922,6 +923,7 @@ bool AnathemaAXEN::start(IOService *provider) {
             {&medium1000, kIOMediumEthernet1000BaseT | kIOMediumOptionFullDuplex, 1000000000},
         };
         for (auto &e : list) {
+            if (e.slot == &medium1000 && chip & kAX772D) continue;   /* a 100 Mbit/s part: this choice would leave it without a link */
             IONetworkMedium *m = IONetworkMedium::medium(e.type, e.speed);
             if (!m) goto fail;
             IONetworkMedium::addMedium(media, m);
@@ -1057,6 +1059,11 @@ IOReturn AnathemaAXEN::disable(IONetworkInterface *) {
         write2(AX_REG_RX_CTL, AX_RXCTL_STOP);
     }
     return kIOReturnSuccess;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaAXEN::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaAXEN::getHardwareAddress(IOEthernetAddress *addr) {
