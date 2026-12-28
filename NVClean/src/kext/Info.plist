@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.2.1</string>
+	<string>0.2.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.2.1</string>
+	<string>0.2.2</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>NVCleanFB</key>
@@ -55,6 +55,9 @@
 			<integer>61000</integer>
 		</dict>
 	</dict>
+	<!-- an unload by hand is refused before the displays are torn down: threads and the card's firmware run on (keep.cpp) -->
+	<key>OSBundleAllowUserTerminate</key>
+	<false/>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOACPIFamily</key>

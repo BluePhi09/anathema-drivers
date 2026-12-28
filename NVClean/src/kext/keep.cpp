@@ -65,8 +65,13 @@ void keep_line(const char *stamp, const char *line)
 }
 
 // The kext is being unloaded: no object of ours is left, so nobody logs any more. The text stays with the device.
+//
+// Most of our threads (the record's writer and flusher, the clients' poller, RM's) run as long as the system does, and an unload takes
+// their code and locks away: refused once there was one, xnu then keeps the kext. The start-up thread's reference (gpu.cpp) does not
+// cover a card that was refused before it, whose record threads run all the same.
 extern "C" kern_return_t keep_unload(kmod_info_t *, void *)
 {
+    if (mk_threads_ran()) return KERN_FAILURE;
     if (!keepLock) return KERN_SUCCESS;
     mk_timer_cancel_wait(keepTimer);
     publish(nullptr);
