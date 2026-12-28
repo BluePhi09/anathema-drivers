@@ -24,9 +24,9 @@ nice -n 39 clang -fsanitize=address,undefined "${objs[@]}" "$O/odd/test_odd.o" $
 bash test/rtw88/efuse.sh			# the card's fuses are only ever read; needs no firmware
 [ -n "${RTW88_FW:-}" ] || { echo "rtw88: NOT TESTED, only compiled: RTW88_FW=directory with rtw8821c_fw.bin and its like is missing" >&2; exit 2; }
 r=0; if grep -aq 'rtw89: ' "$O/test_card"; then echo "FAIL a line of the shared code calls this card rtw89"; r=1; else echo "ok   the shared code's lines say rtw88"; fi
-for c in ${CHIPS:-8821c 8822b 8822c 8723d}; do CHIP=$c ASAN_OPTIONS=detect_leaks=0 "$O/test_card" || r=1; done
+for c in ${CHIPS:-8821c 8822b 8822c 8723d 8723b}; do CHIP=$c ASAN_OPTIONS=detect_leaks=0 "$O/test_card" || r=1; done
 # a card that says odd things, refuses memory or never gets ready: nothing hangs, floods the log or stays broken after off and on. The quick
 # parts; ODD="messages frames indexes registers starts paths scan fuses frozen slow lost memory" for all of them (some take minutes)
-for c in ${CHIPS:-8821c 8822b 8822c 8723d}; do for p in ${ODD:-messages frames indexes scan short slow lost starts paths}; do CHIP=$c ODD=$p ASAN_OPTIONS=detect_leaks=0 "$O/test_odd" || r=1; done; done
+for c in ${CHIPS:-8821c 8822b 8822c 8723d 8723b}; do for p in ${ODD:-messages frames indexes scan short slow lost starts paths}; do CHIP=$c ODD=$p ASAN_OPTIONS=detect_leaks=0 "$O/test_odd" || r=1; done; done
 [ $r != 0 ] || [ -n "${NO_MUTANTS:-}" ] || bash test/rtw88/mutants.sh || r=1
 exit $r

@@ -6,7 +6,7 @@ r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; n=0
 N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/rtw88_80211.h -Isrc/rtw88/include -Isrc/rtw89/include"
 one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	local d=$1 o f=$Z c=$2 e; o=$(basename "$2" .c)
-	case $o in rtw88_mac) f="$Z -DRTW88_EXTRA_C";; rtw88_sta|rtw89_sta) f=$N o=test_card c=test/rtw88/test_card.c;; esac
+	case $o in rtw88_mac) f="$Z -DRTW88_EXTRA_C";; rtw88_sta|rtw89_sta) f=$N o=test_card c=test/rtw88/test_card.c;; rtw88_linked) o=pci c=src/rtw88/linux/pci.c;; esac
 	local with="-Wl,--wrap=ieee80211_stop_queue -lpthread" # ODDLY=part: test_odd instead of test_card
 	grep -qF -- "$4" "$2" || { echo "rtw88 mutants: '$4' is not in $2"; return 1; }
 	mkdir -p "$d/o"; cp -r src test "$d/"; cp -p "$O"/*.o "$d/o/"; [ -z "${ODDLY:-}" ] || { rm "$d/o/test_card.o"; cp -p "$O/odd/test_odd.o" "$d/o/"; with=$OL; }
@@ -69,5 +69,19 @@ ODDLY=paths try src/rtw88/linux/main.c 'a chip with one radio is started with tw
 ODDLY=paths CHIP_=8822c try src/rtw88/linux/rtw8822c.c 'a third antenna is written past the table' 'if (bw > RTW_CHANNEL_WIDTH_40 || nrx > RF_PATH_B)' 'if (false)'
 ODDLY=short CHIP_=8822c try src/rtw88/linux/fw.c 'no memory for a copy of the scan packet leaves the packet' 'kfree_skb(skb);			/* ANX: after a failure too */' 'if (!ret) kfree_skb(skb);'
 ODDLY=short CHIP_=8822c try src/rtw88/linux/fw.c 'no memory for the page of scan packets leaves them all' 'goto out;		/* ANX: the list is ours to free */' 'return ret;'
+# the RTL8723BE's rings
+L=src/rtw88/rtw88_linked.h; CHIP_=8723b
+try $L 'a frame is put where its description goes' 'cpu_to_le32(skb_dma + LNK_HEADROOM)' 'cpu_to_le32(skb_dma)'
+try $L 'the last place does not say that it is the last' 'if (idx == RTK_MAX_RX_DESC_NUM - 1)' 'if (false)'
+try $L 'rings are changed under the card' 'rtw_write8(rtwdev, LNK_DMA_STOP, 0xff);' ''
+try $L 'a place never reported done is waited for' 'if (!behind || READ_ONCE(*behind) & own)' 'if (true)'
+try $L 'the ring of frames to send is no circle' '(i + 1) % ring->r.len * LNK_TX_SIZE' '(i + 1) * LNK_TX_SIZE'
+try $L 'a frame is not said to be whole' 'cpu_to_le32(LNK_TX_FIRST | LNK_TX_LAST)' 'cpu_to_le32(LNK_TX_FIRST)'
+try $L 'the size of a frame is left out' 'd->buf_len = cpu_to_le16(len);' ''
+try $P 'the queues stay stopped' 'rtw_write8(rtwdev, LNK_DMA_STOP, 0);' ''
+try $P 'the card looks at another queue' 'BIT(rtw88_lnk_q[queue].kick)' 'BIT(queue)'
+try $P 'a frame is never given to the card' 'rtw88_lnk_tx_give(lnk);' ''
+try $P 'the answers are judged by a register of newer cards' 'rtw88_linked(rtwdev) ? LNK_RX_DESA : RTK_PCI_RXBD_DESA_MPDUQ' 'RTK_PCI_RXBD_DESA_MPDUQ'
+try src/rtw88/linux/rtw8723b.c 'the voltage for writing fuses stays on' 'rtw8723x_cfg_ldo25(rtwdev, enable);' ''
 wait; ok=$(ls "$r" | grep -c 'ok$')
 echo "rtw88 mutants: $ok of $n caught"; [ "$ok" = "$n" ]

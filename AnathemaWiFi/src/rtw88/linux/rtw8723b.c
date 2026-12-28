@@ -424,27 +424,28 @@ static const struct rtw_pwr_seq_cmd trans_act_to_lps_8723b[] = {
 	{TRANS_SEQ_END},
 };
 
+/* ANX: the PCIe kind too, as FreeBSD does */
 static const struct rtw_pwr_seq_cmd trans_act_to_reset_mcu_8723b[] = {
 	{REG_SYS_FUNC_EN + 1,
 	 RTW_PWR_CUT_ALL_MSK,
-	 RTW_PWR_INTF_SDIO_MSK,
+	 RTW_PWR_INTF_SDIO_MSK | RTW_PWR_INTF_PCI_MSK,
 	 RTW_PWR_ADDR_MAC,
 	 RTW_PWR_CMD_WRITE, BIT_FEN_CPUEN, 0},
 	/* reset MCU ready */
 	{REG_MCUFW_CTRL,
 	 RTW_PWR_CUT_ALL_MSK,
-	 RTW_PWR_INTF_SDIO_MSK,
+	 RTW_PWR_INTF_SDIO_MSK | RTW_PWR_INTF_PCI_MSK,
 	 RTW_PWR_ADDR_MAC,
 	 RTW_PWR_CMD_WRITE, 0xff, 0},
 	/* reset MCU IO wrapper */
 	{REG_RSV_CTRL + 1,
 	 RTW_PWR_CUT_ALL_MSK,
-	 RTW_PWR_INTF_SDIO_MSK,
+	 RTW_PWR_INTF_SDIO_MSK | RTW_PWR_INTF_PCI_MSK,
 	 RTW_PWR_ADDR_MAC,
 	 RTW_PWR_CMD_WRITE, BIT(0), 0},
 	{REG_RSV_CTRL + 1,
 	 RTW_PWR_CUT_ALL_MSK,
-	 RTW_PWR_INTF_SDIO_MSK,
+	 RTW_PWR_INTF_SDIO_MSK | RTW_PWR_INTF_PCI_MSK,
 	 RTW_PWR_ADDR_MAC,
 	 RTW_PWR_CMD_WRITE, BIT(0), 1},
 	{TRANS_SEQ_END},
@@ -1099,6 +1100,7 @@ static void rtw8723b_phy_set_param(struct rtw_dev *rtwdev)
 	rtw_write8(rtwdev, REG_ACKTO, 0x40);
 
 	/* sdio.c sets the DMA mode, but not the burst parameters. */
+	if (rtw_hci_type(rtwdev) != RTW_HCI_TYPE_PCIE)	/* ANX */
 	rtw_write8(rtwdev, REG_RXDMA_MODE,
 		   BIT_DMA_MODE |
 		   FIELD_PREP_CONST(BIT_MASK_AGG_BURST_NUM, AGG_BURST_NUM) |
@@ -2331,7 +2333,10 @@ static void rtw8723b_coex_set_wl_rx_gain(struct rtw_dev *rtwdev, bool low_gain)
 
 static void rtw8723b_cfg_ldo25(struct rtw_dev *rtwdev, bool enable)
 {
-	/* Nothing to do: rtw88 only reads the efuse, it never writes it. */
+	/* Nothing to do: rtw88 only reads the efuse, it never writes it.
+	 * ANX: that is why the voltage for writing goes off, whoever left it on
+	 */
+	rtw8723x_cfg_ldo25(rtwdev, enable);
 }
 
 static void rtw8723b_fill_txdesc_checksum(struct rtw_dev *rtwdev,
