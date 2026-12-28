@@ -40,6 +40,7 @@ static void __rtw8723x_lck(struct rtw_dev *rtwdev)
 	u32 lc_cal;
 	u8 val_ctx, rf_val;
 	int ret;
+	ktime_t t;
 
 	val_ctx = rtw_read8(rtwdev, REG_CTX);
 	if ((val_ctx & BIT_MASK_CTX_TYPE) != 0)
@@ -50,11 +51,19 @@ static void __rtw8723x_lck(struct rtw_dev *rtwdev)
 
 	rtw_write_rf(rtwdev, RF_PATH_A, RF_CFGCH, RFREG_MASK, lc_cal | BIT_LCK);
 
+	t = ktime_get();
 	/* Anathema: FreeBSD gives the RTL8723BE 100 ms and doesn't look */
 	ret = read_poll_timeout(rtw_read_rf, rf_val, rf_val != 0x1,
 				10000, rtwdev->chip->id == RTW_CHIP_TYPE_8723B ? 200000 : 1000000, false,
 				rtwdev, RF_PATH_A, RF_CFGCH, BIT_LCK);
-	if (ret)
+	if (rtwdev->chip->id == RTW_CHIP_TYPE_8723B) {
+		static int before = -1;		/* said once, and again when it changes: nobody has measured it on a real card */
+		if (before != !!ret) {
+			before = !!ret;
+			rtw_info(rtwdev, "calibration: the oscillator %s, %u ms\n", ret ? "did not finish, going on" : "finished",
+				 (u32)((ktime_get() - t) / 1000000));
+		}
+	} else if (ret)
 		rtw_warn(rtwdev, "failed to poll LCK status bit\n");
 
 	rtw_write_rf(rtwdev, RF_PATH_A, RF_CFGCH, RFREG_MASK, lc_cal);

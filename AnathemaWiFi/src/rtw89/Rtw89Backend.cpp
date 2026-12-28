@@ -938,6 +938,13 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
+/* WPA3 needs SAE and protected management frames, which this station code has for no Realtek card: the RTL8723BE and the other
+ * Wi-Fi 4 and 5 cards check neither in hardware (rtw88 leaves BIP to its host). A network with WPA2 beside WPA3 is joined with WPA2 */
+static bool onlyWPA3(uint32_t sec)
+{
+	return (sec & kWiFiSecWPA3SAE) && !(sec & kWiFiSecWPA2PSK);
+}
+
 const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 {
 	const Bss *best = nullptr;
@@ -947,7 +954,9 @@ const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 			continue;
 		if (memcmp(p.bssid, zeroMac, 6) && memcmp(p.bssid, b.r.bssid, 6))
 			continue;
-		if (!best || b.r.rssi > best->r.rssi)
+		/* (of several access points of one name one that asks for WPA3 only is the last choice) */
+		if (!best || onlyWPA3(best->r.security) > onlyWPA3(b.r.security) ||
+		    (onlyWPA3(best->r.security) == onlyWPA3(b.r.security) && b.r.rssi > best->r.rssi))
 			best = &b;
 	}
 	return best;
@@ -1038,6 +1047,10 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 	if (!b) {
 		LOG("join: network not found");
 		return kWiFiErrNotFound;
+	}
+	if (p.security == kWiFiSecWPA2PSK && onlyWPA3(b->r.security)) {
+		LOG("cannot use this network: it asks for WPA3, this driver joins WPA2 and open networks with this card");
+		return kWiFiErrUnsupported;
 	}
 	*cur = *b;
 	cur->r.ies = cur->ies;
@@ -1474,9 +1487,12 @@ void Rtw89Backend::ctlLoop()
 				sayAt = 0;
 				rtw_sta_get(&s);
 				LOG("after 30 s: channel %u, %u MHz wide, %d dBm, sending at %u.%u Mbit/s; since its start %llu frames sent, %llu of them without "
-				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons; of the dropped %u had come before, %u were in clear text, %u in pieces, %u ahead of the keys", cur->r.channel, s.width_mhz,
+				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons", cur->r.channel, s.width_mhz,
 				    s.signal, s.tx_rate_100k / 10, s.tx_rate_100k % 10, s.tx_ok + s.tx_fail, s.tx_fail, s.rx_frames,
-				    s.rx_dropped, s.rx_replayed, s.beacons, s.rx_twice, s.rx_clear, s.rx_pieces, s.rx_early);
+				    s.rx_dropped, s.rx_replayed, s.beacons);
+				if (s.rx_dropped + s.rx_replayed)
+					LOG("so far %llu frames received, %llu not taken: %u sent twice, %llu replayed, %u unencrypted, %u in pieces, %u ahead of the keys",
+					    s.rx_frames, s.rx_dropped + s.rx_replayed, s.rx_twice, s.rx_replayed, s.rx_clear, s.rx_pieces, s.rx_early);
 			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
 			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
