@@ -8,12 +8,14 @@
  */
 #undef rtw_sta_probe
 #define rtw_sta_probe dv_sta_probe_shared
-#define rtw_given_up(hw, sta) ((void)0)		/* told by fatal() below */
+struct ieee80211_hw; void dvm_given_up(struct ieee80211_hw *hw);
+/* told by fatal() below, and again right before the station is freed: until then frames still come in and name its queues to the driver, and
+ * a card that keeps its frames is given up while leaving, without that event */
+#define rtw_given_up(hw, sta) dvm_given_up(hw)
 #include "../rtw89/rtw89_sta.c"
 #undef rtw_sta_probe
 #define rtw_sta_probe dv_rtw_sta_probe
 
-void dvm_given_up(struct ieee80211_hw *hw);
 int rtw_sta_probe(void *os, uint16_t vendor, uint16_t device, uint16_t subvendor, uint16_t subdevice, const struct rtw_sta_events *ev, void *ctx);
 
 static struct { void (*fatal)(void *ctx); void *ctx; } told;

@@ -146,7 +146,9 @@ static void card_aggregate(int q)
 		if (!any) first = (u16)(sn - (u8)(i - from)) & 0xfff;
 		any = true; at[n] = i; status[n++] = 1;
 		if (aggr_of[q].tries[i]++ > tries) tries = aggr_of[q].tries[i];
+		in_aggregate = true;
 		if (ap_takes(f, sent[k].len, sent[k].key)) { taken++; aggr_of[q].done[i] = 1; }
+		in_aggregate = false;
 		if (aggr_of[q].tries[i] > 12 && n == 1) break;			/* the last tries it makes alone, as a whole */
 	}
 	if (!n) { S_(0x68 + 4 * q) = wptr[q]; return; }

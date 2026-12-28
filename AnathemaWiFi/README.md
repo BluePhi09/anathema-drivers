@@ -17,6 +17,8 @@ Atheros's Wi-Fi 4 cards of many older laptops (AR9380, AR9485, AR9580, AR9462, A
 `src/ath9k`; they need no firmware. **No real card has run it yet**; see [Atheros](../AnxWiFi80211/README.md#atheros-ar9485-and-its-relatives).
 Qualcomm's QCA6174, QCA6164 and QCA9377 are always in it too (`src/ath10k`, firmware from the disk). **No real card has run it yet**; see
 [Qualcomm](../AnxWiFi80211/README.md#qualcomm-qca6174-qca6164-and-qca9377).
+Intel's cards of 2011 and 2012, Centrino Wireless-N 105, 2230 and Advanced-N 6235, are always in it (`src/dvm`, firmware from the disk). **No real card
+has run it yet**; see [Intel 105, 2230, 6235](../AnxWiFi80211/README.md#intel-wireless-n-105-2230-and-advanced-n-6235).
 
 This is the bring-up and fallback driver: no IO80211Family or airportd involved, so it is the first step on a new
 card, a way online when the native interface doesn't come up, and the smallest front end to copy when porting

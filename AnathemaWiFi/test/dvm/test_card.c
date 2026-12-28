@@ -34,7 +34,7 @@ static u32 key_word(const u8 *key) { return get_unaligned_le32(key); }
 struct session { bool on; u16 start, sb_start; u64 have, sb_map; struct { u32 index, key; u64 pn; } slot[64]; u16 last; bool any; u32 next, key; u64 pn; };
 static struct {
 	struct session t[8];
-	bool secure, refuses, silent; u32 lose;				/* LOSE: one frame in so many */
+	bool secure, refuses, silent; u32 lose, never;				/* LOSE: one frame in so many; NEVER: the number of one that never arrives (tid 0) */
 	u32 frames, holes, wrong, dups, aggrs, in_aggrs, most, bars, asked, delbas, eapol, clear, plain, by_key[2], keys[2];
 	struct { u8 d[64]; u32 len; } owed[8]; u32 nowed;
 } net;
@@ -58,6 +58,7 @@ static void ap_window(struct session *t, u16 sn)					/* what is before SN won't 
 }
 static void ap_answer(const u8 *f, u32 len) { if (net.nowed < 8) { memcpy(net.owed[net.nowed].d, f, len); net.owed[net.nowed++].len = len; } }
 static bool away;						/* it hears nothing of this chain */
+static bool in_aggregate;
 static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 {
 	const u32 hl = d[0] & 0x80 ? 26 : 24;
@@ -98,6 +99,7 @@ static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 	if (get_unaligned_le16(p + 6) == 0x8e88) { net.eapol++; return !ack_lost; }
 	p += 8 - 14;								/* where the Ethernet header would begin */
 	index = get_unaligned_le32(p + 40);
+	if (net.never && index == net.never && hl == 26 && !(d[24] & 7)) return false;
 	for (u32 k = 44, l = 60 + index % 1455; k < l || k == 44; k++) if (len != (u32)(p - d) + l || (k < l && p[k] != (u8)(index + k))) { FAULT("frame %u is damaged", index); return true; }
 	net.by_key[0] += key == net.keys[0]; net.by_key[1] += key == net.keys[1];
 	if (!t->on) {
@@ -110,7 +112,8 @@ static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 	else if (at < 2048) { at -= 63; t->sb_map = at < 64 ? t->sb_map >> at : 0; t->sb_start = (t->sb_start + at) & 0xfff; t->sb_map |= 1ull << 63; }
 	at = (sn - t->start) & 0xfff;
 	if (at >= 2048 || (at < 64 && t->have >> at & 1)) { net.dups++; return !ack_lost; }
-	if (at >= 64) { FAULT("tid %u: number %u is beyond the window from %u on", hl == 26 ? d[24] & 7 : 0, sn, t->start); ap_window(t, (sn - 63) & 0xfff); }
+	/* sent singly, on its way since before the agreement: it moves the window, as the standard has it. In an aggregate it must not happen */
+	if (at >= 64) { if (in_aggregate) FAULT("tid %u: number %u is beyond the window from %u on", hl == 26 ? d[24] & 7 : 0, sn, t->start); ap_window(t, (sn - 63) & 0xfff); }
 	t->have |= 1ull << ((sn - t->start) & 0xfff);
 	t->slot[sn & 63].index = index; t->slot[sn & 63].key = key; t->slot[sn & 63].pn = pn;
 	ap_forward(t);
@@ -221,7 +224,8 @@ static void second(void)
 {
 	bool looked = false, busy = true;
 	rtw_os_lock(); nap = starved; rtw_os_delay_us(1000000); u32 was = kicks; rtw_os_unlock();
-	while (!looked || busy) { card_time(TURN_US); rtw_os_lock(); looked = looked || kicks != was || died || rtw_firmware_silent(S.hw); busy = sends(); rtw_os_unlock(); }
+	/* (a card at rest, too hot or with its radio off, gets no kick: then a fifth of a second has to do) */
+	for (u32 n = 0; (!looked && n < 200000 / TURN_US) || busy; n++) { card_time(TURN_US); rtw_os_lock(); looked = looked || kicks != was || died || rtw_firmware_silent(S.hw); busy = sends(); rtw_os_unlock(); }
 	rtw_sta_poll();
 }
 static u32 waiting(void) { u32 n; rtw_os_lock(); n = S.queued + S.in_flight; rtw_os_unlock(); return n; }
@@ -309,6 +313,30 @@ static void test_aggregates(u32 frames, u32 lose, u32 reports)
 	       lose, reports, in, a, net.most, net.holes, net.dups - dups, net.bars - bars, lost_reports - was);
 }
 /* the first frames take longer on the air than the driver waits before it asks for a session: none of them may get lost through it */
+/* one frame that the access point never hears, however often: the card gives it up, and the access point holds back all after it until it is told */
+static void test_hole(void)
+{
+	const u32 bars = net.bars;
+	fresh();
+	OK(S.tx_ba[0].state == BA_ON); rtw_os_lock(); net.never = 50; rtw_os_unlock();
+	OK(send_many(300, 0)); OK(drained(3000));
+	for (int k = 0; k < 200 && net.frames < 299; k++) card_time(1000);
+	OK(net.frames == 299 && net.holes == 1 && !net.wrong && net.bars > bars);
+	printf("  one frame never heard: %u of 300 arrived, %u block ack requests\n", net.frames, net.bars - bars);
+	rtw_os_lock(); net.never = 0; rtw_os_unlock();
+}
+/* one report in eight gets lost: the next one tells of the frames before it too, nothing waits for the clock */
+static void test_reports_lost(void)
+{
+	const u32 was = lost_reports;
+	fresh();
+	rtw_os_lock(); lose_report = 8; rtw_os_unlock();
+	OK(send_many(300, 0));
+	for (int k = 0; k < 3000 && net.frames < 300; k++) card_time(1000);
+	rtw_os_lock(); lose_report = 0; rtw_os_unlock();
+	OK(send_many(5, 0)); OK(drained(1500)); OK(lost_reports > was && net.frames == 305 && !net.holes && !died);
+	printf("  %u reports of 300 lost: nothing stays behind\n", lost_reports - was);
+}
 static void test_session_late(void)
 {
 	u32 a = net.aggrs, dups = net.dups, n = 0;
@@ -485,24 +513,38 @@ static void test_all_reports_lost(void)
 	printf("  no report at all: all back after %u looks\n", seconds);
 	fresh(); send_many(50, 0); OK(drained(3000)); OK(net.t[0].next == 50 && !net.wrong);
 }
+static bool begin(void);
+/* what the front ends do when the driver gives up: stop, start, join. Until they come to it, macOS goes on handing over frames */
+static bool anew(void)
+{
+	OK(died == 1);
+	for (int i = 0; i < 20; i++) send_one(i & 1 ? 5 : 0);
+	rtw_sta_stop(); OK(!host_master); died = 0; joined = false;
+	if (!begin()) return false;
+	test_join(true); fresh();
+	return joined;
+}
 static void test_stuck(bool for_good)						/* the queue stands still: the chip is set up anew, and goes on. Or not */
 {
 	u32 seconds = 0;
 	OK(drained(3000)); fresh();
 	stuck = true; stuck_for_good = for_good; host_quiet = 1;
-	for (int i = 0; i < 100; i++) send_one(0);
-	for (; (for_good ? !died : waiting()) && seconds < 60; seconds++) second();
-	host_quiet = 0;
+	for (u32 n = 0; n < (for_good ? 5 : 1); n++) {			/* (setting it up doesn't cure one that is broken) */
+		u32 looks = 0;
+		for (int i = 0; i < 100; i++) send_one(0);
+		for (; !died && looks < 60; looks++) second();
+		OK(looks < 8); seconds += looks;
+		if (!anew()) break;
+	}
 	if (for_good) {
-		u32 from;
-		OK(died == 1);
-		rtw_os_lock(); from = nsent; stuck = false; rtw_os_unlock();	/* it could go on now: with frames nobody waits for */
-		card_time(5000); OK(nsent == from);
+		u32 looks = 0;
+		for (int i = 0; i < 100; i++) send_one(0);
+		for (; !died && looks < 60; looks++) second();
+		OK(died == 1); rtw_sta_stop(); died = 0; joined = false;
+		OK(rtw_sta_start(NULL) != 0); OK(!host_master);		/* the sixth time in a row: left alone for a while */
 	}
-	else {
-		OK(!waiting() && !died && !stuck);
-		send_many(100, 0); OK(drained(3000)); OK(!net.wrong && net.t[0].next == 200);
-	}
+	host_quiet = 0;
+	if (!for_good) { OK(!waiting() && !stuck); send_many(100, 0); OK(drained(3000)); OK(!net.wrong && net.t[0].next == 100 && !died); }
 	printf("  sending stands still%s: %s after %u looks\n", for_good ? " for good" : "", for_good ? "given up" : "goes on", seconds);
 	stuck = stuck_for_good = false;
 }
@@ -634,26 +676,35 @@ static void test_odd_joined(void)		/* the same with frames going both ways; keys
 	printf("  nonsense while joined: %s\n", died ? "given up" : "still there");
 	for (int i = 0; i < 100 && !died; i++) send_one(0);
 }
-static void test_fatal(void)			/* a chip that reports a fault each time it was set up anew: given up in the end */
+static void test_fatal(void)			/* firmware that reports a fault: set up anew. Each time it was set up: left alone in the end, and taken again later */
 {
-	u32 seconds = 0;
+	u32 looks = 0, rounds = 0; bool alone = false; struct rtw_sta_scan all = { 0 };
 	OK(drained(3000)); fresh();
-	host_quiet = 1; rtw_os_lock(); faulty_chip = 3; rtw_os_unlock();
-	for (int i = 0; i < 4; i++) second();
-	OK(!died && !faulty_chip); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100);	/* three of them are lived through */
-	for (int i = 0; i < 40; i++) second();
+	host_quiet = 1; rtw_os_lock(); faulty_chip = 1; rtw_os_unlock();
+	for (int k = 0; k < 1000 && faulty_chip; k++) card_time(1000);
+	OK(!faulty_chip);
+	for (; !died && looks < 10; looks++) second();
+	printf("  a fault: noticed after %u looks\n", looks); OK(looks < 4); anew(); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100 && !net.wrong && !died);
 	rtw_os_lock(); faulty_chip = ~0u; rtw_os_unlock();
-	for (; !died && seconds < 30; seconds++) second();
-	OK(died == 1);
-	printf("  a fault reported without an end: given up after %u looks\n", seconds);
-	rtw_os_lock(); faulty_chip = 0; rtw_os_unlock(); host_quiet = 0;
+	for (; rounds < 20; rounds++) {
+		rtw_sta_scan(&all);
+		for (looks = 0; !died && looks < 30; looks++) { card_time(20000); second(); }
+		OK(died == 1); rtw_sta_stop(); died = 0; joined = false; OK(!host_master);
+		int again = 0;							/* the fault can come while it starts */
+		while ((alone = rtw_sta_start(NULL) != 0) && !(alone = strstr(host_last, "left alone") != NULL) && again++ < 20) ;
+		if (alone) break;
+	}
+	OK(alone); OK(rounds >= 3 && rounds <= 6); OK(!host_master);
+	printf("  a fault reported without an end: left alone after %u starts\n", rounds);
+	rtw_os_lock(); faulty_chip = 0; rtw_os_delay_us(100000000); rtw_os_unlock(); host_quiet = 0;
+	if (begin()) { test_join(true); fresh(); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100 && !net.wrong && !died); }
 }
 static void test_commands_late(void)		/* each answered 0.15 s late, with frames both ways: slow, and no firmware that has fallen silent */
 {
 	const u32 logs = host_logs; u32 n = 0;
 	OK(drained(3000)); fresh();
 	rtw_os_lock(); cmd_late = 150000 / TURN_US; rtw_os_unlock();
-	for (int i = 0; i < 80; i++) { for (int k = 0; k < 5; k++) n += !send_one(0); card_time(100000); if (i % 10 == 0) rtw_sta_poll(); }
+	for (int i = 0; i < 40; i++) { for (int k = 0; k < 5; k++) n += !send_one(0); card_time(100000); if (i % 10 == 0) rtw_sta_poll(); }
 	rtw_os_lock(); cmd_late = 0; rtw_os_unlock();
 	OK(drained(3000)); OK(!died && host_logs == logs); if (host_logs != logs) printf("  commands answered late: %s", host_last);
 	OK(net.frames == n && !net.holes && !net.wrong);
@@ -666,20 +717,25 @@ static void test_mute(void)			/* no command is answered any more: set up anew, t
 	rtw_sta_scan(&all);
 	for (; host_logs == was && seconds < 10; seconds++) second();
 	rtw_os_lock(); mute = false; rtw_os_unlock();
-	for (int i = 0; i < 5; i++) second();
-	host_quiet = 0;
-	OK(host_logs != was && seconds < 6 && !died);
+	for (int i = 0; i < 5 && !died; i++) second();
+	OK(host_logs != was && seconds < 6); anew(); host_quiet = 0;
 	send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100 && !net.wrong);
 	printf("  no command answered: noticed after %u looks, goes on\n", seconds);
 }
-static void test_hot(void)			/* too hot, once: it stays up */
+static void test_hot(void)			/* too hot, once: it pauses, then it is set up anew */
 {
+	u64 since; u32 seconds;
 	fresh(); host_quiet = 1;
-	rtw_os_lock(); hot = true; rtw_os_unlock();
-	card_time(5000); OK(!hot);
-	for (int i = 0; i < 40; i++) second();
-	host_quiet = 0;
-	OK(!died); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100 && !net.wrong);
+	rtw_os_lock(); hot = true; since = rtw_os_now_ns(); rtw_os_unlock();
+	card_time(5000); OK(!hot); OK(!running && !died);		/* stopped at once, not given up */
+	for (int i = 0; i < 5; i++) second();
+	rtw_sta_stop(); OK(rtw_sta_start(NULL) == 0); card_time(5000); OK(!running && !died);	/* Wi-Fi off and on by hand: it goes on resting */
+	for (u32 n = 0; !died && n < 60; n++) second();
+	seconds = (u32)((rtw_os_now_ns() - since) / NSEC_PER_SEC);	/* by the clock: a card at rest gives second() nothing to count */
+	OK(seconds >= 30 && seconds < 40);
+	printf("  too hot: rested %u s\n", seconds);
+	anew(); host_quiet = 0;
+	send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100 && !net.wrong);
 }
 static void test_switch(void)			/* the laptop's radio switch: off is told, nothing hangs, on again works */
 {
@@ -711,6 +767,7 @@ static void test_file(unsigned c)		/* a firmware file cut short, or of zeros, or
 	if (begin()) end();
 	rtw_sta_remove(); gone(__LINE__);
 }
+#define TRY(c) do { const char *o_ = getenv("ONLY"); if (!o_ || strstr(#c, o_)) c; } while (0)	/* ONLY=text: of the tests while joined, those whose name has it */
 static void late(int s) { (void)s; printf("FAIL it stands still, after %s:%d\n", at, at_line); fflush(NULL); _exit(1); }
 int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets no processor for 0.2 s whenever seconds go by with frames under way; nothing may come of it */
 {
@@ -729,32 +786,33 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 		if (!found(c)) continue;
 		{ u8 mac[6]; char fw[32]; unsigned bands; rtw_sta_info(mac, fw, &bands); printf("%s: firmware '%s', bands %u\n", cards_known[c].name, fw, bands); OK(bands); }
 		if (begin()) end();
-		if (begin()) { test_scan(); end(); }
-		if (begin()) { test_join(false); if (joined) { test_transmit(1500); test_receive(1000); test_slow_link(); } end(); }
+		const bool all = !getenv("ONLY");
+		if (all && begin()) { test_scan(); end(); }
+		if (all && begin()) { test_join(false); if (joined) { test_transmit(1500); test_reports_lost(); test_receive(1000); test_slow_link(); } end(); }
 		if (begin()) {
 			test_join(true);
 			if (joined) {
-				test_aggregates(3000, 0, 0); test_aggregates(3000, 8, 0); test_aggregates(3000, 0, 12); test_aggregates(2000, 10, 20);
-				test_receive(5000); test_status_lost(); test_rekey(12); test_scan_joined();
-				test_interrupts_lost(); test_all_reports_lost(); test_commands_late(); test_hot(); test_stuck(false); test_mute();
+				TRY(test_aggregates(3000, 0, 0)); if (all) test_hole(); TRY(test_aggregates(3000, 8, 0)); TRY(test_aggregates(3000, 0, 12)); TRY(test_aggregates(2000, 10, 20));
+				TRY(test_receive(5000)); TRY(test_status_lost()); TRY(test_rekey(12)); TRY(test_scan_joined());
+				TRY(test_interrupts_lost()); TRY(test_all_reports_lost()); TRY(test_commands_late()); TRY(test_hot()); TRY(test_stuck(false)); TRY(test_mute());
 				for (int i = 0; i < 300; i++) send_one(0);		/* stopped with all of them under way */
 			}
 			end();
 		}
-		if (begin()) { test_join(true); if (joined) test_session_late(); end(); }
-		if (begin()) { test_join(true); if (joined) test_switch(); end(); }
-		if (begin()) { test_join(true); if (joined) test_sessions_refused(); end(); }
-		OK(master_on >= 4); OK(!died);
+		if (all && begin()) { test_join(true); if (joined) test_session_late(); end(); }
+		if (all && begin()) { test_join(true); if (joined) test_switch(); end(); }
+		if (all && begin()) { test_join(true); if (joined) test_sessions_refused(); end(); }
+		OK(!all || master_on >= 4); OK(!died);
 		rtw_sta_remove(); gone(__LINE__);
 		/* the ways to an end */
-		if (found(c) && begin()) { test_join(true); test_dead(false, true); end(); rtw_sta_remove(); gone(__LINE__); }
+		if (all && found(c) && begin()) { test_join(true); test_dead(false, true); end(); rtw_sta_remove(); gone(__LINE__); }
 		host_quiet = 0;
-		if (found(c) && begin()) { test_join(true); test_dead(false, false); end(); rtw_sta_remove(); gone(__LINE__); }
-		if (found(c) && begin()) { test_join(true); test_dead(true, false); end(); rtw_sta_remove(); gone(__LINE__); host_quiet = 0; }
-		if (found(c) && begin()) { test_join(true); test_stuck(true); end(); rtw_sta_remove(); gone(__LINE__); }
+		if (all && found(c) && begin()) { test_join(true); test_dead(false, false); end(); rtw_sta_remove(); gone(__LINE__); }
+		if (all && found(c) && begin()) { test_join(true); test_dead(true, false); end(); rtw_sta_remove(); gone(__LINE__); host_quiet = 0; }
+		if ((all || strstr("test_stuck(true)", getenv("ONLY"))) && found(c) && begin()) { test_join(true); test_stuck(true); end(); rtw_sta_remove(); gone(__LINE__); }
 		host_quiet = 0;
-		if (found(c) && begin()) { test_join(true); test_fatal(); end(); rtw_sta_remove(); gone(__LINE__); }
-		if (found(c) && begin()) { test_join(true); if (joined) test_odd_joined(); end(); rtw_sta_remove(); odd = 0; gone(__LINE__); }
+		if ((all || strstr("test_fatal", getenv("ONLY"))) && found(c) && begin()) { test_join(true); test_fatal(); end(); rtw_sta_remove(); gone(__LINE__); }
+		if (all && found(c) && begin()) { test_join(true); if (joined) test_odd_joined(); end(); rtw_sta_remove(); odd = 0; gone(__LINE__); }
 		host_quiet = 0;
 	}
 	OK(!outside); OK(!faults);

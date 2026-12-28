@@ -301,6 +301,21 @@ still, an access point that vanishes. That proves the driver's own logic, not th
   says which was looked for, and the general one is used: reach and transmit power may then be worse.
 - WPA2 with CCMP only. Power saving is off. Bluetooth on the same card isn't this driver's business.
 
+## Intel Wireless-N 105, 2230 and Advanced-N 6235
+
+A backend for Intel's Wi-Fi 4 cards of 2011 and 2012, `../AnathemaWiFi/src/dvm` (PCI 8086:0894, 0895, 0887, 0888, 088e, 088f). The hardware layer comes from
+OpenBSD's iwn(4) (ISC), the station above it is the one the Realtek backend uses. The newer Intel cards have another backend (`src/iwl`). It is always built in; the
+firmware comes from the disk, from linux-firmware's `intel/iwlwifi`, unchanged. Tests, without a card or macOS: `test/dvm/run.sh`, and `test/dvm/mutants.sh`.
+
+**Never ran on a card, and not in macOS yet. Tested only against a made-up card in a host program**: start, scan, join, encrypted frames both ways, aggregates with
+losses, new keys, lost reports and interrupts, a transmitter that stands still, firmware that stops, a card that is too hot, the radio switch, a card pulled out.
+That proves the driver's own logic and that it keeps to the rules we know, not that a radio is heard.
+
+- WPA2 with CCMP only. WPA3 asks for protected management frames, and Intel's three firmware files don't offer them (the flag for it isn't set in any).
+- 105 and 2230: 2.4 GHz, one stream. 6235: 2.4 and 5 GHz, two streams. The card's own memory names the channels and the highest power; both are kept.
+- After a fault the connection is made anew: some seconds without a network. After more than five in a row the card is left alone for a while.
+- On the 2230 and the 6235 the firmware shares the antenna with Bluetooth; that was never tried. Power saving is off.
+
 ## How it was written: clean room
 
 The native driver has to subclass and call Apple's private IO80211Family, IOSkywalkFamily and corecapture
