@@ -234,3 +234,49 @@ libdrm 2.4.134 on macOS over AnathemaRadeon.kext (user/andrm.c stands for /dev/d
  	free(dev);
  	pthread_mutex_unlock(&dev_mutex);
  	return r;
+--- a/amdgpu/amdgpu_asic_id.c
++++ b/amdgpu/amdgpu_asic_id.c
+@@ -109,6 +109,24 @@
+ 	return r;
+ }
+ 
++#ifdef __APPLE__
++#include <sys/sysctl.h>
++/* AnathemaRadeon: no table of names is installed and there is no /proc; a processor with a Radeon inside says so in its own name */
++static void amdgpu_parse_proc_cpuinfo(struct amdgpu_device *dev)
++{
++	char cpu[128] = "", name[136];
++	size_t n = sizeof(cpu) - 1;
++	const char *radeon;
++
++	if (sysctlbyname("machdep.cpu.brand_string", cpu, &n, NULL, 0))
++		return;
++	radeon = strstr(cpu, "Radeon");
++	snprintf(name, sizeof(name), "AMD %s", radeon ? radeon : "Radeon Graphics");
++	for (n = strlen(name); n && name[n - 1] == ' '; n--)
++		name[n - 1] = 0;
++	dev->marketing_name = strdup(name);
++}
++#else
+ static void amdgpu_parse_proc_cpuinfo(struct amdgpu_device *dev)
+ {
+ 	const char *search_key = "model name";
+@@ -164,6 +182,7 @@
+ 	free(line);
+ 	fclose(fp);
+ }
++#endif
+ 
+ #if HAVE_SECURE_GETENV
+ static char *join_path(const char *dir, const char *file) {
+@@ -291,6 +310,10 @@
+ 		amdgpu_asic_id_table_path = strdup(AMDGPU_ASIC_ID_TABLE);
+ 
+ 	fp = fopen(amdgpu_asic_id_table_path, "r");
++#ifdef __APPLE__
++	if (!fp)	/* said in every program that draws, it would only be noise */
++		goto get_cpu;
++#endif
+ 	if (!fp) {
+ 		fprintf(stderr, "%s: %s\n", amdgpu_asic_id_table_path,
+ 			strerror(errno));

@@ -6,15 +6,19 @@
 #   SDK   a whole macOS SDK (userland headers and .tbd stubs): tools/m27/kext/fetch_kernel_headers.py --full. Only read:
 #         if the linker cannot read its .tbd files, the build uses a copy in OUT/sdk (tbd_for_lld.py)
 #   OUT   work and output directory (default ~/m27/radv)
+#   NVK   the folder NVClean/tools/nvk of this repository (default ../../NVClean/tools/nvk): its patch 0004 and package.py (the licence check, through radv_licences.py)
 #   needs: clang/lld/llvm-ar 17+, meson >= 1.4, ninja, pkg-config, python3 with mako, yaml and packaging, glslangValidator >= 12.2
-#   output: $OUT/anathema-radv-macos-x86_64.tar.gz (unpack at / as root)
-# Built with LLVM 22 and the macOS 27.3 SDK; never run: no program has used it yet. The Vulkan loader is not part of it
-# (tools/m27/virtio3d/build-vulkan.sh builds one).
+#   output: $OUT/anathema-radv-macos-x86_64.tar.gz       for an installer's assets folder: the driver, its manifest, the licence texts
+#           $OUT/anathema-radv-test-macos-x86_64.tar.gz  the same driver with vktest and a loader that knows only RADV (unpack at / as root)
+#           $OUT/SHA256SUMS
+# The driver is ONE file that asks for nothing but the system's own libraries, libdrm is inside: the installer puts it into the Metal
+# layer's bundle, where a second library named by its path would not be found.
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 SDK=${SDK:?set SDK to a whole macOS SDK}
 OUT=${OUT:-$HOME/m27/radv}
 JOBS=${JOBS:-8}
+NVK=${NVK:-$here/../../NVClean/tools/nvk}
 PREFIX=/Library/Anathema/Vulkan
 MESA=26.3.1 DRM=2.4.134
 log() { printf '[%s] %s\n' "$(date +%H:%M:%S)" "$*" >&2; }
@@ -23,6 +27,7 @@ for t in clang clang++ llvm-ar llvm-strip llvm-objdump llvm-install-name-tool me
 	command -v $t >/dev/null || die "missing tool: $t"
 done
 [ -f "$SDK/usr/lib/libSystem.tbd" ] && [ -f "$SDK/usr/include/stdio.h" ] || die "$SDK is not a whole macOS SDK"
+[ -f "$NVK/package.py" ] || die "no NVClean/tools/nvk at $NVK"
 python3 -c 'import mako, yaml, packaging' || die "python3 needs mako, yaml and packaging (Mesa's generators)"
 mkdir -p "$OUT/dl" "$OUT/src" "$OUT/build"
 # the 27.3 SDK's stubs name a CPU the linker does not know
@@ -51,6 +56,7 @@ tar -C "$S" -xf "$OUT/dl/mesa-$MESA.tar.xz"
 tar -C "$S" -xf "$OUT/dl/libdrm-$DRM.tar.xz"
 patch -d "$S/libdrm-$DRM" -p1 --forward -s <"$here/patches/libdrm-anathema.patch"
 patch -d "$S/mesa-$MESA" -p1 --forward -s <"$here/patches/mesa-radv-anathema.patch"
+patch -d "$S/mesa-$MESA" -p1 --forward -s <"$(ls "$NVK"/patches/0004-*.patch)"
 cp "$here"/andrm.c "$here"/andrm.h "$here"/andrm_backend.h "$here"/andrm_iokit.c "$here"/AnathemaRadeonUser.h "$S/libdrm-$DRM/"
 
 cat >"$B/darwin-x86_64.ini" <<INI
@@ -65,6 +71,11 @@ ar = 'llvm-ar'
 strip = 'llvm-strip'
 pkg-config = 'pkg-config'
 install_name_tool = 'llvm-install-name-tool'
+[built-in options]
+c_args = ['-ffile-prefix-map=$OUT=.']
+cpp_args = ['-ffile-prefix-map=$OUT=.']
+c_link_args = ['-Wl,-S', '-Wl,-adhoc_codesign', '-framework', 'IOKit', '-framework', 'CoreFoundation']
+cpp_link_args = ['-Wl,-S', '-Wl,-adhoc_codesign', '-framework', 'IOKit', '-framework', 'CoreFoundation']
 [properties]
 sys_root = '$STAGE'
 pkg_config_libdir = '$STAGE$PREFIX/lib/pkgconfig'
@@ -80,7 +91,7 @@ INI
 log "libdrm $DRM"
 rm -rf "$B/libdrm"
 meson setup "$B/libdrm" "$S/libdrm-$DRM" --cross-file "$B/darwin-x86_64.ini" --buildtype=release --prefix=$PREFIX \
-	--libdir=lib -Damdgpu=enabled -Dintel=disabled -Dradeon=disabled -Dnouveau=disabled -Dvmwgfx=disabled \
+	--libdir=lib -Ddefault_library=static -Damdgpu=enabled -Dintel=disabled -Dradeon=disabled -Dnouveau=disabled -Dvmwgfx=disabled \
 	-Dtests=false -Dman-pages=disabled -Dvalgrind=disabled -Dcairo-tests=disabled >"$B/libdrm-setup.log" 2>&1 \
 	|| { tail -20 "$B/libdrm-setup.log"; die "libdrm setup failed"; }
 ninja -C "$B/libdrm" -j"$JOBS" >"$B/libdrm-build.log" 2>&1 \
@@ -90,37 +101,50 @@ DESTDIR="$STAGE" meson install -C "$B/libdrm" --no-rebuild >>"$B/libdrm-build.lo
 log "Mesa $MESA (RADV)"
 rm -rf "$B/mesa"
 (cd "$S/mesa-$MESA" && meson setup "$B/mesa" --cross-file "$B/darwin-x86_64.ini" --buildtype=release --prefix=$PREFIX \
-	-Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms=macos -Dglx=disabled -Degl=disabled -Dgbm=disabled \
-	-Dopengl=false -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dxmlconfig=disabled \
+	-Dvulkan-drivers=amd -Dgallium-drivers= -Dplatforms= -Dglx=disabled -Degl=disabled -Dgbm=disabled \
+	-Dopengl=false -Dzlib=disabled -Dshader-cache=disabled -Dgles1=disabled -Dgles2=disabled -Dllvm=disabled -Dzstd=disabled -Dxmlconfig=disabled \
 	-Dexpat=disabled -Dvalgrind=disabled -Dlibunwind=disabled -Dbuild-tests=false -Dvideo-codecs= \
 	-Dspirv-tools=disabled -Dtools=) >"$B/mesa-setup.log" 2>&1 || { tail -20 "$B/mesa-setup.log"; die "mesa setup failed"; }
-ninja -C "$B/mesa" -j"$JOBS" >"$B/mesa-build.log" 2>&1 \
-	|| { grep -E "error|FAILED" "$B/mesa-build.log" | head -30; die "mesa build failed"; }
-DESTDIR="$STAGE" meson install -C "$B/mesa" --no-rebuild >>"$B/mesa-build.log" 2>&1 || die "mesa install failed"
+V=src/amd/vulkan LIB=libvulkan_radeon.dylib
+build() { ninja -C "$B/mesa" -j"$JOBS" $V/$LIB $V/radeon_icd.x86_64.json >"$B/mesa-build.log" 2>&1 \
+	|| { grep -E "error|FAILED|undefined|>>>" "$B/mesa-build.log" | cut -c1-220 | head -30; die "mesa build failed"; }; }
+rm -f "$B/nulls"
+build
+# a second round without the names nothing implements, which macOS would look for in every program that starts Vulkan (NVK's patch 0004)
+llvm-nm -m -u "$B/mesa/$V/$LIB" | sed -n 's/.*weak external _\([A-Za-z0-9_]*\) (dynamically looked up)$/\1/p' >"$B/nulls"
+[ -s "$B/nulls" ] || die "no names without an implementation: has Mesa changed?"
+log "again without the $(wc -l <"$B/nulls") names nothing implements"
+find "$B/mesa" -name '*entrypoints.c' -delete
+VK_ENTRYPOINTS_MISSING=$B/nulls build
 
 log "package"
-[ -f "$STAGE$PREFIX/lib/libvulkan_radeon.dylib" ] || die "no libvulkan_radeon.dylib came out"
-# meson leaves @rpath names and this machine's build path in them: give every library its installed path instead
-L=$STAGE$PREFIX/lib
-for d in "$L"/*.dylib; do
-	[ -L "$d" ] && continue
-	args=(-id "$PREFIX/lib/$(basename "$d")")
-	for dep in $(llvm-objdump --macho --dylibs-used "$d" | awk '$1 ~ /^@rpath\// { print $1 }'); do
-		args+=(-change "$dep" "$PREFIX/lib/${dep#@rpath/}")
-	done
-	for r in $(llvm-objdump --macho --private-headers "$d" | awk '$1 == "cmd" { c = $2 } c == "LC_RPATH" && $1 == "path" { print $2 }'); do
-		args+=(-delete_rpath "$r")
-	done
-	llvm-install-name-tool "${args[@]}" "$d"
-	! llvm-objdump --macho --dylibs-used "$d" | tail -n +2 | grep -q @rpath || die "$(basename "$d") still uses @rpath"
-done
-# install-name-tool can leave the string table where macOS 27's dyld will not load it
-python3 "$here/fix_linkedit.py" "$STAGE$PREFIX"/lib/*.dylib
-# where the Vulkan loader looks
-mkdir -p "$STAGE/usr/local/share/vulkan/icd.d"
-cp "$STAGE$PREFIX/share/vulkan/icd.d/radeon_icd.x86_64.json" "$STAGE/usr/local/share/vulkan/icd.d/anathema_radv_icd.x86_64.json"
-# the test program, and libvulkan.1.dylib for programs that want the loader (Anathema's Metal layer does)
-SDK="$SDK" bash "$here/vktest/build.sh" "$STAGE" "$S/mesa-$MESA/include"
-tar -C "$STAGE" --owner=0 --group=0 --numeric-owner --exclude='*.pc' --exclude=include \
-	-czf "$OUT/anathema-radv-macos-x86_64.tar.gz" .
+D=$B/mesa/$V/$LIB
+llvm-nm -m -u "$D" | grep "dynamically looked up" | head -3 | grep . && die "names are left that no library has"
+llvm-objdump --macho --dylibs-used "$D" | tail -n +3 | grep -v "^[[:space:]]*/usr/lib/\|^[[:space:]]*/System/Library/" && die "it needs a library that is not the system's"
+llvm-objdump --macho --private-headers "$D" | grep -q "cmd LC_CODE_SIGNATURE" || die "it is not signed"
+llvm-objdump --macho --private-headers "$D" | grep -q "cmd LC_RPATH" && die "it looks for libraries on this machine's paths"
+grep -a -q "$OUT" "$D" && die "a path of this machine is in it"
+pack() { # folder tarball
+	find "$1" -type d -exec chmod 755 {} +; find "$1" -type f ! -path '*/bin/*' ! -name '*.dylib' -exec chmod 644 {} +
+	find "$1" -name '*.dylib' -exec chmod 755 {} +
+	tar -C "$1" --sort=name --format=ustar --mtime=@0 --owner=0 --group=0 --numeric-owner -cf - . | gzip -n9 >"$2"
+}
+P=$B/pkg L=$B/pkg$PREFIX/LICENSES/radv
+rm -rf "$P"; mkdir -p "$P$PREFIX/lib" "$L" "$P/usr/local/share/vulkan/icd.d"
+cp "$D" "$P$PREFIX/lib/"
+cp "$B/mesa/$V/radeon_icd.x86_64.json" "$P/usr/local/share/vulkan/icd.d/anathema_radv_icd.x86_64.json"
+grep -q "\"$PREFIX/lib/$LIB\"" "$P/usr/local/share/vulkan/icd.d/anathema_radv_icd.x86_64.json" || die "the manifest names another place"
+python3 -I "$here/radv_licences.py" "$NVK" "$B/mesa" "$S/mesa-$MESA" "$L" $V/$LIB >"$B/licences.log" || { tail -30 "$B/licences.log"; die "the licences are not in order"; }
+sed -n '1,/^ \*\//p' "$S/libdrm-$DRM/amdgpu/amdgpu_device.c" >"$L/libdrm.txt"
+grep -q "Permission is hereby granted" "$L/libdrm.txt" || die "no licence text of libdrm"
+{ echo "RADV, Mesa's Vulkan driver for AMD's graphics chips, with libdrm inside, built for Anathema (https://anathema.summyt.net)."
+  echo "Source: Mesa $MESA (https://archive.mesa3d.org) and libdrm $DRM (https://dri.freedesktop.org/libdrm) with these patches from AnathemaRadeon/user/patches and NVClean/tools/nvk/patches:"
+  (cd "$here/patches" && sha256sum ./*.patch; cd "$NVK/patches" && sha256sum 0004-*.patch); } >"$L/SOURCE.txt"
+pack "$P" "$OUT/anathema-radv-macos-x86_64.tar.gz"
+# the test package: the test program, and libvulkan.1.dylib for programs that want the loader
+T=$B/pkg-test
+rm -rf "$T"; cp -a "$P" "$T"
+SDK="$SDK" bash "$here/vktest/build.sh" "$T" "$S/mesa-$MESA/include"
+pack "$T" "$OUT/anathema-radv-test-macos-x86_64.tar.gz"
+(cd "$OUT" && sha256sum anathema-radv-macos-x86_64.tar.gz anathema-radv-test-macos-x86_64.tar.gz >SHA256SUMS)
 log "done: $OUT/anathema-radv-macos-x86_64.tar.gz"

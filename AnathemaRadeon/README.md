@@ -6,7 +6,9 @@ code paths and DCN 3.5 registers, other firmware names). P1a brings the GPU up s
 display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothing happens without the boot argument
 `radeon=<mode>`, but on the chips of `shared/radeon_desk.h` (today Cezanne, 1002:1638): there `radeon=sdma radeonapps=1` is the default
 together with AnathemaFB on the panel; `radeon=off` or `anfb=0` turns it off. Seen on one laptop's chip, in a virtual machine; macOS
-started straight on such a laptop is not tested. The kext is in no stick build by default.
+started straight on such a laptop is not tested. `anx_off=radeon` leaves the screen to macOS' own display driver, as before.
+`Info.plist` names those chips and no others, so macOS never offers this driver any other card. To try the stages below on another chip,
+add its id to `IOPCIMatch` in a kext of your own.
 
 | Mode | What it does | Status |
 |---|---|---|
@@ -76,7 +78,7 @@ sent it is out, the others go on (`xkpi_sched.c`). The whole GPU is never reset:
 
 **Tests without the chip**: `tests/cez/README.md`, amdgpu's own code on a pretend Cezanne, as a Linux program and in macOS.
 
-**Vega APUs** (Raven, Raven2, Picasso, Renoir, Lucienne, Cezanne, Barcelo) are in the chip table and compile; none has run on the hardware (Cezanne: on the pretend chip, up to programs' work on every queue).
+**Vega APUs** (Raven, Raven2, Picasso, Renoir, Lucienne, Cezanne, Barcelo) are in the chip table and compile; Cezanne has run on one laptop's chip in a virtual machine (desktop on the panel), the others never.
 Their firmware: `fetch_firmware.py OUT green_sardine` (Cezanne and Barcelo), `renoir`, `picasso`, `raven`, `raven2`.
 
 **Licences.** The build fails when the compiler read a file that is GPL only (`check_licences` in build.py). Four such headers of
@@ -87,12 +89,12 @@ with the entitlement `net.summyt.anathema.radeon`. Everyone else gets `kIOReturn
 process in; there is no IOMMU behind these ioctls, so that is for test boots only.
 
 The client side is `user/andrm.c`, which stands for `/dev/dri` under libdrm; `user/build-radv.sh` cross-builds libdrm and RADV
-with the two patches in `user/patches/`. It needs a whole macOS SDK. It builds (LLVM 22, macOS 27.3 SDK) and has never run. `tests/andrm_test.c` runs the
+with the two patches in `user/patches/`. It needs a whole macOS SDK (built with LLVM 22 and the one of macOS 27.3). libdrm is linked into the driver, which is one signed file. `tests/andrm_test.c` runs the
 shim against a fake kernel on the host.
 
 The package also has `bin/vktest` (`user/vktest/`): a fill, a copy and a compute shader, each verified, every step printed
 before it runs. It passes on this laptop's Radeon 880M under Windows with AMD's driver, so a failure under Anathema is in
-our stack. Unpack `anathema-radv-macos-x86_64.tar.gz` at `/`, boot with `radeon=sdma radeonapps=1`, then:
+our stack. Unpack `anathema-radv-test-macos-x86_64.tar.gz` at `/`, boot with `radeon=sdma radeonapps=1`, then:
 
     /Library/Anathema/Vulkan/bin/vktest --stop-after list     # then device, fill, copy, and without the option
 

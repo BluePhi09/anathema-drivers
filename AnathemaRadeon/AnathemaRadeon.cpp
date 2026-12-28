@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
 // The IOService that owns an AMD display-class PCI function and runs drm-kmod's amdgpu on it, on a kernel thread
-// of its own. Nothing happens without the boot argument radeon=<mode>:
-//   (absent), off   the kext does not attach
+// of its own. On the chips of shared/radeon_desk.h it starts by itself; radeon=off or anx_off=radeon leave it out.
+// Any other AMD chip needs its id in Info.plist and the boot argument radeon=<mode>:
 //   selftest        the layer comes up and runs its self-tests (any AMD display function; QEMU's ati-vga will do)
 //   <stage>         amdgpu runs on a supported device (Krackan 1002:1114) up to that stage (xkpi_amdgpu.c)
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/radeon_desk.h"
 #include <IOKit/IOWorkLoop.h>
 #include <IOKit/IOUserClient.h>
@@ -166,7 +167,7 @@ AnathemaRadeon::probe(IOService *provider, SInt32 *score)
 			return NULL;
 		strlcpy(mode, "sdma", sizeof(mode));
 	}
-	if (strcmp(mode, "off") == 0)
+	if (strcmp(mode, "off") == 0 || anxOff("radeon"))
 		return NULL;
 	IOService *s = IOService::probe(provider, score);
 	uint32_t apps = xkpi_apps_default = ours;

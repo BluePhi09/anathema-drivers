@@ -13,9 +13,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.0</string>
+	<string>0.1.1</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.0</string>
+	<string>0.1.1</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaRadeon</key>
@@ -26,10 +26,8 @@
 			<string>AnathemaRadeon</string>
 			<key>IOMatchCategory</key>
 			<string>AnathemaRadeon</string>
-			<key>IOPCIClassMatch</key>
-			<string>0x03000000&amp;0xff000000</string>
 			<key>IOPCIMatch</key>
-			<string>0x00001002&amp;0x0000ffff</string>
+			<string>0x16381002</string>
 			<key>IOProbeScore</key>
 			<integer>-1000</integer>
 			<key>IOProviderClass</key>

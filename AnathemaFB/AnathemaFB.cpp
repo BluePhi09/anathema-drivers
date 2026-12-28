@@ -34,6 +34,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
 #include "../shared/screen_rights.h"
 #include "../shared/intel_desk.h"
+#include "../shared/anx_off.h"
 #include "../shared/radeon_desk.h"
 #include <sys/proc.h>
 
@@ -224,8 +225,8 @@ IOService *AnathemaFB::probe(IOService *provider, SInt32 *score)
 	bool hasArg = PE_parse_boot_argn("anfb", &flags, sizeof(flags));
 	FBProbeWay way = fbProbeWay(vendor, device, hasArg, flags);
 	char radeon[8] = "";
-	if (way == kFBWayDefault && radeonDeskDefault(vendor, device) && PE_parse_boot_argn("radeon", radeon, sizeof(radeon)) && !strcmp(radeon, "off")) {
-		FB_LOG("%04x:%04x off by radeon=off: left to IONDRV", vendor, device);
+	if (way == kFBWayDefault && radeonDeskDefault(vendor, device) && ((PE_parse_boot_argn("radeon", radeon, sizeof(radeon)) && !strcmp(radeon, "off")) || anxOff("radeon"))) {
+		FB_LOG("%04x:%04x off with its 3D driver: left to IONDRV", vendor, device);
 		return nullptr;
 	}
 	switch (way) {
