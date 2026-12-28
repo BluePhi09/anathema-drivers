@@ -54,3 +54,31 @@ reads, with no kext loaded or GPU work submitted.
 Register references are tinygrad's MIT
 [MP register table](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/autogen/am/regs.py)
 and [PSP status reads](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/support/am/ip.py).
+
+### Inspect Navi 31 firmware boundaries offline
+
+`xtx_firmware.h` reads the packed MP 13.0 layouts observed on 1002:744c.
+SOS 2.0 component offsets are relative to the payload. SMU 2.1 power
+table offsets are absolute and the tables follow the code. Using the
+remainder of the SMU file as a code buffer would include that directory
+and its tables. The reader returns absolute file offsets for both formats.
+
+Run `bash host-tests/run.sh` for synthetic tests. To inspect local firmware,
+pass a decompressed file smaller than 1 MiB on standard input. For example,
+
+```sh
+cc -std=c11 host-tests/xtx_firmware.c -o ./rp-fw-check
+xz -dc /usr/lib/firmware/amdgpu/psp_13_0_0_sos.bin.xz | ./rp-fw-check sos
+xz -dc /usr/lib/firmware/amdgpu/smu_13_0_0.bin.xz | ./rp-fw-check smu
+```
+
+The two SMU versions tested (78.133.0 and 78.135.0) both contain
+261632 bytes of microcode starting at byte 256, followed by six tables.
+The 78.135.0 kicker image has no tables. SOS version 0x310036 has six
+components within its 272144-byte payload.
+
+Only ordered, tightly packed ranges with distinct IDs are accepted.
+Other firmware layouts may be valid but unsupported. This checks layout
+only. It neither authenticates files nor selects a firmware variant or
+loads anything onto a card. No firmware is included. The format reference
+is tinygrad's MIT [AMD structures](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/autogen/am/am.py).

@@ -8,4 +8,8 @@ clang -std=gnu11 -Wall -Wextra -Wno-gnu-empty-struct -g -fsanitize=address,undef
 "$out/test"
 clang -std=gnu11 -Wall -Wextra -Wno-gnu-empty-struct -g -fsanitize=address,undefined -fno-sanitize-recover=all \
   -DRADEON_P0_APERTURE_ONLY=1 -I"$here/.." "$here/test.c" "$here/../radeon_probe.c" -o "$out/aperture"
-"$out/aperture"; rm -rf "$out"
+"$out/aperture"
+clang -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  "$here/xtx_firmware.c" -o "$out/xtx-fw"
+"$out/xtx-fw"
+rm -rf "$out"
