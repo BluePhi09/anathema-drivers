@@ -23,6 +23,7 @@ typedef uint8_t UInt8;
 typedef uint64_t IOByteCount;
 enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIOReturnBadArgument = 3, kIOReturnNoMemory = 4 };
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
+enum { kConnectionProbe = 0x70726f62 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
 // idisp.h
@@ -84,7 +85,8 @@ static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
 static uint32_t irqSays = kIDEvVblank, outputsN = 1;
 static uint32_t intelIrq(FBHW *) { return irqSays; }
-static int intelReplug(FBHW *) { replugs++; return replugSays; }
+static int probes;
+static int intelReplug(FBHW *, bool probe) { replugs++; probes += probe; return replugSays; }
 static bool there = true;
 static bool intelMonitorThere(FBHW *) { return there; }
 static bool empty;
@@ -106,6 +108,7 @@ struct IOFramebuffer : IOService {
 	void close() { if (fFrameBuffer) painted++; }        // it paints the screen black
 	bool startsUp = true;
 	bool start(IOService *) { return startsUp; }
+	IOReturn setAttributeForConnection(IOIndex, IOSelect, uintptr_t) { return kIOReturnUnsupported; }
 	bool convertCursorImage(void *, IOHardwareCursorDescriptor *d, IOHardwareCursorInfo *i)
 	{
 		CHECK(d->width == 64);
@@ -128,7 +131,9 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t outputs() { return hw.kind == kFBVirtio ? scanouts : hw.intel ? outputsN : 1; }
 	void blanked() { vblanks++; vblankAt = 1; irqClient[0].call(); }
 	IOTimerEventSource *plugTimer = nullptr;
-	bool plugAsked = true;
+	bool plugAsked = true, probeAsked = false;
+	void probeAsk();
+	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value);
 	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
@@ -316,6 +321,46 @@ static void testPlugAsleep()
 	CHECK(replugs == 2 && t.ms == 2000);
 	changed = false;
 	lookIn = 0;
+}
+
+// "Detect Displays": a look at every output, though no interrupt has told of anything
+static void testProbe()
+{
+	AnathemaFB one, two;
+	IOTimerEventSource t1, t2;
+	one.plugTimer = &t1; two.plugTimer = &t2;
+	one.heads[0] = &two; one.headCount = 1; two.first = &one;
+	one.plugAsked = two.plugAsked = false;
+	AnathemaFB *const both[] = {&one, &two};
+	for (AnathemaFB *asked : both) {
+		t1.ms = t2.ms = 0; replugs = probes = 0; replugSays = 2;
+		CHECK(asked->setAttributeForConnection(0, kConnectionProbe, 1) == kIOReturnSuccess);
+		CHECK(t1.ms && t2.ms && !replugs);                 // not on the caller's thread
+		AnathemaFB::plugSettled(&one, &t1);
+		AnathemaFB::plugSettled(&two, &t2);
+		CHECK(replugs == 2 && probes == 2);
+		AnathemaFB::plugSettled(&one, &t1);
+		CHECK(replugs == 2);                               // once
+	}
+	// an event that settles is left its time, and stays an event
+	one.plugAsked = true; t1.ms = 500; replugs = probes = 0;
+	one.setAttributeForConnection(0, kConnectionProbe, 1);
+	CHECK(t1.ms == 500);
+	AnathemaFB::plugSettled(&one, &t1);
+	CHECK(replugs == 1 && !probes);
+	AnathemaFB::plugSettled(&two, &t2);
+	// asleep: nothing, not even later; the wake looks for itself
+	one.poweredOff = two.poweredOff = true; t1.ms = t2.ms = 0; replugs = 0;
+	one.setAttributeForConnection(0, kConnectionProbe, 1);
+	CHECK(!t1.ms && !t2.ms && !one.probeAsked && !two.probeAsked);
+	// the firmware's output, and a framebuffer without a timer
+	one.poweredOff = two.poweredOff = false; setsModes = false;
+	one.setAttributeForConnection(0, kConnectionProbe, 1);
+	CHECK(!t1.ms && !t2.ms);
+	setsModes = true;
+	one.plugTimer = nullptr;
+	CHECK(one.setAttributeForConnection(0, kConnectionProbe, 1) == kIOReturnSuccess);
+	replugSays = 3;
 }
 
 // macOS hears of a pulled monitor and of one that came, not of one that was back before anybody was told
@@ -516,6 +561,7 @@ int main()
 	testTwoOutputs();
 	testTwoIntel();
 	testPlugAsleep();
+	testProbe();
 	testPlugTold();
 	testEdidBlock();
 	printf("glue: ok\n");

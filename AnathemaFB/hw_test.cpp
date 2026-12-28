@@ -177,6 +177,8 @@ static int leaves;                               // while everything is off: 1 t
 bool idColdStart(IDisp *d) { if (leaves) monitorIn[1] = 0; if (leaves == 1) plugged = 0; d->on = false; d->sink = IDSink{}; d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
 static bool answers = true;
 bool idAnswers(IDisp *) { return answers; }
+static bool linkLost;
+bool idLinkLost(IDisp *) { return linkLost; }
 uint32_t idPlugged(IDisp *) { return plugged; }
 bool idJoin(IDisp *d, IDisp *lead)
 {
@@ -1202,6 +1204,17 @@ static void testTwo()
 	I(&a)->d.plugSeen = 2;
 	sets = 0;
 	CHECK(intelReplug(&a) == 2 && sets == 1 && intelReplug(&b) == 2 && sets == 1);
+	// macOS asks and nothing has changed: no mode, no flicker. Only a link that the monitor has lost is trained again
+	sets = powers = 0;
+	CHECK(intelReplug(&a, true) == 2 && intelReplug(&b, true) == 2 && !sets && !powers && I(&a)->d.on && I(&b)->d.on);
+	linkLost = true;
+	CHECK(intelReplug(&b, true) == 2 && sets == 1);
+	linkLost = false;
+	// another monitor in the same socket, and no interrupt told: no look of our own sees that
+	socketsAre(0b1010, 1, 0, 7);
+	CHECK(!intelSocketsChanged(&b) && intelReplug(&a, true) == 2 && intelReplug(&b, true) == 3 && b.edid[0] == 7 && I(&b)->d.on);
+	socketsAre(0b1010, 1, 0, 5);
+	CHECK(intelReplug(&b, true) == 3 && b.edid[0] == 5);
 	// pulled, and back in another socket, while the first one shows
 	socketsAre(0b0010, 1, 0, 0);
 	later(20);

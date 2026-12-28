@@ -35,6 +35,7 @@ static const uint8_t kEdid[128] = {        // of idisp_test.cpp: a Dell E198WFP,
 	0x00, 0x44, 0x45, 0x4c, 0x4c, 0x20, 0x45, 0x31, 0x39, 0x38, 0x57, 0x46, 0x50, 0x0a, 0x00, 0x87,
 };
 struct Chip {
+	bool forgot = false;                   // the monitors lost their DisplayPort links
 	std::map<u32, u32> r;
 	double us = 0, frames[3] = {}, mailAt = -99, idleAt[4] = {};
 	bool runs[3] = {}, neverStops[3] = {}, noLock[4] = {}, noSagv = false, sagv = true;
@@ -118,7 +119,7 @@ struct Chip {
 		if ((cmd == 5 || cmd == 1) && ad == 0x50) { for (u32 i = 0; i < len; i++) out[1 + i] = edid[s][at++ % 128]; n = 1 + len; }
 		if (cmd == 9) {
 			const u32 want[3] = {20, 10, 6}, f = r[0x6C058] >> (6 * pllOf(s));
-			const bool ok = clock(s) && r[0x64000 + 0x100 * (u32)s] & kOn && (f >> 1 & 7) < 3 && m[0x100] == want[f >> 1 & 7] && f & 1 && !(f & 32);
+			const bool ok = !forgot && clock(s) && r[0x64000 + 0x100 * (u32)s] & kOn && (f >> 1 & 7) < 3 && m[0x100] == want[f >> 1 & 7] && f & 1 && !(f & 32);
 			m[0x202] = m[0x203] = ok ? 0x77 : 0;
 			m[0x204] = ok;
 			for (u32 i = 0; i < len; i++) out[1 + i] = m[ad + i];
@@ -322,6 +323,15 @@ static void together()
 	for (int dp = 0; dp < 2; dp++) {
 		Pair p;
 		p.both(dp);
+		// does the monitor still have its link? Asking changes nothing; one that says nothing isn't one that lost it
+		CHECK(!idLinkLost(&p.o[0]) && !idLinkLost(&p.o[1]), "a good link");
+		p.c.forgot = true;
+		CHECK(!idLinkLost(&p.o[0]) && idLinkLost(&p.o[1]) == (dp == 1), "a lost link");
+		p.c.forgot = false;
+		p.c.goneAt = 1;
+		CHECK(!idLinkLost(&p.o[0]) && !idLinkLost(&p.o[1]), "no answer");
+		p.c.goneAt = 0;
+		CHECK(p.alive(0) && p.alive(1), "asked for the link\n%s", p.c.log.c_str());
 		CHECK(!p.c.sagv, "SAGV");
 		CHECK(p.c.pllOf(1) == 1 && p.c.pllOf(2) == 2, "PLLs %d %d", p.c.pllOf(1), p.c.pllOf(2));
 		for (int n = 0; n < 2; n++) {

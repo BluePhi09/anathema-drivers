@@ -1072,7 +1072,7 @@ static uint32_t modeFor(FBHW *h, const FBMode &was)
 
 // after a hot plug event has settled. 1: unplugged, 2: the same monitor is back and macOS never knew, 3: a monitor macOS has to
 // ask about, the mode list may be new, 4: nothing to tell (still none, or not yet sure that it is gone)
-int intelReplug(FBHW *h)
+int intelReplug(FBHW *h, bool probe)
 {
 	Intel *in = I(h);
 	IDisp *d = &in->d;
@@ -1122,7 +1122,7 @@ int intelReplug(FBHW *h)
 		if (in->asleep) return told ? 3 : 2;       // turning it on trains the link anyway
 		// a DisplayPort receiver lost its training with the cable; and an output that didn't come up without its monitor
 		// (screen on again before the monitor was) gets its next chance now
-		if (d->on ? d->link == kIDDP && (!seen || seen & here) : true) {
+		if (d->on ? d->link == kIDDP && (probe ? idLinkLost(d) : !seen || seen & here) : true) {
 			intelFlipHome(h, false);
 			IDState st = d->cur;
 			if (!idSetMode(d, &st)) gaveUp(h);

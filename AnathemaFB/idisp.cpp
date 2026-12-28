@@ -336,6 +336,15 @@ bool dpLanes(const uint8_t st[6], uint32_t lanes, uint8_t want)
 	return want == 1 || (st[2] & 1);          // channel equalization also wants the lanes aligned
 }
 
+}
+
+bool idLinkLost(IDisp *d)
+{
+	uint8_t st[6];
+	return d->on && d->link == kIDDP && aux(d, 9, 0x202, st, 6) && !dpLanes(st, d->cur.lanes, 7);
+}
+
+namespace {
 bool dpTrain(IDisp *d, const IDState *s)
 {
 	uint32_t tp = TP_CTL + D(d);

@@ -176,6 +176,7 @@ bool idResume(IDisp *d);                   // before idSetPower(true) out of a s
 uint32_t idPlugged(IDisp *d);              // the sockets with something in them now, as a mask
 bool idFindMonitor(IDisp *d, uint32_t sockets);   // the first of these with a monitor that says what it is: ddi, link and sink are
                                            // its. For a copy of the output while that still runs elsewhere; false: d as before
+bool idLinkLost(IDisp *d);                 // the DisplayPort monitor says that it has no link any more. Changes nothing
 void idTake(IDisp *d, const IDisp *found); // the output, off, goes to the socket found. The firmware's mode belonged to another monitor: gone
 void idAllOff(IDisp *d);                   // every pipe, port B..D and their PLLs off, whoever set them
 bool idReadSink(IDisp *d);                 // EDID, adapter, DPCD

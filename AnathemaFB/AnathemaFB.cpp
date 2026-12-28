@@ -111,6 +111,7 @@ class AnathemaFB : public IOFramebuffer {
 	AnathemaFB *first;             // Intel, the second output: the framebuffer with the chip's mappings, state and interrupt (retained)
 	uint32_t outputs() { return hw.kind == kFBVirtio ? virtioScanouts(&hw) : hw.intel ? intelHeads(&hw) : 1; }
 	bool hasVblank() { return irqSource || (first && first->irqSource); }
+	void probeAsk();
 	void plugEvent() { if (plugTimer && intelSetsModes(&hw)) { plugAsked = true; plugTimer->setTimeoutMS(500); } }
 	void blanked() { vblanks++; vblankAt = mach_absolute_time(); irqClient[0].call(); }
 	// Intel with real mode sets: the display engine's interrupt gives vblanks (to IOFramebuffer, as they come) and hot
@@ -125,6 +126,7 @@ class AnathemaFB : public IOFramebuffer {
 	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
 	uint32_t gtStormsSaid;
 	volatile bool plugAsked;       // by the interrupt; else a look of our own
+	volatile bool probeAsked;      // by macOS
 	IOWorkLoop *flipLoop;          // not irqLoop: there is none without an interrupt
 	IOTimerEventSource *flipTimer;
 	static void flipTick(OSObject *owner, IOTimerEventSource *t);
@@ -660,6 +662,14 @@ void AnathemaFB::irqAction(OSObject *owner, IOInterruptEventSource *, int)
 	for (uint32_t i = 0; i < fb->headCount; i++) fb->heads[i]->plugEvent();
 }
 
+// macOS wants the sockets looked at. An event that waits to settle does that anyway, and so does the wake
+void AnathemaFB::probeAsk()
+{
+	if (!plugTimer || poweredOff || plugAsked || !intelSetsModes(&hw)) return;
+	probeAsked = true;
+	plugTimer->setTimeoutMS(10);
+}
+
 void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
@@ -669,7 +679,10 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	auto look = [](OSObject *o, void *res, void *, void *, void *) -> IOReturn {
 		AnathemaFB *fb = (AnathemaFB *)o;
 		if (fb->poweredOff) return kIOReturnSuccess;
-		*(int *)res = fb->plugAsked || intelSocketsChanged(&fb->hw) ? intelReplug(&fb->hw) : 5;
+		const bool probe = fb->probeAsked;
+		fb->probeAsked = false;                            // before the look: one asked for from now on gets its own
+		const bool event = fb->plugAsked || intelSocketsChanged(&fb->hw);
+		*(int *)res = event || probe ? intelReplug(&fb->hw, !event) : 5;
 		fb->monitorIn = intelMonitorThere(&fb->hw);
 		return kIOReturnSuccess;
 	};
@@ -1237,7 +1250,12 @@ IOReturn AnathemaFB::getAttributeForConnection(IOIndex index, IOSelect attribute
 
 IOReturn AnathemaFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
 {
-	if (attribute == kConnectionProbe) return kIOReturnSuccess;
+	if (attribute == kConnectionProbe) {                       // "Detect Displays"
+		AnathemaFB *lead = first ? first : this;           // the monitor that is missing may be the other output's
+		lead->probeAsk();
+		for (uint32_t i = 0; i < lead->headCount; i++) lead->heads[i]->probeAsk();
+		return kIOReturnSuccess;
+	}
 	return IOFramebuffer::setAttributeForConnection(index, attribute, value);
 }
 
