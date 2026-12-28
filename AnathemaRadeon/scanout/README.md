@@ -25,3 +25,16 @@ residency management and a real display backend remain separate work.
 
 Adapted from the [MIT scanout tests](https://github.com/Jason-V-hub/anathema-drivers/tree/63aea5006b4290a74c416c1a866bffb6582a45a4/tests/gpu)
 and their original packet format references. The repository MIT license applies.
+
+The display guard checks all eight memory-hub addresses before sampling
+them. A missing register read, an invalid location pair or a changed BAR5
+owner stops setup. The mapping remains single-owner. This does not enable
+two GPUs to share a guard.
+
+For optional register layout tests, set ASIC_REG to the
+[AMD asic_reg directory in Linux v6.12](https://github.com/torvalds/linux/tree/v6.12/drivers/gpu/drm/amd/include/asic_reg)
+and run `bash tests/run_desktop_regs.sh`. Only AMD's MIT DCN offset and mask
+headers and MMHUB offset headers are used. The checks cover four candidate
+DCN revisions and two MMHUB layouts. These are layout comparisons only.
+They cannot select the correct revision or establish a safe live display
+route. No register headers are redistributed here.

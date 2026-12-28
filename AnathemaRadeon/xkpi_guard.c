@@ -15,11 +15,14 @@
 #include "lkpi/xkpi_fbguard.h"
 #include "lkpi/xkpi_screens.h"
 #include "xkpi_chip.h"
+#include "xkpi_guard_read.h"
 
 _Static_assert(XKPI_PIPES == XKPI_FBGUARD_PIPES, "pipes");
 
 static void __iomem *mmio;
 static resource_size_t mmio_len;
+static resource_size_t mmio_start;
+static const struct pci_dev *mmio_owner;
 static uint32_t dcn_base, mmhub_base;	/* dword offsets of DCN's segment 2 and of MMHUB's segment */
 static struct xkpi_pipe before[XKPI_FBGUARD_PIPES];
 static struct xkpi_fbguard_out plan;
@@ -214,6 +217,13 @@ try_drr_120hz(void)
 }
 
 static int
+read_pipe_reg(uint32_t offset, uint32_t *value)
+{
+	uint32_t dw;
+	return (xkpi_guard_dw(mmio_len, dcn_base, offset, &dw) && rd(dw, value));
+}
+
+static int
 read_pipes(struct xkpi_pipe *p)
 {
 	uint32_t cntl, cfg, vp, pitch, lo, hi, otg;
@@ -221,10 +231,10 @@ read_pipes(struct xkpi_pipe *p)
 
 	memset(p, 0, sizeof(*p) * XKPI_FBGUARD_PIPES);
 	for (i = 0; i < XKPI_FBGUARD_PIPES; i++) {
-		if (!rd(dcn_base + gr->pipe[i].cntl, &cntl) || !rd(dcn_base + gr->pipe[i].config, &cfg) ||
-		    !rd(dcn_base + gr->pipe[i].viewport, &vp) || !rd(dcn_base + gr->pipe[i].pitch, &pitch) ||
-		    !rd(dcn_base + gr->pipe[i].addr, &lo) || !rd(dcn_base + gr->pipe[i].addr_hi, &hi) ||
-		    !rd(dcn_base + gr->pipe[i].otg, &otg))
+		if (!read_pipe_reg(gr->pipe[i].cntl, &cntl) || !read_pipe_reg(gr->pipe[i].config, &cfg) ||
+		    !read_pipe_reg(gr->pipe[i].viewport, &vp) || !read_pipe_reg(gr->pipe[i].pitch, &pitch) ||
+		    !read_pipe_reg(gr->pipe[i].addr, &lo) || !read_pipe_reg(gr->pipe[i].addr_hi, &hi) ||
+		    !read_pipe_reg(gr->pipe[i].otg, &otg))
 			return (0);
 		p[i] = xkpi_fbguard_decode(cntl, cfg, vp, pitch, lo, hi, otg);
 	}
@@ -242,14 +252,10 @@ log_pipes(const char *when, const struct xkpi_pipe *p)
 		    p[i].height, p[i].format);
 }
 
-static void
+static int
 read_mmhub(uint32_t *v)
 {
-	int i;
-
-	for (i = 0; i < 8; i++)
-		if (!rd(mmhub_base + gr->mmhub[i], &v[i]))
-			v[i] = 0xdeadbeef;
+	return (xkpi_guard_mmhub(mmio_len, mmhub_base, gr->mmhub, rd, v));
 }
 
 /* 1 when the panel is protected (or nothing of VRAM is scanned out); 0: the stage must stop before ip_init */
@@ -257,10 +263,18 @@ int
 xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 {
 	struct xkpi_fbguard_in in;
+	resource_size_t start = pci_resource_start(pdev, 5), length = pci_resource_len(pdev, 5);
 	uint64_t gop_addr = 0, gop_size = 0;
 	uint32_t gw = 0, gh = 0, grow = 0, gdepth = 0;
 	int i;
 
+	if (!start || !length || (mmio && !xkpi_guard_same_bar(mmio_owner, mmio_start, mmio_len,
+	    pdev, start, length))) {
+		printf("AnathemaRadeon: guard: missing BAR5 or a different owner or mapping, refusing\n");
+		return (0);
+	}
+	ready = 0;
+	memset(&screens, 0, sizeof(screens));
 	memset(&in, 0, sizeof(in));
 	xkpi_fbguard_set_efifb(0, 0, 0, 0, 0);
 	/* DC must not be among the blocks: nothing may start DCN or DMCUB */
@@ -281,8 +295,11 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	dcn_base = adev->reg_offset[DCE_HWIP][0][2];
 	mmhub_base = adev->reg_offset[MMHUB_HWIP][0][gr->mmhub_seg];
 	if (mmio == NULL) {
-		mmio_len = pci_resource_len(pdev, 5);
-		mmio = ioremap(pci_resource_start(pdev, 5), mmio_len);
+		mmio_len = length;
+		mmio_start = start;
+		mmio = ioremap(start, length);
+		if (mmio)
+			mmio_owner = pdev;
 	}
 	printf("AnathemaRadeon: guard: %s\n", gr->name);
 	if (mmio == NULL || !read_pipes(before)) {
@@ -290,7 +307,10 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 		    dcn_base, (unsigned long long)mmio_len);
 		return (0);
 	}
-	read_mmhub(mmhub_before);
+	if (!read_mmhub(mmhub_before)) {
+		printf("AnathemaRadeon: guard: MMHUB unavailable, refusing\n");
+		return (0);
+	}
 	/* Before anything is written: such a chip has a running PSP and power controller that this driver can't reset. On the real 1002:1638
 	 * the next start failed at psp-hw, and during the one after that the whole PC hung. */
 	if (xkpi_fbguard_used(xkpi_chip->gc == XKPI_GC9, mmhub_before[4])) {
@@ -413,7 +433,10 @@ xkpi_guard_check(const char *when)
 	if (!same)
 		log_pipes(when, now);
 	log_display(when, now);
-	read_mmhub(mm);
+	if (!read_mmhub(mm)) {
+		printf("AnathemaRadeon: guard %s: MMHUB unavailable\n", when);
+		return (0);
+	}
 	for (i = 0; i < 8; i++)
 		if (mm[i] != mmhub_before[i])
 			printf("AnathemaRadeon: guard %s: MMMC_VM_%s %#x -> %#x\n", when, mmhub_names[i], mmhub_before[i],

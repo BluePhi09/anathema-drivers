@@ -22,3 +22,5 @@ STUB
 printf '%s\n' '// SPDX-License-Identifier: MIT' '#include <stdio.h>' '#include <string.h>' > "$tmp/sys/systm.h"
 "${CC:-cc}" -std=gnu11 "${flags[@]}" tests/desktop_guard.c lkpi/fbguard.c -o "$tmp/test"
 "$tmp/test"
+"${CC:-cc}" -std=gnu11 "${flags[@]}" tests/guard_read.c -o "$tmp/test"
+"$tmp/test"
