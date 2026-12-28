@@ -1,4 +1,5 @@
 /* Embedded controller transactions and queries (ACPI 6.5, 12.2 and 12.3). No kernel dependencies: test_ec_query.cpp.
+ * Began as goldenarmyrebel's, pull request 349 of summythq/anathema, and so did its test.
  *
  * The controller raises SCI_EVT in its status register when it has an event for the OS. The OS answers with the query
  * command (QR_EC, 0x84) and reads one byte back: the number of the firmware's method that handles it, _Qxx. Until the
