@@ -975,6 +975,37 @@ static void testTake()
 	sockets(2, 1, 0, 0);
 }
 
+// Gen9 as every installation starts it (anfb=5): one output at the firmware's timing, however many monitors are plugged in, and not one
+// register written. So the data buffer keeps the firmware's share too: parts for several outputs come with a mode of ours only
+static void testGen9Installed()
+{
+	for (uint16_t id : {0x1902, 0x1912, 0x1916, 0x191b, 0x5902, 0x5912, 0x5916, 0x591b, 0x3e92, 0x3e9b, 0x9bc5, 0x87c0})
+		for (bool lit : {true, false}) {
+			FBHW h, b = {};
+			sockets(0b1110, 1, 5, 7);
+			shows(&h, 0);
+			CHECK(intelKind(id) == kFBIntelGen9);
+			h.deviceID = id;
+			h.flags = 5;
+			pipeAtStart = lit;
+			const std::vector<uint32_t> was = regs;
+			CHECK(intelProbe(&h) == lit);                             // nothing on screen: left alone
+			if (lit) {
+				const FBMode native = h.native;
+				CHECK(intelStart(&h) && intelHeads(&h) == 1 && !intelAttachHead(&b, &h, 1) && !intelAttachHead(&b, &h, 2));
+				CHECK(h.modeCount == 1 && !h.curMode && sameMode(h.modes[0], native) && native.srcW == 1920 && native.srcH == 1080);
+				CHECK(!intelSetsModes(&h) && !intelSwitches(&h) && !intelInterrupts(&h) && !h.hwCursor && !I(&h)->d.cold);
+				CHECK(intelPower(&h, false) && intelPower(&h, true) && I(&h)->d.on);
+				intelStop(&h);
+			}
+			CHECK(regs == was && !sets && !armed && !powers && !kept);
+			intelFree(&h);
+			CHECK(!locks);
+		}
+	pipeAtStart = true;
+	sockets(2, 1, 0, 0);
+}
+
 // A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
 // is back soon after the card works again, however long that took.
 static void testSvgaBusy()
@@ -1526,6 +1557,7 @@ int main(int argc, char **argv)
 	if (!only || only == 7) { testSilentHome(true); testSilentHome(false); }
 	if (!only || only == 15) testGen9Off();
 	if (!only || only == 16) testGen9Cold();
+	if (!only || only == 27) testGen9Installed();
 	if (!only || only == 17) testLastGood();
 	if (!only || only == 18) testNearRates();
 	if (!only || only == 19) testManyModes();
