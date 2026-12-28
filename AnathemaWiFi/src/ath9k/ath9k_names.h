@@ -8,6 +8,9 @@
 #ifndef ATH9K_NAMES_H
 #define ATH9K_NAMES_H
 #define RTW_LOG_NAME "ath9k"
+#define ANX_RTW_PROTECTS false			/* protected management frames and WPA3: not tried with these cards yet */
+#define rtw_sta_protect k9_rtw_sta_protect
+#define rtw_sta_set_mgmt_key k9_rtw_sta_set_mgmt_key
 #define rtw89_fw_images k9_rtw89_fw_images
 #define rtw_address_speaks k9_rtw_address_speaks
 #define rtw_address_told k9_rtw_address_told

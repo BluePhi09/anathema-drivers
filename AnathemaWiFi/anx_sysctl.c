@@ -4,6 +4,7 @@
  *     sysctl net.anxwifi.status                    link state, network, channel, RSSI, counters
  *     sudo sysctl -w net.anxwifi.scan=1            start a scan; read net.anxwifi.scan for the results
  *     sudo sysctl -w net.anxwifi.psk=PASS net.anxwifi.ssid=NAME     join (psk "-" for an open network)
+ *     sudo sysctl -w net.anxwifi.wpa3=1                             before it: with WPA3
  *     sudo sysctl -w net.anxwifi.ssid=-            leave the network and stop rejoining
  *     sudo sysctl -w net.anxwifi.power=0|1         power the card off (firmware stopped) or on (and rejoin)
  * Writes need root, unless the boot-arg anxwifi_ctl_anybody=1 lets any local user write (for images where sudo
@@ -48,6 +49,7 @@ enum { ANX_OUT_LEN = 16384 };    /* status and scan text: too big for the stack,
 static int anx_anybody;         /* set before the oids are registered, then only read */
 static IOLock *anx_lock;        /* guards anx_psk and anx_ssid; allocated before the oids exist, freed after */
 static char anx_psk[80];
+int anx_ctl_wpa3;              /* the next join asks for WPA3, and never settles for less on a network that has only that */
 static char anx_ssid[40];
 
 static int anx_may_write(void)
@@ -222,6 +224,7 @@ SYSCTL_PROC(_net_anxwifi, OID_AUTO, mac, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_A
     "A", "station address (write xx:xx:xx:xx:xx:xx, \"random\" or \"perm\" while not joined)");
 SYSCTL_PROC(_net_anxwifi, OID_AUTO, ssid, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0, anx_sysctl_ssid,
     "A", "network to join (\"-\": leave)");
+SYSCTL_INT(_net_anxwifi, OID_AUTO, wpa3, CTLFLAG_RW | CTLFLAG_LOCKED, &anx_ctl_wpa3, 0, "1: join with WPA3, where the card can (root)");
 SYSCTL_PROC(_net_anxwifi, OID_AUTO, country, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_ANYBODY | CTLFLAG_LOCKED, 0, 0,
     anx_sysctl_country, "A", "country for the radio rules (two letters; \"00\": none known, the strictest)");
 
@@ -242,11 +245,13 @@ int anx_sysctl_register(const char *ssid, int anybody)
 	sysctl_register_oid(&sysctl__net_anxwifi_power);
 	sysctl_register_oid(&sysctl__net_anxwifi_mac);
 	sysctl_register_oid(&sysctl__net_anxwifi_country);
+	sysctl_register_oid(&sysctl__net_anxwifi_wpa3);
 	return 0;
 }
 
 void anx_sysctl_unregister(void)
 {
+	sysctl_unregister_oid(&sysctl__net_anxwifi_wpa3);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_country);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_mac);
 	sysctl_unregister_oid(&sysctl__net_anxwifi_power);
