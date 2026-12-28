@@ -74,12 +74,13 @@ struct FBHW {
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
 	void *amd;                     // AMD: the panel (hw_amd.cpp)
 	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
-	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
+	uint32_t head;                 // virtio, Intel: the output this framebuffer shows
 };
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
        kANFBModes = 32,                // Haswell: real mode sets (idisp); without it the firmware's timing stays
-       kANFBGen9Off = 64 };            // Gen9: the output goes off while the display sleeps, and is started if the firmware left none
+       kANFBGen9Off = 64,              // Gen9: the output goes off while the display sleeps, and is started if the firmware left none
+       kANFBGen9Take = 128 };          // Gen9: the firmware's picture gives way to modes of our own (two outputs, hot plug)
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
@@ -173,6 +174,8 @@ uint32_t amdLook(FBHW *h);                                         // called aga
 FBKind intelKind(uint16_t did);
 bool intelProbe(FBHW *h);          // reads what the firmware left running; false = leave it to IONDRV
 bool intelStart(FBHW *h);          // EDID, mode list, cursor buffer
+uint32_t intelHeads(FBHW *h);      // framebuffers this chip needs, known after the first one's intelStart
+bool intelAttachHead(FBHW *h, FBHW *primary, uint32_t index);      // h uses primary's mappings and state: primary must outlive it
 bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
@@ -190,7 +193,7 @@ void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
-int intelReplug(FBHW *h);
+int intelReplug(FBHW *h, bool probe = false);     // probe: only macOS asks, nothing says that a cable was touched
 bool intelNoMonitor(FBHW *h);           // started without one, or it was pulled: what macOS draws goes nowhere
 bool intelSeesUnplug(FBHW *h);          // a pulled monitor can be noticed here
 bool intelMonitorThere(FBHW *h);        // and it isn't pulled, as far as the chip says now

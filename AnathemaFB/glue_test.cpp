@@ -10,6 +10,7 @@
 #include <thread>
 #if __has_include("irq_client.h")
 #include "irq_client.h"
+#include "../shared/mirror_end.h"
 #endif
 
 #pragma GCC diagnostic ignored "-Wunused-function"      // of the kit below
@@ -24,8 +25,11 @@ typedef uint64_t IOByteCount;
 enum : IOOptionBits { kSetTransform = 0x400, kRotateFlags = 0xf, kIOScaleRotateFlags = 0xf0 };
 enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIOReturnBadArgument = 3, kIOReturnNoMemory = 4 };
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
+enum { kConnectionProbe = 0x70726f62 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
+// idisp.h
+static uint32_t idEvVblank(uint32_t num) { return num ? 32u << (num - 1) : 1u; }
 enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga, kFBAmd };
 #define FB_LOG(...) do { char b[256]; snprintf(b, sizeof b, __VA_ARGS__); } while (0)
 
@@ -83,8 +87,10 @@ static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
 static bool amdStart(FBHW *) { return false; }
 static void amdStop(FBHW *) {}
-static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
-static int intelReplug(FBHW *) { replugs++; return replugSays; }
+static uint32_t irqSays = kIDEvVblank, outputsN = 1;
+static uint32_t intelIrq(FBHW *) { return irqSays; }
+static int probes;
+static int intelReplug(FBHW *, bool probe) { replugs++; probes += probe; return replugSays; }
 static bool there = true;
 static bool intelMonitorThere(FBHW *) { return there; }
 static bool empty;
@@ -98,6 +104,10 @@ static bool changed;
 static uint32_t lookIn;
 static bool intelSocketsChanged(FBHW *) { return changed; }
 static uint32_t intelLookAgain(FBHW *) { return lookIn; }
+static uint32_t intelDry(FBHW *) { return 0; }
+static void intelFlipCheck(FBHW *) {}
+static bool intelIrqCheck(FBHW *) { return false; }
+static const uint32_t *intelIrqSaw(FBHW *) { static const uint32_t none[6] = {}; return none; }
 static bool intelCursorImage(FBHW *, const uint32_t *p) { memcpy(plane, p, sizeof plane); shown++; return true; }
 
 static int painted;
@@ -109,6 +119,7 @@ struct IOFramebuffer : IOService {
 	IOOptionBits probeOptions = 0;
 	bool startsUp = true;
 	bool start(IOService *) { return startsUp; }
+	IOReturn setAttributeForConnection(IOIndex, IOSelect, uintptr_t) { return kIOReturnUnsupported; }
 	bool convertCursorImage(void *, IOHardwareCursorDescriptor *d, IOHardwareCursorInfo *i)
 	{
 		CHECK(d->width == 64);
@@ -129,8 +140,21 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
 	IOFilterInterruptEventSource *irqSource = nullptr;
+	bool hasVblank() { return irqSource || (first && first->irqSource); }
+	AnathemaFB *heads[2] = {}, *first = nullptr;
+	uint32_t headCount = 0;
+	uint32_t outputs() { return hw.kind == kFBVirtio ? scanouts : hw.intel ? outputsN : 1; }
+	void blanked() { vblanks++; vblankAt = 1; irqClient[0].call(); }
 	IOTimerEventSource *plugTimer = nullptr;
-	bool plugAsked = true;
+	uint32_t gtStormsSaid = 0, irqBack = 0, drySeen = 0, drySaid = 0;
+	MirrorEnd mirrorEnd = {};
+	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
+	uint64_t nowNS() { return ms * 1000000; }
+	void mirrorLook();
+	static void flipTick(OSObject *owner, IOTimerEventSource *t);
+	bool plugAsked = true, probeAsked = false;
+	void probeAsk();
+	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value);
 	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
@@ -291,6 +315,76 @@ static void testClient()
 	CHECK(deadCalls == 0);
 }
 
+// Intel, two outputs: numbers of their own, each hears only its own vblanks, through the one interrupt
+static void testTwoIntel()
+{
+	AnathemaFB a, b;
+	IOFilterInterruptEventSource src;
+	IOService pci;
+	int chip;
+	a.hw.kind = b.hw.kind = kFBIntelGen9;
+	a.hw.intel = b.hw.intel = &chip;
+	IOPCIDevice dev;
+	a.hw.pci = b.hw.pci = &dev;
+	CHECK(a.start(&pci) && a.accelIndex == -1);      // one output: as ever
+	outputsN = 2;
+	b.hw.head = 1;
+	b.first = &a;
+	CHECK(a.start(&pci) && b.start(&pci) && a.accelIndex == 0 && b.accelIndex == 1);
+	Listener la, lb;
+	void *ra = nullptr, *rb = nullptr;
+	CHECK(b.registerForInterruptType(kIOFBVBLInterruptType, vblank, &lb, nullptr, &rb) != kIOReturnSuccess);     // no interrupt, no vblanks
+	a.irqSource = &src;
+	a.heads[0] = &b;
+	a.headCount = 1;
+	CHECK(a.registerForInterruptType(kIOFBVBLInterruptType, vblank, &la, nullptr, &ra) == kIOReturnSuccess &&
+	      b.registerForInterruptType(kIOFBVBLInterruptType, vblank, &lb, nullptr, &rb) == kIOReturnSuccess);
+	irqSays = kIDEvVblank;
+	CHECK(!AnathemaFB::irqFilter(&a, nullptr) && a.vblanks == 1 && !b.vblanks && la.calls == 1 && !lb.calls);
+	irqSays = idEvVblank(1);
+	CHECK(!AnathemaFB::irqFilter(&a, nullptr) && a.vblanks == 1 && b.vblanks == 1 && la.calls == 1 && lb.calls == 1);
+	irqSays = kIDEvVblank | idEvVblank(1) | kIDEvHotplug;
+	CHECK(AnathemaFB::irqFilter(&a, nullptr) && a.vblanks == 2 && b.vblanks == 2);
+	CHECK(a.unregisterInterrupt(ra) == kIOReturnSuccess && b.unregisterInterrupt(rb) == kIOReturnSuccess);
+	irqSays = kIDEvVblank;
+	outputsN = 1;
+	free(a.cursorPlane);
+	free(b.cursorPlane);
+}
+
+// mirroring has ended on an Intel card: the output that kept its size asks macOS to draw it in full, once, by its own tick
+static void testMirrorEnd()
+{
+	AnathemaFB a, b;
+	IOFilterInterruptEventSource src;
+	IOTimerEventSource t, plug;
+	int chip;
+	Listener la, lb;
+	void *ra = nullptr, *rb = nullptr;
+	AnathemaFB *const both[] = {&a, &b};
+	for (AnathemaFB *fb : both) { fb->hw.kind = kFBIntelGen9; fb->hw.intel = &chip; fb->plugTimer = &plug; }
+	a.irqSource = &src;
+	b.hw.head = 1;
+	b.first = &a;
+	CHECK(a.registerForInterruptType(kIOFBConnectInterruptType, vblank, &la, nullptr, &ra) == kIOReturnSuccess &&
+	      b.registerForInterruptType(kIOFBConnectInterruptType, vblank, &lb, nullptr, &rb) == kIOReturnSuccess);
+	a.mirror().inMirror(0);
+	b.mirror().inMirror(1);
+	b.mirror().newMode(1, b.nowNS());
+	auto ticks = [&] { AnathemaFB::flipTick(&b, &t); AnathemaFB::flipTick(&a, &t); CHECK(t.ms == 1000); };
+	ticks();
+	CHECK(!la.calls && !lb.calls);                  // not in the middle of the change
+	a.ms = b.ms = 6000;
+	a.poweredOff = true;
+	ticks();
+	CHECK(!la.calls && !lb.calls);                  // off: when it is on again
+	a.poweredOff = false;
+	ticks();
+	ticks();
+	CHECK(la.calls == 1 && !lb.calls);
+	CHECK(a.unregisterInterrupt(ra) == kIOReturnSuccess && b.unregisterInterrupt(rb) == kIOReturnSuccess);
+}
+
 static void testPlugAsleep()
 {
 	AnathemaFB fb;
@@ -313,6 +407,46 @@ static void testPlugAsleep()
 	CHECK(replugs == 2 && t.ms == 2000);
 	changed = false;
 	lookIn = 0;
+}
+
+// "Detect Displays": a look at every output, though no interrupt has told of anything
+static void testProbe()
+{
+	AnathemaFB one, two;
+	IOTimerEventSource t1, t2;
+	one.plugTimer = &t1; two.plugTimer = &t2;
+	one.heads[0] = &two; one.headCount = 1; two.first = &one;
+	one.plugAsked = two.plugAsked = false;
+	AnathemaFB *const both[] = {&one, &two};
+	for (AnathemaFB *asked : both) {
+		t1.ms = t2.ms = 0; replugs = probes = 0; replugSays = 2;
+		CHECK(asked->setAttributeForConnection(0, kConnectionProbe, 1) == kIOReturnSuccess);
+		CHECK(t1.ms && t2.ms && !replugs);                 // not on the caller's thread
+		AnathemaFB::plugSettled(&one, &t1);
+		AnathemaFB::plugSettled(&two, &t2);
+		CHECK(replugs == 2 && probes == 2);
+		AnathemaFB::plugSettled(&one, &t1);
+		CHECK(replugs == 2);                               // once
+	}
+	// an event that settles is left its time, and stays an event
+	one.plugAsked = true; t1.ms = 500; replugs = probes = 0;
+	one.setAttributeForConnection(0, kConnectionProbe, 1);
+	CHECK(t1.ms == 500);
+	AnathemaFB::plugSettled(&one, &t1);
+	CHECK(replugs == 1 && !probes);
+	AnathemaFB::plugSettled(&two, &t2);
+	// asleep: nothing, not even later; the wake looks for itself
+	one.poweredOff = two.poweredOff = true; t1.ms = t2.ms = 0; replugs = 0;
+	one.setAttributeForConnection(0, kConnectionProbe, 1);
+	CHECK(!t1.ms && !t2.ms && !one.probeAsked && !two.probeAsked);
+	// the firmware's output, and a framebuffer without a timer
+	one.poweredOff = two.poweredOff = false; setsModes = false;
+	one.setAttributeForConnection(0, kConnectionProbe, 1);
+	CHECK(!t1.ms && !t2.ms);
+	setsModes = true;
+	one.plugTimer = nullptr;
+	CHECK(one.setAttributeForConnection(0, kConnectionProbe, 1) == kIOReturnSuccess);
+	replugSays = 3;
 }
 
 // macOS hears of a pulled monitor and of one that came, not of one that was back before anybody was told
@@ -525,7 +659,10 @@ int main()
 	testTakenOver();
 	testStartRefused();
 	testTwoOutputs();
+	testTwoIntel();
+	testMirrorEnd();
 	testPlugAsleep();
+	testProbe();
 	testPlugTold();
 	testEdidBlock();
 	printf("glue: ok\n");

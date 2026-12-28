@@ -84,13 +84,14 @@ struct IOPCIDevice {
 	uint32_t findPCICapability(uint8_t, uint8_t *) { return 0; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int, int = 0) { return nullptr; } };
 
-struct IOLock {};
-static IOLock aLock;
+struct IOLock { bool held; };
+static IOLock aLock;                       // the SVGA tests' own
 static int locks;
-static IOLock *IOLockAlloc() { return no() ? nullptr : (locks++, &aLock); }
-static void IOLockFree(IOLock *) { locks--; }
-static void IOLockLock(IOLock *) {}
-static void IOLockUnlock(IOLock *) {}
+static IOLock *IOLockAlloc() { return no() ? nullptr : (locks++, new IOLock{false}); }
+static void IOLockFree(IOLock *l) { CHECK(!l->held); locks--; delete l; }
+// one thread: taking a held one would wait for ever. (The Bochs tests make their card without one)
+static void IOLockLock(IOLock *l) { if (l) { CHECK(!l->held); l->held = true; } }
+static void IOLockUnlock(IOLock *l) { if (l) { CHECK(l->held); l->held = false; } }
 struct IOSimpleLock { bool held; };
 static IOSimpleLock aSpin;
 static void (*otherCPU)();           // runs whenever the registers are free
@@ -172,10 +173,28 @@ bool idProbe(IDisp *d)
 	d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->pipes = 1; return d->on = true;
 }
 bool idCanSetModes(const IDisp *) { return true; }
-bool idColdStart(IDisp *d) { d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
+static int leaves;                               // while everything is off: 1 the monitor is pulled, 2 it says nothing any more
+bool idColdStart(IDisp *d) { if (leaves) monitorIn[1] = 0; if (leaves == 1) plugged = 0; d->on = false; d->sink = IDSink{}; d->pipe = d->trans = 0; d->ddi = 1; d->link = kIDDVI; d->cold = true; idFindMonitor(d, plugged); return true; }
 static bool answers = true;
 bool idAnswers(IDisp *) { return answers; }
+static bool linkLost;
+bool idLinkLost(IDisp *) { return linkLost; }
 uint32_t idPlugged(IDisp *) { return plugged; }
+bool idJoin(IDisp *d, IDisp *lead)
+{
+	CHECK(lead->cold && !lead->on);
+	*d = IDisp{};
+	d->io = lead->io; d->gen = lead->gen; d->lead = lead; d->num = 1; d->pipe = d->trans = 1; d->ddi = 1; d->link = kIDDVI; d->cold = true;
+	lead->out[0] = lead;
+	lead->out[1] = d;
+	return true;
+}
+uint32_t idTaken(const IDisp *d)
+{
+	const IDisp *o = idChip(d)->out[1 - d->num];
+	return o && (o->on || o->sink.edidLen) ? 1u << o->ddi : 0;
+}
+void idDrop(IDisp *d) { d->sink = IDSink{}; }
 const IDPlug *idPlug(const IDisp *) { static const IDPlug p = {}; return &p; }
 bool idFindMonitor(IDisp *d, uint32_t at)
 {
@@ -203,16 +222,23 @@ bool idSetPower(IDisp *d, bool on)
 	if (on == d->on || (d->gen == kIDGen9 && !d->g9.armed && !d->cold)) return true;
 	if (d->g9.armed) return !powerFails && ((d->on = on), true);
 	if (!on) { d->on = false; return true; }
+	if (d->asleep && !idResume(d)) return false;
 	return lightsUp(d);
 }
+static bool keeps = true, comesBack = true;
+static int kept, returned;
+bool idFwKeep(IDisp *d, IDisp *was) { kept++; if (!keeps) return false; CHECK(d->on && !d->cold); *was = *d; return idReadSink(d); }
+bool idFwBack(IDisp *d, const IDisp *was) { returned++; *d = *was; return d->on = comesBack; }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
-bool idResume(IDisp *) { return true; }
+static int resumeFails;
+bool idResume(IDisp *d) { return !(d->asleep = resumeFails && resumeFails--); }
 static void (*halfway)();          // while an output is set up: its clock runs already
 bool idSetMode(IDisp *d, IDState *s)
 {
 	if (halfway) { const bool was = d->on; d->on = true; halfway(); d->on = was; }
 	for (int i = 3; i; i--) setSizes[i] = setSizes[i - 1];
 	setSizes[0] = s->pipesrc;
+	if (d->asleep && !idResume(d)) return false;
 	if (!lightsUp(d)) return false;
 	d->cur = *s;
 	return true;
@@ -528,6 +554,7 @@ static void testFirmwareAlone()
 }
 
 static bool touched;
+static void off(FBHW *a, FBHW *b);
 static void testClockRace()
 {
 	FBHW h;
@@ -811,6 +838,105 @@ static void testGen9Cold()
 	sockets(2, 1, 0, 0);
 }
 
+// Gen9 that shows the firmware's picture: modes of our own in its place, or that picture again
+static void shows(FBHW *h, uint32_t flags)
+{
+	firmware(h, 1920, 1080, 1920 * 4 / 64);
+	h->kind = kFBIntelGen9;
+	h->deviceID = 0x1912;
+	h->flags = kANFBEnable | kANFBScaled | flags;
+	reg(PLANE_CTL) = ENABLE | 4u << 24;
+	reg(PLANE_SIZE) = 1079u << 16 | 1919;
+	pipeAtStart = true;
+	offered[0] = mode(2560, 1440);
+	offeredN = 1;
+	armed = powers = sets = setsFail = kept = returned = leaves = 0;
+	keeps = comesBack = true;
+}
+static bool sameMode(const FBMode &a, const FBMode &b) { return a.srcW == b.srcW && a.srcH == b.srcH && a.pclkKHz == b.pclkKHz && a.hActive == b.hActive; }
+static void testTake()
+{
+	const uint32_t take = kANFBGen9Off | kANFBGen9Take;
+	FBHW h, b;
+	// taken over: every mode, and the second monitor
+	for (bool second : {true, false}) {
+		sockets(second ? 0b1010 : 2, 1, 0, second ? 5 : 0);
+		shows(&h, take);
+		b = FBHW{};
+		CHECK(intelProbe(&h) && I(&h)->d.on && intelStart(&h) && kept == 1 && !returned && !armed);
+		CHECK(intelSetsModes(&h) && I(&h)->d.on && I(&h)->d.cold && h.modes[h.curMode].srcW == 2560 && intelHeads(&h) == 2);
+		CHECK(intelAttachHead(&b, &h, 1) && intelStart(&b) && kept == 1 && I(&b)->d.on == second && intelNoMonitor(&b) == !second);
+		CHECK(intelPower(&h, false) && !I(&h)->d.on && intelPower(&h, true) && I(&h)->d.on);
+		off(&h, &b);
+	}
+	// not taken, or given back: exactly today's driver
+	enum { kNoFlag, kRefused, kNoMode, kNoModeFits, kSilent, kWays };
+	for (int way = 0; way < kWays; way++) {
+		sockets(way == kSilent ? 2 : 0b1010, 1, 0, way == kSilent ? 0 : 5);      // (with a second one the start goes on there)
+		shows(&h, way == kNoFlag ? (uint32_t)kANFBGen9Off : take);
+		CHECK(intelProbe(&h));
+		const FBMode native = h.native;
+		const uint64_t at = h.surfOffset, max = h.surfMax;
+		const uint32_t stride = h.stride;
+		if (way == kRefused) keeps = false;
+		if (way == kNoMode) setsFail = 1000;
+		if (way == kNoModeFits) offeredN = 0;
+		if (way == kSilent) leaves = 2;
+		const bool started = intelStart(&h);
+		CHECK(started && kept == (way != kNoFlag) && returned == (way == kNoMode || way == kSilent) && (way == kNoMode ? sets > 0 : !sets));
+		CHECK(I(&h)->d.on && !I(&h)->d.cold && !intelSetsModes(&h) && !intelNoMonitor(&h) && intelHeads(&h) == 1 && !intelAttachHead(&b, &h, 1) && armed == 1);
+		CHECK(sameMode(h.native, native) && h.surfOffset == at && h.surfMax == max && h.stride == stride && h.modeCount && !h.curMode && sameMode(h.modes[0], native));
+		setsFail = 0;
+		CHECK(intelPower(&h, false) && !I(&h)->d.on && intelPower(&h, true) && I(&h)->d.on);
+		intelStop(&h);
+		intelFree(&h);
+		CHECK(!locks);
+	}
+	// pulled meanwhile: no picture to go back to; macOS starts without a monitor and takes the next one
+	sockets(2, 1, 0, 0);
+	shows(&h, take);
+	leaves = 1;
+	CHECK(intelProbe(&h) && intelStart(&h) && !returned && intelNoMonitor(&h) && intelSetsModes(&h) && !I(&h)->d.on);
+	leaves = 0;
+	sockets(4, 0, 7, 0);
+	CHECK(intelReplug(&h) == 3 && I(&h)->d.on && h.ddi == 2);
+	intelStop(&h);
+	intelFree(&h);
+	// neither: the start says so, and nothing stays behind
+	sockets(2, 1, 0, 0);
+	shows(&h, take);
+	setsFail = 1000;
+	comesBack = false;
+	CHECK(intelProbe(&h) && !intelStart(&h) && returned == 1);
+	intelFree(&h);
+	CHECK(!locks);
+	// every piece of memory refused once: a picture all the same
+	bool all = false;
+	int gaveUp = 0;
+	for (int i = 1; !all; i++) {
+		sockets(0b1010, 1, 0, 5);
+		shows(&h, take);
+		b = FBHW{};
+		asked = 0;
+		refuse = i;
+		if (intelProbe(&h)) {
+			if (intelStart(&h)) {
+				CHECK(I(&h)->d.on);
+				if (intelHeads(&h) == 2 && intelAttachHead(&b, &h, 1)) { if (intelStart(&b)) intelStop(&b); intelFree(&b); }
+				CHECK(I(&h)->d.on);
+				intelStop(&h);
+			} else gaveUp++;
+		}
+		all = asked < i;
+		refuse = 0;
+		intelFree(&h);
+		CHECK(!locks);
+	}
+	CHECK(!gaveUp);
+	shows(&h, 0);
+	sockets(2, 1, 0, 0);
+}
+
 // A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
 // is back soon after the card works again, however long that took.
 static void testSvgaBusy()
@@ -1064,7 +1190,10 @@ static void testColour()
 	intelCursorState(&h, 6, 6, true); CHECK(reg(CUR_CTL) == (0x27 | 1u << 26)); intelCursorState(&h, 6, 6, false); CHECK(!reg(CUR_CTL));
 	reg(CLOCK) = 0; reg(DATA) = 7; CHECK(intelColour(&h, &t, true) == IntelColour::kLater && reg(DATA) == 7); reg(CLOCK) = 1;
 	coloured = &h; half = -1; halfway = [] { half = intelColour(coloured, &t, true); };
-	CHECK(intelSetMode(&h, 1)); halfway = nullptr;
+	CHECK(intelSetMode(&h, 1));
+	CHECK(half == IntelColour::kLater && reg(DATA) == 7);
+	half = -1; linkLost = true;                                          // nor while a lost link is trained again
+	CHECK(intelReplug(&h, true) == 2); linkLost = false; halfway = nullptr;
 	CHECK(half == IntelColour::kLater && reg(DATA) == 7);
 	intelPower(&h, false); CHECK(intelColour(&h, &t, true) == IntelColour::kLater && reg(DATA) == 7);
 	intelPower(&h, true); CHECK(intelColour(&h, &t, true) == IntelColour::kTaken && reg(DATA) == 0x3fffffff);
@@ -1075,9 +1204,162 @@ static void testColour()
 	CHECK(intelColour(&h, &t, true) == IntelColour::kNever);
 }
 
+static void socketsAre(uint32_t p, uint8_t b, uint8_t c, uint8_t dd) { sockets(p, b, c, dd); setsFail = 0; }
+static void gen9Cold(FBHW *h)
+{
+	firmware(h, 1024, 768, 4096);
+	h->kind = kFBIntelGen9;
+	pipeAtStart = false;
+	offered[0] = mode(2560, 1440);
+	offered[1] = mode(1920, 1080);
+	offeredN = 2;
+}
+static bool two(FBHW *a, FBHW *b)
+{
+	gen9Cold(a);
+	*b = FBHW{};
+	return intelProbe(a) && intelStart(a) && intelHeads(a) == 2 && intelAttachHead(b, a, 1) && intelStart(b);
+}
+static void off(FBHW *a, FBHW *b) { intelStop(b); intelFree(b); intelStop(a); intelFree(a); CHECK(!locks && !b->intel); }
+
+// two framebuffers on one Gen9 chip
+static void testTwo()
+{
+	FBHW a, b, x = {};
+	CHECK(!locks);
+	socketsAre(0b1010, 1, 0, 5);
+	CHECK(two(&a, &b) && a.ddi == 1 && b.ddi == 3 && a.edid[0] == 1 && b.edid[0] == 5 && I(&a)->d.on && I(&b)->d.on && a.head == 0 && b.head == 1);
+	CHECK(a.surfOffset + a.surfMax < b.surfOffset && b.surfOffset + b.surfMax < b.apertureLen && b.apertureBase == a.apertureBase);
+	CHECK(!intelAttachHead(&x, &a, 2) && !intelAttachHead(&x, &b, 0) && intelHeads(&b) == 2);
+	// an event of the second one's socket: both look, the first one's link isn't trained anew
+	I(&a)->d.plugSeen = 8;
+	sets = 0;
+	CHECK(intelReplug(&a) == 2 && !sets && intelReplug(&b) == 2 && sets == 1);
+	CHECK(!I(&a)->d.plugSeen && !I(&a)->plugSeen && !I(&b)->plugSeen && !intelSocketsChanged(&a) && !intelSocketsChanged(&b));
+	// one of the first one's: the second doesn't flicker for it
+	I(&a)->d.plugSeen = 2;
+	sets = 0;
+	CHECK(intelReplug(&a) == 2 && sets == 1 && intelReplug(&b) == 2 && sets == 1);
+	// macOS asks and nothing has changed: no mode, no flicker. Only a link that the monitor has lost is trained again
+	sets = powers = 0;
+	CHECK(intelReplug(&a, true) == 2 && intelReplug(&b, true) == 2 && !sets && !powers && I(&a)->d.on && I(&b)->d.on);
+	linkLost = true;
+	CHECK(intelReplug(&b, true) == 2 && sets == 1);
+	linkLost = false;
+	// another monitor in the same socket, and no interrupt told: no look of our own sees that
+	socketsAre(0b1010, 1, 0, 7);
+	CHECK(!intelSocketsChanged(&b) && intelReplug(&a, true) == 2 && intelReplug(&b, true) == 3 && b.edid[0] == 7 && I(&b)->d.on);
+	socketsAre(0b1010, 1, 0, 5);
+	CHECK(intelReplug(&b, true) == 3 && b.edid[0] == 5);
+	// pulled, and back in another socket, while the first one shows
+	socketsAre(0b0010, 1, 0, 0);
+	later(20);
+	CHECK(intelReplug(&b) == 4 && intelReplug(&a) == 2);
+	later(2);
+	CHECK(intelReplug(&b) == 1 && intelNoMonitor(&b) && !intelNoMonitor(&a));
+	socketsAre(0b0110, 1, 5, 0);
+	CHECK(intelReplug(&a) == 2 && a.ddi == 1 && intelReplug(&b) == 3 && b.ddi == 2 && !intelNoMonitor(&b) && I(&a)->d.on && I(&b)->d.on);
+	// each asleep and awake alone, a mode of each
+	CHECK(intelPower(&a, false) && !I(&a)->d.on && I(&b)->d.on && intelPower(&a, true) && intelSetMode(&b, 1) && b.modes[b.curMode].srcW == 1920 &&
+	      a.modes[a.curMode].srcW == 2560 && intelPower(&b, false) && I(&a)->d.on && intelWake(&b) && I(&b)->d.on);
+	// each its own colour table, the other pipe's planes and table stay as they are
+	{
+		static AnaRamp t;
+		const uint16_t full[2] = {65535, 65535};
+		const uint32_t MODE = 0x4A480, DATA = 0x4A404, G = 1u << 30;
+		CHECK(t.set(1, 2, 16, full));
+		reg(DATA) = 7;
+		const uint32_t mode0 = reg(MODE), plane0 = reg(PLANE_CTL), was = reg(MODE + 0x800);
+		CHECK(intelColour(&b, nullptr, true) == IntelColour::kTaken && reg(MODE + 0x800) == was);      // never touched: nothing to undo
+		CHECK(intelColour(&b, &t, true) == IntelColour::kTaken && reg(DATA + 0x800) == 0x3fffffff && reg(MODE + 0x800) == 1 && reg(PLANE_CTL + 0x1000) & G);
+		CHECK(reg(DATA) == 7 && reg(MODE) == mode0 && reg(PLANE_CTL) == plane0 && !I(&a)->colour.on);
+		CHECK(intelColour(&b, nullptr, true) == IntelColour::kTaken && !(reg(PLANE_CTL + 0x1000) & G) && reg(MODE + 0x800) == was && reg(PLANE_CTL) == plane0);
+	}
+	off(&a, &b);
+
+	// the chip answers only some seconds after waking: the looks that come anyway bring both back, and end if it never does
+	for (int fails : {1, 9, 1000}) {
+		socketsAre(0b1010, 1, 0, 5);
+		CHECK(two(&a, &b) && intelPower(&a, false) && intelPower(&b, false));
+		resumeFails = fails;
+		(void)intelWake(&a);
+		(void)intelWake(&b);
+		CHECK(fails == 1 ? I(&a)->d.on && I(&b)->d.on : !I(&a)->d.on && !I(&b)->d.on);
+		for (int i = 0; i < 8; i++) for (FBHW *h : {&a, &b}) if (intelSocketsChanged(h)) (void)intelReplug(h);
+		CHECK((I(&a)->d.on && I(&b)->d.on) == (fails < 1000) && !intelSocketsChanged(&a) == (fails < 1000));
+		for (int i = 0; i < 40; i++) for (FBHW *h : {&a, &b}) if (intelSocketsChanged(h)) (void)intelReplug(h);
+		CHECK(!intelSocketsChanged(&a) && !intelSocketsChanged(&b));
+		resumeFails = 0;                                // display off and on: another chance
+		CHECK(intelPower(&a, false) && intelPower(&a, true) && I(&a)->d.on && intelPower(&b, false) && intelPower(&b, true) && I(&b)->d.on);
+		off(&a, &b);
+	}
+
+	// started with one monitor or none; the ones that come go to whoever has none, but a known one to its own output
+	socketsAre(0, 0, 0, 0);
+	CHECK(two(&a, &b) && intelNoMonitor(&a) && intelNoMonitor(&b) && b.modeCount == 1 && b.modes[0].srcW == 1920 && !I(&b)->d.on);
+	socketsAre(0b0100, 0, 7, 0);
+	CHECK(intelReplug(&a) == 3 && a.ddi == 2 && intelReplug(&b) == 4 && intelNoMonitor(&b));
+	socketsAre(0, 0, 0, 0);
+	later(20);
+	(void)intelReplug(&a);
+	later(2);
+	CHECK(intelReplug(&a) == 1);
+	socketsAre(0b0010, 7, 0, 0);
+	CHECK(intelReplug(&b) == 4 && intelNoMonitor(&b) && intelReplug(&a) == 3 && a.ddi == 1);
+	socketsAre(0b1010, 7, 0, 7);                            // a second one that says the same as the first
+	CHECK(intelReplug(&b) == 3 && b.ddi == 3 && I(&b)->d.on && I(&a)->d.on);
+	off(&a, &b);
+
+	// the second one's monitor takes no mode: the first shows, macOS has both framebuffers, a later look tries again
+	socketsAre(0b1010, 1, 0, 5);
+	gen9Cold(&a);
+	b = FBHW{};
+	CHECK(intelProbe(&a) && intelStart(&a) && intelAttachHead(&b, &a, 1));
+	setsFail = 2;
+	CHECK(intelStart(&b) && intelNoMonitor(&b) && I(&a)->d.on && !I(&b)->d.on && b.modeCount == 1);
+	CHECK(intelReplug(&b) == 3 && !intelNoMonitor(&b) && I(&b)->d.on);
+	off(&a, &b);
+
+	// Haswell, and a chip that shows the firmware's picture: one, as before
+	up(&a);
+	CHECK(intelHeads(&a) == 1 && !intelAttachHead(&x, &a, 1));
+	intelStop(&a);
+	intelFree(&a);
+	gen9Cold(&a);
+	socketsAre(2, 1, 0, 0);
+	pci.mem.len = 128u << 20;                               // a small aperture
+	CHECK(intelProbe(&a) && intelStart(&a) && intelHeads(&a) == 1);
+	pci.mem.len = 256u << 20;
+	intelStop(&a);
+	intelFree(&a);
+	CHECK(!locks);
+
+	// every piece of memory refused once
+	bool all = false;
+	for (int i = 1; !all; i++) {
+		socketsAre(0b1010, 1, 0, 5);
+		asked = 0;
+		refuse = i;
+		gen9Cold(&a);
+		b = FBHW{};
+		if (intelProbe(&a) && intelStart(&a)) {
+			const bool second = intelHeads(&a) == 2 && intelAttachHead(&b, &a, 1);
+			if (second) { if (intelStart(&b)) intelStop(&b); intelFree(&b); }
+			CHECK(I(&a)->d.on);
+			intelStop(&a);
+		}
+		all = asked < i;
+		refuse = 0;
+		intelFree(&a);
+		CHECK(!locks);
+	}
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
+	if (!only || only == 22) testTwo();
+	if (!only || only == 23) testTake();
 	if (!only || only == 1) testStop();
 	if (!only || only == 2) testBiggerMonitor();
 	if (!only || only == 3) testClockRace();
@@ -1100,6 +1382,6 @@ int main(int argc, char **argv)
 	if (!only || only == 19) testManyModes();
 	if (!only || only == 21) testSharp();
 	if (!only || only == 20) testFlipRoom();
-	if (!only || only == 22) testColour();
+	if (!only || only == 24) testColour();
 	printf("hw: ok\n");
 }
