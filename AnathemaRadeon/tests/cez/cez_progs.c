@@ -31,6 +31,7 @@ struct buf { uint32_t h; uint64_t size, va; uint32_t *p; };
 enum { K_ECANCELED = 85, K_ENODEV = 19 };
 
 int xkpi_gpu_is_lost(void);
+int xkpi_apps_use(uint64_t *v);	/* xkpi_apps.c */
 static int bad;
 #define COUNTED(x) (cez_host_chip() == NULL || (x))	/* the chip's own counts exist only on the host */
 
@@ -749,8 +750,12 @@ t_exit(void)
 	uint64_t seq, t0;
 	int i, k;
 	unsigned long pages = 0;
+	uint64_t none[8], use[8], one[8];
 
+	xkpi_apps_use(none);
 	CHECK(prog_open(&b) == 0 && buf_all(&b, &ib, 4096, GTT, VA(1)) == 0 && buf_all(&b, &db, 4096, GTT, VA(2)) == 0);
+	xkpi_apps_use(one);
+	CHECK(one[0] + one[2] == none[0] + none[2] + 1 && one[1] + one[3] > none[1] + none[3]);
 	for (k = 0; k < 3 && !bad; k++) {
 		CHECK(prog_open(&a) == 0 && buf_all(&a, &ca, 4096, GTT, VA(20)) == 0);
 		for (i = 0; i < 8; i++) {
@@ -768,11 +773,15 @@ t_exit(void)
 		CHECK(ms() - t0 < 2000);
 		usleep(500000);
 		printf("exit: %lu pages half a second later\n", cez_host_pages());
+		xkpi_apps_use(use);	/* the totals macOS shows: all of it given back, and its work counted as left behind, not as hung */
+		CHECK(memcmp(use, one, 5 * sizeof(*use)) == 0 && use[5] > one[5] + k && use[6] == one[6]);
 		if (k == 0)
 			pages = cez_host_pages();
 	}
 	CHECK(cez_host_pages() <= pages + 4);
 	xkpi_gate_close(b.cl);
+	xkpi_apps_use(use);
+	CHECK(memcmp(use, none, 5 * sizeof(*use)) == 0);
 }
 
 /* R3: how much one program gets, and that another still gets something. A quarter of the memory is the limit */
