@@ -138,6 +138,8 @@ int main()
         CHECK(scan_busy(server, 7, 2, true) == kIOReturnSuccess && !scan_surface_busy(b, 8, &(mark = 0)));
         CHECK(scan_busy(server, 7, 1, false) == kIOReturnSuccess && !scan_surface_busy(b, 7, &(mark = 1)));
         CHECK(scan_surface_busy(b, 7, &(mark = 0)) && mark == 2);
+        CHECK(scan_busy(server, 9, 3, true) == kIOReturnNoResources);       // the display never showed 9: a program may read it
+        CHECK(!scan_surface_busy(b, 9, &(mark = 0)));
         for (uint32_t i = 0; i < 63; i++) CHECK(scan_busy(server, 9, i + 3, true) == kIOReturnSuccess);
         CHECK(scan_busy(server, 9, 99, true) == kIOReturnNoResources);      // 64 are taken
         scan_server(server);
