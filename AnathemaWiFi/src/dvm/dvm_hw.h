@@ -163,6 +163,14 @@ struct iwn_softc {
 	uint8_t ntxchains, nrxchains, txchainmask, rxchainmask, chainmask;
 };
 
+static inline uint32_t bus_space_read_4(struct iwn_softc *sc, uint32_t reg)
+{
+	uint32_t v = *(volatile uint32_t *)(sc->regs + reg);
+	if (v == 0xffffffff && reg == IWN_GP_CNTRL)
+		sc->gone = true;		/* this one is never all ones */
+	return v;
+}
+
 /* ---- dvm_hw.c. All return 0 or an error number (positive, as in BSD) ---- */
 int dvm_hw_probe(struct iwn_softc *sc);			/* once: what card is it, its ROM; the memory */
 void dvm_hw_free(struct iwn_softc *sc);			/* the card must be quiet */
@@ -184,6 +192,10 @@ int iwn_nic_lock(struct iwn_softc *);
 void iwn_nic_unlock(struct iwn_softc *);
 void dvm_tx_free(struct iwn_softc *sc, struct iwn_tx_ring *ring, int idx);	/* the frame's memory; the frame is the caller's */
 const struct iwn_rate *dvm_rate(int ridx);
+struct iwn_tx_cmd *dvm_tx_cmd(struct iwn_tx_ring *ring, int idx);		/* where the command or frame head of this place lies */
+int iwn5000_set_txpower(struct iwn_softc *, int async);
+int iwn_set_pslevel(struct iwn_softc *, int dtim, int level, int async);
+uint32_t iwn_prph_read(struct iwn_softc *, uint32_t addr);
 
 /* ---- dvm_drv.c, called by dvm_look() ---- */
 void dvm_got_frame(struct iwn_softc *sc, const u8 *frame, u32 len, u32 flags);

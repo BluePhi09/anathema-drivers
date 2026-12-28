@@ -24,22 +24,12 @@
 static const uint8_t etherbroadcastaddr[6] = { 0xff, 0xff, 0xff, 0xff, 0xff, 0xff };
 
 static uint32_t
-bus_space_read_4(struct iwn_softc *sc, uint32_t reg)
-{
-	uint32_t v = *(volatile uint32_t *)(sc->regs + reg);
-
-	if (v == 0xffffffff && reg == IWN_GP_CNTRL)
-		sc->gone = true;	/* this one is never all ones */
-	return v;
-}
-
-static uint32_t
 pci_conf_read(struct iwn_softc *sc, int off)
 {
 	return rtw_os_cfg_read(sc->os, off, 4);
 }
 
-static struct iwn_tx_cmd *
+struct iwn_tx_cmd *
 dvm_tx_cmd(struct iwn_tx_ring *ring, int idx)
 {
 	return (void *)((u8 *)ring->cmd_dma[idx >> 7].vaddr + (idx & 127) * DVM_CMD_LEN);
@@ -51,7 +41,6 @@ dvm_rx_buf(struct iwn_softc *sc, int i)
 	return (void *)((u8 *)sc->rxq.buf_dma[i / DVM_RX_PER].vaddr + (i % DVM_RX_PER) * IWN_RBUF_SIZE);
 }
 
-static uint32_t iwn_prph_read(struct iwn_softc *sc, uint32_t addr);
 static void iwn_prph_write(struct iwn_softc *sc, uint32_t addr, uint32_t data);
 static void iwn_prph_setbits(struct iwn_softc *sc, uint32_t addr, uint32_t mask);
 static void iwn_prph_clrbits(struct iwn_softc *sc, uint32_t addr, uint32_t mask);
@@ -74,8 +63,6 @@ static void iwn_wakeup_intr(struct iwn_softc *sc);
 static void iwn_fatal_intr(struct iwn_softc *sc);
 static int iwn_add_broadcast_node(struct iwn_softc *sc, int async, int ridx);
 static int iwn_set_critical_temp(struct iwn_softc *sc);
-static int iwn_set_pslevel(struct iwn_softc *sc, int dtim, int level, int async);
-static int iwn5000_set_txpower(struct iwn_softc *sc, int async);
 static int iwn_get_noise(const struct iwn_rx_general_stats *stats);
 static void iwn_collect_noise(struct iwn_softc *sc, const struct iwn_rx_general_stats *stats);
 static int iwn5000_init_gains(struct iwn_softc *sc);
@@ -134,7 +121,7 @@ iwn_nic_unlock(struct iwn_softc *sc)
 	IWN_CLRBITS(sc, IWN_GP_CNTRL, IWN_GP_CNTRL_MAC_ACCESS_REQ);
 }
 
-static uint32_t
+uint32_t
 iwn_prph_read(struct iwn_softc *sc, uint32_t addr)
 {
 	IWN_WRITE(sc, IWN_PRPH_RADDR, IWN_PRPH_DWORD | addr);
@@ -690,7 +677,7 @@ iwn_set_critical_temp(struct iwn_softc *sc)
  * Set STA mode power saving level (between 0 and 5).
  * Level 0 is CAM (Continuously Aware Mode), 5 is for maximum power saving.
  */
-static int
+int
 iwn_set_pslevel(struct iwn_softc *sc, int dtim, int level, int async)
 {
 	struct iwn_pmgt_cmd cmd;
@@ -739,7 +726,7 @@ iwn_set_pslevel(struct iwn_softc *sc, int dtim, int level, int async)
 	return iwn_cmd(sc, IWN_CMD_SET_POWER_MODE, &cmd, sizeof cmd, async);
 }
 
-static int
+int
 iwn5000_set_txpower(struct iwn_softc *sc, int async)
 {
 	struct iwn5000_cmd_txpower cmd;
