@@ -117,3 +117,153 @@ void IwlGen1Backend::alive7000(const uint8_t *p, uint32_t n)
 	alive = true;
 	post(EV_ALIVE);
 }
+
+/* ---- the NVM ---------------------------------------------------------------------------------------------------- */
+
+/* iwm_parse_nvm_data for this family: two sections, 16-bit channel flags in its own order, no LAR */
+int IwlGen1Backend::readNvm7000()
+{
+	uint8_t hw[64], sw[2 * (NVM_7000_CHANNELS + NVM_7000_N_CHANNELS)];
+	int nHw = nvmSection(NVM_SECTION_TYPE_HW_7000, hw, sizeof hw);
+	int nSw = nvmSection(NVM_SECTION_TYPE_SW, sw, sizeof sw);
+	if (nHw < 2 * (NVM_7000_HW_ADDR + 3) || nSw < (int)sizeof sw) {
+		LOG("the NVM is too short (sections of %d and %d bytes)", nHw, nSw);
+		return kWiFiErrIO;
+	}
+	uint16_t radio = le16(sw + 2 * NVM_7000_RADIO_CFG);
+	skuFlags = le16(sw + 2 * NVM_7000_SKU);
+	validTx = (radio >> 8 & 0xf) & FW_PHY_CFG_TX_CHAIN(fw.phy_sku);
+	validRx = (radio >> 12 & 0xf) & FW_PHY_CFG_RX_CHAIN(fw.phy_sku);
+	if (!validTx) validTx = 1;
+	if (!validRx) validRx = 1;
+
+	uint32_t flags[sizeof nvmChannels] = {};
+	for (unsigned i = 0; i < sizeof nvmChannels; i++) {
+		uint8_t ch = nvmChannels[i];
+		int at = ch <= 14 ? ch - 1 : ch <= 64 ? 14 + (ch - 36) / 4 : ch >= 100 && ch <= 144 ? 22 + (ch - 100) / 4 :
+		    ch >= 149 && ch <= 165 ? 34 + (ch - 149) / 4 : -1;
+		if (at >= 0)
+			flags[i] = le16(sw + 2 * (NVM_7000_CHANNELS + at));
+	}
+	setChannelMap(flags, sizeof nvmChannels);
+	keepChannelMap();
+	nChan = 0;
+	for (uint8_t ch : nvmChannels)
+		if (channelOk(ch))
+			chan[nChan++] = ch;
+	lar = false;
+	if (!nChan) {
+		LOG("the NVM lists no channels");
+		return kWiFiErrIO;
+	}
+
+	uint8_t m[6];
+	for (int i = 0; i < 6; i++)
+		m[i] = hw[2 * NVM_7000_HW_ADDR + (i ^ 1)];
+	bool sure = macOk(m);
+	if (!sure && !macRead) {
+		LOG("no MAC address in the NVM");
+		return kWiFiErrIO;
+	}
+	keepMac(sure ? m : permMac, sure);
+	LOG("NVM version 0x%04x, SKU 0x%x, tx/rx antennas 0x%x/0x%x, %u channels, MAC %02x:%02x:%02x:%02x:%02x:%02x",
+	    le16(sw + 2 * NVM_7000_VERSION), skuFlags, validTx, validRx, nChan, mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+	return kWiFiOK;
+}
+
+/* ---- commands --------------------------------------------------------------------------------------------------- */
+
+/* ADD_STA: the 7000's ends before the block-ack window and the U-APSD bytes, and knows no station type */
+int IwlGen1Backend::addSta(iwl_mvm_add_sta_cmd &a)
+{
+	static_assert(sizeof a == 48 && __builtin_offsetof(iwl_mvm_add_sta_cmd, rx_ba_window) == 44, "ADD_STA");
+	if (f7000)
+		a.station_type = 0;
+	return sendCmd(ADD_STA, 0, &a, f7000 ? 44 : sizeof a);
+}
+
+/* iwm_lmac_scan. Without a name to ask for the scan only listens, as iwm's does. */
+int IwlGen1Backend::scan7000(const WiFiScanRequest &q)
+{
+	static_assert(sizeof(iwl_scan_req_lmac) <= sizeof scanCmd, "shares scanCmd");
+	if (fw.n_scan_channels && fw.n_scan_channels != LMAC_SCAN_MAX_CHANNELS) {
+		LOG("scan: the firmware takes %u channels, the request has room for %u", fw.n_scan_channels, LMAC_SCAN_MAX_CHANNELS);
+		return kWiFiErrUnsupported;
+	}
+	iwl_scan_req_lmac &s = *(iwl_scan_req_lmac *)&scanCmd;
+	uint64_t scanStart = nowMs();
+	const bool directed = q.ssidLen && q.ssidLen <= 32 && !q.passive;
+	iwl_scan_channel_cfg_umac_v1 c[IWL_SCAN_V8_MAX_CHANNELS];
+	bzero(c, sizeof c);
+	bzero(&s, sizeof s);
+	unsigned n = scanChannels(q, c);
+	static_assert(NVM_7000_N_CHANNELS <= LMAC_SCAN_MAX_CHANNELS, "readNvm7000 gives no more than there is room for");
+	if (!n) {
+		LOG("scan: none of the asked channels is in the NVM's list");
+		return kWiFiErrInval;
+	}
+	s.n_channels = (uint8_t)n;
+	for (unsigned i = 0; i < n; i++) {
+		s.channels[i].flags = LMAC_SCAN_CHANNEL_PARTIAL | (directed ? LMAC_SCAN_CHANNEL_SSID0 : 0);
+		s.channels[i].channel_num = c[i].channel_num;
+		s.channels[i].iter_count = 1;
+	}
+	s.active_dwell = 10;
+	s.passive_dwell = 110;
+	s.fragmented_dwell = 44;
+	s.extended_dwell = 90;
+	s.rx_chain_select = (uint16_t)(1 | validRx << 1 | validRx << 4 | validRx << 7);
+	s.scan_flags = LMAC_SCAN_FLAG_PASS_ALL | LMAC_SCAN_FLAG_ITER_COMPLETE | LMAC_SCAN_FLAG_EXTENDED_DWELL |
+	    (directed ? LMAC_SCAN_FLAG_PRE_CONNECTION : LMAC_SCAN_FLAG_PASSIVE);
+	if (linkState >= kLinkKeying)                   /* back to our AP's channel between hops */
+		s.max_out_time = s.suspend_time = 120;
+	s.flags = c[0].channel_num <= 14;
+	s.filter_flags = 1u << 2 | 1u << 6;             /* group frames, beacons */
+	uint32_t ant = 1u << (useAntB() ? 15 : 14);
+	for (auto &t : s.tx_cmd) {
+		t.tx_flags = 1u << 13 | 1u << 12;       /* the firmware numbers them, Bluetooth has no say */
+		t.sta_id = IWL_MVM_AUX_STA_ID;
+	}
+	s.tx_cmd[0].rate_n_flags = 10 | 1u << 9 | ant;  /* 1 Mbit/s CCK */
+	s.tx_cmd[1].rate_n_flags = 13 | ant;            /* 6 Mbit/s OFDM */
+	if (directed) {
+		s.direct_scan[0].len = q.ssidLen;
+		memcpy(s.direct_scan[0].ssid, q.ssid, q.ssidLen);
+	}
+	s.scan_prio = 2;
+	s.iter_num = 1;
+	s.schedule[0].iterations = 1;
+	s.schedule[0].full_scan_mul = 1;
+	s.channel_opt[0].non_ebs_ratio = s.channel_opt[1].non_ebs_ratio = 1;
+	scanProbe(s.preq);
+
+	scanUid = (scanUid + 1) & 0xff;                 /* for the log; this firmware's scans have no number */
+	scanning = true;
+	IOLockLock(evLock);
+	events &= ~EV_SCAN_DONE;
+	IOLockUnlock(evLock);
+	int r = sendCmd(SCAN_OFFLOAD_REQUEST_CMD, 0, &s, sizeof s);
+	if (r) {
+		scanning = false;
+		return r;
+	}
+	return finishScan(scanStart);
+}
+
+/* iwm_lmac_scan_abort: 1 is yes, 2 "there is none", because it just ended. The end notice has no number either: one that
+ * comes late would end the next scan, so the last who cares waits for it. */
+int IwlGen1Backend::sendScanAbort(bool last)
+{
+	if (!f7000)
+		return IwlBackend::sendScanAbort(last);
+	uint8_t rsp[4] = {};
+	uint32_t n = sizeof rsp;
+	int r = sendCmd(SCAN_OFFLOAD_ABORT_CMD, 0, nullptr, 0, rsp, &n);
+	if (r)
+		return r;
+	if (n < 4 || le32(rsp) != CAN_ABORT_STATUS)
+		return kWiFiErrBusy;
+	if (last)
+		waitEvents(EV_SCAN_DONE, 1000);
+	return kWiFiOK;
+}

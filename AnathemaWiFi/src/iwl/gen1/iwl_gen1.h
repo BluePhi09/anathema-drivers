@@ -608,6 +608,47 @@ struct iwl_time_quota_cmd {
 } IWL_PACKED;
 static_assert(sizeof(struct iwl_time_quota_cmd) == 64, "time quota");
 
+/* ---- the 7000 family's scan (iwm_lmac_scan) ---- */
+#define SCAN_OFFLOAD_REQUEST_CMD        0x51
+#define SCAN_OFFLOAD_ABORT_CMD          0x52
+#define SCAN_OFFLOAD_COMPLETE           0x6d
+#define REPLY_THERMAL_MNG_BACKOFF       0x7e
+#define CAN_ABORT_STATUS                1
+#define LMAC_SCAN_MAX_CHANNELS          40
+#define LMAC_SCAN_FLAG_PASS_ALL         IWL_BIT(0)
+#define LMAC_SCAN_FLAG_PASSIVE          IWL_BIT(1)
+#define LMAC_SCAN_FLAG_PRE_CONNECTION   IWL_BIT(2)
+#define LMAC_SCAN_FLAG_ITER_COMPLETE    IWL_BIT(3)
+#define LMAC_SCAN_FLAG_EXTENDED_DWELL   IWL_BIT(7)
+#define LMAC_SCAN_CHANNEL_SSID0         IWL_BIT(1)
+#define LMAC_SCAN_CHANNEL_PARTIAL       IWL_BIT(28)
+struct iwl_scan_req_tx_cmd { uint32_t tx_flags, rate_n_flags; uint8_t sta_id, reserved[3]; } IWL_PACKED;
+struct iwl_scan_req_lmac {
+	uint32_t reserved1;
+	uint8_t n_channels, active_dwell, passive_dwell, fragmented_dwell, extended_dwell, reserved2;
+	uint16_t rx_chain_select;
+	uint32_t scan_flags, max_out_time, suspend_time;
+	uint32_t flags;                 /* the first channel's band: 1 = 2.4 GHz */
+	uint32_t filter_flags;
+	struct iwl_scan_req_tx_cmd tx_cmd[2];
+	struct iwl_ssid_ie direct_scan[20];
+	uint32_t scan_prio, iter_num, delay;
+	struct { uint16_t delay; uint8_t iterations, full_scan_mul; } schedule[2];
+	struct { uint16_t flags, non_ebs_ratio; } channel_opt[2];
+	struct { uint32_t flags; uint16_t channel_num, iter_count; uint32_t iter_interval; } channels[LMAC_SCAN_MAX_CHANNELS];
+	struct iwl_scan_probe_req_v1 preq;
+} IWL_PACKED;
+static_assert(__builtin_offsetof(struct iwl_scan_req_lmac, channels) == 764 && sizeof(struct iwl_scan_req_lmac) == 1772, "scan request");
+
+/* ---- its NVM, in words (iwm_nvm_section_type, iwm_nvm_offsets, iwm_nvm_channels) ---- */
+#define NVM_SECTION_TYPE_HW_7000        0
+#define NVM_7000_HW_ADDR                0x15
+#define NVM_7000_VERSION                0
+#define NVM_7000_RADIO_CFG              1
+#define NVM_7000_SKU                    2
+#define NVM_7000_CHANNELS               0x20
+#define NVM_7000_N_CHANNELS             39
+
 #define CAPA_DS_PARAM_SET_IE_SUPPORT    9
 #define CAPA_WFA_TPC_REP_IE_SUPPORT     10
 #define CAPA_SOC_LATENCY_SUPPORT        37

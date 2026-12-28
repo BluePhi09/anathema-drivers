@@ -58,5 +58,25 @@ try $S $'	if (!nicHold)\n		IwlBackend::releaseNic();' $'	IwlBackend::releaseNic(
 try $S $'	if (nicHold)\n		nicHold--;' $'	nicHold--;'
 try $S $'	releaseNic();\n	return false;' $'	return false;'
 fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = D ]; then
+try $G $'	if (f7000)\n		return readNvm7000();' ''
+try $S 'hw[2 * NVM_7000_HW_ADDR + (i ^ 1)]' 'hw[2 * NVM_7000_HW_ADDR + i]'
+try $S '22 + (ch - 100) / 4' '21 + (ch - 100) / 4'
+try $S '34 + (ch - 149) / 4' '33 + (ch - 149) / 4'
+try $S '|| nSw < (int)sizeof sw' ''
+try $S 'nHw < 2 * (NVM_7000_HW_ADDR + 3) ||' ''
+try $S 'if (!sure && !macRead)' 'if (false)'
+try $S 'radio >> 12 & 0xf' 'radio >> 8 & 0'
+try $S 'f7000 ? 44 : sizeof a' 'sizeof a'
+try $S 'a.station_type = 0;' ';'
+try $G 'if (!f7000 && sendCmd(WIDE_ID(LONG_GROUP, SCAN_CFG_CMD)' 'if (sendCmd(WIDE_ID(LONG_GROUP, SCAN_CFG_CMD)'
+try $G $'	if (f7000)\n		return scan7000(q);' ''
+try $G 'if (f7000 && n >= 12)' 'if (false)'
+try $S 's.flags = c[0].channel_num <= 14;' 's.flags = 1;'
+try $S 'directed ? LMAC_SCAN_CHANNEL_SSID0 : 0' '0'
+try $S 's.max_out_time = s.suspend_time = 120;' ';'
+try $S 'if (last)' 'if (false)'
+try $S $'	if (!f7000)\n		return IwlBackend::sendScanAbort(last);' $'	if (true)\n		return IwlBackend::sendScanAbort(last);'
+fi
 echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
 exit $bad

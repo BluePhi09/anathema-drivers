@@ -44,6 +44,10 @@ public:
 		if (fh & MSIX_FH_INT_CAUSES_D2S_CH0_NUM)
 			post(EV_CHUNK);
 	}
+	int readNvm7000();
+	int scan7000(const WiFiScanRequest &q);
+	int sendScanAbort(bool last) override;
+	int addSta(iwl_mvm_add_sta_cmd &a);
 	bool grabNic() override;
 	void releaseNic() override;
 	void handlePacket(const uint8_t *pkt, uint32_t len) override;
@@ -788,6 +792,10 @@ void IwlGen1Backend::handlePacket(const uint8_t *pkt, uint32_t len)
 				return;
 			}
 			break;
+		case WIDE_ID(LEGACY_GROUP, SCAN_OFFLOAD_COMPLETE):
+			if (f7000 && n >= 12)
+				post(EV_SCAN_DONE);     /* status 1: all channels, 2: stopped */
+			return;
 		case WIDE_ID(LEGACY_GROUP, UCODE_ALIVE_NTFY):
 			if (f7000) {
 				alive7000(p, n);
@@ -1015,6 +1023,8 @@ bool IwlGen1Backend::findMac(const uint8_t *mo, int nMo)
 /* iwm_nvm_init + iwm_parse_nvm_data: antennas, channels, whether the firmware wants a country (LAR), the address */
 int IwlGen1Backend::readNvm()
 {
+	if (f7000)
+		return readNvm7000();
 	uint8_t sku[64], sw[64], mo[16];
 	uint32_t regMax = 2 * (NVM_LAR_OFFSET + 1);
 	uint8_t *reg = (uint8_t *)IOMalloc(regMax);
@@ -1170,7 +1180,7 @@ int IwlGen1Backend::setupRuntime()
 	aux.mac_id_n_color = MAC_INDEX_AUX;
 	aux.tfd_queue_msk = 1u << IWL_MVM_DQA_AUX_QUEUE;
 	aux.tid_disable_tx = 0xffff;
-	if ((r = sendCmd(ADD_STA, 0, &aux, sizeof aux)))
+	if ((r = addSta(aux)))
 		return r;
 
 	struct { const char *what; uint16_t id; const void *d; uint32_t n; } setup[] = {
@@ -1198,6 +1208,12 @@ int IwlGen1Backend::setupRuntime()
 	if (lar)
 		askCountry();
 
+	if (f7000) {
+		uint32_t backoff = 0;                   /* iwm_tt_tx_backoff: not hot */
+		if (sendCmd(REPLY_THERMAL_MNG_BACKOFF, 0, &backoff, sizeof backoff))
+			bad++;
+	}
+
 	/* iwm_config_umac_scan: what scans may use */
 	iwl_scan_config_v1 sc;
 	bzero(&sc, sizeof sc);
@@ -1215,7 +1231,7 @@ int IwlGen1Backend::setupRuntime()
 	memcpy(sc.mac_addr, mac, 6);
 	sc.bcast_sta_id = IWL_MVM_AUX_STA_ID;
 	memcpy(sc.channel_array, chan, nChan);
-	if (sendCmd(WIDE_ID(LONG_GROUP, SCAN_CFG_CMD), 0, &sc, sizeof sc)) {
+	if (!f7000 && sendCmd(WIDE_ID(LONG_GROUP, SCAN_CFG_CMD), 0, &sc, sizeof sc)) {
 		LOG("scan configuration refused");
 		bad++;
 	}
@@ -1354,6 +1370,8 @@ int IwlGen1Backend::doScan(const WiFiScanRequest &q)
 		}
 		return kWiFiErrBusy;
 	}
+	if (f7000)
+		return scan7000(q);
 	if (f8000)
 		return scan8000(q);
 	static_assert(sizeof(iwl_scan_req_umac_v8) <= sizeof(iwl_scan_req_umac_v17), "shares scanCmd");
@@ -1479,7 +1497,7 @@ int IwlGen1Backend::addStation(bool assoc)
 	a.assoc_id = assoc ? aid : 0;
 	a.tid_disable_tx = 0xffff;                      /* no aggregation */
 	a.tfd_queue_msk = 1u << kDataQueueId;
-	int r = sendCmd(ADD_STA, 0, &a, sizeof a);
+	int r = addSta(a);
 	if (!r)
 		staAdded = true;
 	return r;
@@ -1722,7 +1740,7 @@ int IwlGen1Backend::drainStation(bool on)
 	a.sta_id = kStaId;
 	a.station_flags = on ? STA_FLG_DRAIN_FLOW : 0;
 	a.station_flags_msk = STA_FLG_DRAIN_FLOW;
-	return sendCmd(ADD_STA, 0, &a, sizeof a);
+	return addSta(a);
 }
 
 /* iwm_flush_sta: a station may only be removed with empty queues. Drain, flush, wait for the queue, stop draining. */

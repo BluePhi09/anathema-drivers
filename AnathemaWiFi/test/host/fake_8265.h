@@ -59,7 +59,7 @@ enum : uint32_t {
 /* commands: group << 8 | opcode; the long group (1) is the same command as group 0 */
 enum : uint32_t {
 	ALIVE = 0x01, REPLY_ERROR = 0x02, INIT_COMPLETE = 0x04, PHY_CONTEXT = 0x08, SCAN_CFG = 0x0c, SCAN_REQ = 0x0d,
-	SCAN_ABORT = 0x0e, SCAN_COMPLETE = 0x0f, ADD_STA_KEY = 0x17, ADD_STA = 0x18, REMOVE_STA = 0x19, TX_CMD = 0x1c,
+	SCAN_ABORT = 0x0e, LSCAN = 0x51, LSCAN_ABORT = 0x52, LSCAN_COMPLETE = 0x6d, SOC_CFG = 0x0201, SCAN_COMPLETE = 0x0f, ADD_STA_KEY = 0x17, ADD_STA = 0x18, REMOVE_STA = 0x19, TX_CMD = 0x1c,
 	SCD_QUEUE_CFG = 0x1d, TXPATH_FLUSH = 0x1e, MAC_CONTEXT = 0x28, TIME_EVENT = 0x29, TIME_EVENT_NOTIF = 0x2a,
 	BINDING = 0x2b, TIME_QUOTA = 0x2c, LQ_CMD = 0x4e, PAGING = 0x4f, PHY_CFG = 0x6a, PHY_DB_NOTIF = 0x6b,
 	PHY_DB = 0x6c, POWER_TABLE = 0x77, THERMAL_BACKOFF = 0x7e, NVM_ACCESS = 0x88, TX_ANT = 0x98, BT_CONFIG = 0x9b,
@@ -104,6 +104,9 @@ struct Fake8265 {
 	size_t aliveLen = 68;                   /* ALIVE notice, version 1: 44 bytes, 2: 64, 3: 68; else: a form nobody knows */
 	uint32_t aliveStatus = f8265reg::ALIVE_OK;
 	bool scdRegister = true;                /* the scheduler's memory is in its register as well as in ALIVE */
+	bool associated = false;                /* scans have to go back to the access point's channel in between */
+	bool noScanEnd = false, lateScanEnd = false, deafScan = false;  /* a stopped scan: no notice, or a late one; a scan that never ends */
+	uint32_t scanOut = 0; bool scanPassive = false; std::string scanSsid; std::vector<uint8_t> scanned; uint8_t scanChans = 0;     /* the last scan as asked for */
 	bool asleep = false;                    /* the MAC clock doesn't come, whoever asks for it */
 	int nCmds = 0;                          /* kicks of the command queue */
 	int cmdsHeld = 0;                       /* commands that ran with the MAC held awake from the kick to the answer */
@@ -743,6 +746,8 @@ private:
 		}
 		Bytes rsp(4, 0);
 		bool isRt = image == 2;
+		if (fam7000 && (id == SCAN_CFG || id == SCAN_REQ || id == SCAN_ABORT || id == SOC_CFG || id == MCC_UPDATE || id == PAGING))
+			violate("command 0x%x: this firmware has none", id);
 		switch (id) {
 		case DQA_ENABLE: if (want("DQA_ENABLE", len, 4) && r32(d) != 0) violate("DQA command queue %u", r32(d)); break;
 		case PHY_CFG:
@@ -802,14 +807,14 @@ private:
 			break;
 		}
 		case ADD_STA: {
-			if (!want("ADD_STA", len, 48)) break;
+			if (!want("ADD_STA", len, fam7000 ? 44 : 48)) break;
 			uint32_t s = d[16];
 			if (s >= 16) { violate("station %u", s); break; }
 			if (d[0]) { if (!sta[s]) violate("station %u modified before it was added", s); }
 			else { if (sta[s]) violate("station %u added twice", s); }
 			uint32_t mid = r32(d + 4) & 0xff;
 			if (mid < 4 && !macUp[mid]) violate("station %u added on MAC %u, which does not exist", s, mid);
-			if (s == 1 && d[35] != 4) violate("aux station type %u", d[35]);
+			if (fam7000 ? d[35] != 0 : s == 1 && d[35] != 4) violate("aux station type %u", d[35]);
 			if (!d[0]) { memcpy(staAddr[s], d + 8, 6); dropKeys(s); }
 			sta[s] = true;
 			w32(&rsp[0], 1);
@@ -879,6 +884,12 @@ private:
 			for (int i = 0; i < 51; i++) w32(&rsp[16 + 4 * i], r16(&nvm[3][2 * i]));
 			break;
 		}
+		case LSCAN: if (fam7000) lscan(d, len); else violate("the old scan command"); break;
+		case LSCAN_ABORT:
+			want("SCAN_OFFLOAD_ABORT", len, 0);
+			w32(&rsp[0], scanning ? 1 : 2);
+			if (scanning) { scanning = false; if (!noScanEnd) after(lateScanEnd ? 400000 : 100, [this] { scanComplete(2); }); }
+			break;
 		case SCAN_CFG:
 			want("SCAN_CFG", len, 36 + nScanChannels);
 			if (!sta[1]) violate("scan configuration before the aux station");
@@ -1007,6 +1018,7 @@ private:
 
 	void scanComplete(uint8_t status)
 	{
+		if (fam7000) { Bytes o(12, 0); o[0] = scanChans; o[1] = status; notify(f8265reg::LSCAN_COMPLETE, o); return; }
 		Bytes c(16, 0);
 		w32(&c[0], scanUid); c[5] = 1; c[6] = status;
 		notify(f8265reg::SCAN_COMPLETE, c);
@@ -1038,6 +1050,50 @@ private:
 		});
 		after(5000, [this] { if (scanning) { scanning = false; scanComplete(1); } });
 	}
+
+	/* the 7000's: iwm_scan_req_lmac, the channels, the probe request behind room for all of them */
+	void lscan(const uint8_t *d, size_t len)
+	{
+		using namespace f8265reg;
+		if (!want("SCAN_OFFLOAD_REQUEST", len, 764 + 12 * (size_t)nScanChannels + 528)) return;
+		if (image != 2) violate("scan by the INIT image");
+		if (!sta[1]) violate("scan before the aux station");
+		if (scanning) { violate("scan while one is running"); return; }
+		uint32_t n = d[4], fl = r32(d + 12), out = r32(d + 16), sus = r32(d + 20);
+		if (!n || n > nScanChannels) { violate("scan of %u channels", n); return; }
+		if (d[5] != 10 || d[6] != 110 || d[7] != 44 || d[8] != 90) violate("scan dwell times %u %u %u %u", d[5], d[6], d[7], d[8]);
+		if (!(r16(d + 10) & 1) || !(r16(d + 10) >> 1 & 7)) violate("scan without receive chains, 0x%x", r16(d + 10));
+		if ((fl & 0x89) != 0x89 || !(fl & 2) == !(fl & 4)) violate("scan flags 0x%x", fl);
+		if (out != sus || (associated ? !out : out)) violate("scan leaves the channel for %u, stays %u", out, sus);
+		if (r32(d + 28) != 0x44) violate("scan filter 0x%x", r32(d + 28));
+		for (int b = 0; b < 2; b++) {
+			const uint8_t *t = d + 32 + 12 * b;
+			uint32_t rate = r32(t + 4);
+			if (r32(t) != 0x3000 || t[8] != 1 || !(rate & 0xc000) || (rate & 0xff) != (b ? 13u : 10u) || !(rate & 0x200) != !!b)
+				violate("scan probe %d: flags 0x%x rate 0x%x station %u", b, r32(t), rate, t[8]);
+		}
+		if (d[56] || d[57] > 32 || (fl & 2 && d[57])) violate("scan name: element %u, %u bytes, flags 0x%x", d[56], d[57], fl);
+		if (r32(d + 736) != 2 || r32(d + 740) != 1 || d[750] != 1 || d[751] != 1) violate("scan plan");
+		if (r16(d + 758) != 1 || r16(d + 762) != 1) violate("scan options");
+		scanned.clear(); scanChans = (uint8_t)n;
+		for (uint32_t i = 0; i < n; i++) {
+			const uint8_t *c = d + 764 + 12 * i;
+			if (!chanOk(r16(c + 4)) || r16(c + 6) != 1 || r32(c + 8)) violate("scan of channel %u, %u times", r16(c + 4), r16(c + 6));
+			if (r32(c) != (1u << 28 | (fl & 2 ? 0 : 2))) violate("scan channel flags 0x%x", r32(c));
+			scanned.push_back((uint8_t)r16(c + 4));
+		}
+		if (r32(d + 24) != (scanned[0] <= 14 ? 1u : 0u)) violate("scan band %u, first channel %u", r32(d + 24), scanned[0]);
+		const uint8_t *p = d + 764 + 12 * nScanChannels;        /* four {offset, len}, then the frame */
+		if (r16(p + 2) != 26 || p[16] != 0x40 || memcmp(p + 26, mac, 6)) violate("probe request: header %u bytes, type 0x%x", r16(p + 2), p[16]);
+		scanOut = out; scanPassive = fl & 2; scanSsid.assign((const char *)d + 58, d[57]);
+		scanning = true; scans++; uint32_t mine = ++scanNo;
+		after(2000, [this, mine] {
+			if (!scanning || mine != scanNo) return;
+			for (auto &a : aps) for (auto c : scanned) if (c == a.channel) { beacon(a, false); break; }
+		});
+		if (!deafScan) after(5000, [this, mine] { if (scanning && mine == scanNo) { scanning = false; scanComplete(1); } });
+	}
+	uint32_t scanNo = 0;
 
 	/* ---- the access point ---- */
 	Bytes mgmt(const Ap &a, uint8_t fc0, const uint8_t *da)
@@ -1245,6 +1301,15 @@ private:
 	}
 
 	/* ---- NVM of the extended (8000) kind ---- */
+	/* hardware and software section, nothing else: version, radio, SKU, 39 channels, the address with its bytes in pairs */
+	void makeNvm7000()
+	{
+		nvm.clear();
+		Bytes &hw = nvm[0] = Bytes(256, 0), &sw = nvm[1] = Bytes(256, 0);
+		for (int i = 0; i < 6; i++) hw[0x2a + (i ^ 1)] = mac[i];
+		w16(&sw[0], 0x0e01); w16(&sw[2], 0x3300); w16(&sw[4], 0x0f);
+		for (int i = 0; i < 39; i++) w16(&sw[0x40 + 2 * i], i < 13 ? 0x0b : i < 14 ? 0 : i < 18 ? 0x09 : i < 34 ? 0x11 : 0x09);
+	}
 	void makeNvm()
 	{
 		auto sec = [&](uint16_t n, size_t bytes, uint8_t fill) -> Bytes & { nvm[n] = Bytes(bytes, fill); return nvm[n]; };
