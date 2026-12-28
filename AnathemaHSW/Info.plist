@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.9</string>
+	<string>0.1.10</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.9</string>
+	<string>0.1.10</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnathemaHSW</key>
@@ -36,6 +36,9 @@
 			<string>IOPCIDevice</string>
 		</dict>
 	</dict>
+	<!-- an unload by hand is refused before anything is torn down: the desktop is drawn here, and threads run on (gpu.cpp) -->
+	<key>OSBundleAllowUserTerminate</key>
+	<false/>
 	<key>OSBundleLibraries</key>
 	<dict>
 		<key>com.apple.iokit.IOPCIFamily</key>
