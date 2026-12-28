@@ -43,9 +43,10 @@ static void address() {
 static void tagged() {
 	check(drv->getFeatures() & kIONetworkFeatureSoftwareVlan, "macOS is told that frames with a tag fit (getFeatures)");
 	auto tag = [](std::vector<uint8_t> f, size_t n) { f.resize(n); for (size_t i = 60; i < n; i++) f[i] = (uint8_t)(i * 5); static const uint8_t t[4] = {0x81, 0, 0x60, 0x2a}; memcpy(&f[12], t, 4); f[16] = 0x88; f[17] = 0xb5; return f; };
+	auto bare = [](std::vector<uint8_t> f) { f.erase(f.begin() + 12, f.begin() + 16); return f; };      // Linux takes the tag out before a tap's reader sees the frame
 	for (size_t n : {64, 600, 1514, 1515, 1517, 1518}) { bool in = false, out = false;
 		for (int i = 0; i < 3 && !(in && out); i++) { auto f = tag(frame(false, serial++), n), g = tag(frame(true, serial++), n); up.clear(); wire.clear(); toCard(f); auto *m = new fake_mbuf; m->d = g; waiting.push_back(m); drain();
-			for (int k = 0; k < 10; k++) { usleep(1500); go(5); } for (auto &u : up) in |= u == f; for (auto &w : wire) out |= w == g; }
+			for (int k = 0; k < 10; k++) { usleep(1500); go(5); } for (auto &u : up) in |= u == f; for (auto &w : wire) out |= w == (tap ? bare(g) : g); }
 		check(in && out, "tagged, %zu bytes: %s, %s", n, out ? "sent whole" : "NOT sent whole", in ? "received whole" : "NOT received whole"); }
 	traffic("after tagged frames"); }
 
