@@ -9,6 +9,8 @@
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
+#include <signal.h>
+#include <sys/time.h>
 #include <deque>
 #include "kit.h"
 #include "../../src/qwx/QwxBackend.cpp"         /* first, so that it brings its own headers */
@@ -211,8 +213,11 @@ static void own()
 	T(!memmem(B0, sizeof *B0, AP.igtk[0], 16), "the key for all is still in memory");
 }
 
+/* a driver that turns in circles while the clock stands still: counted in the time of the processor, so that a busy PC is no failure */
+static void circles(int) { printf("FAIL %s: turns in circles, 300 s of the processor\n", what); fflush(stdout); _exit(1); }
 int main()
 {
+	{ const struct itimerval t = { { 0, 0 }, { 300, 0 } }; signal(SIGVTALRM, circles); setitimer(ITIMER_VIRTUAL, &t, nullptr); }
 	kitQuiet = !getenv("LOUD");
 	allWpa3();
 	own();
