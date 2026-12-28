@@ -94,6 +94,8 @@ struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
 	bool msi = false;	// a message interrupt at 0x60, 64-bit address, no mask: as Intel's sound chips have it
 	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id == kIOPCIMSICapability && msi) { *o = 0x60; return id; } if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
 	UInt8 configRead8(int o) { return cfg[o]; } UInt16 configRead16(int o) { return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
+	struct {} space;	// with it the bridge is asked (shared/pci_quiet.h)
+	template <class S> UInt16 configRead16(S, int o) { return configRead16(o); } template <class S> void configWrite16(S, int o, UInt16 v) { configWrite16(o, v); }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; } void configWrite16(int o, UInt16 v) { cfg[o] = v; cfg[o + 1] = v >> 8; } void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
 	void configWrite32(int o, UInt32 v) { configWrite16(o, v); configWrite16(o + 2, v >> 16); if (o == 0x10 && v && addressed) addressed(); } void (*addressed)();
 	IOReturn getInterruptType(int i, int *t) { *t = kIOInterruptTypePCIMessaged; return i ? -1 : 0; }
