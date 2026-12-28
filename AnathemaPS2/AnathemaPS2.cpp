@@ -87,8 +87,9 @@ static const uint8_t kKeyboardDescriptor[] = {
     0x75, 0x08, 0x95, 0x06, 0x81, 0x00,
     0xc0,
     0x05, 0x0c, 0x09, 0x01, 0xa1, 0x01, 0x85, 0x02,                     // consumer control, report 2
-    0x15, 0x00, 0x25, 0x01, 0x09, 0xe2, 0x09, 0xea, 0x09, 0xe9,         // mute, volume down, volume up
-    0x75, 0x01, 0x95, 0x03, 0x81, 0x02, 0x75, 0x05, 0x95, 0x01, 0x81, 0x01,
+    0x15, 0x00, 0x25, 0x01, 0x09, 0xe2, 0x09, 0xea, 0x09, 0xe9,         // the order of ps2_consumer[]
+    0x09, 0xcd, 0x09, 0xb7, 0x09, 0xb5, 0x09, 0xb6, 0x09, 0x30, 0x09, 0x32,
+    0x75, 0x01, 0x95, 0x09, 0x81, 0x02, 0x75, 0x07, 0x95, 0x01, 0x81, 0x01,
     0xc0,
 };
 static const uint8_t kMouseDescriptor[] = {
@@ -106,6 +107,9 @@ public:
     class AnathemaPS2 *owner;   // retained until this is freed: somebody may still ask when the driver has gone
     bool reach();               // the controller can be written to. Holds portLock then
     void leave();
+    bool later();               // it can't now, but is set up again
+    enum { kSaid = 0x100 };
+    volatile int lights;        // as last asked for, with kSaid
     int refused;                // light settings in a row the keyboard did not take
     void free() override;
     IOReturn newReportDescriptor(IOMemoryDescriptor **descriptor) const override {
@@ -134,8 +138,18 @@ public:
         report->readBytes(0, b, 2);
         // hid: num, caps, scroll; ps/2: scroll, num, caps
         uint8_t leds = (uint8_t)(((b[1] & 1) << 1) | ((b[1] & 2) << 1) | ((b[1] & 4) >> 2));
-        // whoever sets them waits for it: a keyboard that never takes them is not asked again until the next start or wake
-        if (!reach()) return kIOReturnNotResponding;
+        lights = leds | kSaid;
+        // Asleep or looked for: light() sets them when it is back. macOS says them only when they change
+        if (!reach()) return later() ? kIOReturnSuccess : kIOReturnNotResponding;
+        return write(leds);
+    }
+    // a keyboard that has just got power (sleep, plugged in, set up again) has them all off
+    void light() {
+        refused = 0;
+        if (lights && reach()) write((uint8_t)lights);
+    }
+    // whoever sets them waits for it: a keyboard that never takes them is not asked again until the next start or wake
+    IOReturn write(uint8_t leds) {          // with reach(); leaves
         bool ok = refused < 3 && device(false, 0xed, 200) && device(false, leds, 200);
         refused = ok ? 0 : refused + (refused < 3);
         leave();
@@ -201,7 +215,7 @@ class AnathemaPS2 : public IOService {
         bzero(&packets.packet, sizeof(packets.packet));
         packets.have = packets.sideButtons = 0;
         bzero(&keys, sizeof(keys));
-        const uint8_t none[9] = {1}, no[2] = {2}, still[4] = {};
+        const uint8_t none[9] = {1}, no[3] = {2}, still[4] = {};
         if (keyboard) { keyboard->send(none, sizeof(none)); keyboard->send(no, sizeof(no)); }
         if (pointer) pointer->send(still, sizeof(still));
     }
@@ -225,7 +239,7 @@ class AnathemaPS2 : public IOService {
     int poll() {
         uint8_t got[32], status[32];
         int n = 0, from = 0;
-        bool nobody = false, same = true;
+        bool nobody = false, same = true, plugged = false;
         if (down || over) return 0;
         IOLockLock(portLock);
         if (asleep) { IOLockUnlock(portLock); return 0; }
@@ -254,15 +268,18 @@ class AnathemaPS2 : public IOService {
                 continue;
             }
             int what = ps2_key_byte(&keys, b);
-            if (what == PS2_KEYS && keyboard) {
+            if (what & PS2_PLUGGED) plugged = true;
+            if (what & PS2_KEYS && keyboard) {
                 uint8_t r[9] = {1, keys.modifiers, 0};
                 memcpy(r + 3, keys.keys, 6);
                 keyboard->send(r, sizeof(r));
-            } else if (what == PS2_CONSUMER && keyboard) {
-                uint8_t r[2] = {2, keys.consumer};
+            }
+            if (what & PS2_CONSUMER && keyboard) {
+                uint8_t r[3] = {2, (uint8_t)keys.consumer, (uint8_t)(keys.consumer >> 8)};
                 keyboard->send(r, sizeof(r));
             }
         }
+        if (plugged && keyboard) keyboard->light();
         // an edge interrupt does not come again for what is left
         if (full) timer->setTimeoutMS(1);
         return from;
@@ -454,8 +471,8 @@ class AnathemaPS2 : public IOService {
                 IOLog("AnathemaPS2: set up again: keyboard %d, mouse %d (id %d), try %u\n", kbd, mouse, packets.id, tries + 1);
             down = false;
             full = 0;
-            if (keyboard) keyboard->refused = 0;
             listen(true);
+            if (keyboard) keyboard->light();
             if (again) tries++; else tries = 0;
             timer->setTimeoutMS(kPollMs);
             return;
@@ -474,6 +491,7 @@ public:
         IOLockUnlock(portLock);
         return false;
     }
+    bool later() const { return !over && (down || asleep); }
     void leave() {
         const bool more = kept.n != 0;                      // what came meanwhile: no interrupt will tell of it
         if (more && !over && !asleep) timer->setTimeoutMS(1);
@@ -585,5 +603,6 @@ public:
 OSDefineMetaClassAndStructors(AnathemaPS2, IOService)
 
 bool AnathemaPS2HID::reach() { return owner->reach(); }
+bool AnathemaPS2HID::later() { return owner->later(); }
 void AnathemaPS2HID::leave() { owner->leave(); }
 void AnathemaPS2HID::free() { OSSafeReleaseNULL(owner); IOHIDDevice::free(); }
