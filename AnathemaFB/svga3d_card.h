@@ -514,7 +514,7 @@ template <class Os> struct S3Make {
 			m.qualityLevel = s->samples > 1 ? SVGA3D_MS_QUALITY_FULL : SVGA3D_MS_QUALITY_NONE;
 			m.autogenFilter = SVGA3D_TEX_FILTER_NONE;
 			m.size.width = s->width; m.size.height = s->height; m.size.depth = s->depth;
-			m.arraySize = s->array_size > 1 || (s->flags & SVGA3D_SURFACE_ARRAY) ? s->array_size : 0;
+			m.arraySize = s->array_size;                 // 1 for what is no array: VMware refuses 0 in this command
 			m.bufferByteStride = s->byte_stride;
 			ok = c.one(SVGA_3D_CMD_DEFINE_GB_SURFACE_V4, m, number);
 		} else if (what == S3_BIND_SURFACE) { SVGA3dCmdBindGBSurface m = { o->id, o->bo->id }; ok = c.one(SVGA_3D_CMD_BIND_GB_SURFACE, m, number); }

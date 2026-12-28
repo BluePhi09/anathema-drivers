@@ -206,7 +206,7 @@ struct Fake {
 			for (auto &s : surface) if (s.second == c.mobid) return no(cmd, "a surface still has it");
 			for (auto &x : ctx) { if (x.second.mob == c.mobid) return no(cmd, "a context still has it"); for (auto &t : x.second.table) if (t.second == c.mobid) return no(cmd, "a table of a context"); }
 			return mob.erase(c.mobid) || no(cmd, "number"); }
-		case SVGA_3D_CMD_DEFINE_GB_SURFACE_V4: { IS(SVGA3dCmdDefineGBSurface_v4);
+		case SVGA_3D_CMD_DEFINE_GB_SURFACE_V4: { IS(SVGA3dCmdDefineGBSurface_v4); if (!c.arraySize) { bad("a surface without a layer: VMware refuses it"); return false; }
 			if (surface.count(c.sid) || (uint64_t)c.sid * 64 >= table[SVGA_OTABLE_SURFACE].bytes) return no(cmd, "number");
 			surface[c.sid] = ~0u; return true; }
 		case SVGA_3D_CMD_BIND_GB_SURFACE: { IS(SVGA3dCmdBindGBSurface); if (!surface.count(c.sid) || !mob.count(c.mobid)) return no(cmd, "number"); surface[c.sid] = c.mobid; return true; }
