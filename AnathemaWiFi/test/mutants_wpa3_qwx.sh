@@ -15,7 +15,7 @@ run() {         # FILE that has changed; 2: it does not compile
 	*) (cd "$t" && nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$d/inc" -Isrc/crypto -Isrc/qwx \
 			test/host/test_wpa3_qwx.cpp $OBJS -o "$d/m") 2> "$d/err" || return 2 ;;
 	esac
-	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" "$d/m" > "$d/out" 2>&1 || return 1
+	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" nice -n 39 "$d/m" > "$d/out" 2>&1 || return 1
 }
 for f in $Q $B; do run "$f" || { echo "mutants_wpa3_qwx: the unchanged driver fails"; tail -3 "$d/err" "$d/out"; exit 1; }; done
 try() {         # FILE, WHAT, the text, what it becomes
