@@ -203,6 +203,7 @@ public:
     bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
@@ -1647,6 +1648,11 @@ IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
         workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaEM::sleepGated), this);
     asleep = state == 0;
     return IOPMAckImplied;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaEM::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaEM::getHardwareAddress(IOEthernetAddress *addr) {

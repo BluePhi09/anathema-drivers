@@ -6,7 +6,8 @@ set -e; cd "$(dirname "$0")"; t=$1; shift; S=${SRC:-../src/AnxWiFiController.cpp
 body() { awk -v f="AnxWiFiController::$1(" 'index($0, f) && !/^\t/ {on=1} on {print} on && /^}/ {n++; exit} END {exit !n}' "$S"; }
 build() {
 	{ body stopScan; body onScanDone; body backLook; body backMove; body postJoinFailure; body onLink; body lqmStart; body lqmTick
-	  body reqScan; body reqScanAbort; body reqAssociate; body reqLeave; } > "$t/back.inc"
+	  body reqScan; body reqScanAbort; body reqAssociate; body reqLeave
+	  body setStationMac; body giveStationMac; } > "$t/back.inc"
 	cp "$H" "$t/anx_back_to_strong.h"
 	sed -n "s/.*case kEvqFatal: \(.*\) ALOG(.*/#define FATAL \1 onLink(kLinkDown, e)/p" "$S" > "$t/fatal.inc"
 	${CXX:-clang++} -std=gnu++17 -Wall -Wno-unused -Werror "$@" -I"$t" -I../include -I../../AnathemaWiFi/include test_back.cpp -o "$t/test_back"
@@ -54,6 +55,8 @@ a waiting scan waits for ever for a lost look|S|s/\t\tif \(scanActive && scanWai
 a lost look blocks all others|S|s/if \(iface && looking && uptimeMs\(\)/if (false && uptimeMs()/
 a join gives up at a look not yet begun|S|s/i < 20 && r == kWiFiErrBusy/i < 0 \&\& r == kWiFiErrBusy/
 a loss leaves the look running|S|s/\t\tif \(looking\)\n\t\t\tbe->abortScan\(\);[^\n]*\n//
+a new address leaves the old link up|S|s/\t\t\tbe->disconnect\(3\);\n\t\t\}\n\t\treturn kIOReturnSuccess;/\t\t}\n\t\treturn kIOReturnSuccess;/
+a join does not wait for the address|S|s/if \(int e = giveStationMac\(\)\)/if (int e = 0)/;s/if \(phase == kIdle\)\n\t\tstationMac.give\(be\);//
 the scans of macOS never count|S|s/if \(back.ended\(false, uptimeMs\(\)\)\)/if (false)/
 M
 	[ $bad = 0 ] && echo "back: $n of $n mutants caught"; exit $bad

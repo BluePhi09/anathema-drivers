@@ -74,7 +74,9 @@ public:
     bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
+    IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
     IOReturn setMulticastMode(bool active) override;
     IOReturn setMulticastList(IOEthernetAddress *addrs, UInt32 count) override;
@@ -619,8 +621,20 @@ IOReturn AnathemaMSK::setPowerState(unsigned long state, IOService *) {
     return IOPMAckImplied;
 }
 
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaMSK::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
+}
+
 IOReturn AnathemaMSK::getHardwareAddress(IOEthernetAddress *addr) {
     memcpy(addr->bytes, sc_if.sk_enaddr, ETHER_ADDR_LEN);
+    return kIOReturnSuccess;
+}
+
+/* msk_init_yukon() writes the address at each start; a running card gets it at once */
+IOReturn AnathemaMSK::setHardwareAddress(const IOEthernetAddress *addr) {
+    memcpy(sc_if.sk_enaddr, addr->bytes, ETHER_ADDR_LEN);
+    if (sc_if.if_flags & IFF_RUNNING) msk_set_lladdr(&sc_if);
     return kIOReturnSuccess;
 }
 
