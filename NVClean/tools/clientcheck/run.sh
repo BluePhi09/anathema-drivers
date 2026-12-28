@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh NVC_WORK [-v]: builds and runs pipecheck (pipecheck.cpp), copycheck (copycheck.cpp) and clientcheck (clientcheck.cpp). GPUCLIENT=file tests another gpuclient.cpp. SAN=1: with
-# the address and undefined-behaviour sanitizers, on larger stacks. FAMILY=turing or ampere: the model is such a card.
+# the address and undefined-behaviour sanitizers, on larger stacks. FAMILY=turing, ampere or ada: the model is such a card.
 # USERMEM=1: with BO_FROM_USER, as AnathemaHSW builds it
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd); W=$1; O=${OUT:-$W/out/clientcheck${SAN:+-san}}; mkdir -p "$O/inc/mach"
