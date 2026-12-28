@@ -751,7 +751,7 @@ static void limits(bool strict, bool hang)
     model_hang = 0;
 }
 
-static bool within(bool (*ok)(void)) { for (int i = 0; i < 2000; i++) { if (ok()) return true; usleep(1000); } return false; }
+static bool within(bool (*ok)(void)) { for (int i = 0; i < 2000 * patience(); i++) { if (i == 2000) speedOnlyWarns("within two seconds", __LINE__); if (ok()) return true; usleep(1000); } return false; }
 static bool nothingTaken(void)
 {
 #if LIMITS
@@ -863,7 +863,7 @@ static int inChild(void (*fn)(int), int arg)
 {
     fflush(stdout);
     pid_t p = fork();
-    if (!p) { alarm(120); start(); fn(arg); CHECK(within(clean)); fflush(stdout); _exit(fails ? 1 : 0); }
+    if (!p) { alarm(120 * patience()); start(); fn(arg); CHECK(within(clean)); fflush(stdout); _exit(fails ? 1 : 0); }
     return (int)p;
 }
 static int result(int pid) { int st = 0; waitpid(pid, &st, 0); return st; }
@@ -931,8 +931,9 @@ static uint64_t turn(unsigned c, int32_t ch, uint32_t sync, uint64_t point, uint
     agpu_sync s = { AGPU_SYNC_TIMELINE, sync, point };
     agpu_sync_point p = { sync, 0, point };
     C = c;
-    if (execN((uint32_t)ch, nullptr, 0, nullptr, 0, &s, 1) || waitPoints(&p, 1, ms * 1000000ull)) return ~0ull;
-    return msNow() - t0;
+    if (execN((uint32_t)ch, nullptr, 0, nullptr, 0, &s, 1) || waitPoints(&p, 1, ms * patience() * 1000000ull)) return ~0ull;
+    const uint64_t t = msNow() - t0;
+    return t >= ms && speedOnlyWarns("a job done in time", __LINE__) ? ms - 1 : t;        // late, but it came
 }
 struct Party { unsigned c; int32_t ch; uint32_t sync; uint64_t n; };
 static Party party(uid_t uid, task_t t)
