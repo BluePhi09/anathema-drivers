@@ -189,6 +189,7 @@ public:
 	Rtw89Backend(IOPCIDevice *p, WiFiBackendClient *c, const struct rtw89_card *k = &rtw89_cards[0]) : pci(p), client(c), card(k) { bzero(&wpa, sizeof wpa); }
 	~Rtw89Backend() override;
 	bool attach();
+	bool protects = ANX_RTW_PROTECTS;	/* before attach() */
 
 	int powerOn() override;
 	void powerOff() override;
@@ -678,7 +679,7 @@ int Rtw89Backend::sendEapol(const uint8_t *eapol, size_t len)
 
 bool Rtw89Backend::attach()
 {
-	w3.allow(ANX_RTW_PROTECTS);
+	w3.allow(protects);
 	evLock = IOLockAlloc();
 	txLock = IOLockAlloc();
 	pushLock = IOLockAlloc();

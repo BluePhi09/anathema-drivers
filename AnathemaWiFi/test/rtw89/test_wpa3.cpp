@@ -6,8 +6,13 @@
  */
 #include "../host/kit.h"
 #include "../host/wpa3_ap.h"
+#ifdef CARD_RTW88		/* the Wi-Fi 5 cards: the same backend compiled again, on ../rtw88/wpa3_card.c */
+#include "../../src/rtw88/Rtw88Backend.cpp"
+#define BACKEND Rtw88Backend
+#else
 #include "../../src/rtw89/Rtw89Backend.cpp"
 #define BACKEND Rtw89Backend
+#endif
 #include "../host/wpa3_cases.h"
 #ifdef CARD_8852A
 enum { DEVICE = 0x8852 };
@@ -23,6 +28,9 @@ extern uint64_t (*host_clock)(void); extern void (*host_on_worker_sleep)(void); 
 int card_begin(void); void card_anew(void); void card_time(unsigned n); void card_on_sleep(void (*)(void)); void card_hears(const uint8_t *f, unsigned len, bool dec);
 unsigned card_ies(const uint8_t **); void card_events(const struct rtw_sta_events *e, void *ctx);
 extern int host_mem_fail; extern __thread bool host_mem_spare;
+#ifdef CARD_RTW88
+unsigned card_channel(void); unsigned card_device(void); unsigned card_faults(void); void card_pull(bool out); extern bool card_failed;
+#endif
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
@@ -51,7 +59,12 @@ static void rigNetwork()
 	s.valid = true;
 	memcpy(s.r.bssid, AP.mac, 6);
 	memcpy(s.r.ssid, "net", 3); s.r.ssidLen = 3;
-	s.r.channel = 36; s.r.band = kWiFiBand5GHz; s.r.rssi = -50; s.r.security = kWiFiSecWPA2PSK; s.r.beaconInterval = 100; s.r.capability = 0x11;
+#ifdef CARD_RTW88
+	s.r.channel = (uint8_t)card_channel(); s.r.band = s.r.channel > 14 ? kWiFiBand5GHz : kWiFiBand2GHz;
+#else
+	s.r.channel = 36; s.r.band = kWiFiBand5GHz;
+#endif
+	 s.r.rssi = -50; s.r.security = kWiFiSecWPA2PSK; s.r.beaconInterval = 100; s.r.capability = 0x11;
 	Bytes r = AP.rsn() + AP.xe + AP.ies;
 	memcpy(s.ies, r.data(), r.size()); s.r.iesLen = (uint16_t)r.size();
 	s.seenAt = nowMs();
@@ -64,7 +77,12 @@ static void rigNew()
 {
 	if (!B0) {
 		static IOPCIDevice pci;
+#ifdef CARD_RTW88
+		for (const Card &c : cards) if (c.id == card_device()) B0 = new Rtw88Card(&pci, &CL, c);
+		KIT_CHECK(B0, "a card of the table");
+#else
 		B0 = new Rtw89Backend(&pci, &CL, rtw89_card_find(DEVICE));
+#endif
 		KIT_CHECK(B0->attach(), "attach");
 		card_events(&staEvents, B0);
 		kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
@@ -83,11 +101,40 @@ static void rigNew()
 	B0->startAnew = false; B0->up = true; B0->events = 0;
 }
 
+#ifdef CARD_RTW88
+/* the card hands up frames whose check value is wrong and marks them (RCR has "accept ICV errors" set). One of them, with a high packet
+ * number, must neither be taken nor shut out what comes after it */
+static uint64_t replayed() { struct rtw_sta_state st; rtw_sta_get(&st); return st.rx_replayed; }
+static void unverified(const char *name, int akm, Net net)
+{
+	static const uint8_t wrong[16] = { 1 };
+	begin(name, false, net, 0, akm);
+	T(go() == kWiFiOK && joined(), "no join: %s", kitLastLog);
+	const uint64_t was = rigDropped(), old = replayed();
+	Bytes d = AP.frame(0x08, B({ 0x50, 0xc3, 0, 0x20, 0, 0, 0, 0 }) + B({ 0xaa, 0xaa, 3, 0, 0, 0, 8, 0 }) + Bytes(60, 5) + Bytes(8, 9), nullptr, 0x42);
+	card_failed = true; AP.to(d, true); card_failed = false;
+	run(50);
+	T(rigDropped() == was + 1, "a data frame that is not verified was taken");
+	lives("after a data frame that is not verified");
+	T(replayed() == old, "%llu good frames refused after it", (unsigned long long)(replayed() - old));
+	if (net) {
+		card_failed = true; AP.to(AP.sealed(0xc0, kBye7, AP.pn + 50, true, wrong), true); card_failed = false;
+		run(200); lives("after a farewell that is not verified");
+		AP.ours(0xc0, kBye7); run(200); T(!joined(), "a real farewell after it");
+	}
+	leave(); run(20);
+}
+#endif
+
 int main()
 {
 	kitQuiet = !getenv("LOUD");
 	if (!card_begin()) { puts("test_wpa3: not run (RTW89_FW not set)"); return 0; }
 	allWpa3();
+#ifdef CARD_RTW88
+	unverified("WPA3, an unverified frame", 8, kRequired); unverified("WPA2, an unverified frame", 2, kPlain);
+	what = "the card"; T(!card_faults(), "%u complaints", card_faults());
+#endif
 	printf(bad ? "test_wpa3: %d FAILED\n" : "test_wpa3: ok\n", bad);
 	fflush(stdout); _exit(bad != 0);
 }

@@ -10,15 +10,17 @@
 #include "../rtw89/Rtw89Backend.cpp"
 
 namespace {
-const struct Card { uint16_t id; const char *chip, *fw; } cards[] = {	/* as in rtw88_card.c */
-	{ 0xb821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin" }, { 0xc821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin" },
-	{ 0xb822, "Realtek RTL8822BE Wi-Fi 5", "rtw8822b_fw.bin" }, { 0xc822, "Realtek RTL8822CE Wi-Fi 5", "rtw8822c_fw.bin" },
-	{ 0xc82f, "Realtek RTL8822CE Wi-Fi 5", "rtw8822c_fw.bin" }, { 0xd723, "Realtek RTL8723DE Wi-Fi 4", "rtw8723d_fw.bin" },
+/* PROTECTS: protected management frames and WPA3 have run with this chip on our simulated cards (nobody has tried a real one). All of them
+ * encrypt data only: management frames are sealed, opened and checked by us. A row that says nothing gets WPA2 only */
+const struct Card { uint16_t id; const char *chip, *fw; bool protects; } cards[] = {	/* as in rtw88_card.c */
+	{ 0xb821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin", true }, { 0xc821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin", true },
+	{ 0xb822, "Realtek RTL8822BE Wi-Fi 5", "rtw8822b_fw.bin", true }, { 0xc822, "Realtek RTL8822CE Wi-Fi 5", "rtw8822c_fw.bin", true },
+	{ 0xc82f, "Realtek RTL8822CE Wi-Fi 5", "rtw8822c_fw.bin", true }, { 0xd723, "Realtek RTL8723DE Wi-Fi 4", "rtw8723d_fw.bin", true },
 };
 
 class Rtw88Card : public Rtw88Backend {
 public:
-	Rtw88Card(IOPCIDevice *p, WiFiBackendClient *c, const Card &k) : Rtw88Backend(p, c), card(k) {}
+	Rtw88Card(IOPCIDevice *p, WiFiBackendClient *c, const Card &k) : Rtw88Backend(p, c), card(k) { protects = k.protects; }
 	void getCapabilities(WiFiCapabilities *c) const override
 	{
 		Rtw88Backend::getCapabilities(c);
@@ -35,7 +37,7 @@ public:
 		WiFiCapabilities c;
 		getCapabilities(&c);
 		if (!was)
-			LOG("%s, %s: %s", c.chip, c.firmware, r ? "did not start" : "started");
+			LOG("%s, %s: %s%s", c.chip, c.firmware, r ? "did not start" : "started", card.protects ? "" : "; no WPA3 with this card yet");
 		return r;
 	}
 private:
