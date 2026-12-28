@@ -13,9 +13,10 @@
 /* XKG_NEW: every buffer is made as one that belongs to the program's address space (VM_ALWAYS_VALID, which is for buffers nobody shares, and
  * nobody can here). Then all work of the program holds all its buffers. Without it work holds only those the program names, and the
  * memory of another, unmapped and closed, goes to somebody else while the GPU still writes to it. */
+/* 0x52, WAIT_FENCES: at most XKG_FENCES of them. dma_fence_wait_any_timeout() has a record for each and trusts malloc to find room for all */
 enum { XKG_NO, XKG_YES, XKG_WAIT, XKG_FENCE, XKG_CTX, XKG_LIST, XKG_NEW };
 #define XKG_ALWAYS_VALID (1ull << 6)
-enum { XKG_ENTRIES = 128 * 1024, XKG_CHUNKS = 64, XKG_CHUNK_DWORDS = 1 << 20 };	/* the last two: xkpi_gate.c, command submission */
+enum { XKG_ENTRIES = 128 * 1024, XKG_FENCES = 64 * 1024, XKG_CHUNKS = 64, XKG_CHUNK_DWORDS = 1 << 20 };	/* the last two: xkpi_gate.c, command submission */
 
 struct xkg_rule { unsigned char nr, kind, off; };
 
@@ -102,6 +103,11 @@ xkg_check(unsigned int cmd, void *data, unsigned int size, unsigned long long no
 		if (t > now + slice) {
 			t = now + slice;
 			__builtin_memcpy((char *)data + r->off, &t, sizeof(t));
+		}
+		if (r->nr == 0x52) {
+			__builtin_memcpy(&what, (char *)data + 8, sizeof(what));	/* fence_count */
+			if (what > XKG_FENCES)
+				return (0);
 		}
 	} else if (r->kind == XKG_FENCE) {
 		if (size < r->off + sizeof(what))
