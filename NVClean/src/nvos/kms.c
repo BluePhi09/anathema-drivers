@@ -1316,7 +1316,11 @@ int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz)
     which = __sync_lock_test_and_set(&plug_which, 0);           /* before the questions: what comes meanwhile is for the next look */
     for (i = 0; i < n; i++) there[i] = (unsigned char)ask_display(displays[i], dyn);
     for (g = heads; g < heads + heads_n; g++)               /* a report is told once, and to whom it belongs only the look shows */
-        for (i = 0; i < n; i++) if (which & displays[i]) plug_told(&g->plug, (int)i, now_ms());
+        for (i = 0; i < n; i++) {
+            /* only so many are believed: a screen that is lit doesn't spend them on another one's restless plug */
+            if (!(which & displays[i]) || (heads_n > 1 && !g->dark && !g->plug.gone && g->plug.lit != (int)i)) continue;
+            plug_told(&g->plug, (int)i, now_ms());
+        }
     if (which) mk_log("display: reports about sockets 0x%x (%u in all)", which, plug_events);
     gone = hs->plug.gone;
     for (i = 0; i < n; i++) mine[i] = there[i] && !socket_taken(hs, (int)i);

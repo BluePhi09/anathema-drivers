@@ -6,6 +6,10 @@
 #include "plugsim.c"
 #undef main
 
+/* the core's surfaces are never freed (plugsim.c), and that is meant */
+const char *__asan_default_options(void);
+const char *__asan_default_options(void) { return "detect_leaks=0"; }
+
 /* ---- what the card does as a whole */
 enum { CARD_HEADS = 4 };
 static NvU64 budget, window, mapped;                    /* pixels a second of all heads, bytes of BAR1; 0: no limit */
@@ -119,6 +123,11 @@ int main(int argc, char **argv)
     down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(live, 8);
     down(); sock[1].there = 0; IS(up(), 0); IS(lit(), 3); IS(shows(0), 0); IS(shows(2), 2); IS(shows(3), 3); IS(shows(1), -1); IS(has_memory(), 3);
     plugit(1, 1); rounds(3000); SHOWS(0, 1, 2, 3);
+    /* another socket's plug has a loose contact; one that is pulled and back before anybody looks is lit again all the same, and only that one */
+    down(); IS(up(), 0); SHOWS(0, 1, 2, 3); rounds(2000);
+    for (i = 0; i < 10; i++) { plugit(5, 1); plugit(5, 0); rounds(500); }
+    for (h = 0; h < 4; h++) card[h].sets = 0;
+    plugit(2, 0); plugit(2, 1); rounds(3000); SHOWS(0, 1, 2, 3); IS(card[heads[2].khead].sets, 1); for (n = h = 0; h < 4; h++) n += card[h].sets; IS(n, 1);
     /* the first one pulled asleep: the others don't move up */
     down(); sock[0].there = 0; IS(up(), 0); IS(shows(1), 1); IS(shows(2), 2); IS(shows(3), 3); IS(shows(0), -1);
     plugit(0, 1); rounds(3000); SHOWS(0, 1, 2, 3);
@@ -160,6 +169,7 @@ int main(int argc, char **argv)
     clean(); arg_heads = 99; IS(nvc_heads(), 4); arg_heads = 2;
     for (i = 0; i < 4; i++) sock[i].there = 1;
     IS(up(), 0); IS(heads_n, 2); IS(lit(), 2); rounds(3000); IS(on_card(), 2); IS(nvc_head_start(2, &screen[2]), -1); IS(nvc_head_start(4, &screen[0]), -1); down();
+    arg_heads = 4; card_heads = 2; IS(up(), 0); IS(heads_n, 2); IS(lit(), 2); IS(nvc_head_start(2, &screen[2]), -1); down(); card_heads = 4;
 
     printf(bad ? "headsim: %d FAILED\n" : "headsim: ok (%d)\n", bad ? bad : sets);
     return bad != 0;

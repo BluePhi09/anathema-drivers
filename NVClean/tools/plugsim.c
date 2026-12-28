@@ -32,6 +32,7 @@ static struct NvKmsSize core_in;       /* what reached the modesetting core at t
 static struct NvKmsRect core_out;
 static volatile NvU32 mask, last_sw, last_dw, last_dh, on_heads;
 static void (*volatile cb)(const struct NvKmsKapiEvent *);
+static NvU32 card_heads = 4;
 static int (*set_hook)(const struct NvKmsKapiRequestedModeSetConfig *q);                  /* headsim.c: 0: turned down */
 static int (*map_hook)(const void *m, NvU64 size, int on);                                  /* headsim.c: 0: no room */
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
@@ -52,7 +53,7 @@ static struct NvKmsKapiDevice *f_dev(const struct NvKmsKapiAllocateDeviceParams 
 static void f_free(struct NvKmsKapiDevice *d) { (void)d; cb = NULL; mask = 0; freed++; }
 static NvBool f_grab(struct NvKmsKapiDevice *d) { (void)d; return 1; }
 static void f_rel(struct NvKmsKapiDevice *d) { (void)d; on_heads = 0; }
-static NvBool f_res(struct NvKmsKapiDevice *d, struct NvKmsKapiDeviceResourcesInfo *r) { (void)d; memset(r, 0, sizeof(*r)); r->numHeads = 4; r->caps.pitchAlignment = 256; r->caps.hasVideoMemory = 1; return 1; }
+static NvBool f_res(struct NvKmsKapiDevice *d, struct NvKmsKapiDeviceResourcesInfo *r) { (void)d; memset(r, 0, sizeof(*r)); r->numHeads = card_heads; r->caps.pitchAlignment = 256; r->caps.hasVideoMemory = 1; return 1; }
 static NvBool f_disps(struct NvKmsKapiDevice *d, NvU32 *n, NvKmsKapiDisplay *o) { int i; (void)d; for (i = 0; i < SOCKETS; i++) o[i] = 0x100u << i; *n = SOCKETS; return 1; }
 static NvBool f_static(struct NvKmsKapiDevice *d, NvKmsKapiDisplay x, struct NvKmsKapiStaticDisplayInfo *s) { (void)d; s->headMask = heads_of[which(x)]; return 1; }
 static NvBool f_conn(struct NvKmsKapiDevice *d, NvKmsKapiConnector x, struct NvKmsKapiConnectorInfo *s) { (void)d; (void)x; s->type = NVKMS_CONNECTOR_TYPE_HDMI; s->signalFormat = NVKMS_CONNECTOR_SIGNAL_FORMAT_TMDS; return 1; }
