@@ -9,7 +9,7 @@ M="-O1 -g -w -fsanitize=memory -fsanitize-recover=memory -fsanitize-memory-track
 echo 'int main(void) { return 0; }' > "$t/x.c"
 clang $M "$t/x.c" -o "$t/x" 2>/dev/null && "$t/x" || { echo "unset.sh: SKIPPED, this clang has no MemorySanitizer"; exit 0; }
 sh test/host/forward.sh "$t/inc"
-ws="src/crypto/sha1.c src/crypto/hmac.c src/crypto/aes.c src/crypto/key_wrap.c src/crypto/pkcs5_pbkdf2.c src/wpa/wpa.c"
+ws="src/crypto/sha1.c src/crypto/sha2.c src/crypto/hmac.c src/crypto/aes.c src/crypto/cmac.c src/crypto/ec_p256_m31.c src/crypto/key_wrap.c src/crypto/pkcs5_pbkdf2.c src/wpa/wpa.c src/wpa/pmf.c src/wpa/sae.c"
 objs() { local n=$1 o= f; shift; for f in "$@"; do clang $M -Isrc/crypto -Isrc/iwl -Isrc/mt76 -c $f -o "$t/$n-$(basename $f).o" || return 1; o="$o $t/$n-$(basename $f).o"; done; echo $o; }
 one() { # one TREE TEST OBJECTS...
 	local tree=$1 n=$2; shift 2
