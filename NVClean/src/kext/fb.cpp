@@ -882,16 +882,20 @@ void NVCleanFB::crcWatch(void *ctx)
 {
     NVCleanFB *fb = (NVCleanFB *)ctx;
     State *s = fb->s;
-    uint32_t was[3] = {}, v[3] = {};
+    uint32_t was[6] = {}, v[6] = {};        // three checksums, then the table they were sent with: place, name, known
     unsigned looks = 0;
     for (unsigned said = 0; !s->stopped && said < 4000;) {
         const bool plain = fb->drawsPlain() && !s->powerOff;
         IOSleep(plain ? 30 : 500);
         if (!plain) continue;
-        const int has = nvc_display_crc(v);
+        const int has = nvc_display_crc(v, v + 3);
         looks++;
-        if (!has || !memcmp(v, was, sizeof(v))) continue;
-        mk_log("crc: %08x %08x %08x (%x) after %u looks", v[0], v[1], v[2], has, looks);
+        if (!has || (!memcmp(v, was, 12) && (!v[5] || !memcmp(v, was, sizeof(v))))) continue;
+        char with[48];
+        if (!v[5]) snprintf(with, sizeof(with), "tables changing");
+        else if (v[3]) snprintf(with, sizeof(with), "table %08x in place %u", v[4], v[3]);
+        else snprintf(with, sizeof(with), "no table");
+        mk_log("crc: %08x %08x %08x (%x) after %u looks, %s", v[0], v[1], v[2], has, looks, with);
         memcpy(was, v, sizeof(v));
         looks = 0;
         said++;

@@ -558,7 +558,15 @@ static void take_surfaces(NvU32 w, NvU32 h, NvU32 pitch, struct NvKmsKapiSurface
 }
 
 static void *mock_va;                                   /* a picture without a card (nvc_mock) */
+static NvU64 mock_second, mock_flip_at;                  /* nvc_pipeflip on the mock card: a flip "happens" 16 ms after it was asked for */
 #include "olut.h"
+#include "mocklut.h"
+
+static struct NvKmsKapiRequestedModeSetConfig *olut_request(void)
+{
+    if (mock_va) return mock_request();
+    return kdev && flip_req && flip_req->headsMask ? flip_req : NULL;
+}
 
 /* Lights display on head with this mode and surface; without commit NVKMS only says whether it could. The request is left in req. */
 static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
@@ -721,7 +729,7 @@ static void mock_edid(nvc_display *out, NvU32 mm)
  * has no display engine: the harness shows the surface from the line logged here. The numbering began in the GPU
  * start (mock_gpu_start), so nvc_stop=N counts across both. */
 static nvc_timing mock_lit;                        /* the simulated monitor's own mode */
-static NvU64 mock_second, mock_flip_at;            /* nvc_pipeflip on the mock card: a flip "happens" 16 ms after it was asked for */
+
 
 int nvc_mock_display_start(nvc_display *out)
 {
@@ -804,6 +812,7 @@ int nvc_mock_display_start(nvc_display *out)
     out->shown.v = h; out->shown.v_sync_start = h + 3; out->shown.v_sync_end = h + 8; out->shown.v_total = h + 45;
     out->shown.pclk_hz = out->shown.h_total * out->shown.v_total * 60;
     mock_lit = out->shown;
+    mock_head_on(w, h, pitch, 60000);
     modes_tell(&out->mode, w, h, &out->shown);
     if (mk_boot_arg("nvc_mock_edid", 0)) mock_edid(out, (NvU32)mk_boot_arg("nvc_mock_edid", 0));
     out->va = mock_va;
@@ -1097,7 +1106,7 @@ int nvc_display_flip(int second)
 {
     struct NvKmsKapiModeSetReplyConfig *reply;
     int ok;
-    if (mock_va) { flip_test(); mock_flip_at = mk_now_ns(); return 0; }
+    if (mock_va) { flip_test(); mock_head.second = second; mock_flip_at = mk_now_ns(); return 0; }
     if (!nvc_display_second() || !(reply = mk_alloc(sizeof(*reply)))) return -1;
     mk_memset(reply, 0, sizeof(*reply));
     if (!plug_take()) { mk_free(reply, sizeof(*reply)); return -1; }
@@ -1459,6 +1468,7 @@ static void set_thread(void *arg)
         if (mk_boot_arg("nvc_mock_nomode", 0) == mhz / 1000) { DLOG("display: mock: no to %u mHz", mhz); goto tell; }
         d->shown = want->t;
         modes_tell(&d->mode, want->w, want->h, &d->shown);
+        mock_head_on(want->w, want->h, mock_head.pitch, mhz);
         DLOG("display: mock: %ux%u at %u mHz", want->w, want->h, mhz);
         rc = 0;
         goto tell;
@@ -1571,7 +1581,7 @@ static void display_stop(void)
 {
     panic_surf.va = NULL;
     mk_picture_off();
-    if (mock_va) { mk_unmap(mock_va); mock_va = NULL; }
+    if (mock_va) { olut_free(); mock_head.pitch = 0; mk_unmap(mock_va); mock_va = NULL; }
     if (!kdev) return;
     if (flip_req) { mk_free(flip_req, sizeof(*flip_req)); flip_req = NULL; }
     olut_free();

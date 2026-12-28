@@ -23,8 +23,14 @@ class CardColours {
         if (rc >= 0) shown = on;
         if (said < most) {
             said++;
+            uint32_t is[2] = {};
+            if (!rc) nvc_display_table(is);
+            char took[64];
+            if (rc) snprintf(took, sizeof(took), "%s", rc > 0 ? "kept for the next mode set" : "the card did not take it");
+            else if (is[0]) snprintf(took, sizeof(took), "request taken, table %08x in place %u", is[1], is[0]);
+            else snprintf(took, sizeof(took), "request taken, no table");
             mk_log("colours: %s: %s, black %04x %04x %04x, white %04x %04x %04x: %s", why, on ? "a table" : "plain", t.v[0][0], t.v[1][0], t.v[2][0],
-                   t.v[0][1023], t.v[1][1023], t.v[2][1023], rc == 0 ? "the card shows it" : rc > 0 ? "kept for the next mode set" : "the card did not take it");
+                   t.v[0][1023], t.v[1][1023], t.v[2][1023], took);
         }
     }
     static void watch(void *p)

@@ -311,8 +311,9 @@ int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be draw
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
 #define NVC_COLOURS 1024
-int nvc_display_crc(uint32_t v[3]);             /* olut.h: the head's checksums of a frame, for tests */
-int nvc_display_colours(const uint16_t *rgb);   /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: shown, 1: kept for the next mode set, -1: not taken */
+int nvc_display_crc(uint32_t v[3], uint32_t is[3]);    /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
+int nvc_display_colours(const uint16_t *rgb);   /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
+void nvc_display_table(uint32_t is[2]);        /* olut.h: the table the card was told last: its place (1 to 4; 0: none) and its checksum */
 int nvc_display_flip_pending(void);
 void nvc_display_flip_forget(void);
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
