@@ -132,7 +132,7 @@ void IwlGen1Backend::listenRfKill()
 }
 
 /* iwm_intr, without the interrupt cause table: CSR_INT itself is read */
-bool IwlGen1Backend::legacyInterrupt()
+bool IwlGen1Backend::legacyInterrupt(int)
 {
 	if (!f8000)
 		return false;

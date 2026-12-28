@@ -355,6 +355,7 @@ public:
 			return;
 		irqOn = on;
 		__sync_synchronize();
+		stormOver();
 		irqHeld = false;
 		if (on)
 			irqMask(false);         /* also one that a sleep brought back, or a hold just before the switch */
@@ -478,7 +479,11 @@ public:
 	virtual bool readRfId();
 	/* where the 8000 family differs from everything newer (gen1/IwlGen8000.inc); these are the newer ones' answers */
 	virtual bool pre9000() const { return false; }  /* an 8 KiB BAR and no MSI-X */
-	virtual bool legacyInterrupt() { return false; } /* true: the causes were in CSR_INT, and are handled */
+	/* true: the causes were in CSR_INT, and are handled. COUNT: the messages that came, 0: a look without one */
+	virtual bool legacyInterrupt(int count) { return false; }
+	/* a card that interrupts without end and has no mask over its messages (the MSI-X cards: irqHeld) */
+	virtual bool stormTick() { return false; }      /* true: it is kept quiet, look again in a millisecond */
+	virtual void stormOver() {}                     /* irqOn has changed: the card may send messages again */
 	virtual void maskRfKill() { wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff); }
 	virtual void listenRfKill() { confMsix(0, MSIX_HW_INT_CAUSES_REG_RF_KILL); }
 	virtual void finishMacCtx(iwl_mac_ctx_cmd &) {}
@@ -1094,7 +1099,7 @@ bool IwlBackend::attach()
 		msixAt = 0;
 	if (irqIndex >= 0) {
 		irq = IOInterruptEventSource::interruptEventSource(target,
-		    [](OSObject *o, IOInterruptEventSource *, int) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, 0); },
+		    [](OSObject *o, IOInterruptEventSource *, int n) { ((AnxIwlTarget *)o)->be->interrupt(nullptr, n); },
 		    pci, irqIndex);
 		if (!irq || wl->addEventSource(irq) != kIOReturnSuccess) {
 			LOG("cannot use interrupt source %d: polling only", irqIndex);
@@ -1453,11 +1458,11 @@ void IwlBackend::rxHandle()
 	}
 }
 
-void IwlBackend::interrupt(IOInterruptEventSource *, int)
+void IwlBackend::interrupt(IOInterruptEventSource *, int count)
 {
 	if (inReset)
 		return;                         /* (the reset clears causes and masks) */
-	if (legacyInterrupt())
+	if (legacyInterrupt(count))
 		return;
 	uint32_t fh = rd(CSR_MSIX_FH_INT_CAUSES_AD), hw = rd(CSR_MSIX_HW_INT_CAUSES_AD);
 	if (irq)
@@ -1514,6 +1519,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 {
 	if (!up && !regs)
 		return;
+	bool storming = stormTick();
 	if (inReset || (asleep && !gate.busy())) {
 		/* next time */
 	} else if (!irq) {
@@ -1542,7 +1548,7 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 		irqSeen = n;
 		irqRelease();
 	}
-	t->setTimeoutMS(irq && !pollSoon ? 100 : 5);
+	t->setTimeoutMS(storming ? 1 : irq && !pollSoon ? 100 : 5);
 }
 
 /* does the card wait for somebody to see to a cause that is switched on? */
