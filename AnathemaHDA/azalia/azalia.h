@@ -474,7 +474,7 @@ extern "C" {
 #define			CORB_CD_SEPARATE	0x2
 #define			CORB_CD_LOC_OTHER	0x3
 #define		CORB_CD_PORT_OFFSET		30
-#define		CORB_CD_PORT_BITS		0x3
+#define		CORB_CD_PORT_BITS		0x3u
 #define		CORB_CD_PORT_MASK (CORB_CD_PORT_BITS << CORB_CD_PORT_OFFSET)
 #define		CORB_CD_PORT(x)	((x >> CORB_CD_PORT_OFFSET) & CORB_CD_PORT_BITS)
 #define			CORB_CD_JACK		0x0
@@ -579,6 +579,7 @@ typedef struct {
 		struct {	/* for PIN */
 			uint32_t cap;
 			uint32_t config;
+			uint32_t firmware;	/* Anathema: config before quirks */
 			int sequence;
 			int association;
 			int color;

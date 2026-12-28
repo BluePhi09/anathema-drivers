@@ -105,7 +105,7 @@ static int heardAt(int nid, int depth = 0)
 	else if (w.sel < w.c.size()) best = heardAt(w.c[w.sel], depth + 1);
 	if (best == kSilent) return best;
 	if (type == 4 && (!(w.ctl & 0x40) || ((w.pin & 0x10000) && !(w.eapd & 2)))) return kSilent;
-	if (w.w & 4) { int l = amp(w.out[0], w.ao), r = amp(w.out[1], w.ao); if (l == kSilent || r == kSilent) return kSilent; best += IOMin(l, r); }
+	if (w.w & 4) { int l = amp(w.out[0], w.ao), r = w.w & 1 ? amp(w.out[1], w.ao) : l; if (l == kSilent || r == kSilent) return kSilent; best += IOMin(l, r); }
 	return best;
 }
 // does pin reach this widget, on the way that is open

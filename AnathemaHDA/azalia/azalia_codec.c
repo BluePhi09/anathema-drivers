@@ -46,7 +46,7 @@ u_char	azalia_mixer_from_device_value(const codec_t *, nid_t, int, uint32_t );
 uint32_t azalia_mixer_to_device_value(const codec_t *, nid_t, int, u_char);
 
 void	azalia_devinfo_offon(mixer_devinfo_t *);
-void	azalia_pin_config_ov(widget_t *, int, int);
+void	azalia_pin_config_ov(widget_t *, uint32_t, int);
 void	azalia_ampcap_ov(widget_t *, int, int, int, int, int, int);
 int	azalia_gpio_unmute(codec_t *, int);
 
@@ -2584,7 +2584,7 @@ azalia_ampcap_ov(widget_t *w, int type, int offset, int steps, int size,
 }
 
 void
-azalia_pin_config_ov(widget_t *w, int mask, int val)
+azalia_pin_config_ov(widget_t *w, uint32_t mask, int val)
 {
 	int bits, offset;
 
@@ -2602,7 +2602,7 @@ azalia_pin_config_ov(widget_t *w, int mask, int val)
 	}
 	val &= bits;
 	w->d.pin.config &= ~(mask);
-	w->d.pin.config |= val << offset;
+	w->d.pin.config |= (uint32_t)val << offset;
 	if (mask == CORB_CD_DEVICE_MASK)
 		w->d.pin.device = val;
 }
