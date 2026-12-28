@@ -27,6 +27,7 @@ int main()
 	{ T t = line(0, 32768, 256, 1); CHECK(r.set(1, 256, 16, t.data()) && r.v[0][1023] == 32768 && r.v[2][1023] == 32768 && r.v[1][512] == r.v[2][512]); }   // one row for all
 	{ T t(768); for (int i = 0; i < 256; i++) { t[i] = 65535; t[256 + i] = 1; t[512 + i] = 30000; } CHECK(r.set(3, 256, 16, t.data()) && r.v[0][9] == 65535 && r.v[1][9] == 1 && r.v[2][9] == 30000); }
 	{ T t = line(0, 65535); t[128] += 200; CHECK(r.set(3, 256, 16, t.data()) && r.active); }   // under one step of 8 bits, but one of 10
+	{ T t = line(0, 1023); for (uint32_t i = 200; i < t.size(); i++) if (i % 256 > 200) t[i] = 5000; CHECK(r.set(3, 256, 10, t.data()) && r.v[0][1023] == 65535 && r.v[2][900] == 65535 && r.v[1][100] < 9000); }   // more than its depth holds: full, never round to dark
 	// refused, and nothing is changed
 	r.identity(); q = r; uint16_t two[2] = {0, 0};
 	for (uint32_t ch : {0u, 2u, 4u, ~0u}) CHECK(!r.set(ch, 2, 16, two));

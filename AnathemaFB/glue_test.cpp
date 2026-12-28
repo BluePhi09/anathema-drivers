@@ -115,7 +115,9 @@ struct IOFramebuffer : IOService {
 	IOReturn unregisterInterrupt(void *) { return kIOReturnBadArgument; }
 };
 static const char *const kIOFBGammaWidthKey = "IOFBGammaWidth", *const kIOFBGammaCountKey = "IOFBGammaCount";
-struct AnathemaFBColourScreen { static AnathemaFBColourScreen *make(void *, const char *) { static AnathemaFBColourScreen one; return noMemory ? nullptr : &one; } };
+struct AnaRamp; static int intelColour(FBHW *, const AnaRamp *, bool) { return 2; }
+struct AnathemaFBColourScreen { static AnathemaFBColourScreen *make(void *, const char *) { static AnathemaFBColourScreen one; return noMemory ? nullptr : &one; }
+	void hardware(int (*)(void *, const AnaRamp *, bool), void *) {} void again() {} };
 struct AnathemaFB : IOFramebuffer {
 	FBHW hw = {};
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;

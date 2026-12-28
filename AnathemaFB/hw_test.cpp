@@ -207,8 +207,10 @@ bool idSetPower(IDisp *d, bool on)
 }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
 bool idResume(IDisp *) { return true; }
+static void (*halfway)();          // while an output is set up: its clock runs already
 bool idSetMode(IDisp *d, IDState *s)
 {
+	if (halfway) { const bool was = d->on; d->on = true; halfway(); d->on = was; }
 	for (int i = 3; i; i--) setSizes[i] = setSizes[i - 1];
 	setSizes[0] = s->pipesrc;
 	if (!lightsUp(d)) return false;
@@ -1042,6 +1044,37 @@ static void testFlipRoom()
 	}
 }
 
+// macOS's colour table: with the output on, never while it is off, without a clock, or half set up; and the cursor goes through it too.
+// (One value in every entry: these registers don't know which entry was asked for. The table itself: intel_colour_test.cpp.)
+static FBHW *coloured; static int half;
+static void testColour()
+{
+	static AnaRamp t;
+	const uint16_t full[2] = {65535, 65535};
+	CHECK(t.set(1, 2, 16, full));
+	FBHW h;
+	up(&h);
+	CHECK(intelSetMode(&h, 0));
+	const uint32_t MODE = 0x4A480, DATA = 0x4A404, G = 1u << 30;
+	CHECK(intelColour(&h, nullptr, true) == IntelColour::kTaken && !reg(DATA) && !(reg(PLANE_CTL) & G));
+	intelCursorState(&h, 5, 5, true); CHECK(reg(CUR_CTL) == 0x27);
+	const uint32_t surf = reg(PLANE_SURF);
+	CHECK(intelColour(&h, &t, true) == IntelColour::kTaken && reg(DATA) == 0x3fffffff && reg(MODE) == 1 && reg(PLANE_CTL) & G && reg(PLANE_SURF) == surf);
+	CHECK(reg(CUR_CTL) == (0x27 | 1u << 26));
+	intelCursorState(&h, 6, 6, true); CHECK(reg(CUR_CTL) == (0x27 | 1u << 26)); intelCursorState(&h, 6, 6, false); CHECK(!reg(CUR_CTL));
+	reg(CLOCK) = 0; reg(DATA) = 7; CHECK(intelColour(&h, &t, true) == IntelColour::kLater && reg(DATA) == 7); reg(CLOCK) = 1;
+	coloured = &h; half = -1; halfway = [] { half = intelColour(coloured, &t, true); };
+	CHECK(intelSetMode(&h, 1)); halfway = nullptr;
+	CHECK(half == IntelColour::kLater && reg(DATA) == 7);
+	intelPower(&h, false); CHECK(intelColour(&h, &t, true) == IntelColour::kLater && reg(DATA) == 7);
+	intelPower(&h, true); CHECK(intelColour(&h, &t, true) == IntelColour::kTaken && reg(DATA) == 0x3fffffff);
+	CHECK(intelColour(&h, nullptr, true) == IntelColour::kTaken && !(reg(PLANE_CTL) & G) && reg(MODE) == 0);
+	CHECK(!reg(CUR_CTL) && intelColour(&h, &t, true) == IntelColour::kTaken && !reg(CUR_CTL));      // no cursor on: none switched on
+	CHECK(intelColour(&h, nullptr, true) == IntelColour::kTaken && !(reg(PLANE_CTL) & G) && reg(MODE) == 0);
+	intelStop(&h); intelFree(&h);
+	CHECK(intelColour(&h, &t, true) == IntelColour::kNever);
+}
+
 int main(int argc, char **argv)
 {
 	const int only = argc > 1 ? atoi(argv[1]) : 0;
@@ -1067,5 +1100,6 @@ int main(int argc, char **argv)
 	if (!only || only == 19) testManyModes();
 	if (!only || only == 21) testSharp();
 	if (!only || only == 20) testFlipRoom();
+	if (!only || only == 22) testColour();
 	printf("hw: ok\n");
 }

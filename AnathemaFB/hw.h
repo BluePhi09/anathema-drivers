@@ -158,6 +158,8 @@ bool intelStart(FBHW *h);          // EDID, mode list, cursor buffer
 bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
+struct AnaRamp;
+int intelColour(FBHW *h, const AnaRamp *t, bool all);      // macOS's colour table into the chip, null: none (IntelColour::kTaken...)
 void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
