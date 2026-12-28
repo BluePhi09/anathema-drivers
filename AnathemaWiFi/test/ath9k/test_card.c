@@ -401,6 +401,10 @@ static void test_before_keys(void)
 	rx_next = rx_got = rx_wrong = 0;
 	rtw_os_lock();
 	card_rx_as(f, clear_in(f, 0, 4000, false), 0x0b, 0, 1 | 0x10 | 23 << 8 | 1 << 18, false);
+	rtw_os_unlock();
+	card_time(20000);
+	OK(rx_got == 1 && !rx_wrong);			/* looked at before its repeat, which would hide the loss */
+	rtw_os_lock();
 	card_rx_as(f, clear_in(f, 0, 4000, true), 0x0b, 0, 0, false);
 	card_rx_as(f, clear_in(f, 1, 4001, false), 0x0b, 0, 1 | 0x10 | 5 << 8, false);
 	rtw_os_unlock();
