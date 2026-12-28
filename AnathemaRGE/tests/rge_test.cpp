@@ -169,7 +169,8 @@ static void faultTest(uint32_t rev) {
 		CHECK(waited < 2500000);
 		lines = tries = 0; sc.sc_card.pause = sc.sc_card.next = 0; sc.sc_goneSaid = 0;
 		for (int t = 0; t < 600; t++) { uint64_t w = waited; lines += rge_recover(&sc) != 0; tries += waited != w; }
-		CHECK(lines == 1 && tries > 5 && tries < 20);
+		if (tries < 35 || tries > 45) printf("  frozen (busy %d): %d tries in 10 minutes\n", busy, tries);
+		CHECK(lines == 1 && tries >= 35 && tries <= 45);	/* pauses of 1, 2, 4, 8 and then 16 s: 40 */
 		frozen = 0; CHECK(rge_init(&sc) == 0 && sc.sc_running); sc.sc_card.pause = 0; sc.sc_goneSaid = 0;
 	}
 	/* a bus error that never clears: set up again once at once, then after pauses */
