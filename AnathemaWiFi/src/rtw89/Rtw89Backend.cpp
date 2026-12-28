@@ -963,6 +963,13 @@ int Rtw89Backend::doScan(const WiFiScanRequest &q)
 	return got & EV_SCAN_DONE ? wifiErr(scanError == -125 ? 0 : scanError) : got ? kWiFiErrIO : kWiFiErrTimeout;
 }
 
+/* WPA3 needs SAE and protected management frames, which this station code has for no Realtek card: the RTL8723BE and the other
+ * Wi-Fi 4 and 5 cards check neither in hardware (rtw88 leaves BIP to its host). A network with WPA2 beside WPA3 is joined with WPA2 */
+static bool onlyWPA3(uint32_t sec)
+{
+	return (sec & kWiFiSecWPA3SAE) && !(sec & kWiFiSecWPA2PSK);
+}
+
 const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 {
 	const Bss *best = nullptr;
@@ -972,7 +979,9 @@ const Bss *Rtw89Backend::findBss(const WiFiJoinParams &p)
 			continue;
 		if (memcmp(p.bssid, zeroMac, 6) && memcmp(p.bssid, b.r.bssid, 6))
 			continue;
-		if (!best || b.r.rssi > best->r.rssi)
+		/* (of several access points of one name one that asks for WPA3 only is the last choice) */
+		if (!best || onlyWPA3(best->r.security) > onlyWPA3(b.r.security) ||
+		    (onlyWPA3(best->r.security) == onlyWPA3(b.r.security) && b.r.rssi > best->r.rssi))
 			best = &b;
 	}
 	return best;
@@ -1580,6 +1589,9 @@ void Rtw89Backend::ctlLoop()
 				    "an answer; %llu received, %llu dropped, %llu replayed; %llu beacons", cur->r.channel, s.width_mhz,
 				    s.signal, s.tx_rate_100k / 10, s.tx_rate_100k % 10, s.tx_ok + s.tx_fail, s.tx_fail, s.rx_frames,
 				    s.rx_dropped, s.rx_replayed, s.beacons);
+				if (s.rx_dropped + s.rx_replayed)
+					LOG("so far %llu frames received, %llu not taken: %u sent twice, %llu replayed, %u unencrypted, %u in pieces, %u ahead of the keys",
+					    s.rx_frames, s.rx_dropped + s.rx_replayed, s.rx_twice, s.rx_replayed, s.rx_clear, s.rx_pieces, s.rx_early);
 			}
 			rtw_sta_poll();                 /* (a firmware found dead is an EV_FW_ERROR: next time round) */
 			if (rtw_sta_numbers_lost() && linkState == kLinkUp) {
@@ -1766,6 +1778,10 @@ void Rtw89Backend::getStats(WiFiStats *out) const
 	*out = stats;
 	out->txErrors += s.tx_fail;
 	out->rxDropped += s.rx_dropped + s.rx_replayed + notesLost;
+	out->dropTwice += s.rx_twice;
+	out->dropReplayed += (uint32_t)s.rx_replayed;
+	out->dropClear += s.rx_clear;
+	out->dropPieces += s.rx_pieces;
 }
 
 } /* namespace */

@@ -17,7 +17,8 @@ void rtw_os_log(const char *f, ...) { }
 
 static const struct { const char *name; int id; u32 size, ldo, on; } chips[] = {
 	{ "8821c", RTW_CHIP_TYPE_8821C, 512, 0x34, 1u << 31 }, { "8822b", RTW_CHIP_TYPE_8822B, 1024, 0x34, 1u << 31 },
-	{ "8822c", RTW_CHIP_TYPE_8822C, 512, 0x28, 1u << 8 }, { "8723d", RTW_CHIP_TYPE_8723D, 512, 0x34, 1u << 31 } }, *C;
+	{ "8822c", RTW_CHIP_TYPE_8822C, 512, 0x28, 1u << 8 }, { "8723d", RTW_CHIP_TYPE_8723D, 512, 0x34, 1u << 31 },
+	{ "8723b", RTW_CHIP_TYPE_8723B, 512, 0x34, 1u << 31 } }, *C;
 #define OTHER 0x05a40000u		/* bits 18 to 30 of the command register: must stay */
 #define LDO 0x35630012u			/* other fields next to the voltage: must stay */
 static u8 fuse[1024];
@@ -73,7 +74,7 @@ int main(void)
 	d.hci.ops = &ho; d.chip = &ci; ci.ops = &co;
 	for (C = chips; C < chips + ARRAY_SIZE(chips); C++) {
 		unsigned good = 0, failed = 0; u8 b;
-		ci.id = C->id; d.efuse.physical_size = C->size; co.efuse_grant = C->id == RTW_CHIP_TYPE_8723D ? grant : NULL;
+		ci.id = C->id; d.efuse.physical_size = C->size; co.efuse_grant = C->id == RTW_CHIP_TYPE_8723D || C->id == RTW_CHIP_TYPE_8723B ? grant : NULL;
 		seed = 1; for (u32 i = 0; i < C->size; i++) fuse[i] = (u8)rnd();
 		burnt = spoilt = hot = odd = 0; gone = false;
 		/* right answers: all the bytes, one after the other and singly, right after each other */

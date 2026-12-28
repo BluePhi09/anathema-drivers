@@ -6,7 +6,7 @@ set -e; cd "$(dirname "$0")"; t=$1; shift; S=${SRC:-../src/AnxWiFiController.cpp
 body() { awk -v f="AnxWiFiController::$1(" 'index($0, f) && !/^\t/ {on=1} on {print} on && /^}/ {n++; exit} END {exit !n}' "$S"; }
 build() {
 	{ body stopScan; body onScanDone; body backLook; body backMove; body postJoinFailure; body onLink; body lqmStart; body lqmTick
-	  body reqScan; body reqScanAbort; body reqAssociate; body reqLeave; } > "$t/back.inc"
+	  body reqScan; body reqScanAbort; body joinBegins; body giveStationMac; body reqAssociate; body reqLeave; } > "$t/back.inc"
 	cp "$H" "$t/anx_back_to_strong.h"
 	sed -n "s/.*case kEvqFatal: \(.*\) ALOG(.*/#define FATAL \1 onLink(kLinkDown, e)/p" "$S" > "$t/fatal.inc"
 	${CXX:-clang++} -std=gnu++17 -Wall -Wno-unused -Werror "$@" -I"$t" -I../include -I../../AnathemaWiFi/include test_back.cpp -o "$t/test_back"

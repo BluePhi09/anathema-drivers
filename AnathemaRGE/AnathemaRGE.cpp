@@ -586,9 +586,9 @@ fail:
 void AnathemaRGE::quiesce() {
     if (sc.rge_regs && touched && !asleep) rge_stop(&sc);
     anaPCIQuiet(pci);
-    uint16_t cmd = pci->configRead16(kIOPCIConfigCommand), st = 0;
+    uint16_t cmd = anaPCIRead16(pci, kIOPCIConfigCommand), st = 0;
     if (sc.sc_pcie_off)
-        for (int i = 0; i < 100 && cmd != 0xffff && ((st = pci->configRead16(sc.sc_pcie_off + 0x0a)) & 0x20); i++) IOSleep(1);
+        for (int i = 0; i < 100 && cmd != 0xffff && ((st = anaPCIRead16(pci, sc.sc_pcie_off + 0x0a)) & 0x20); i++) IOSleep(1);
     if (cmd != 0xffff && ((cmd & kIOPCICommandBusLead) || (st & 0x20)))
         LOG("the card is still using the bus (command 0x%04x, status 0x%04x)", cmd, st);
 }

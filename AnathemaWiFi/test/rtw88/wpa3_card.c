@@ -1,7 +1,7 @@
 /*
  * wpa3_card.c: the made-up Wi-Fi 5 card of test_card.c for test/rtw89/test_wpa3.cpp: Realtek's own code runs above it, the test hands it
  * frames from the air and hears what it sends. Frames pass through the rings and descriptors as in a real card; time is the test's.
- * CHIP=8821c 8822b 8822c 8723d, RTW88_FW=directory with the firmware.
+ * CHIP=8821c 8822b 8822c 8723d 8723b, RTW88_FW=directory with the firmware.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */

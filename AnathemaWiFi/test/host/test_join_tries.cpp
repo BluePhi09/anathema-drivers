@@ -170,6 +170,22 @@ int main()
 		T(o.r && o.ms <= 600 + 100, "went on for %u ms", o.ms); T(o.known, "the access point is forgotten though it was not asked for long");
 	}
 	{ Air a; a.loseAuth = 5; a.order = 4; a.orderAt = 100000000; run("macOS looks around meanwhile", a); T(air.joined, "gave up for a scan"); }
+#ifdef REALTEK
+	/* no Realtek card does WPA3 here: a network with WPA3 alone is refused at once, one with both is joined, and of two access points the one that can be had */
+	static const uint32_t kAsks[3] = { kWiFiSecWPA3SAE, kWiFiSecWPA3SAE | kWiFiSecWPA2PSK, kWiFiSecWPA2PSK };
+	for (int k = 0; k < 4; k++) {
+		air = {}; what = "WPA3"; b->up = true; memset(b->bss, 0, 2 * sizeof(Bss));
+		for (int i = 0; i < (k == 3 ? 2 : 1); i++) {
+			auto &r = b->bss[i].r; b->bss[i].valid = true; b->bss[i].seenAt = nowMs(); memcpy(r.bssid, "\x0a\xaa\xaa\xaa\xaa\xaa", 6); r.bssid[5] = (uint8_t)i;
+			r.ssidLen = 4; memcpy(r.ssid, "home", 4); r.channel = 11; r.rssi = (int8_t)(-40 - 20 * i); r.beaconInterval = 100; r.security = kAsks[k == 3 ? 2 * i : k];
+		}
+		WiFiJoinParams p; bzero(&p, sizeof p); p.ssidLen = 4; memcpy(p.ssid, "home", 4); p.security = kWiFiSecWPA2PSK; p.flags = kJoinExternalSupplicant;
+		kitOnSleep = tick; int r = b->doJoin(p); kitOnSleep = nullptr;
+		if (!k) T(r == kWiFiErrUnsupported && !air.auths, "a WPA3 network: result %d, asked %d times", r, air.auths);
+		else T(!r && air.joined && (k != 3 || b->cur->r.bssid[5] == 1), "case %d: result %d, joined %d, access point %d", k, r, air.joined, b->cur->r.bssid[5]);
+	}
+	puts("  WPA3 alone refused, WPA2 beside it joined");
+#endif
 	printf(jtBad ? "%d FAILED\n" : "test_join_tries: ok\n", jtBad);
 	return jtBad != 0;
 }

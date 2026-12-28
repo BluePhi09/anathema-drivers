@@ -19,6 +19,7 @@
 #include "../../shared/start_again.h"
 #include "../../shared/anx_off.h"
 #include "../../shared/pci_quiet.h"
+#include "../../shared/pci_again.h"
 
 using namespace anxwifi;
 
@@ -80,6 +81,13 @@ void AnxWiFiBus::handleClose(IOService *forClient, IOOptionBits)
 bool AnxWiFiBus::handleIsOpen(const IOService *forClient) const
 {
 	return forClient ? user[0] == forClient || user[1] == forClient : user[0] || user[1];
+}
+
+/* unloaded by hand: the next load must find the card (shared/pci_again.h) */
+void AnxWiFiBus::detach(IOService *provider)
+{
+	IOService::detach(provider);
+	anaPCIAgain(this, provider);
 }
 
 void AnxWiFiBus::free()
@@ -391,6 +399,7 @@ bool AnxWiFiController::start(IOService *provider)
 		}
 	}
 	be->getCapabilities(&caps);
+	stationMac.begin(caps.mac);
 	ALOG("backend %s: %s, firmware %s, MAC %02x:%02x:%02x:%02x:%02x:%02x", useMock ? "mock" : "intel", caps.chip,
 	    caps.firmware, caps.mac[0], caps.mac[1], caps.mac[2], caps.mac[3], caps.mac[4], caps.mac[5]);
 	setProperty("IOVendor", "Anathema");
@@ -882,11 +891,29 @@ void AnxWiFiController::postJoinFailure(uint16_t status, int linkDownReason)
 	iface->post(kEvConnectComplete, &c, sizeof c);
 }
 
+/* The card's driver leaves a network in its own thread: what it says about that can come after macOS has asked for the next
+ * one, and is no answer to it. (It was taken for one: macOS heard "failed" while the card joined, and so with every join after.) */
+void AnxWiFiController::joinBegins()
+{
+	oldLink = backendLink != kLinkDown;
+	sent211 = false;
+	leaving = false;
+	phase = kJoining;
+	joinTimer->setTimeoutMS(15000);   /* WCL gives us 17 s (03 §3.10) */
+}
+
 void AnxWiFiController::onLink(uint32_t state, int reason)
 {
 	ALOG("backend link state %u reason %d (phase %d)", state, reason, phase);
+	const bool old = oldLink;
+	backendLink = state;
+	oldLink = false;
 	if (!iface)
 		return;
+	if (state == kLinkDown && old) {
+		ALOG("that was the link before this join: the join goes on");
+		return;
+	}
 	if (state == kLinkDown) {
 		if (moving && phase == kConnected)
 			reason = 4;     /* 802.11: inactivity, what the card reports for lost beacons */
@@ -1094,6 +1121,7 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 	} else {
 		p.security = kWiFiSecOpen;
 	}
+	giveStationMac();
 	int r = be->join(p);
 	ALOG("test hook: join \"%.*s\" (%s) -> %d", (int)sl, testJoinArg, colon ? "WPA2-PSK" : "open", r);
 	/* the backend has its own copy: drop the passphrase from the boot-arg buffer and this frame */
@@ -1104,11 +1132,8 @@ void AnxWiFiController::testJoin(IOTimerEventSource *)
 	bzero(joinBssid, 6);
 	joinSecured = p.security != kWiFiSecOpen;
 	joinSAE = p.security == kWiFiSecWPA3SAE;
-	sent211 = false;
-	leaving = false;
 	testJoined = true;
-	phase = kJoining;
-	joinTimer->setTimeoutMS(15000);
+	joinBegins();
 }
 
 void AnxWiFiController::testLinkUpCall(void *self, void *)
@@ -1150,18 +1175,39 @@ IOReturn AnxWiFiController::setStationMac(const uint8_t *m)
 {
 	ALOG("SET_MAC_ADDRESS %02x:%02x:%02x:%02x:%02x:%02x", m[0], m[1], m[2], m[3], m[4], m[5]);
 	/* 06 §8.3: the family owns the station address and the driver must apply it */
-	memcpy(stationMac, m, 6);
-	if (!memcmp(m, caps.mac, 6))
-		return kIOReturnSuccess;
 	if (mockBackend) {
 		anxwifi_mock_set_mac(be, m);
 		return kIOReturnSuccess;
 	}
 	/* BACKEND-REQUESTS R1 */
-	int r = be->setMacAddress(m);
-	if (r != 0)
-		ALOG("backend could not take the new station MAC (%d); it keeps its current one", r);
+	int r = stationMac.ask(be, m);
+	if (r == kWiFiErrBusy) {
+		ALOG("the card is busy: it takes the address before the next scan or join");
+		if (phase == kConnected && !moving) {
+			/* macOS sends from the new address now, the access point knows the old one: end the link, macOS joins again */
+			moving = true;
+			movingMs = uptimeMs();
+			be->disconnect(3);
+		}
+		return kIOReturnSuccess;
+	}
+	if (r) {
+		ALOG("the card does not take the address (%d)", r);
+		stationMac.refused();
+		return r == kWiFiErrInval ? kAnxBadArgument : r == kWiFiErrUnsupported ? kAnxUnsupported : kAnxError;
+	}
 	return kIOReturnSuccess;
+}
+
+/* before a join: a scan just called off, or a link just given up, ends within a moment */
+int AnxWiFiController::giveStationMac()
+{
+	int r = stationMac.give(be);
+	for (int i = 0; i < 60 && r == kWiFiErrBusy; i++) {
+		IOSleep(5);
+		r = stationMac.give(be);
+	}
+	return r;
 }
 
 /* ---- controller-level requests (02 §3.1) ---------------------------------------------------------------- */
@@ -1435,6 +1481,8 @@ IOReturn AnxWiFiController::reqScan(const uint8_t *d)
 	if (q.ssidLen)
 		memcpy(q.ssid, name, q.ssidLen);
 	back.lead(&q, uptimeMs());
+	if (phase == kIdle)
+		stationMac.give(be);
 	int r = be->startScan(q);
 	scanWaits = r == kWiFiErrBusy && looking;
 	if (scanWaits)
@@ -1510,6 +1558,10 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 		be->abortScan();
 	back.cut();
 	leaving = false;
+	if (int e = giveStationMac()) {
+		ALOG("no join: the card does not take the station address (%d)", e);
+		return e == kWiFiErrBusy ? kAnxBusy : kAnxError;
+	}
 	int r = be->join(p);
 	for (int i = 0; i < 20 && r == kWiFiErrBusy && looking; i++) {  /* the card has not even begun our look yet */
 		IOSleep(5);
@@ -1526,9 +1578,7 @@ IOReturn AnxWiFiController::reqAssociate(const uint8_t *d)
 	joinNameLen = p.ssidLen;
 	joinSecured = p.security != kWiFiSecOpen;
 	joinSAE = p.security == kWiFiSecWPA3SAE;
-	sent211 = false;
-	phase = kJoining;
-	joinTimer->setTimeoutMS(15000);   /* WCL gives us 17 s (03 §3.10) */
+	joinBegins();
 	return kIOReturnSuccess;
 }
 

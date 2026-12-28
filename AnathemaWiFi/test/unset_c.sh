@@ -42,14 +42,14 @@ mutant() { # mutant CARD VARIANT FILE SED
 	(build "$t/m/AnathemaWiFi" $1) && one $1 $2 > "$t/said"; r=$?; cp "$3" "$t/m/AnathemaWiFi/$3"
 	[ $r != 0 ] && grep -q ^UNSET "$t/said" && echo "caught: $3: $4" || { echo "unset_c.sh: NOT caught ($r): $3: $4"; bad=1; }; }
 for c in ${ONLY:-ath9k ath10k rtw88 rtw89C rtw89A}; do
-	case $c in rtw89?) fw=$RTW89_FW v=-;; rtw88) fw=$RTW88_FW v="8821c 8822b 8822c 8723d";; ath10k) fw=$ATH10K_FW v="6174 6174old 6164 9377";; *) fw=none v=-;; esac
+	case $c in rtw89?) fw=$RTW89_FW v=-;; rtw88) fw=$RTW88_FW v="8821c 8822b 8822c 8723d 8723b";; ath10k) fw=$ATH10K_FW v="6174 6174old 6164 9377";; *) fw=none v=-;; esac
 	[ -n "$fw" ] || { echo "unset_c.sh: $c NOT TESTED, no firmware given"; continue; }
 	(build . $c) || { echo "unset_c.sh: $c does not build"; bad=1; continue; }
 	for x in $v; do one $c $x || bad=1; done
 	case $c in
 	ath10k)	mutant ath10k 6174 src/ath10k/athk/ath10k/htc.c '/memset(skb->data, 0, size);/d'
 		mutant ath10k 6174old src/ath10k/athk/ath10k/htt_tx.c '/^	ath10k_htt_tx_clear_tail(/d' ;;
-	rtw88)	mutant rtw88 8822c src/rtw88/linux/fw.c 's/skb_put_zero(skb_new, 1)/skb_put(skb_new, 1)/'
+	rtw88)	mutant rtw88 8822c src/rtw88/linux/fw.c 's/skb_put_zero(skb_new, n)/skb_put(skb_new, n)/'
 		mutant rtw88 8822c src/rtw88/linux/tx.c '/memset(skb->data, 0, sizeof(struct ieee80211_hdr_3addr));/d' ;;
 	esac
 done

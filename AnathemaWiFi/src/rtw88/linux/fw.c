@@ -1233,14 +1233,18 @@ static struct sk_buff *rtw_get_rsvd_page_skb(struct ieee80211_hw *hw,
 	struct rtw_vif *rtwvif;
 	struct sk_buff *skb_new;
 	struct cfg80211_ssid *ssid;
+	const struct rtw_chip_info *chip = ((struct rtw_dev *)hw->priv)->chip;
 	u16 tim_offset = 0;
 
 	if (rsvd_pkt->type == RSVD_DUMMY) {
-		skb_new = alloc_skb(1, GFP_KERNEL);
+		/* Anathema: it also goes to the beacon queue alone. One byte is no frame; the RTL8723BE gets what fills its page */
+		u32 n = chip->id == RTW_CHIP_TYPE_8723B ? chip->page_size - chip->tx_pkt_desc_sz : 1;
+
+		skb_new = alloc_skb(n, GFP_KERNEL);
 		if (!skb_new)
 			return NULL;
 
-		skb_put_zero(skb_new, 1);	/* Anathema: a used packet, the byte would be an older frame's */
+		skb_put_zero(skb_new, n);	/* Anathema: a used packet, the byte would be an older frame's */
 		return skb_new;
 	}
 

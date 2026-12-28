@@ -12,6 +12,7 @@
 #include "reg.h"
 #include "bf.h"
 #include "debug.h"
+#include "../rtw88_card.h"	/* ANX */
 #include "wow.h"
 #include "sar.h"
 
@@ -995,6 +996,7 @@ const struct ieee80211_ops rtw_ops = {
 	.get_antenna		= rtw_ops_get_antenna,
 	.reconfig_complete	= rtw_reconfig_complete,
 	.hw_scan		= rtw_ops_hw_scan,
+	.rfkill_poll		= rtw88_radio_switch,	/* ANX */
 	.cancel_hw_scan		= rtw_ops_cancel_hw_scan,
 	.link_sta_rc_update	= rtw_ops_sta_rc_update,
 	.set_sar_specs          = rtw_ops_set_sar_specs,
