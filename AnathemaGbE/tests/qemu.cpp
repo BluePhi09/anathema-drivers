@@ -70,7 +70,7 @@ extern "C" void test() {
     CHECK(base && base != 0xfffffff0u);
     pci(4);
     asm volatile("outw %0,%1" :: "a"((uint16_t)6), "d"((uint16_t)0xcfc)); // memory + bus master
-    GbeHardware hw{(volatile uint8_t *)base, id == 0x100e8086 ? kMac82540 : kMac82574};
+    GbeHardware hw{(volatile uint8_t *)base, id == 0x100e8086 ? kMac82540 : kMac82574, nullptr};
     print(hw.mac == kMac82540 ? "82540EM" : "82574L");
     hw.resetMac();
     uint8_t addr[6];

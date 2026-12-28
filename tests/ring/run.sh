@@ -3,8 +3,8 @@
 # The ring code of AnathemaBGE and AnathemaMSK with ring indices from the card's memory that no chip should write.
 cd "$(dirname "$0")/../.." || exit 1
 out=$(mktemp -d) bad=0
-mkdir -p "$out"/{IOKit,libkern,sys,machine}
-for h in IOKit/IOLib.h libkern/OSByteOrder.h libkern/OSAtomic.h machine/endian.h; do echo '#include "fakekit.h"' > "$out/$h"; done
+mkdir -p "$out"/{IOKit,libkern,sys,machine,mach}
+for h in IOKit/IOLib.h libkern/OSByteOrder.h libkern/OSAtomic.h machine/endian.h mach/mach_time.h; do echo '#include "fakekit.h"' > "$out/$h"; done
 echo '#include <errno.h>' > "$out/sys/errno.h"
 for d in "BGE bge brgphy" "MSK msk eephy"; do
 	set -- $d
