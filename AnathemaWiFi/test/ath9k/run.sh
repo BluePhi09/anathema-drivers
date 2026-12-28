@@ -13,7 +13,10 @@ card() {	# DIRECTORY, OPT, SAN
 	for f in src/rtw89/rtw89_lnx.c test/rtw89/os_host.c test/host/unset.c src/ath9k/ath9k_drv.c src/ath9k/ath9k_rate.c test/ath9k/test_card.c; do
 		nice -n 39 clang $F -c $f -o "$1/card/$(basename $f .c).o" &
 	done
-	for i in 1 2 3 4 5 6; do wait -n; done
+	for f in crypto/aes crypto/ccmp crypto/cmac crypto/sha2 wpa/pmf; do
+		nice -n 39 clang -g -w $2 $3 -Iinclude -Isrc/crypto -c src/$f.c -o "$1/card/wpa_${f#*/}.o" &
+	done
+	for i in 1 2 3 4 5 6 7 8 9 10 11; do wait -n; done
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/card/*.o $(ls "$1"/hal/*.o) -lpthread -o "$1/test_card"
 	ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 1200 $LOW "$1/test_card"
 }

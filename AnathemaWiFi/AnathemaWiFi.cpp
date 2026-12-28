@@ -32,6 +32,7 @@
 
 extern "C" {
 int anx_sysctl_register(const char *ssid, int anybody);
+extern int anx_ctl_wpa3;
 void anx_sysctl_unregister(void);
 int anx_ctl_status(char *buf, size_t len);
 int anx_ctl_scan_results(char *buf, size_t len);
@@ -863,7 +864,7 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	memcpy(joinParams.ssid, ssid, n);
 	joinParams.ssidLen = (uint8_t)n;
 	if (psk && psk[0]) {
-		joinParams.security = kWiFiSecWPA2PSK;
+		joinParams.security = anx_ctl_wpa3 ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK;
 		strlcpy(joinParams.passphrase, psk, sizeof joinParams.passphrase);
 	} else {
 		joinParams.security = kWiFiSecOpen;
@@ -871,7 +872,8 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	setupExtSup();
 	haveJoin = true;
 	joinAttempts = 0;
-	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" :
+	    joinParams.security == kWiFiSecWPA3SAE ? "WPA3" : "WPA2-PSK");
 	/* join now; if the backend is busy, the join timer retries */
 	joining = true;
 	clock_get_uptime(&joinStarted);

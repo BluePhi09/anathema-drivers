@@ -13,6 +13,8 @@ for f in util cam efuse regd sar ps chan ser core mac80211 mac phy fw coex pci r
 	[ "$O/$f.o" -nt $R/linux/$f.c ] && [ "$O/$f.o" -nt $R/rtw89_os.h ] && [ "$O/$f.o" -nt $R/rtw89_80211.h ] || nice -n 39 clang $F -c $R/linux/$f.c -o "$O/$f.o"
 	OBJ="$OBJ $O/$f.o"
 done
+for f in crypto/{sha1,hmac,aes,ccmp,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31} wpa/{wpa,sae,pmf}; do
+	nice -n 39 clang -g -w -fsanitize=address,undefined -Iinclude -Isrc/crypto -c src/$f.c -o "$O/wpa_${f##*/}.o"; OBJ="$OBJ $O/wpa_${f##*/}.o"; done
 for f in rtw89_lnx rtw89_acpi rtw89_watch; do nice -n 39 clang $F -c $R/$f.c -o "$O/$f.o"; OBJ="$OBJ $O/$f.o"; done
 nice -n 39 clang -g -fsanitize=address -c test/rtw89/os_host.c -o "$O/os_host.o"
 nice -n 39 clang -g -c test/host/unset.c -o "$O/unset.o"; OBJ="$OBJ $O/unset.o"
@@ -49,10 +51,18 @@ for card in 8852C 8852A; do
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control ${SENDING_FLAGS:-} $D -I"$O/inc" -Isrc/iwl -c test/rtw89/test_sending.cpp -o "$O/test_sending.o"
 	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sending_card,bss_params,test_sending}.o -lpthread -o "$O/test_sending"
 	env ${fw:+RTW89_FW="$fw"} "$O/test_sending"
+	# WPA3 and protected management frames, with a whole access point
+	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $D -I"$O/inc" -Isrc/iwl -c test/rtw89/test_wpa3.cpp -o "$O/test_wpa3.o"
+	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O"/{sending_card,bss_params,test_wpa3}.o -lpthread -o "$O/test_wpa3"
+	env ${fw:+RTW89_FW="$fw"} "$O/test_wpa3"
+	# (each part of it taken out once, six at a time)
+	if [ $card = 8852C ] && [ -n "$fw" ]; then
+		p=; for i in 1 2 3 4 5 6; do PART=$i/6 O=$O RTW89_FW=$fw bash test/mutants_wpa3_rtw89.sh > "$O/mutants_wpa3.$i" 2>&1 & p="$p $!"; done
+		bad=0; for i in $p; do wait "$i" || bad=1; done
+		grep -hv '^caught' "$O"/mutants_wpa3.[1-6]; [ $bad = 0 ]
+	fi
 	# no password and no key stays in memory
 	S="-DREALTEK -DRTW_HOST_MMIO $D -I$O/inc -Isrc/iwl"; L="$OBJ $O/sending_card.o $O/bss_params.o"
-	for f in crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31} wpa/{wpa,sae}; do
-		nice -n 39 clang -g -w -fsanitize=address,undefined -Iinclude -Isrc/crypto -c src/$f.c -o "$O/wpa_${f##*/}.o"; L="$L $O/wpa_${f##*/}.o"; done
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control $S test/host/test_secrets.cpp $L -lpthread -o "$O/test_secrets"
 	ASAN_OPTIONS=detect_leaks=0:detect_stack_use_after_return=0 "$O/test_secrets"
 	[ $card != 8852C ] || FLAGS=$S LINK=-lpthread nice -n 39 bash test/mutants_secrets.sh REALTEK rtw89 $L

@@ -8,6 +8,9 @@
 #ifndef RTW88_NAMES_H
 #define RTW88_NAMES_H
 #define RTW_LOG_NAME "rtw88"
+#define ANX_RTW_PROTECTS false			/* protected management frames and WPA3: not tried with these cards yet */
+#define rtw_sta_protect r88_rtw_sta_protect
+#define rtw_sta_set_mgmt_key r88_rtw_sta_set_mgmt_key
 #define rtw89_fw_images r88_rtw89_fw_images
 #define rtw_address_speaks r88_rtw_address_speaks
 #define rtw_address_told r88_rtw_address_told

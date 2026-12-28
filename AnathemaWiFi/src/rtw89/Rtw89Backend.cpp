@@ -74,6 +74,7 @@ enum : uint32_t {
 	EV_CSA = 1u << 9,         /* the AP goes to another channel */
 	EV_RADIO = 1u << 10,      /* the machine's radio switch moved */
 	EV_WOKE = 1u << 11,       /* the machine slept, and the card with it */
+	EV_FORGOTTEN = 1u << 12,  /* protected management frames: the AP does not know us any more */
 	EV_QUIT = 1u << 31,
 };
 
@@ -98,6 +99,18 @@ uint64_t nowMs()
 	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000000;
 }
+
+}
+#include "../wpa/wpa3_join.h"
+namespace {
+/* Do protected management frames work with these cards? The other makers that compile this file say so in their *_names.h; who says nothing
+ * there does not get past the compiler: nobody announces WPA3 unasked */
+#ifndef ANX_RTW_PROTECTS
+#ifdef RTW_OTHER_CARDS
+#error "say in *_names.h whether these cards do protected management frames (ANX_RTW_PROTECTS)"
+#endif
+#define ANX_RTW_PROTECTS true
+#endif
 
 /* the driver's (Linux's) negative error numbers -> the interface's codes */
 int wifiErr(int e)
@@ -258,6 +271,7 @@ private:
 	bool openNet = false;
 	volatile bool keysSet = false, externalSupplicant = false;
 	struct anx_wpa wpa;
+	Wpa3Join w3;                                            /* its queue of frames under evLock */
 	uint16_t deauthReason = 0;
 	uint64_t keyingSince = 0;
 	struct KeyInUse { bool set; uint8_t key[16]; } inUse[5] = {};  /* the group keys by number, then the pairwise one */
@@ -283,6 +297,8 @@ private:
 	int doScan(const WiFiScanRequest &q);
 	bool joinCancelled();
 	int doJoin(const WiFiJoinParams &p);
+	int joinOnce(const WiFiJoinParams &p);
+	void installIgtk();
 	int shake();
 	int installKey(bool pairwise, uint8_t idx, const uint8_t *key, uint32_t len, const uint8_t *rsc);
 	int changePairwise(const uint8_t *key, uint32_t len);
@@ -309,7 +325,8 @@ void evBeaconLoss(void *c) { ((Rtw89Backend *)c)->post(EV_BEACON_MISS); }
 void evFatal(void *c) { ((Rtw89Backend *)c)->post(EV_FW_ERROR); }
 void evTxSpace(void *c) { ((Rtw89Backend *)c)->txSpace = true; rtw_xnu_kick(); }
 void evRadio(void *c, int) { ((Rtw89Backend *)c)->post(EV_RADIO); }
-const struct rtw_sta_events staEvents = { evScanDone, evMgmt, evData, evBeaconLoss, evFatal, evTxSpace, evRadio };
+const struct rtw_sta_events staEvents = { evScanDone, evMgmt, evData, evBeaconLoss, evFatal, evTxSpace, evRadio,
+	[](void *c) { ((Rtw89Backend *)c)->post(EV_FORGOTTEN); } };
 
 void Rtw89Backend::note(bool mgmt, const uint8_t *a, size_t alen, const uint8_t *b, size_t blen, int rssi, int channel)
 {
@@ -483,6 +500,12 @@ void Rtw89Backend::handleMgmt(const uint8_t *f, uint32_t len, int rssi, uint8_t 
 		if (memcmp(f + 4, mac, 6))
 			return;
 		IOLockLock(evLock);
+		if (sub == 0xb0 && w3.heard(f + 24, len - 24)) {        /* WPA3: several frames, and which of them counts sae.c says */
+			events |= EV_AUTH;
+			IOLockWakeup(evLock, &events, false);
+			IOLockUnlock(evLock);
+			return;
+		}
 		mgmtLen = len < sizeof mgmtFrame ? len : (uint32_t)sizeof mgmtFrame;
 		memcpy(mgmtFrame, f, mgmtLen);
 		events |= sub == 0xb0 ? EV_AUTH : EV_ASSOC;
@@ -655,6 +678,7 @@ int Rtw89Backend::sendEapol(const uint8_t *eapol, size_t len)
 
 bool Rtw89Backend::attach()
 {
+	w3.allow(ANX_RTW_PROTECTS);
 	evLock = IOLockAlloc();
 	txLock = IOLockAlloc();
 	pushLock = IOLockAlloc();
@@ -826,8 +850,8 @@ void Rtw89Backend::getCapabilities(WiFiCapabilities *c) const
 	bzero(c, sizeof *c);
 	memcpy(c->mac, mac, 6);
 	c->bands = (uint8_t)(bands & (1 << kWiFiBand2GHz | 1 << kWiFiBand5GHz));
-	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK;
-	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant;
+	c->securities = kWiFiSecOpen | kWiFiSecWPA2PSK | (w3.saeCan ? kWiFiSecWPA3SAE : 0);
+	c->flags = kCapHardwareCrypto | kCapInternalSupplicant | kCapExternalSupplicant | (w3.pmfCan ? kCapProtectedMgmt : 0);
 	c->maxScanSSIDs = 1;
 	strlcpy(c->chip, card->chip, sizeof c->chip);
 	strlcpy(c->firmware, fwName, sizeof c->firmware);
@@ -971,7 +995,8 @@ void Rtw89Backend::setLink(uint32_t state, int reason)
 		keyingSince = nowMs();
 	sayAt = state == kLinkUp ? nowMs() + 30000 : 0;
 	txGateFor(state, openNet, keysSet);
-	client->wifiLinkChanged(state, reason);
+	if (!w3.hold(state, reason))
+		client->wifiLinkChanged(state, reason);
 }
 
 /* the caller has sent what still goes out under the keys before */
@@ -1007,9 +1032,29 @@ bool Rtw89Backend::joinCancelled()
 
 int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 {
+	struct {
+		Rtw89Backend *b;
+		const WiFiJoinParams &p;
+		int once() { return b->joinOnce(p); }
+		bool over() { return b->joinCancelled() || b->startAnew; }
+		void say(int reason) { b->client->wifiLinkChanged(kLinkDown, reason); }
+		void keep()             /* its beacon was heard a moment ago: no new search */
+		{
+			for (int i = 0; i < kMaxScan; i++)
+				if (b->bss[i].r.ssidLen == p.ssidLen && !memcmp(b->bss[i].r.bssid, b->cur->r.bssid, 6)) {
+					b->bss[i].seenAt = nowMs();
+					b->bss[i].valid = true;
+				}
+		}
+	} io = { this, p };
+	return w3.join(p, io);
+}
+
+int Rtw89Backend::joinOnce(const WiFiJoinParams &p)
+{
 	if (linkState != kLinkDown)
 		doDisconnect(3 /* leaving */, true);
-	if (p.security != kWiFiSecOpen && p.security != kWiFiSecWPA2PSK)
+	if (!w3.takes(p))
 		return kWiFiErrUnsupported;
 	const Bss *b = findBss(p);
 	uint8_t ch = b ? b->r.channel : p.channel;
@@ -1039,35 +1084,31 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		LOG("join: network not found");
 		return kWiFiErrNotFound;
 	}
+	int r = w3.choose(p, b->ies, b->r.iesLen);
+	if (r)
+		return r;
 	*cur = *b;
 	cur->r.ies = cur->ies;
 	externalSupplicant = (p.flags & kJoinExternalSupplicant) != 0;
 	openNet = p.security == kWiFiSecOpen;
 	keysSet = false;
-	bool own = p.security == kWiFiSecWPA2PSK && !externalSupplicant;
+	bool own = !openNet && !externalSupplicant;
 	if (own) {
 		memcpy(wpa.spa, mac, 6);
-		if (p.hasPMK) {
-			memcpy(wpa.pmk, p.pmk, 32);
-		} else if (anx_wpa_pmk_from_passphrase(wpa.pmk, p.passphrase, p.ssid, p.ssidLen)) {
-			LOG("join: the passphrase must be 8 to 63 characters");
-			return kWiFiErrInval;
-		}
-		read_random(wpa.snonce, sizeof wpa.snonce);
-		anx_wpa_default_ie(&wpa);
-		anx_wpa_reset(&wpa, cur->r.bssid, cur->ies, cur->r.iesLen);
+		if ((r = w3.prepare(&wpa, p, cur->r, cur->ies)))
+			return r;
 	}
 	/* (no names or addresses in the log: it goes into bug reports) */
-	LOG("joining a network on channel %u (%s)", cur->r.channel, p.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("joining a network on channel %u (%s)", cur->r.channel, w3.name(openNet));
 	bzero(inUse, sizeof inUse);
 	dropTx();
 	IOLockLock(evLock);
-	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_BEACON_MISS | EV_CSA);
+	events &= ~(EV_AUTH | EV_ASSOC | EV_EAPOL | EV_DEAUTH | EV_BEACON_MISS | EV_CSA | EV_FORGOTTEN);
 	earlyEapolLen = 0;
+	w3.listen(w3.wpa3);
 	IOLockUnlock(evLock);
 	setLink(kLinkAssociating, 0);
 
-	int r;
 	struct rtw_sta_bss sb;
 	bzero(&sb, sizeof sb);
 	memcpy(sb.bssid, cur->r.bssid, 6);
@@ -1077,14 +1118,44 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 	sb.ies = cur->ies;
 	sb.ies_len = cur->r.iesLen;
 	r = rtw_sta_join(&sb);
+	if (!r && w3.protect)
+		r = rtw_sta_protect();
 	if (r) {
 		LOG("join: channel or network refused (%d)", r);
 		doDisconnect(1, false);
 		return wifiErr(r);
 	}
 
-	/* authentication: open system */
 	bool ok = false;
+	if (w3.wpa3) {
+		struct {
+			Rtw89Backend *b;
+			bool cancelled() { return b->joinCancelled(); }
+			int send(const uint8_t *f, uint32_t n) { return rtw_sta_tx_mgmt(0x00b0, f, n); }
+			Wpa3Join::Woken wait(uint32_t ms)
+			{
+				uint32_t e = b->waitEvents(EV_AUTH | EV_DEAUTH | EV_FW_ERROR | EV_QUIT, ms);
+				if (e & (EV_FW_ERROR | EV_QUIT))
+					b->post(e & (EV_FW_ERROR | EV_QUIT));   /* the control loop's */
+				return e & (EV_FW_ERROR | EV_QUIT) ? Wpa3Join::kEnd : e & EV_DEAUTH ? Wpa3Join::kBye :
+				    e & EV_AUTH ? Wpa3Join::kHeard : Wpa3Join::kNothing;
+			}
+		} io = { this };
+		r = w3.authenticate(evLock, &wpa, io);
+		if (r && joinCancelled()) {
+			LOG("join: called off");
+			doDisconnect(1, false);
+			return up ? kWiFiErrTimeout : kWiFiErrNotUp;
+		}
+		if (r) {
+			if (r == kWiFiErrTimeout || r == 16)
+				forgetBss(cur->r.bssid);
+			doDisconnect(r > 0 ? (uint16_t)r : 1, false);   /* this one the front end hears, not what we return */
+			return r;
+		}
+		ok = true;
+	}
+	/* authentication: open system */
 	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		static const uint8_t open[6] = { 0, 0, 1, 0, 0, 0 };    /* algorithm 0, transaction 1, status 0 */
 		rtw_sta_tx_mgmt(0x00b0, open, sizeof open);
@@ -1095,6 +1166,7 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		uint16_t trans = mgmtLen >= 30 ? le16(mgmtFrame + 26) : 0;
 		uint16_t st = mgmtLen >= 30 ? le16(mgmtFrame + 28) : 0xffff;
 		IOLockUnlock(evLock);
+		w3.answered = true;
 		if (alg != 0 || trans != 2 || st != 0) {
 			LOG("authentication refused (algorithm %u, status %u)", alg, st);
 			doDisconnect(1, false);
@@ -1124,6 +1196,7 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		return wifiErr(n);
 	}
 	ok = false;
+	int comebacks = 0;
 	for (int attempt = 0; attempt < kJoinTries && !ok && !joinCancelled(); attempt++) {
 		rtw_sta_tx_mgmt(0x0000, body, (size_t)n);
 		if (!(waitEvents(EV_ASSOC, kJoinAnswerMs) & EV_ASSOC))
@@ -1135,6 +1208,20 @@ int Rtw89Backend::doJoin(const WiFiJoinParams &p)
 		uint32_t iesLen = mgmtLen >= 30 ? mgmtLen - 30 : 0;
 		memcpy(ies, mgmtFrame + 30, iesLen);
 		IOLockUnlock(evLock);
+		uint32_t later = st == 30 && w3.protect && comebacks < 2 ? anx_pmf_comeback_ms(ies, iesLen) : 0;
+		if (later) {
+			/* it still has us from before (we slept, or went without a word) and asks that station first whether it lives;
+			 * when no answer comes it takes us */
+			if (later > 2000)
+				later = 2000;
+			LOG("the access point still holds our last association: again in %u ms", later);
+			comebacks++;
+			attempt = -1;
+			if (waitEvents(EV_QUIT, later) & EV_QUIT)
+				post(EV_QUIT);
+			clearEvents(EV_ASSOC);
+			continue;
+		}
 		if (st != 0) {
 			LOG("association refused (status %u)", st);
 			doDisconnect(1, false);
@@ -1198,6 +1285,10 @@ int Rtw89Backend::shake()
 			doDisconnect(1, false);
 			return kWiFiErrIO;
 		}
+		if (!up) {      /* sleep: it waits for this join, and not the ten seconds an access point may be silent */
+			doDisconnect(1, false);
+			return kWiFiErrNotUp;
+		}
 		if (got & (EV_DEAUTH | EV_CSA)) {
 			doDisconnect(got & EV_DEAUTH ? deauthReason : 4, false);
 			return kWiFiErrAuth;
@@ -1230,6 +1321,8 @@ int Rtw89Backend::shake()
 			doDisconnect(1, true);
 			return kWiFiErrIO;
 		}
+		if (ev & ANX_WPA_EV_INSTALL_IGTK)
+			installIgtk();
 	}
 	if (!wpa.done) {
 		LOG("4-way handshake timed out");
@@ -1243,8 +1336,15 @@ int Rtw89Backend::shake()
 	}
 	keysSet = true;
 	setLink(kLinkUp, 0);
-	LOG("link up (WPA2-PSK, CCMP keys in the card)");
+	LOG("link up (%s, CCMP keys in the card%s)", w3.wpa3 ? "WPA3" : "WPA2-PSK", w3.protect ? ", protected management frames" : "");
 	return kWiFiOK;
+}
+
+/* the key for the access point's management frames to all, which came with its group key. Without a right one none of them is believed */
+void Rtw89Backend::installIgtk()
+{
+	int r = rtw_sta_set_mgmt_key((unsigned)wpa.igtk_id, wpa.igtk, wpa.igtk_ipn);
+	LOG("key %d for the access point's management frames: %s", wpa.igtk_id, r < 0 ? "not usable" : r ? "installed" : "in use already");
 }
 
 int Rtw89Backend::setKey(const WiFiKey &k)
@@ -1357,6 +1457,8 @@ void Rtw89Backend::rekey()
 	if (ev & ANX_WPA_EV_INSTALL_GTK)
 		LOG("group key %d from the AP: %s", wpa.gtk_idx, installKey(false, (uint8_t)wpa.gtk_idx, wpa.gtk,
 		    (uint32_t)wpa.gtk_len, wpa.gtk_rsc) ? "not installed" : "installed");
+	if (ev & ANX_WPA_EV_INSTALL_IGTK)
+		installIgtk();
 }
 
 /* the firmware died: the driver's own state is thrown away too, and powerOn() begins with the card's reset */
@@ -1450,7 +1552,7 @@ void Rtw89Backend::ctlLoop()
 {
 	while (!quitting) {
 		uint32_t got = waitEvents(EV_REQUEST | EV_DEAUTH | EV_FW_ERROR | EV_QUIT | EV_EAPOL | EV_BEACON_MISS | EV_CSA |
-		    EV_RADIO | EV_WOKE, 1000);
+		    EV_RADIO | EV_WOKE | EV_FORGOTTEN, 1000);
 		if (quitting || (got & EV_QUIT))
 			break;
 		/* busy before looking at up, powerOff clears up before waiting for !busy: one of the two sees the other */
@@ -1496,6 +1598,10 @@ void Rtw89Backend::ctlLoop()
 		}
 		if ((got & EV_DEAUTH) && linkState != kLinkDown)
 			doDisconnect(deauthReason, false);
+		if ((got & EV_FORGOTTEN) && linkState == kLinkUp) {
+			LOG("the access point does not know us any more: leaving");
+			doDisconnect(2 /* authentication no longer valid */, true);
+		}
 		if ((got & EV_CSA) && linkState != kLinkDown) {
 			LOG("the AP goes to channel %u%s: leaving", csaChannel, csaQuiet ? ", quiet until then" : "");
 			forgetBss(cur->r.bssid);
@@ -1640,6 +1746,7 @@ void Rtw89Backend::getLinkInfo(WiFiLinkInfo *i) const
 	memcpy(i->bssid, cur->r.bssid, 6);
 	memcpy(i->ssid, cur->r.ssid, cur->r.ssidLen);
 	i->ssidLen = cur->r.ssidLen;
+	i->security = w3.security(openNet);
 	i->channel = cur->r.channel;
 	i->band = cur->r.band;
 	i->noise = -95;
