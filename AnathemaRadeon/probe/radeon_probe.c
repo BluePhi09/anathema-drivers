@@ -224,6 +224,10 @@ int rp_read_discovery(const struct rp_mmio *m, uint8_t *buf, size_t len, uint32_
 	*vram_mb = mb;
 	if (mb == ~0u) { say(err, errlen, "MMIO reads all ones (BAR off or not this ASIC's layout)"); return -5; }
 	if (!mb) { say(err, errlen, "RCC_CONFIG_MEMSIZE 0 (table only via ACPI TMR, not read)"); return -19; }
+	// Neither an unreadable status register nor a timed-out wait proves that
+	// the firmware has finished populating the discovery table.
+	if (msg == ~0u) { say(err, errlen, "C2PMSG_33 unreadable"); return -5; }
+	if (!(msg & 0x80000000u)) { say(err, errlen, "timed out waiting for C2PMSG_33 firmware readiness"); return -110; }
 	if (len & 3) return -22;
 	uint64_t pos = ((uint64_t)mb << 20) - RP_DISCOVERY_TMR_OFFSET;
 	if (m->aper && m->aper(m->ctx, pos, buf, len) == 0) return RP_SRC_APERTURE;

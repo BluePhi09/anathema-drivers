@@ -65,7 +65,9 @@ static char seen[512];
 static void collect(void *ctx, const char *block, const char *file) { (void)ctx; strcat(seen, block); strcat(seen, ":"); strcat(seen, file); strcat(seen, " "); }
 
 // register mock: MM_INDEX/MM_INDEX_HI/MM_DATA over a fake VRAM, plus MEMSIZE and C2PMSG_33
-static uint8_t *vram; static uint64_t vram_size; static uint32_t idx, idxhi, memsize_mb, c2p, writes, ready_after;
+// Back only the discovery bytes, including for a 24 GiB card.
+static uint64_t table_pos, aperture_bytes, last_pos;
+static uint32_t idx, idxhi, memsize_mb, c2p, writes, ready_after, attempts;
 static uint32_t mrd(void *c, uint32_t r)
 {
 	(void)c;
@@ -76,13 +78,23 @@ static uint32_t mrd(void *c, uint32_t r)
 	if (r == RP_mmMM_DATA) {
 		uint64_t p = ((uint64_t)idxhi << 31) | (idx & 0x7fffffff);
 		assert(idx & 0x80000000u);
-		uint32_t v; memcpy(&v, vram + p, 4); return v;
+		assert(p >= table_pos && p - table_pos <= sizeof(bin) - 4);
+		uint32_t v; memcpy(&v, bin + (p - table_pos), 4); return v;
 	}
 	return ~0u;
 }
 static void mwr(void *c, uint32_t r, uint32_t v) { (void)c; writes++; if (r == RP_mmMM_INDEX) idx = v; else if (r == RP_mmMM_INDEX_HI) idxhi = v; else assert(!"write outside the MM_INDEX window"); }
 static unsigned slept; static void msleep(void *c, unsigned ms) { (void)c; slept += ms; }
-static int aper_size_ok; static int aper(void *c, uint64_t pos, uint8_t *b, size_t len) { (void)c; if (!aper_size_ok) return -1; memcpy(b, vram + pos, len); return 0; }
+static int aper(void *c, uint64_t pos, uint8_t *b, size_t len)
+{
+	(void)c;
+	attempts++;
+	last_pos = pos;
+	if (pos > aperture_bytes || len > aperture_bytes - pos) return -1;
+	assert(pos == table_pos && len <= sizeof(bin));
+	memcpy(b, bin, len);
+	return 0;
+}
 
 int main(void)
 {
@@ -147,21 +159,34 @@ int main(void)
 
 	// 4. reading through the register mock: MM_INDEX path, aperture path, MM_INDEX forbidden, all-ones BAR
 	sz = build(krackan, n, 4, 0);
-	memsize_mb = 2048; vram_size = (uint64_t)memsize_mb << 20; vram = calloc(1, vram_size);
-	memcpy(vram + vram_size - RP_DISCOVERY_TMR_OFFSET, bin, sizeof(bin));
+	memsize_mb = 2048;
+	table_pos = ((uint64_t)memsize_mb << 20) - RP_DISCOVERY_TMR_OFFSET;
 	uint8_t got[RP_DISCOVERY_TMR_SIZE]; uint32_t mb, msg;
 	struct rp_mmio m = { NULL, mrd, mwr, aper, msleep, 1 };
 	c2p = 0x80000000u; ready_after = 3; idx = 0x1234; idxhi = 0;
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_MM_INDEX);
 	assert(mb == 2048 && slept == 3 && !memcmp(got, bin, sizeof(got)) && idx == 0x1234 && idxhi == 0);  // window restored
 	assert(idx == 0x1234);
-	memset(got, 0, sizeof(got)); aper_size_ok = 1; writes = 0;
+	memset(got, 0, sizeof(got)); aperture_bytes = (uint64_t)memsize_mb << 20; writes = 0;
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_APERTURE && !writes && !memcmp(got, bin, sizeof(got)));
-	aper_size_ok = 0; m.allow_index = 0; writes = 0;
+	// 7900 XTX sized VRAM, small BAR0. The 64-bit position must not wrap.
+	memsize_mb = 24576; aperture_bytes = 256ull << 20; m.allow_index = 0; writes = 0;
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -1 && !writes); printf("read-only: %s\n", err);
+	assert(last_pos == (24ull << 30) - 65536 && mb == 24576);
+	// Synthetic UMA case. A zero memory-size register must not select a BAR offset.
+	memsize_mb = 0; attempts = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -19 && !attempts && !writes);
+	memsize_mb = 256; table_pos = aperture_bytes - RP_DISCOVERY_TMR_OFFSET;
+	m.allow_index = 1; c2p = 0; slept = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -110);
+	assert(!attempts && !writes && slept == 1000 && mb == 256 && !msg);
+	c2p = ~0u; slept = 0;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -5 && !attempts && !writes && !slept);
+	c2p = 0x80000000u; ready_after = 999;
+	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == RP_SRC_APERTURE);
+	assert(slept == 999 && attempts == 1 && !writes && !memcmp(got, bin, sizeof(got)));
 	memsize_mb = ~0u; slept = 0;
 	assert(rp_read_discovery(&m, got, sizeof(got), &mb, &msg, err, sizeof(err)) == -5 && slept == 0);
-	free(vram);
 
 	// 5. VFCT with two images; the second matches 0000:c4:00.0 1002:1114
 	static uint8_t v[0x200]; memset(v, 0, sizeof(v));
@@ -178,6 +203,13 @@ int main(void)
 	assert(rp_atom_valid(img, il));
 	assert(rp_vfct_find(v, sizeof(v), 0xc5, 0, 0, 0x1002, 0x1114, &img, &il) == -2);
 	assert(rp_vfct_find(v, o + 0x40, 0xc4, 0, 0, 0x1002, 0x1114, &img, &il) == -22);  // image cut off
+	// Separate desktop display functions in one VFCT. Never select by vendor alone.
+	hdr1[3] = 0x744c1002; hdr2[0] = 117; hdr2[3] = 0x13c01002;
+	memcpy(v + 0x4c, hdr1, sizeof(hdr1));
+	memcpy(v + o - sizeof(hdr2), hdr2, sizeof(hdr2));
+	assert(rp_vfct_find(v, sizeof(v), 3, 0, 0, 0x1002, 0x744c, &img, &il) == 0 && img == v + 0x68 && il == 16);
+	assert(rp_vfct_find(v, sizeof(v), 117, 0, 0, 0x1002, 0x13c0, &img, &il) == 0 && img == img2 && il == 128);
+	assert(rp_vfct_find(v, sizeof(v), 3, 0, 0, 0x1002, 0x13c0, &img, &il) == -2);
 	img2[0x45] = 'X'; assert(!rp_atom_valid(img2, 0x80));
 	assert(rp_fnv1a((const uint8_t *)"a", 1) == 0xe40c292c);
 
