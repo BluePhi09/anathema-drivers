@@ -234,7 +234,7 @@ read_pipes(struct xkpi_pipe *p)
 		if (!read_pipe_reg(gr->pipe[i].cntl, &cntl) || !read_pipe_reg(gr->pipe[i].config, &cfg) ||
 		    !read_pipe_reg(gr->pipe[i].viewport, &vp) || !read_pipe_reg(gr->pipe[i].pitch, &pitch) ||
 		    !read_pipe_reg(gr->pipe[i].addr, &lo) || !read_pipe_reg(gr->pipe[i].addr_hi, &hi) ||
-		    !read_pipe_reg(gr->pipe[i].otg, &otg))
+		    !read_pipe_reg(gr->pipe[i].otg, &otg) || !xkpi_guard_pipe_controls(cntl, otg))
 			return (0);
 		p[i] = xkpi_fbguard_decode(cntl, cfg, vp, pitch, lo, hi, otg);
 	}
