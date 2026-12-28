@@ -72,23 +72,40 @@ system memory, and unloads the GSP firmware with data for its return; RESUME boo
 nobody owns the display. **The owner has to set its mode again.**
 
 IOFramebuffer's `setPowerState` hands the change to a worker thread, which calls our `setAttribute(kIOPowerAttribute)`
-with the new state and expects it done on return. NVClean answers "fine" and does nothing, and its power states carry
-`kIOPMPreventSystemSleep`, so the PC does not sleep today.
+with the new state and expects it done on return. macOS cannot be told no there: a card that can't be suspended at that
+point is lost at the wake. What needs memory is therefore done earlier, when macOS says that it is about to sleep.
 
-*Design, in three steps that can each be shipped:*
-1. **Screen off only (doze).** State 1: `applyModeSetConfig` with the head inactive; state 2: the saved mode again. The card
-   stays powered and the surface stays in place. This is also the first test of taking a picture down and bringing it back.
-2. **Sleep (S3).** Copy the visible surface to normal memory ourselves (8 MB at 1920x1080) and clear it on the way back if
-   that fails. Then: head off, `nvKmsSuspend`, interrupts off, `rm_power_management(STANDBY)`, save the PCI configuration.
-   Wake: PCI configuration, memory space and bus mastering on, check the BARs as at the start, interrupts on, RESUME,
-   `nvKmsResume`, our mode, our picture. Only then answer IOFramebuffer.
-3. Remove `kIOPMPreventSystemSleep`, and only after ten sleeps in a row have worked with a boot argument.
+*What is built* (boot argument `nvc_sleep`; the first message of a start says which one is on):
+
+| value | what happens | desktop drawn by |
+|---|---|---|
+| none, 0 | **the default.** The power states carry `kIOPMPreventSystemSleep`: the PC does not sleep, and the menu's Sleep is grey | either |
+| 1 | the card is stopped before the sleep and started as at boot after it (`src/kext/cardsleep.h`). Everything in video memory and every program's work on the card is gone, so only without Metal | the processor (`nvc_accel=0`) |
+| 2 | NVIDIA's own way, below: the resource manager, the programs' objects and their video memory stay (`src/nvos/pm.c`) | either |
+
+The order of `nvc_sleep=2`, and back in reverse:
+1. The gate shuts: nothing new reaches the card, programs wait at the driver's door (`src/nvos/cardgate.h`).
+2. Work under way gets 1.5 s to end. A job that hangs does not hold the sleep up; the next step stops its channel.
+3. `rm_stop_user_channels`, then `nvKmsSuspend`, then `rm_power_management(STANDBY)`, which copies the used video memory
+   into memory reserved at step 0 (macOS's announcement of the sleep).
+4. Waking: does the card answer at all? Then RESUME, `nvKmsResume`, every screen's own mode on its own surface, channels on,
+   gate open.
+
+A card that does not come back is lost for this start: programs get "device lost". If the card drew the desktop, the PC
+restarts and the next start draws without it (`anxcardrestart=0` turns that off); if the processor drew it, the screen
+stays dark and the machine runs on, also through further sleeps.
+
+*Tried so far:* host checks of the order, the gate and every failing step (`tools/pmcheck`, `tools/gatecheck`,
+`tools/sleepcheck`), and the simulated card in macOS 27.3. **The simulated card runs none of NVIDIA's code: STANDBY,
+RESUME and Metal after a wake have not run on any card.** A virtual machine's sleep with a real card shows them, but QEMU
+only resets the card at the wake and does not take its power away, and no real firmware is involved.
+
+*When the default may change to 2:* ten sleeps in a row with a program at work on a real card in a virtual machine, and
+then ten in a row on a real PC with the boot argument. Until then it stays "refused".
 
 Not planned: hibernation, where the firmware lights its own screen before we return, and turning the card off at run time.
 
-*Guesses:* that this board and macOS under Anathema reach S3 and come back at all **without** the card, which is the first
-thing to test; that the GSP's return works from our start, which is NVIDIA's but has never run here; that the firmware
-leaves the BARs where they were.
+*Guesses:* that the GSP's return works from our start; that a real PC's firmware leaves the BARs where they were.
 
 ## When it fails
 

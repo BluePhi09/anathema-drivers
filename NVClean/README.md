@@ -258,6 +258,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_gputest_delay=S` | how long after the display came up the test starts (default 40 s, at most 600) |
 | `nvc_panicwait=S` | after a panic during the start, hold the restart for S seconds so that its text can be photographed (default 60) |
 | `nvc_sleep=1` | host tests only, never tried on a card: lets the machine sleep when the processor draws the desktop (`nvc_accel=0`); the card is stopped before and started as at boot afterwards. Without it the card keeps the machine awake |
+| `nvc_sleep=2` | simulated card only, never tried on a real one: lets the machine sleep with the card drawing the desktop, NVIDIA's own way; programs and their video memory stay (docs/DISPLAY-CHANGES.md, Sleep and wake) |
 | `nvc_linger=S` | keep writing the record for S seconds after the start (default 120) |
 
 ## What it logs
