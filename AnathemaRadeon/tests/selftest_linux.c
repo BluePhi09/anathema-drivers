@@ -132,6 +132,10 @@ test_memory(void)
 		ST(xkpi_buffer_handle(pages[0], &have) != NULL && have == 8 && xkpi_buffer_handle(pages[1], &have) == NULL);
 		xkpi_buffer_free(pages[0]);
 		ST(xkpi_pages_live() == live);
+		/* so many pages that their list is longer than malloc's largest block. Refused, not a write to address 0 */
+		have = (64 << 20) / sizeof(struct vm_page) + 1;
+		printf("xkpi: a buffer of %zu MiB\n", have >> 8);
+		ST(xkpi_buffer_alloc(have, pages) == NULL && xkpi_pages_live() == live);
 	}
 }
 

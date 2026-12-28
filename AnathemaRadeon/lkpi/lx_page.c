@@ -130,15 +130,20 @@ palloc_new(size_t size, int contig, vm_paddr_t max, int zero, int pages)
 
 	a = malloc(sizeof(*a), M_XKPI_PAGE, M_WAITOK | M_ZERO);
 	a->size = size;
+	/* first the list: a program chooses the size of a buffer, and malloc has a largest block (about 2.5 GB of pages) */
+	if (pages && (a->pages = malloc(n * sizeof(struct vm_page), M_XKPI_PAGE, M_NOWAIT | M_ZERO)) == NULL) {
+		free(a, M_XKPI_PAGE);
+		return (NULL);
+	}
 	a->va = xb_pages_alloc(size, contig, max, &a->handle);
 	if (a->va == NULL) {
+		free(a->pages, M_XKPI_PAGE);
 		free(a, M_XKPI_PAGE);
 		return (NULL);
 	}
 	if (zero)
 		bzero(a->va, size);
 	if (pages) {
-		a->pages = malloc(n * sizeof(struct vm_page), M_XKPI_PAGE, M_WAITOK | M_ZERO);
 		for (i = 0; i < n; i++) {
 			a->pages[i].phys_addr = xb_vtophys((char *)a->va + i * PAGE_SIZE);
 			a->pages[i].order = i == 0 ? ilog2(n) : VM_NFREEORDER;
