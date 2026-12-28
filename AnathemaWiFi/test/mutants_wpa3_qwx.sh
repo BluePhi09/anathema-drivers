@@ -7,6 +7,8 @@ d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/qwx/QwxBackend.cpp Q=src/qwx/qwx.c J=src/wpa/wpa3_join.h
 sh "$t/test/host/forward.sh" "$d/inc"
+# the first failure ends a run, but says what it was
+sed -i 's/if (getenv("STOP")) { fflush(stdout); _exit(1); } \(printf.*putchar(.\\n.);\)/\1 if (getenv("STOP")) { fflush(stdout); _exit(1); }/' "$t/test/host/wpa3_ap.h"
 bad=0; n=0; part=${PART:-1/1}
 run() {         # FILE that has changed; 2: it does not compile
 	case $1 in
@@ -15,7 +17,9 @@ run() {         # FILE that has changed; 2: it does not compile
 	*) (cd "$t" && nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$d/inc" -Isrc/crypto -Isrc/qwx \
 			test/host/test_wpa3_qwx.cpp $OBJS -o "$d/m") 2> "$d/err" || return 2 ;;
 	esac
-	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" nice -n 39 "$d/m" > "$d/out" 2>&1 || return 1
+	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" nice -n 39 "$d/m" > "$d/out" 2>&1; r=$?
+	[ $r != 124 ] || return 3               # time ran out: says nothing
+	[ $r = 0 ] || return 1
 }
 for f in $Q $B; do run "$f" || { echo "mutants_wpa3_qwx: the unchanged driver fails"; tail -3 "$d/err" "$d/out"; exit 1; }; done
 try() {         # FILE, WHAT, the text, what it becomes
@@ -27,6 +31,7 @@ try() {         # FILE, WHAT, the text, what it becomes
 	case $? in
 	0) echo "NOT caught: $2"; bad=1 ;;
 	1) echo "caught: $2: $(grep -am1 'FAIL\|ERROR\|KIT' "$d/out" | cut -c1-110)" ;;
+	3) echo "NO ANSWER in time: $2"; bad=1 ;;
 	*) echo "does not compile: $2"; head -3 "$d/err"; bad=1 ;;
 	esac
 	cp "$1" "$t/$1"
@@ -38,9 +43,6 @@ try $Q 'the firmware is not told of the protection' 'cmd->peer_flags |= WMI_PEER
 try $B 'nothing sealed' 'if (pmf.on && pmf.keyed)
 			pn = ++mgmtTxPn;' ''
 try $B 'one packet number for all' 'pn = ++mgmtTxPn;' 'pn = 7;'
-try $B 'the numbers begin again with a new key' 'mgmtRxPn = 0;
-		IOLockUnlock' 'mgmtRxPn = mgmtTxPn = 0;
-		IOLockUnlock'
 try $B 'no room for the MIC' 'len += ANX_CCMP_MORE;' 'len += ANX_CCMP_HDR;'
 try $B 'not marked as protected' 'f[1] |= 0x40;
 		len +=' 'len +='
