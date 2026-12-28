@@ -17,6 +17,7 @@
 #include "xb/aks.h"
 #include "user/AnathemaRadeonUser.h"
 #include "radeon_bl.h"
+#include "present_pages.h"
 
 extern "C" {
 void xb_xnu_init(void);
@@ -401,11 +402,11 @@ present_source_for(IOMemoryDescriptor *md, uint64_t off, uint64_t need, present_
 	const uint64_t len = md->getLength(), first = off / PAGE_SIZE;
 
 	// only the frame's own pages: what else the surface's memory holds (it may be longer) does not matter
-	if (need == 0 || need > (64ull << 20) || off > len || need > len - off) {
+	const uint32_t n = present_page_count(len, off, need, PAGE_SIZE);
+	if (!n) {
 		IOLog("AnathemaRadeon: present: a frame of %llu bytes at %llu is not within the surface's %llu\n", need, off, len);
 		return EINVAL;
 	}
-	const uint32_t n = (uint32_t)((off + need + PAGE_SIZE - 1) / PAGE_SIZE - first);
 
 	for (unsigned i = 0; i < sizeof(sources) / sizeof(sources[0]); i++) {
 		if (sources[i].md == md && sources[i].first == first && sources[i].pages == n) {
@@ -438,7 +439,7 @@ present_source_for(IOMemoryDescriptor *md, uint64_t off, uint64_t need, present_
 	for (uint32_t i = 0; r == 0 && i < n; i++) {
 		IOByteCount run = 0;
 		phys[i] = md->getPhysicalSegment((IOByteCount)(first + i) * PAGE_SIZE, &run, kIOMemoryMapperNone);
-		if (phys[i] == 0 || (phys[i] & (PAGE_SIZE - 1)) != 0 || (i + 1 < n && run < PAGE_SIZE)) {
+		if (!present_page_valid(len, first + i, PAGE_SIZE, phys[i], run)) {
 			IOLog("AnathemaRadeon: present: page %u of %u: %#llx, %llu bytes in a row\n", i, n, phys[i],
 			    (uint64_t)run);
 			r = EINVAL;	// not whole pages
