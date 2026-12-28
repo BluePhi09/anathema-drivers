@@ -15,6 +15,11 @@ for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=
 		${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-multichar -mno-red-zone $o $t -o "$T/t"
 		"$T/t"
 	done
+	# the checker of VMware's 3D commands (svga3d_mutants.py takes its checks out one by one)
+	echo "== ${CXX:-c++} $o svga3d_check_test.cpp"
+	# shellcheck disable=SC2086
+	${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-address-of-packed-member -Wno-missing-field-initializers $o svga3d_check_test.cpp -o "$T/t"
+	"$T/t"
 	# the exchange of the memory behind macOS's mappings, with xnu's rules for it (hosttest/colour)
 	echo "== ${CXX:-c++} $o colour_screen_test.cpp"
 	# shellcheck disable=SC2086
