@@ -20,6 +20,7 @@ struct Codec { uint32_t vid; std::map<int, Node> n; };
 static Codec chip; static AnathemaHDADevice *dev; static UInt16 corbDone; static int unanswered;
 int gpuArg;
 static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vector<uint32_t> *spoken;	// the display codec (screens.h); verbs that went to the analog one
+static bool noRings;	// the immediate commands work, the rings do not
 uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
 
 static uint16_t coefs[256]; static int coefAt;	// the ALC269VC's number 4 has bit 15 set at power-on: EAPD without effect
@@ -82,7 +83,7 @@ void hostDelay()
 		if (answers > 0) answers--;
 		dev->w32(HDA_IR, verb(v)); dev->w16(HDA_IRS, HDA_IRS_IRV); return;
 	}
-	if (!dev || !dev->corb || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
+	if (!dev || !dev->corb || noRings || !(dev->r8(HDA_CORBCTL) & HDA_CORBCTL_CORBRUN)) return;
 	while (corbDone != dev->r16(HDA_CORBWP)) {
 		corbDone = (corbDone + 1) % 256;
 		if (answers > 0) answers--;

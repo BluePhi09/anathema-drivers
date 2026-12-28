@@ -29,6 +29,7 @@ static const UInt32 kStuckMs = 10, kStuckMostMs = 1000;
 static const UInt32 kPollMs = 10, kRestMs = 1000, kRestMostMs = 16000;	// interrupts without end
 static const UInt32 kAgainMs = 1000;		// after 1, 2, 4, 8 and 16 s it is looked for again
 static const UInt32 kAgainTimes = 5;
+static const UInt32 kRingsMs = 2000;		// after a time-out the rings are tried again, as often; then the jacks are asked instead
 
 // 10 ms at most. A chip that answers does so in the first; without one no processor should be kept busy for the rest
 static inline void waitStep(int i)
@@ -315,6 +316,8 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp, bool spare)
 			immediate = true;
 			w8(HDA_CORBCTL, 0);
 			w8(HDA_RIRBCTL, 0);
+			if (ringsDelay && !waking)	// the jacks' reports come by the rings only
+				ringsDelay->setTimeoutMS(kRingsMs);
 		}
 	}
 	if (!ok && immediate && WAIT_FOR(!(r16(HDA_IRS) & HDA_IRS_ICB))) {
@@ -445,6 +448,35 @@ void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
 	}
 }
 
+// One lost answer is no reason to do without the rings for good: no jack would report a plug any more until the next
+// sleep. If they stay silent the jacks are asked at every turn.
+void AnathemaHDADevice::ringsTimer(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+
+	if (d->asleep || !d->immediate)
+		return;
+	if (d->ringTries < kAgainTimes) {
+		d->ringTries++;
+		IOLockLock(d->cmdLock);
+		d->immediate = !d->setupRings();
+		IOLockUnlock(d->cmdLock);
+		if (!d->immediate && d->ringsAnswer() && !d->immediate) {
+			LOG("CORB/RIRB answer again");
+			d->jackDelay->setTimeoutMS(kJackSettleMs);	// what was plugged in meanwhile
+			return;
+		}
+		IOLockLock(d->cmdLock);
+		d->immediate = true;
+		d->w8(HDA_CORBCTL, 0);
+		d->w8(HDA_RIRBCTL, 0);
+		IOLockUnlock(d->cmdLock);
+	}
+	jackTimer(d, nullptr);
+	if (!d->asleep)
+		d->ringsDelay->setTimeoutMS(kRingsMs);
+}
+
 void AnathemaHDADevice::lookAgain()
 {
 	w32(HDA_INTCTL, 0);
@@ -495,6 +527,11 @@ void AnathemaHDADevice::tearDownInterrupt()
 		getWorkLoop()->removeEventSource(jackDelay);
 		OSSafeReleaseNULL(jackDelay);
 	}
+	if (ringsDelay) {
+		ringsDelay->cancelTimeout();
+		getWorkLoop()->removeEventSource(ringsDelay);
+		OSSafeReleaseNULL(ringsDelay);
+	}
 	if (again) {
 		again->cancelTimeout();
 		getWorkLoop()->removeEventSource(again);
@@ -534,6 +571,9 @@ bool AnathemaHDADevice::setUpInterrupt()
 	screenDelay = IOTimerEventSource::timerEventSource(this, screenTimer);
 	silentDelay = IOTimerEventSource::timerEventSource(this, silentTimer);
 	again = IOTimerEventSource::timerEventSource(this, againTimer);
+	ringsDelay = IOTimerEventSource::timerEventSource(this, ringsTimer);
+	if (!ringsDelay || getWorkLoop()->addEventSource(ringsDelay) != kIOReturnSuccess)
+		return false;
 	if (!irq || !jackDelay || !screenDelay || !silentDelay || !again || getWorkLoop()->addEventSource(again) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(irq) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(jackDelay) != kIOReturnSuccess ||
@@ -1432,6 +1472,8 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		jackDelay->setTimeoutMS(kJackSettleMs);
 	if (hdmi.there())
 		screenDelay->setTimeoutMS(kJackSettleMs);
+	if (immediate)
+		ringsDelay->setTimeoutMS(kRingsMs);
 	anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 	return true;
 }
@@ -1500,6 +1542,9 @@ bool AnathemaHDADevice::bringBack(int times)
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST | HDA_GCTL_UNSOL);
 		anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 		LOG("wake: codec %d set up again", codecOpen ? codec.address : hdmi.address);
+		ringTries = 0;
+		if (immediate)
+			ringsDelay->setTimeoutMS(kRingsMs);
 		if (split)	// the line out's plug may have moved
 			jackDelay->setTimeoutMS(kJackSettleMs);
 		if (hdmi.there())	// a graphics driver needs its time after a wake, and the output should not go meanwhile
@@ -1519,6 +1564,7 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 		jackDelay->cancelTimeout();
 		screenDelay->cancelTimeout();
 		silentDelay->cancelTimeout();
+		ringsDelay->cancelTimeout();
 		again->cancelTimeout();
 		lost = false;
 		w32(HDA_INTCTL, 0);

@@ -116,6 +116,7 @@ private:
 	void rest();
 	void endRest();
 	void quiet();
+	static void ringsTimer(OSObject *owner, IOTimerEventSource *src);
 	static void againTimer(OSObject *owner, IOTimerEventSource *src);
 	void muteAmp(nid_t nid, bool output, int index, bool mute);
 	void applyVolume();
@@ -153,6 +154,8 @@ private:
 	IOTimerEventSource *silentDelay = nullptr;	// a stream that has just started: does it move?
 	IOTimerEventSource *again = nullptr;	// after a stuck interrupt, or for a codec that was lost
 
+	IOTimerEventSource *ringsDelay = nullptr;	// immediate commands in use: do the rings answer again?
+
 	IOLock *cmdLock = nullptr;
 	IOBufferMemoryDescriptor *ringMem = nullptr;	// CORB (1 KiB) then RIRB (2 KiB)
 	UInt64 ringPhys = 0;
@@ -164,6 +167,7 @@ private:
 	bool ungated = false;	// its resets need clock saving off, checkRings() found
 	bool gateTold = false;
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
+	UInt32 ringTries = 0;	// since the start or the last wake
 	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
 	bool waking = false;
 	struct AnaPCIBack back = {};	// what macOS wrote into its configuration space
