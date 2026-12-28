@@ -52,5 +52,5 @@ C2PMSG_81 returned zero. This exercises the C routine and real register
 reads, with no kext loaded or GPU work submitted.
 
 Register references are tinygrad's MIT
-[MP register table](https://github.com/tinygrad/tinygrad/blob/a65049c/tinygrad/runtime/autogen/am/regs.py)
-and [PSP status reads](https://github.com/tinygrad/tinygrad/blob/a65049c/tinygrad/runtime/support/am/ip.py).
+[MP register table](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/autogen/am/regs.py)
+and [PSP status reads](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/support/am/ip.py).
