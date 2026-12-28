@@ -695,6 +695,8 @@ qwx_card_auth(struct qwx_softc *sc, const struct qwx_join *j)
 		ni->ni_rsnprotos = IEEE80211_PROTO_RSN;
 	} else
 		ic->ic_flags &= ~IEEE80211_F_RSNON;
+	if (j->pmf)
+		ni->ni_flags |= IEEE80211_NODE_MFP;	/* the interface's start and the peer's association say so */
 	ic->ic_curmode = IEEE80211_IS_CHAN_5GHZ(ni->ni_chan) ? IEEE80211_MODE_11A :
 	    ni->ni_flags & IEEE80211_NODE_ERP ? IEEE80211_MODE_11G : IEEE80211_MODE_11B;
 
@@ -847,6 +849,12 @@ int
 qwx_card_tx_waiting(struct qwx_softc *sc)
 {
 	return sc->sc_running && sc->sc_joined == 3 ? sc->dp.tx_ring[0].queued : 0;
+}
+
+int
+qwx_card_mgmt_waiting(struct qwx_softc *sc)
+{
+	return sc->sc_running && sc->sc_joined ? sc->sc_vif.txmgmt.queued : 0;
 }
 
 /* the number of the next data frame, and how many of the frames before number MARK have not been reported */
