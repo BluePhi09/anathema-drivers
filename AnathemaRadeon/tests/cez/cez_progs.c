@@ -666,6 +666,25 @@ t_length(void)
 	CHECK(submit(&a, &ia, n, GFX, 0, use, 1, &seq) == EINVAL);
 	ia.va -= 2;
 	CHECK(job(&a, &ia, &da, GFX, 0, 0, 7) == 0 && da.p[0] == 7);
+	/* a wait for any of more fences than malloc's largest block has room for: refused, not a write to address 0 */
+	{
+		enum { MANY = 2200000 };
+		struct drm_amdgpu_fence *f = calloc(MANY, sizeof(*f));
+		union drm_amdgpu_wait_fences w = { .in = { .fences = (uintptr_t)f, .fence_count = MANY, .timeout_ns = ~0ull } };
+
+		CHECK(f != NULL && submit(&a, &ia, put(ia.p, 0, VA(2), 8), GFX, 0, use, 1, &seq) == 0);
+		cez_prog_memory(f, f != NULL ? MANY * sizeof(*f) : 0);
+		for (k = 0; f != NULL && k < MANY; k++)
+			f[k] = (struct drm_amdgpu_fence){ .ctx_id = a.ctx, .ip_type = GFX, .seq_no = seq };
+		r = CALL(&a, 0x52, w);
+		printf("length: a wait for any of %d fences: %d\n", MANY, r);
+		CHECK(r != 0);
+		w = (union drm_amdgpu_wait_fences){ .in = { .fences = (uintptr_t)f, .fence_count = 1000, .timeout_ns = ~0ull } };
+		CHECK(CALL(&a, 0x52, w) == 0);
+		CHECK(wait_for(&a, GFX, 0, seq, 8000) == 0 && da.p[0] == 8);
+		cez_prog_memory(NULL, 0);
+		free(f);
+	}
 	xkpi_gate_close(a.cl);
 	xkpi_gate_close(v.cl);
 }
