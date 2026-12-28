@@ -1671,6 +1671,23 @@ static void longJobFirst(int)
     for (Party &q : p) CHECK(!IOServiceClose(q.c));
     CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c) && !model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
 }
+// little video memory: no buffers from the start, not from system memory either, and a program opens as without them; they come late, as before
+static void longJobFull(int)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 100 }; bootArgs[1] = { "nvc_lim_vram_all", 200 };
+    if (!shown()) return;
+    uint32_t *none;
+    Party ws = party(88, (task_t)8), hog = party(501, (task_t)3), one = party(501, (task_t)4);
+    CHECK(model_bound() == 2);
+    C = hog.c;
+    CHECK(boNew(AGPU_BO_DOMAIN_VRAM, 50 << 20, &none));             // about 105 left: less than 22 and 100
+    const uint64_t video = glimit_used(GL_VIDEO), system = glimit_used(GL_SYSTEM);
+    Party late = slowParty(150, 12, false);
+    CHECK(glimit_used(GL_VIDEO) - video < 2u << 20 && glimit_used(GL_SYSTEM) - system < 22u << 20);
+    CHECK(bound(3, 3000) && finished(late, 10000));
+    for (Party *p : { &ws, &hog, &one, &late }) CHECK(!IOServiceClose(p->c));
+    CHECK(!model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
+}
 // thirty programs at once, one of them with long jobs: only that one gets buffers, though all have to wait for it
 static void longJobMany(int)
 {
@@ -2269,7 +2286,7 @@ int main(int argc, char **argv)
 #endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
         { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "one job, one charge", oneCharge, 0 }, { "long jobs are no offence", longNoOffence, 0 }, { "one job, one charge, and it closes", oneCharge, 1 }, { "one job, one charge, after a paid one", oneCharge, 2 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
-        { "a long job's channel ends", longJobEnds, 0 }, { "a program's first long job", longJobFirst, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
+        { "a long job's channel ends", longJobEnds, 0 }, { "a program's first long job", longJobFirst, 0 }, { "a long job with little video memory", longJobFull, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },

@@ -477,16 +477,19 @@ static bool pollInit(void)
 // Interrupting from a channel's first job on. Else that job, however easy to interrupt, keeps the desktop waiting until it ends or the
 // limit ends it: on a 3070 a compute job of 0.9 s cost 969 ms, one of 2 s its channel; with the buffers there 83 ms and nothing. They take
 // 22 MiB and 22 ms a channel, so all of them together get a sixteenth of the video memory and one program a quarter of that (nvc_early=MiB
-// in all, 0: none). Channels beyond that get theirs as before, once a job keeps the card (chanYield)
+// in all, 0: none), and only while as much as all of them may take is still free after it: with the memory full to the last page a fresh
+// program's buffers left it none for its own page tables, and it got no device. Channels beyond that get theirs as before, once a job
+// keeps the card (chanYield)
 static uint64_t earlyMost;
-static uint64_t earlyLocked(const Program &p, uint64_t size)
+static uint64_t earlyLocked(const Program &p, uint64_t size, uint64_t left)
 {
+    if (left < size || left - size < earlyMost) return 0;
     uint64_t all = size, own = size;
     for (Chan *x = liveChans; x; x = x->nextLive) { all += x->early; if (!memcmp(x->program.id, p.id, sizeof(p.id))) own += x->early; }
     return all <= earlyMost && own <= earlyMost / 4 ? size : 0;
 }
 
-static void pollAdd(Chan *c, uint64_t interruptible)
+static void pollAdd(Chan *c, uint64_t interruptible, uint64_t videoLeft)
 {
     c->pid = proc_selfpid();
     c->uid = kauth_cred_getuid(kauth_cred_get());
@@ -496,7 +499,7 @@ static void pollAdd(Chan *c, uint64_t interruptible)
     c->id = ++chanIds;
     // WindowServer's jobs are short, and to interrupt it helps nobody
     if (c->uid == kWindowServer || !nvc_accel_rule(NVC_RULE_PREEMPT)) c->yieldNext = ~0ull;
-    else if (interruptible) c->early = earlyLocked(c->program, interruptible);
+    else if (interruptible) c->early = earlyLocked(c->program, interruptible, videoLeft);
     c->blocks = shareRunning && c->uid != kWindowServer && slowPrograms.has(c->program.id, mk_now_ns());
     c->nextLive = liveChans;
     liveChans = c;
@@ -1526,7 +1529,7 @@ IOReturn NVCleanGPUClient::chanAlloc(agpu_channel_alloc *a)
         return toIOReturn(e);
     }
     c->client = this;
-    pollAdd(c, nvc_accel_chan_ctx_size(c->nv));     // before it has a handle: from there on another thread can free it
+    pollAdd(c, nvc_accel_chan_ctx_size(c->nv), glimit_left(account, GL_VIDEO));     // before it has a handle: from there on another thread can free it
     if (c->early) {
         const uint64_t next = chanYield(c, true);
         IOLockLock(pollLock);
@@ -1553,8 +1556,9 @@ uint64_t NVCleanGPUClient::chanYield(Chan *c, bool fresh)
     if (!fresh && (on & 3) != 1) return mk_now_ns() + 50 * kMs;   // it only waits for another's job, or nobody waits for its
     Bo *b = nullptr;
     Cost tables = rangeCost(0, size, false);
-    if (!takeCost(account, tables)) return mk_now_ns() + 10000 * kMs;
-    if (boMake(size, 4096, 0, AGPU_BO_DOMAIN_VRAM | AGPU_BO_DOMAIN_GART, &b)) { giveCost(account, tables); return mk_now_ns() + 10000 * kMs; }
+    const uint64_t later = fresh ? 0 : mk_now_ns() + 10000 * kMs;      // none from the start: they may come as before
+    if (!takeCost(account, tables)) return later;
+    if (boMake(size, 4096, 0, AGPU_BO_DOMAIN_VRAM | (fresh ? 0 : AGPU_BO_DOMAIN_GART), &b)) { giveCost(account, tables); return later; }
     b->cost.system += tables.system;
     b->cost.video += tables.video;
     // Only between two jobs: off the runlist its next one doesn't start
