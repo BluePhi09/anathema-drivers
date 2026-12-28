@@ -19,12 +19,15 @@ enum btname_next { BTNAME_WAIT, BTNAME_BACK_WRITTEN, BTNAME_BACK_LATE, BTNAME_LE
 /* is the name needed at all? */
 static inline bool btname_wanted(bool virtual_machine, bool off, bool first, bool second) { return virtual_machine && !off && !(first && second); }
 
-/* the creator macOS notes at a client of IOBluetoothHCIController ("pid 462, bluetoothd"): is it the service? */
-static inline bool btname_service(const char *creator)
+/* the creator macOS notes at a client of IOBluetoothHCIController ("pid 462, bluetoothd"): the service's pid, 0 for anybody else */
+static inline int btname_service(const char *creator)
 {
-	static const char want[] = ", bluetoothd";
-	size_t n = creator ? strlen(creator) : 0, w = sizeof want - 1;
-	return n > w && !strcmp(creator + n - w, want);
+	int pid = 0;
+	if (!creator || strncmp(creator, "pid ", 4))
+		return 0;
+	for (creator += 4; *creator >= '0' && *creator <= '9' && pid < 100000000; creator++)
+		pid = pid * 10 + *creator - '0';
+	return !strcmp(creator, ", bluetoothd") ? pid : 0;
 }
 /* the service's time so far; `passed` since the last look counts only if it ran, and a machine that slept in between counts little */
 static inline uint64_t btname_ran(uint64_t ms, bool service, uint64_t passed) { return service ? ms + (passed < 1000 ? passed : 1000) : ms; }

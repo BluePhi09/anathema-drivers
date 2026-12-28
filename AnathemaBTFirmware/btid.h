@@ -8,10 +8,13 @@
 
 enum { BTID_SHOWN = 0x0a120001 };
 
+/* makers all of whose controllers the service takes as they are: this driver has no business with them */
+static inline bool btid_untouched(uint32_t vendor) { return vendor == 0x0a12 || vendor == 0x0a5c; }
+
 static inline bool btid_listed(uint32_t ids)            /* vendor << 16 | product */
 {
 	static const uint32_t one[] = { 0x0b05190e, 0x0489e0d8, 0x0489e0e0, 0x0489e0f1, 0x0489e0f2, 0x0489e0f6, 0x0e8d7922, 0x13d33568 };
-	if (ids >> 16 == 0x0a12 || ids >> 16 == 0x0a5c)
+	if (btid_untouched(ids >> 16))
 		return true;
 	for (unsigned i = 0; i < sizeof one / sizeof *one; i++)
 		if (ids == one[i])
