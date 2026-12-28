@@ -59,6 +59,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
@@ -1347,6 +1348,7 @@ bool AnathemaEM::registerInterrupt(IOService *provider) {
 
 /* em_attach */
 bool AnathemaEM::start(IOService *provider) {
+    if (anxOff("em")) return false;
     struct em_hw *hw = &sc.hw;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;

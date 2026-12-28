@@ -56,7 +56,8 @@ does nothing on any other PC. If it drives a network card, `compat.json` needs t
 A driver no real PC has run yet is `new`: it asks `anxOff("name")` ([shared/anx_off.h](shared/anx_off.h)) before it touches its
 card, `compat.json` says "new", and a PC with that card gets a second collection without the new drivers. If three starts
 in a row do not reach macOS, the loader goes back to that one by itself. Take `new` out when somebody's PC has run it.
-`anx_off=msk,ix` in the boot arguments (`anathema/xargs.txt` on the boot partition) leaves drivers out by hand.
+`anx_off=msk,ix` in the boot arguments (`anathema/xargs.txt` on the boot partition) leaves drivers out by hand. Sound and every wired
+network driver ask for it too: the loader uses it for one start when a driver panics three times in a row (hda, re, rge, igc, em, gbe).
 `build-all.sh OUTDIR` builds every kext an installation gets, for a bundle.
 
 # AnathemaAccel: a software GPU for QEMU's VGA framebuffer
