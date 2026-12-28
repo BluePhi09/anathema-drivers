@@ -66,7 +66,7 @@ int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int arg
 extern int model_given_up, model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
 extern "C" void model_fall_off(void);
 extern "C" int model_channels(int level), model_bound(void);
-extern "C" int model_slow_ms, model_solid, model_next_any;
+extern "C" int model_slow_ms, model_solid, model_next_any, model_late_error;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -330,7 +330,7 @@ void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
 // what the driver holds against a user: ms of the card's time, and how often one of his programs was told to take turns
 static std::atomic<uint64_t> charged[2048];
-static std::atomic<int> turns[2048];
+static std::atomic<int> turns[2048], charges[2048];
 static std::atomic<int> accelLines;
 void mk_log(const char *fmt, ...)
 {
@@ -339,7 +339,7 @@ void mk_log(const char *fmt, ...)
     if (strstr(fmt, "of user %u ke")) {
         va_start(ap, fmt); (void)va_arg(ap, const char *); (void)va_arg(ap, int);
         const uint32_t u = va_arg(ap, uint32_t) & 2047;
-        if (strstr(fmt, "kept the card")) charged[u] += va_arg(ap, unsigned long long); else turns[u]++;
+        if (strstr(fmt, "kept the card")) { charged[u] += va_arg(ap, unsigned long long); charges[u]++; } else turns[u]++;
         va_end(ap);
     }
     if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap);
@@ -891,6 +891,7 @@ static unsigned openVm(void)
     agpu_vm_init vi = { 1ull << 39, 1ull << 39 };
     unsigned c = 0;
     CHECK(!IOServiceOpen(5, 1, AGPU_CLIENT_TYPE, &c));
+    if (!c) { fflush(stdout); _exit(1); }        // refused: there is nothing to go on with
     C = c;
     CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
     return c;
@@ -1372,7 +1373,7 @@ static void endlessDraw(int)
 }
 // The third job that had to be ended is a process's last one: no connection, and no work through what it has left. Another process of
 // the program gets the card, until the program has had nine. The user's other programs and WindowServer go on all the time.
-static void endOne(Party ws)
+static void endOne(Party &ws)
 {
     Party bad = party(501, (task_t)2);
     model_endless = 1;
@@ -1791,6 +1792,31 @@ static void waits(int how)
     if (how != 1) CHECK(!IOServiceClose(good.c));
     CHECK(!IOServiceClose(ws.c));
 }
+// One job, one charge: the card ends a job, WindowServer's runs, and only then the ended one's error can be read. arg 1: its program closes
+// meanwhile. A job after one that is paid for costs again, on the same channel too: arg 2, a channel that has paid for a long job before.
+static void oneCharge(int how)
+{
+    ruleArg(); model_late_error = 20; model_solid = 1;
+    Party ws = party(88, (task_t)8), bad = how == 2 ? slowParty(150, 1, false) : party(501, (task_t)2);
+    if (how == 2) {
+        usleep(20000);
+        CHECK(turn(ws, 6000) < 1300 && finished(bad, 1000));
+        usleep(20000);
+        CHECK(charges[501] == shown());                         // where the card doesn't show whose job it was nobody pays
+    }
+    const int before = charges[501];
+    model_endless = 1;
+    C = bad.c;
+    CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+    onCard();
+    CHECK(!model_endless && turn(ws, 6000) < 1300);
+    if (how != 1) usleep(100000);
+    CHECK(!IOServiceClose(bad.c));
+    usleep(50000);
+    if (getenv("PART")) printf("clientcheck: one job, %d charges, %llu ms in all\n", charges[501] - before, (unsigned long long)charged[501]);
+    CHECK(charges[501] == before + 1);
+    CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
+}
 // losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
 static void account(int)
 {
@@ -2179,16 +2205,6 @@ int main(int argc, char **argv)
         model_refuse = getenv("REFUSE") ? (int)strtol(getenv("REFUSE"), nullptr, 0) : 0;
         return result(inChild([](int) { smoke_main(ac, av); }, 0)) ? 1 : 0;
     }
-    int smoke = inChild([](int) {
-        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", a4[] = "--limits", a5[] = "--speed", *av[] = { a0, a1, a2, a3, a4, a5, nullptr };
-        smoke_main(6, av);
-        CHECK(model_interrupts > 200);
-        sh[1] = smokeSteps; sh[2] = (int)least.load();
-    }, 0);
-    int lim = inChild([](int) { limits(true, false); sh[3] = (int)least.load(); }, 0);
-    int hang = inChild([](int) { limits(true, true); }, 0);
-    int maps_ = inChild(mappings, 0);
-    int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
@@ -2197,7 +2213,7 @@ int main(int argc, char **argv)
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "one job, one charge", oneCharge, 0 }, { "one job, one charge, and it closes", oneCharge, 1 }, { "one job, one charge, after a paid one", oneCharge, 2 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
@@ -2214,6 +2230,16 @@ int main(int argc, char **argv)
         for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
         return 2;
     }
+    int smoke = inChild([](int) {
+        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", a4[] = "--limits", a5[] = "--speed", *av[] = { a0, a1, a2, a3, a4, a5, nullptr };
+        smoke_main(6, av);
+        CHECK(model_interrupts > 200);
+        sh[1] = smokeSteps; sh[2] = (int)least.load();
+    }, 0);
+    int lim = inChild([](int) { limits(true, false); sh[3] = (int)least.load(); }, 0);
+    int hang = inChild([](int) { limits(true, true); }, 0);
+    int maps_ = inChild(mappings, 0);
+    int ask = inChild(twoAsk, 0);
     for (auto &p : parts) part[np++] = inChild(p.fn, p.arg);
     int probe = inChild([](int) { limits(false, false); sh[0] = model_ops; }, 0);
     if (result(smoke)) { printf("clientcheck: the smoke test part failed\n"); bad++; }
