@@ -129,6 +129,7 @@ struct Chan {
     Bo *yields;                 // the memory the card saves its state in, freed after the channel
     // a job that keeps WindowServer waiting (shareThread); pollLock
     bool blocks, off, paid;     // it is one of those that take turns; it is off the runlist; its first time is in the account
+    uint64_t owes;              // ns: WindowServer waited so long for the job it is at, whose end isn't seen yet
     uint64_t paidJob;           // the last job that is in the account, counted from 1: one job, one charge, whoever sees its end first
     bool sharing;               // the thread is at it: pollRemove waits for it
     bool leaving;               // chanDestroy waits for its last job: neither buffers nor turns any more, but still asked who is on the card
@@ -176,8 +177,7 @@ static bool programOut(const Program &p)
     return out;
 }
 static uint64_t limitNs(void);
-// The card ended c's job at its limit. WindowServer's, let on by that, may have been seen finished before the error was: then holdOver has
-// charged it already. A job after one that is paid for costs again.
+// The card ended c's job at its limit: one job, one charge, also if chanDestroy was first. A job after one that is paid for costs again.
 static void chargeEndedLocked(Chan *c, uint64_t done)
 {
     c->paid = true;
@@ -205,6 +205,7 @@ static bool holdSure;           // it is that one: no more questions
 static bool holdBlind;          // this card doesn't show who is on it
 static uint64_t offUntil;       // the group is off until then
 static LongTurns longTurns;
+static SlowPrograms slowPrograms;
 static Chan *onTurn;            // the one of it that is on
 static bool shareRunning;
 static int shareEvent;
@@ -247,6 +248,13 @@ static uint32_t takeTurns(const Chan *c)
     }
     return n;
 }
+// A long job that came to its end is no offence: it pays with its turns. The first one of a program also with a quarter of its time in the
+// user's account, or a chain of ever new programs could hold the desktop with one job each. No strike.
+static void finishedLocked(Chan *c, uint64_t ns)
+{
+    const uint64_t now = mk_now_ns();
+    if (slowPrograms.add(c->program.id, now)) lostTime.add(c->uid, ns / 4, now);
+}
 // the card has finished a job, at end. ended: the only channel but WindowServer's that did, if it was only one
 static void holdOver(uint64_t end, Chan *ended)
 {
@@ -254,11 +262,8 @@ static void holdOver(uint64_t end, Chan *ended)
     Chan *c = holdSure ? holder : holdBlind && ns >= NVC_SHARE_LONG_MS * kMsec && !killing && killedAt < holdFrom ? ended : nullptr;
     if (c && !c->lost && ns >= NVC_SHARE_MS * kMsec) {
         const bool dear = ns >= NVC_SHARE_LONG_MS * kMsec;
-        if (dear && !c->paid) {         // later ones it pays with its turns
-            c->paid = true;
-            c->paidJob = c->jobDone + (c->jobSince <= from);    // the job is done, or still to be ended
-            chargeLocked(c, ns);
-        }
+        if (dear && c->jobSince > from) finishedLocked(c, ns);
+        else if (dear) c->owes = ns;    // its end isn't seen yet: it was interrupted, or the card has ended it, which its error will say
         if (!c->yielding) { blocksLocked(c); offUntil = end + (dear ? longTurns.pause(ns, end, takeTurns(c)) : ns); }    // yielding: it is about to get buffers
     }
     holdFrom = 0; holder = nullptr; holderSeen = 0; holdSure = holdBlind = looked = false;
@@ -304,6 +309,7 @@ static void pollThread(void *)
             }
             if (done != c->jobDone) {
                 c->jobDone = done; c->jobSince = cardAt = now;
+                if (c->owes && !c->lost) { finishedLocked(c, c->owes); c->owes = 0; }
                 if (c->uid != kWindowServer) { ended = c; ends++; }
             }
             if (c->uid == kWindowServer) { wsSubmitted += c->submitted; wsDone += done; }
@@ -477,6 +483,7 @@ static void pollAdd(Chan *c)
     c->id = ++chanIds;
     // WindowServer's jobs are short, and to interrupt it helps nobody
     if (c->uid == kWindowServer || !nvc_accel_rule(NVC_RULE_PREEMPT)) c->yieldNext = ~0ull;
+    c->blocks = shareRunning && c->uid != kWindowServer && slowPrograms.has(c->program.id, mk_now_ns());
     c->nextLive = liveChans;
     liveChans = c;
     IOLockUnlock(pollLock);
@@ -503,8 +510,14 @@ static bool pollRemove(Chan *c)
     while (c->sharing) IOLockSleep(pollLock, &c->sharing, THREAD_UNINT);
     if (holder == c) {          // a program that ends to get away with it pays all the same
         const uint64_t ns = mk_now_ns() - holderFrom;
-        if (holdSure && !c->paid && ns >= NVC_SHARE_LONG_MS * kMsec) chargeLocked(c, ns);
+        if (holdSure && ns >= NVC_SHARE_LONG_MS * kMsec) {
+            if (nvc_accel_chan_completed(c->nv) >= c->submitted) finishedLocked(c, ns);
+            else if (!c->paid) chargeLocked(c, ns);
+        }
         holder = nullptr; holderSeen = 0;
+    } else if (c->owes) {       // let on already, by the job's end or because the card ended it: who closes before that can be read pays as well
+        if (!c->lost && nvc_accel_chan_completed(c->nv) >= c->submitted) finishedLocked(c, c->owes);
+        else if (!c->paid) chargeLocked(c, c->owes);
     }
     if (onTurn == c) onTurn = nullptr;
     IOLockUnlock(pollLock);

@@ -1802,7 +1802,7 @@ static void oneCharge(int how)
         usleep(20000);
         CHECK(turn(ws, 6000) < 1300 && finished(bad, 1000));
         usleep(20000);
-        CHECK(charges[501] == shown());                         // where the card doesn't show whose job it was nobody pays
+        CHECK(!charges[501]);                                   // it came to its end: no offence
     }
     const int before = charges[501];
     model_endless = 1;
@@ -1816,6 +1816,35 @@ static void oneCharge(int how)
     if (getenv("PART")) printf("clientcheck: one job, %d charges, %llu ms in all\n", charges[501] - before, (unsigned long long)charged[501]);
     CHECK(charges[501] == before + 1);
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
+}
+// Long jobs that come to their end are no offence: twelve processes of one program, one job of 400 ms each, WindowServer drawing all the time (as
+// a test run on a slow card, 12-28). None is charged, the program stays in, and the limit stays what it was: a job of 700 ms gets to its end.
+// And what a new channel used to get out of it, a first job without a turn, it doesn't get: each finds itself among those that take turns.
+static void longNoOffence(int)
+{
+    ruleArg(); model_solid = 1;
+    Party ws = party(88, (task_t)8);
+    for (int i = 0; i < 12; i++) {
+        processAdd = 100 + i;
+        const int before = turns[501];
+        Party p = slowParty(400, 1, false);
+        usleep(30000);
+        CHECK(turn(ws, 6000) != ~0ull && finished(p, 15000));
+        if (i > 1 && shown()) CHECK(turns[501] == before);      // "takes turns from now on" is said to who didn't yet
+        CHECK(!IOServiceClose(p.c));
+        usleep(50000);
+    }
+    CHECK(!charges[501] && !charged[501]);
+    processAdd = 200;
+    Party p = slowParty(700, 1, false);
+    usleep(30000);
+    CHECK(turn(ws, 6000) != ~0ull && finished(p, 15000) && !charges[501]);
+    CHECK(!IOServiceClose(p.c) && !IOServiceClose(ws.c));
+    SlowPrograms s; uint8_t id[20] = {}; const uint64_t sec = LongTurns::kSec;
+    CHECK(!s.has(id, sec) && s.add(id, sec) && s.has(id, 1800 * sec) && !s.add(id, 1800 * sec) && s.has(id, 3599 * sec) && !s.has(id, 3601 * sec));
+    for (int i = 1; i <= 64; i++) { id[0] = (uint8_t)i; CHECK(s.add(id, (4000 + (uint64_t)i) * sec)); }
+    id[0] = 0; CHECK(!s.has(id, 4070 * sec));                   // the oldest went
+    for (int i = 1; i <= 64; i++) { id[0] = (uint8_t)i; CHECK(s.has(id, 4070 * sec)); }
 }
 // losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
 static void account(int)
@@ -2213,7 +2242,7 @@ int main(int argc, char **argv)
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "one job, one charge", oneCharge, 0 }, { "one job, one charge, and it closes", oneCharge, 1 }, { "one job, one charge, after a paid one", oneCharge, 2 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "one job, one charge", oneCharge, 0 }, { "long jobs are no offence", longNoOffence, 0 }, { "one job, one charge, and it closes", oneCharge, 1 }, { "one job, one charge, after a paid one", oneCharge, 2 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
