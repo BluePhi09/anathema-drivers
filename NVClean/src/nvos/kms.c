@@ -600,6 +600,10 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
     head_view.h = sh;
     head_view.w = sw != best->timings.hVisible || sh != best->timings.vVisible ? sw : 0;
     olut_into(&h->modeSetConfig);
+    if (mk_boot_arg("nvc_crc", 0)) {                    /* the output's own noise would make every frame's checksum another one */
+        h->modeSetConfig.dithering.state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DISABLED;
+        h->flags.ditheringChanged = NV_TRUE;
+    }
     ok = kapi.applyModeSetConfig(kdev, req, reply, commit) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
     if (!ok && h->modeSetConfig.olut.enabled) {         /* never dark for the sake of its colours */
         mk_memset(&h->modeSetConfig.olut, 0, sizeof(h->modeSetConfig.olut));
@@ -607,6 +611,7 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
         if (ok) DLOG("display: the mode is only taken without the colour table");
     }
     head_view.w = 0;
+    if (ok && commit) olut_taken(&h->modeSetConfig);
     return ok;
 }
 

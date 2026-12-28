@@ -6,7 +6,9 @@
  * report (kapi/src/nvkms-kapi.c 3706-3731), so nothing waits for one.
  *
  * The table is kept here and goes into every mode set, so a new mode, another monitor and a wake bring it back by themselves. The one that
- * is shown is never written: each new one takes the next of four places. All of it only with plug_lock, or before anybody else is there. */
+ * is shown is never written: each new one takes the next of four places. The card takes one request per frame and lines the others up, so a
+ * place is free again only when the request that replaced it has had its frame: a burst of tables waits here for that, one frame for each.
+ * All of it only with plug_lock, or before anybody else is there. */
 #define OLUT_ENTRIES 1025
 #define OLUT_HEADER 4
 #define OLUT_PITCH (((OLUT_HEADER + OLUT_ENTRIES) * 8 + 255) & ~255)
@@ -16,7 +18,10 @@ static struct {
     struct NvKmsKapiMemory *mem;
     void *va;
     struct NvKmsKapiSurface *surf[OLUT_PLACES];
-    int at;                                             /* the place that is shown */
+    int at;                                             /* the place written last */
+    int shown;                                          /* the place of the last table the head took, one more than it; 0: none */
+    NvU64 until[OLUT_PLACES];                           /* a replaced one may be on the screen until then */
+    NvU64 latched;                                      /* when the last request has had its frame */
     int can;                                            /* the chip has such a table */
     int fresh;                                          /* the kept one is in no place yet */
     int on;                                             /* there is one to show; else the plain picture */
@@ -41,6 +46,20 @@ static void olut_free(void)
     olut.mem = NULL;
     olut.va = NULL;
     olut.fresh = 1;
+    olut.shown = 0;
+    olut.latched = 0;
+    mk_memset(olut.until, 0, sizeof(olut.until));
+}
+
+/* The head has taken a request that says c about the table. */
+static void olut_taken(const struct NvKmsKapiHeadModeSetConfig *c)
+{
+    const NvU32 mhz = c->mode.timings.refreshRate;
+    const NvU64 now = mk_now_ns(), frame = 1000000000000ULL / (mhz >= 10000 ? mhz : 10000);
+    const int shown = c->olut.enabled ? olut.at + 1 : 0;
+    olut.latched = (olut.latched > now ? olut.latched : now) + frame;
+    if (olut.shown && olut.shown != shown) olut.until[olut.shown - 1] = olut.latched;
+    olut.shown = shown;
 }
 
 static int olut_room(void)
@@ -83,9 +102,12 @@ static void olut_into(struct NvKmsKapiHeadModeSetConfig *c)
     mk_memset(&c->olut, 0, sizeof(c->olut));
     if (!olut.on || !olut.can || !olut_room()) return;
     if (olut.fresh) {
-        const int next = (olut.at + 1) % OLUT_PLACES;
-        volatile NvU16 *p = (volatile NvU16 *)((NvU8 *)olut.va + next * OLUT_PITCH);
+        int next = (olut.at + 1) % OLUT_PLACES;
+        volatile NvU16 *p;
         NvU32 i;
+        if (next + 1 == olut.shown) next = (next + 1) % OLUT_PLACES;    /* those after it were refused */
+        for (i = 0; i < 400 && mk_now_ns() < olut.until[next]; i++) mk_sleep_ms(1);     /* three frames at most */
+        p = (volatile NvU16 *)((NvU8 *)olut.va + next * OLUT_PITCH);
         for (i = 0; i < OLUT_HEADER * 4; i++) *p++ = 0;
         for (i = 0; i < OLUT_ENTRIES; i++, p += 4) {
             const NvU32 k = i < NVC_COLOURS ? i : NVC_COLOURS - 1;
@@ -119,10 +141,28 @@ int nvc_display_colours(const uint16_t *rgb)
     h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged = NV_FALSE;
     h->flags.olutChanged = NV_TRUE;
     rc = kapi.applyModeSetConfig(kdev, flip_req, reply, NV_TRUE) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS ? 0 : -1;
+    if (!rc) olut_taken(&h->modeSetConfig);
     h->flags.olutChanged = NV_FALSE;
     h->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].flags.surfaceChanged = NV_TRUE;
 out:
     plug_give();
     mk_free(reply, sizeof(*reply));
+    return rc;
+}
+
+/* For tests (nvc_crc=1): what the head really sends, as the chip's own checksums over one whole frame: after the compositor, after the raster
+ * generator, at the output (kapi/src/nvkms-kapi.c 3978-4005, nvkms-evo.c 9187-9310). The chip has no way to hand the picture itself back. Takes one
+ * or two frames. The bits of what the chip has; 0: no answer. */
+int nvc_display_crc(uint32_t v[3])
+{
+    struct NvKmsKapiCrcs c;
+    int rc = 0;
+    mk_memset(&c, 0, sizeof(c));
+    if (!plug_take()) return 0;
+    if (!mock_va && kdev && flip_req && !dark && flip_req->headsMask && kapi.getCRC32(kdev, flip_head, &c)) {
+        v[0] = c.compositorCrc32.value; v[1] = c.rasterGeneratorCrc32.value; v[2] = c.outputCrc32.value;
+        rc = !!c.compositorCrc32.supported | !!c.rasterGeneratorCrc32.supported << 1 | !!c.outputCrc32.supported << 2;
+    }
+    plug_give();
     return rc;
 }

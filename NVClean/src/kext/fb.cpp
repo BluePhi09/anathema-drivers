@@ -138,6 +138,7 @@ class NVCleanFB : public IOFramebuffer {
     uint32_t pipeOpens();
     void serverOpens();
     static void accelWatch(void *ctx);
+    static void crcWatch(void *ctx);
     static void plugWatch(void *ctx);
     static void comeBack(void *ctx);
     static const AnaScanoutOps scanoutOps;
@@ -408,6 +409,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         bool wasOpen = screen_is_open();
         fb->displayUp(d);
         fb->offerDisplay(d);
+        if (mk_boot_arg("nvc_crc", 0)) { fb->retain(); if (mk_thread_start(crcWatch, fb)) fb->release(); }
         mk_screen_release();
         if (!wasOpen) picture_again("with the display lit", false);     // before a waiting open goes on
         screen_start_pending(false);
@@ -832,6 +834,7 @@ void NVCleanFB::accelWatch(void *ctx)
         if (!firstOpen) firstOpen = at;
         if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; plain = 0; }
         if (frames != base) {
+            if (s->drawnPlain) { s->drawnPlain = false; s->colours.leave(); }
             if (!first) {
                 first = now;
                 mk_log("desktop on the card: first picture %llu ms after WindowServer's open", (now - at) / 1000000);
@@ -869,6 +872,28 @@ void NVCleanFB::accelWatch(void *ctx)
             mk_log("desktop on the card: WindowServer opened no display pipe and draws without the card (the shared cache and "
                    "com.apple.CoreDisplay.plist decide that)");
         }
+    }
+    fb->release();
+}
+
+// nvc_crc=1, for tests: what the head sends, a line whenever it changes. Only while macOS draws without Metal: each look holds flips up.
+void NVCleanFB::crcWatch(void *ctx)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    State *s = fb->s;
+    uint32_t was[3] = {}, v[3] = {};
+    unsigned looks = 0;
+    for (unsigned said = 0; !s->stopped && said < 1000;) {
+        const bool plain = fb->drawsPlain() && !s->powerOff;
+        IOSleep(plain ? 30 : 500);
+        if (!plain) continue;
+        const int has = nvc_display_crc(v);
+        looks++;
+        if (!has || !memcmp(v, was, sizeof(v))) continue;
+        mk_log("crc: %08x %08x %08x (%x) after %u looks", v[0], v[1], v[2], has, looks);
+        memcpy(was, v, sizeof(v));
+        looks = 0;
+        said++;
     }
     fb->release();
 }
@@ -1316,7 +1341,11 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
 
 IOReturn NVCleanFB::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data)
 {
-    if (!s || !drawsPlain()) return IOFramebuffer::setGammaTable(channels, count, width, data);
+    if (!s || !drawsPlain()) {
+        static unsigned said;
+        if (said < 3) { said++; mk_log("colours: a table of %u x %u, %u bits while the desktop is drawn on the card: not used", channels, count, width); }
+        return IOFramebuffer::setGammaTable(channels, count, width, data);
+    }
     return s->colours.table(channels, count, width, data) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 

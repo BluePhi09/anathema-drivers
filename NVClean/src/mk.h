@@ -309,6 +309,7 @@ int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be draw
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
 #define NVC_COLOURS 1024
+int nvc_display_crc(uint32_t v[3]);             /* olut.h: the head's checksums of a frame, for tests */
 int nvc_display_colours(const uint16_t *rgb);   /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: shown, 1: kept for the next mode set, -1: not taken */
 int nvc_display_flip_pending(void);
 void nvc_display_flip_forget(void);

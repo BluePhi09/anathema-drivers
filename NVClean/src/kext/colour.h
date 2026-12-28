@@ -8,6 +8,7 @@ class CardColours {
     AnaColourRules<AnaRamp> *rules;
     bool off;                       // macOS has switched the display's power off
     bool shown;                     // the card was told of a table, so it must be told of a plain one too
+    bool left;                      // the pictures come through the pipe: they have their colours already
     volatile bool over;
     volatile UInt32 watches;        // a thread waits for a black table's time to be up
     unsigned said;
@@ -16,12 +17,13 @@ class CardColours {
     void put(const char *why)       // with the lock
     {
         const AnaRamp &t = rules->next;
-        if (!t.active && !shown) return;
-        const int rc = nvc_display_colours(t.active ? t.v[0] : nullptr);
-        if (rc >= 0) shown = t.active;
+        const bool on = t.active && !left;
+        if (!on && !shown) return;
+        const int rc = nvc_display_colours(on ? t.v[0] : nullptr);
+        if (rc >= 0) shown = on;
         if (said < 40) {
             said++;
-            mk_log("colours: %s: %s, black %04x %04x %04x, white %04x %04x %04x: %s", why, t.active ? "a table" : "plain", t.v[0][0], t.v[1][0], t.v[2][0],
+            mk_log("colours: %s: %s, black %04x %04x %04x, white %04x %04x %04x: %s", why, on ? "a table" : "plain", t.v[0][0], t.v[1][0], t.v[2][0],
                    t.v[0][1023], t.v[1][1023], t.v[2][1023], rc == 0 ? "the card shows it" : rc > 0 ? "kept for the next mode set" : "the card did not take it");
         }
     }
@@ -60,11 +62,21 @@ public:
     {
         if (!lock || !rules || over) return false;
         mk_mutex_lock(lock);
+        left = false;
         const bool ok = rules->set(channels, count, width, data, current_task() == kernel_task, nowUS());
         if (ok) { put("macOS"); guard(); }
         else if (said < 40) { said++; mk_log("colours: a table of %u x %u, %u bits refused", channels, count, width); }
         mk_mutex_unlock(lock);
         return ok;
+    }
+    // WindowServer drew by itself and now shows pictures through the pipe: with a table over them the colours would change twice.
+    void leave()
+    {
+        if (!lock || !rules || over) return;
+        mk_mutex_lock(lock);
+        left = true;
+        put("the desktop is drawn on the card");
+        mk_mutex_unlock(lock);
     }
     void power(uintptr_t state)     // 0: off, 1: the display sleeps, 2: on
     {
