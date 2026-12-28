@@ -612,7 +612,7 @@ static void one_case(const char *c)
 	if (IS("goes") || IS("nonsense")) { if (IS("goes")) test_goes(); else test_nonsense(); r = probe(); OK(r == 0); if (!r) { if (!start_and_join()) end(); rtw_sta_remove(); gone(__LINE__); } return; }
 	if (IS("nomem")) { test_nomem(); return; }
 	if (IS("refill")) { test_refill(); return; }
-	if (IS("wants")) { test_wants(); return; }
+	if (IS("wants")) { alarm(80); test_wants(); alarm(0); return; }
 	if (IS("variant")) { static const u8 t[] = "\x01\x05\0\0\x07" "abc\0" "\0" "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519\0" "\0" "\x7f\x04\0\0" "\0"; memcpy(smbios, t, sizeof t); smbios_len = sizeof t; host_awaits = "variant 'RV_0519'"; }
 	if (IS("cut")) { static const u8 t[] = "\xf8\x09\0\0\0\0\0\0\x01" "BDF_RV_0519"; memcpy(smbios + 64 - 20, t, 20); memmove(smbios, smbios + 44, 20); smbios_len = 20; host_awaits = "variant ''"; }
 	if (IS("noboard")) { static struct card_type x; x = *card_type; x.subvendor = 0x1234; x.subdevice = 0x5678; card_type = &x; host_awaits = "subsystem-vendor=1234,subsystem-device=5678"; }
@@ -643,7 +643,7 @@ static void one_case(const char *c)
 	else if (IS("crash") || IS("hung") || IS("stuck") || IS("hungstop")) {
 		if (!start_and_join()) { test_dies(IS("crash") ? 0 : IS("hung") ? 1 : IS("stuck") ? 2 : 3); end(); memset(&card_sw, 0, sizeof card_sw); if (!start_and_join()) end(); }
 	}
-	else if (IS("odd")) { if (!start_and_join()) { test_odd(); end(); } }
+	else if (IS("odd")) { alarm(80); if (!start_and_join()) { test_odd(); end(); } }	/* a few seconds; without an end the signal says so */
 	else if (IS("stray") || IS("undone")) { if (!start_and_join()) { test_out_of_step(IS("stray")); end(); if (!start_and_join()) { test_receive(1500); end(); } } }
 	else if (IS("rekey")) { if (!start_and_join()) { test_rekey(); OK(!died); end(); } }
 	else if (IS("nokey")) {

@@ -790,11 +790,11 @@ static void test_fatal(void)			/* a chip that reports a fault each time it was s
 	for (int i = 0; i < 4; i++) second();
 	OK(!died && !faulty_chip); send_many(100, 0); OK(drained(3000)); OK(net.t[0].next == 100);	/* three of them are lived through */
 	for (int i = 0; i < 40; i++) second();
-	rtw_os_lock(); faulty_chip = ~0u; rtw_os_unlock();
+	alarm(60); rtw_os_lock(); faulty_chip = ~0u; rtw_os_unlock();	/* a driver that never gives up doesn't come back from here: say so before mutants.sh's time is over */
 	for (; !died && seconds < 30; seconds++) second();
 	OK(died == 1);
 	printf("  a fault reported without an end: given up after %u looks\n", seconds);
-	rtw_os_lock(); faulty_chip = 0; rtw_os_unlock(); host_quiet = 0;
+	alarm(300); rtw_os_lock(); faulty_chip = 0; rtw_os_unlock(); host_quiet = 0;
 }
 static void late(int s) { (void)s; printf("FAIL it stands still, after %s:%d\n", at, at_line); fflush(NULL); _exit(1); }
 extern char *getenv(const char *);
