@@ -26,6 +26,7 @@ struct palloc {			/* one xb_pages_alloc */
 	size_t size;
 	void *handle;
 	struct vm_page *pages;	/* size / PAGE_SIZE of them, or NULL (kmem, dma) */
+	struct vm_page **made;	/* the vm_pages made on demand that these frames had before, or NULL when none had one (nearly always) */
 };
 
 struct pslot {			/* pfn -> vm_page */
@@ -88,15 +89,18 @@ pfn_slot(vm_paddr_t pfn, int make)
 	return ((struct pslot *)t + (pfn & (NODE - 1)));
 }
 
-static void
+/* returns the vm_page made on demand that was there: someone may still hold it, so it is put back when the pages go */
+static struct vm_page *
 pfn_set(vm_paddr_t pfn, struct vm_page *m, struct palloc *owner)
 {
 	struct pslot *p = pfn_slot(pfn, 1);
 	unsigned long s = xb_spin_lock(spin);
+	struct vm_page *made = p->owner == NULL ? p->m : NULL;
 
 	p->m = m;
 	p->owner = owner;
 	xb_spin_unlock(spin, s);
+	return (made);
 }
 
 static struct vm_page *
@@ -120,6 +124,7 @@ static struct palloc *
 palloc_new(size_t size, int contig, vm_paddr_t max, int zero, int pages)
 {
 	struct palloc *a;
+	struct vm_page *made;
 	unsigned long s;
 	size_t i, n = size / PAGE_SIZE;
 
@@ -137,7 +142,12 @@ palloc_new(size_t size, int contig, vm_paddr_t max, int zero, int pages)
 		for (i = 0; i < n; i++) {
 			a->pages[i].phys_addr = xb_vtophys((char *)a->va + i * PAGE_SIZE);
 			a->pages[i].order = i == 0 ? ilog2(n) : VM_NFREEORDER;
-			pfn_set(atop(a->pages[i].phys_addr), &a->pages[i], a);
+			made = pfn_set(atop(a->pages[i].phys_addr), &a->pages[i], a);
+			if (made == NULL)
+				continue;
+			if (a->made == NULL)
+				a->made = malloc(n * sizeof(*a->made), M_XKPI_PAGE, M_WAITOK | M_ZERO);
+			a->made[i] = made;
 		}
 	}
 	s = xb_spin_lock(spin);
@@ -177,7 +187,8 @@ palloc_free(struct palloc *a)
 
 	if (a->pages != NULL) {
 		for (i = 0; i < a->size / PAGE_SIZE; i++)
-			pfn_set(atop(a->pages[i].phys_addr), NULL, NULL);
+			pfn_set(atop(a->pages[i].phys_addr), a->made != NULL ? a->made[i] : NULL, NULL);
+		free(a->made, M_XKPI_PAGE);
 		free(a->pages, M_XKPI_PAGE);
 	}
 	if (!xkpi_keep_pages)
@@ -513,7 +524,7 @@ xkpi_buffer_free(struct vm_page *first)
 
 	if (pfn_find(atop(first->phys_addr), &a) != first || a == NULL || first != &a->pages[0])
 		panic("xkpi_buffer_free: page %p is not the first of a buffer", first);
-	palloc_free(palloc_take(a->va));
+	palloc_free(a);
 }
 
 void *
