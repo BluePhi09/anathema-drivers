@@ -175,7 +175,6 @@ bool idJoin(IDisp *d, IDisp *lead);        // d becomes the chip's next output, 
 bool idFwOnly(IDisp *d, IDisp *work);      // Haswell, the firmware lit several monitors, and d is one of them with its EDID read: the others
                                            // go off if all could be ours, and idCanSetModes(d) can be true. false: nothing has changed on
                                            // screen, or one of them didn't go off. work: room for one more
-void idDetect(IDisp *d);                   // Haswell beside the firmware's picture: idPlugged() right from here on; waits 0.1 s
 uint32_t idTaken(const IDisp *d);          // the sockets whose monitor another output has, as a mask
 void idDrop(IDisp *d);                     // its monitor is gone for good: the socket is free for any output
 bool idAnswers(IDisp *d);                      // the sockets' register can be read

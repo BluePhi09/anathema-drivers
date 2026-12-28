@@ -1291,13 +1291,6 @@ static void detect(IDisp *d, uint32_t on)
 	if (bits) wr(d, SHOTPLUG, rd(d, SHOTPLUG) | bits);
 }
 
-void idDetect(IDisp *d)
-{
-	if (d->gen != kIDHaswell) return;
-	detect(d, kIDSockets);
-	usleep_(d, 100000);
-}
-
 static void hswWatch(IDisp *d, uint32_t on)
 {
 	wr(d, SDEIER, 0);

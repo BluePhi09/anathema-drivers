@@ -167,7 +167,7 @@ const int CUR_PAGES = (FB_CURSOR_DIM * FB_CURSOR_DIM * 4) / 4096;
 // other entries are valid too: measured on an HD 4600 (harness, "cursor"), the cursor's read-ahead goes 128 KB from its
 // base, 28 pages behind its own 4. With 60 it has all of the last 256 KB of the aperture.
 const uint32_t SCREEN_GUARD = 128, CUR_GUARD = 60;
-uint64_t gSavedPTE[CUR_PAGES + 2 * CUR_GUARD];
+uint64_t gSavedPTE[kIDOuts][CUR_PAGES + 2 * CUR_GUARD];
 
 void ggttWrite(FBHW *h, uint32_t page, uint64_t pte)
 {
@@ -212,15 +212,16 @@ uint32_t curGuard(FBHW *h) { return I(h)->setsModes ? CUR_GUARD : 0; }
 bool ggttBindCursor(FBHW *h)
 {
 	uint32_t g = curGuard(h);
-	h->curGGTT = (uint32_t)(h->apertureLen - (g ? 64 : 32) * 4096);
-	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) gSavedPTE[i] = ggttRead(h, h->curGGTT / 4096 - g + i);
+	// one after the other down from the end, 124 pages each with what is read ahead: the pipe's screens (flipMake) end 4 MiB below it
+	h->curGGTT = (uint32_t)(h->apertureLen - (g ? 64 : 32) * 4096 - 512 * 1024 * I(h)->d.num);
+	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) gSavedPTE[I(h)->d.num][i] = ggttRead(h, h->curGGTT / 4096 - g + i);
 	return ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, g);
 }
 
 void ggttUnbindCursor(FBHW *h)
 {
 	uint32_t g = curGuard(h);
-	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) ggttWrite(h, h->curGGTT / 4096 - g + i, gSavedPTE[i]);
+	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) ggttWrite(h, h->curGGTT / 4096 - g + i, gSavedPTE[I(h)->d.num][i]);
 	iWr(h, GFX_FLSH_CNTL, 1);
 }
 
@@ -429,6 +430,10 @@ static void listModes(FBHW *h)
 // what a monitor plugged in later may need at least: the screen memory can't grow under a running WindowServer
 static const uint8_t QUARTER[kIDOuts] = {2, 3, 1};      // of the aperture, for each output's screen. The first quarter has the firmware's picture
 static const uint64_t LATER = 4096 * 2304 * 4;
+// Haswell: the first one's screen is in the middle and the display pipe's are above it, so the others go below it
+static const uint64_t BELOW = 40ull << 20;
+static uint64_t screenAt(const FBHW *h, uint32_t i) { return h->kind == kFBIntelHSW ? h->apertureLen / 2 - BELOW * i : h->apertureLen / 4 * QUARTER[i]; }
+static uint64_t screenRoom(const FBHW *h) { return h->kind == kFBIntelHSW ? BELOW : h->apertureLen / 4; }
 
 static bool startModeSets(FBHW *h)
 {
@@ -450,8 +455,8 @@ static bool startModeSets(FBHW *h)
 		if (b > in->fbBytes) in->fbBytes = b;
 	}
 	in->fbBytes = round_page(in->fbBytes);
-	in->fbGGTT = (uint32_t)(h->apertureLen / 4 * QUARTER[in->d.num]);
-	if (in->lead->more[0] && in->fbBytes + 2 * SCREEN_GUARD * 4096 > h->apertureLen / 4) { FB_LOG("intel: no room for a screen of %llu bytes", in->fbBytes); return false; }
+	in->fbGGTT = (uint32_t)screenAt(h, in->d.num);
+	if (in->lead->more[0] && in->fbBytes + 2 * SCREEN_GUARD * 4096 > screenRoom(h)) { FB_LOG("intel: no room for a screen of %llu bytes", in->fbBytes); return false; }
 	if (h->surfOffset + h->surfMax > in->fbGGTT - SCREEN_GUARD * 4096) return false;
 	in->fb = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIOMapInhibitCache, in->fbBytes, 0x7FFFFFF000ULL);
 	if (!in->fb) { FB_LOG("intel: no memory for the screen (%llu bytes)", in->fbBytes); return false; }
@@ -503,11 +508,11 @@ static void freeState(Intel *in)
 static void makeMore(FBHW *h)
 {
 	Intel *in = I(h);
-	if (h->kind != kFBIntelGen9 || h->apertureLen < (256ull << 20)) return;
+	if (h->apertureLen < (256ull << 20)) return;
 	if (!(in->chipLock = IOLockAlloc())) return;
 	for (uint32_t i = 1; i < kIDOuts; i++) {
 		// its screen would lie on the firmware's picture, which may have to come back
-		if (h->surfOffset + h->surfMax + SCREEN_GUARD * 4096 > h->apertureLen / 4 * QUARTER[i]) { FB_LOG("intel: no room for output %u", i); return; }
+		if (h->surfOffset + h->surfMax + SCREEN_GUARD * 4096 > screenAt(h, i) - (h->kind == kFBIntelHSW ? SCREEN_GUARD * 4096 : 0)) { FB_LOG("intel: no room for output %u", i); return; }
 		Intel *m = IONew(Intel, 1);
 		if (!m) return;
 		bzero(m, sizeof(*m));
@@ -633,10 +638,22 @@ bool intelStart(FBHW *h)
 	return ok;
 }
 
+// Haswell starts beside the firmware's picture. Has the firmware lit several monitors, the others go off and start anew
+static void firmwareOnly(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in->d.pipes < 2) return;
+	IDisp *work = IONew(IDisp, 1);
+	if (!work) return;
+	(void)idFwOnly(&in->d, work);
+	IODelete(work, IDisp, 1);
+}
+
 // taken: the firmware's picture gives way
 static bool startOutput(FBHW *h, bool taken)
 {
 	Intel *in = I(h);
+	const bool beside = h->kind == kFBIntelHSW && in->lead == in && !in->d.cold && h->flags & kANFBModes && h->apertureLen >= 256ull << 20;
 	if (in->d.cold || taken) {
 		if (in->lead != in) firstLook(&in->d);
 		else {
@@ -654,12 +671,14 @@ static bool startOutput(FBHW *h, bool taken)
 		h->ddiMode = in->d.link;
 	} else {
 		idReadSink(&in->d);
+		if (beside) firmwareOnly(h);
 	}
 	h->edidLen = in->d.sink.edidLen;
 	memcpy(h->edid, in->d.sink.edid, sizeof(h->edid));
 	if (in->none) FB_LOG("intel: no monitor: waiting for one in any socket");
 	else if (!h->edidLen) FB_LOG("intel: no EDID");
 	in->setsModes = startModeSets(h);
+	if (beside && in->setsModes) makeMore(h);
 	if (in->setsModes) in->live = idPlugged(&in->d) & ownSocket(in);
 	if (in->d.cold) {
 		// the screen must be there before IOFramebuffer starts: the monitor's own mode, or the first that comes up
@@ -763,7 +782,7 @@ static bool flipMake(FBHW *h)          // flipLock held
 	Intel *in = I(h);
 	if (in->stopped) return false;
 	if (in->flip.n) return true;
-	if (h->kind != kFBIntelHSW || in->flipBytes) return false;            // tried before
+	if (h->kind != kFBIntelHSW || in->flipBytes || in->d.num) return false;            // tried before; there is room for the first output's only
 	if (!in->flipLine && !(in->flipLine = (uint32_t *)IOMalloc(FLIP_LINE))) return false;
 	// as large as this monitor's largest mode (4K fits twice, anything up to 3840x1600 three times); one plugged in later that needs
 	// more gets its frames through software's screen
