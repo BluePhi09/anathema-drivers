@@ -458,7 +458,9 @@ IOService *NVCleanRender::probe(IOService *provider, SInt32 *score)
 {
     mk_init();
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci || !mk_boot_arg("nvc", 1) || !nvc_kernel_ok()) return nullptr;
+    if (!pci) return nullptr;
+    keep_card(pci, false);
+    if (!mk_boot_arg("nvc", 1) || !nvc_kernel_ok()) return nullptr;
     nvc_gpu_desc d;
     pci->setMemoryEnable(true);
     if (!nvc_check_device(pci, &d) || !d.headless) return nullptr;
@@ -476,6 +478,7 @@ bool NVCleanRender::start(IOService *provider)
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     nvc_gpu_desc d;
     if (!pci || !IOService::start(provider) || !nvc_check_device(pci, &d)) return false;
+    keep_card(pci, true);
     mk_console("nvclean: 10de:%04x without outputs; GPU start %s", d.device, d.bars_ok ? "follows" : "skipped (BARs not usable)");
     persist_init(this);
     gpu = NVCleanGPU::create(pci, &d);

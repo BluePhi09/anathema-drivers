@@ -18,6 +18,7 @@
 #include "../mk.h"
 #include "kext.h"
 #include "cutaddr.h"
+#include "keep.h"
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 extern "C" boolean_t lck_mtx_try_lock(lck_mtx_t *);   // what IOLockTryLock uses
@@ -31,6 +32,7 @@ void mk_init(void)
     if (!grp) grp = lck_grp_alloc_init("nvclean", LCK_GRP_ATTR_NULL);
     if (!t_start) t_start = mk_now_ns();
     if (!screenLock) screenLock = IOLockAlloc();
+    keep_init();
     mk_maps_init();
     trace_init();
     mk_stack_watch_init();
@@ -52,7 +54,11 @@ static void __attribute__((noinline)) vlogNow(const char *fmt, va_list ap)
     vsnprintf(buf, sizeof(buf), fmt, ap);
     size_t n = strlen(buf);
     while (n && buf[n - 1] == '\n') buf[--n] = 0;
+    keep_private(buf);
     IOLog("nvclean %llu.%03llu: %s\n", ms / 1000, ms % 1000, buf);
+    char stamp[24];
+    snprintf(stamp, sizeof(stamp), "%llu.%03llu ", ms / 1000, ms % 1000);
+    keep_line(stamp, buf);
 }
 
 void mk_vlog(const char *fmt, va_list ap) { if (mk_stack_left() >= kLogStack) vlogNow(fmt, ap); }
@@ -74,6 +80,7 @@ void mk_console(const char *fmt, ...)
     va_start(ap, fmt);
     vsnprintf(buf, sizeof(buf), fmt, ap);
     va_end(ap);
+    keep_private(buf);
     printf("%s\n", buf);
     mk_log("%s", buf);
 }
@@ -654,8 +661,10 @@ uint32_t mk_pci_read(mk_pci *p, uint32_t off, int width)
     case 2: v = d->configRead16((IOByteCount)off); break;
     default: v = d->configRead32((IOByteCount)off); break;
     }
-    mk_trace("pci rd%d %02x:%02x.%x +0x%03x = 0x%x", width * 8, d->getBusNumber(), d->getDeviceNumber(),
-             d->getFunctionNumber(), off, v);
+    // 0xbc and 0xc0 are the mailbox through which RM reads the card's UUID (src/nvos/gpu.c): the record goes into reports, that must not
+    const bool uuid = off >= 0xbc && off < 0xc4;
+    mk_trace("pci rd%d %02x:%02x.%x +0x%03x = 0x%x%s", width * 8, d->getBusNumber(), d->getDeviceNumber(),
+             d->getFunctionNumber(), off, uuid ? 0 : v, uuid ? " (value left out)" : "");
     return v;
 }
 

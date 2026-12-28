@@ -15,6 +15,10 @@ void mk_init(void);
 void mk_maps_init(void);
 uint64_t mk_load_ns(void);              // nanoseconds since the driver loaded
 void trace_init(void);
+// keep.cpp: every line of the kernel's log that is ours, also as the property "NVClean log" of the card's PCI device
+void keep_init(void);
+void keep_card(IOPCIDevice *pci, bool taken);
+void keep_line(const char *stamp, const char *line);
 // When the platform gave the boot screen as the low 32 bits of an address inside BAR1 (bar1 above 4 GB), use the full
 // address from then on.
 void mk_boot_screen_rebase(IOPCIDevice *card, uint64_t bar1, uint64_t size);

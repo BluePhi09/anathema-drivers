@@ -267,6 +267,14 @@ logs how long it took. Short progress lines go to the screen console too (seen w
 start until the new mode is lit, or the boot screen is back, nothing is drawn: the screen stands still (at most
 `nvc_timeout` seconds), and the record has the progress.
 
+The kernel's log is one ring for the whole system, and other parts of it can push these lines out within minutes. So the driver keeps them
+itself, for as long as the system runs, in the property `NVClean log` of the card's PCI device: the first 10 KB of the start for good, then
+the newest 14 KB, and how many lines in between are gone. It is there when the driver refused the card or its start failed, and needs no root:
+
+    ioreg -rw0 -d1 -k "NVClean log" | grep '"NVClean log"' | tr '|' '\n'
+
+A reset loses it, and the files below are what is left then. The UUID of the card and the serial number of a monitor are written as `x` in all of them.
+
 What survives a reset: `/private/var/db/nvclean.state`, 32 KiB of text. It holds:
 
 - `build` (a hash of the sources), `result` (`running`, `ok`, `failed`, `skipped` or `gsp-only`), `attempts`, and the

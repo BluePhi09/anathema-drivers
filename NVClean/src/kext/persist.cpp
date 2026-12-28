@@ -65,6 +65,7 @@
 #include <i386/machine_routines.h>
 #include "../mk.h"
 #include "kext.h"
+#include "keep.h"
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 
@@ -222,6 +223,7 @@ static void traceAdd(unsigned how, const char *fmt, va_list ap)
     mk_stack_probe("trace");
     if (!traceLock) return;
     vsnprintf(text, sizeof(text), fmt, ap);
+    keep_private(text);
     uint64_t us = mk_load_ns() / 1000;
     IOSimpleLockLock(traceLock);
     TraceLine *same = nullptr, *last = ringCount ? &ring[(ringHead + kTraceLines - 1) % kTraceLines] : nullptr;

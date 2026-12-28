@@ -59,6 +59,7 @@ static bool mk_other_display(IOPCIDevice *) { return otherDisplay; }
 uint64_t mk_boot_arg(const char *, uint64_t def) { return def; }
 int mk_thread_start(mk_thread_fn *, void *) { threadHeld = kextHeld; return noThread; }
 static bool nvc_kernel_ok() { return true; }
+static void keep_card(IOPCIDevice *, bool) {}
 static bool classSizesMatch() { return true; }
 static bool nvc_check_device(IOPCIDevice *, nvc_gpu_desc *d)
 {

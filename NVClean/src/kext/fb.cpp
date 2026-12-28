@@ -251,6 +251,7 @@ IOService *NVCleanFB::probe(IOService *provider, SInt32 *score)
     mk_init();
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return nullptr;
+    keep_card(pci, false);
     if (!mk_boot_arg("nvc", 1)) { mk_log("off (boot-arg nvc=0): the firmware framebuffer driver keeps the card"); return nullptr; }
 
     if (!nvc_kernel_ok()) return nullptr;
@@ -396,6 +397,7 @@ bool NVCleanFB::start(IOService *provider)
     if (!s->colours.init(this, 0)) return false;
     card->pci = pci;
     if (!nvc_check_device(pci, &card->desc)) return false;
+    keep_card(pci, true);
     // The driver never moves a BAR: where macOS's PCI layer put them is where they stay. A BAR outside the host
     // bridge's windows or on PCI configuration space (MCFG) means the GPU is not started (the framebuffer still is).
     mk_console("nvclean: framebuffer starting; GPU start %s", card->desc.bars_ok ? "follows" : "skipped (BARs not usable)");
