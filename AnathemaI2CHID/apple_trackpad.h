@@ -8,7 +8,7 @@
  *   - input report 2: ID, buttons, dx, dy, 3 bytes, the touch state, then from byte 8 the multitouch frame: 0x31, a 3 byte time
  *     stamp and 9 bytes for each finger (a Magic Trackpad 2's over USB; Linux's hid-magicmouse.c describes the same bytes)
  *   - feature report 1 as a question ("how long is report N?") and the feature reports below, read when it starts
- *   - a report descriptor with a report longer than any it is sent */
+ *   - a report descriptor (kDescriptor, with what 26C62 does and doesn't need of it) */
 #pragma once
 #include "touchpad.h"
 
@@ -38,7 +38,10 @@ struct AppleTrackpad {
     /* What the device says it sends, written from the HID specification (1.11, sections 6.2.2 and 5.6) and from frame() below:
      *   report 2      a mouse with the one button frame() sets, x and y, then the 3 bytes and the state, which only Apple's driver
      *                 reads. It also carries the multitouch frame behind them, which no item here speaks of
-     *   kLongReport   never sent. Apple's driver makes room for the longest report there is, so one has to hold a frame of every finger */
+     *   kLongReport   never sent; it names the size of a frame of every finger, which report 2 doesn't
+     * Tried in 26C62 one change at a time, up to three fingers: kLongReport of 60, 102, 103 or 1387 bytes or none at all, and the mouse under
+     * another ID than the one sent: the trackpad driver attached and the same gestures arrived each time. So it is there for more fingers
+     * (not tried) and to be honest about sizes, not because macOS was seen to ask for it */
     enum : uint8_t { kMouseReport = 2, kLongReport = 3 };
     enum : unsigned { kLongBytes = kReportSize };                  // without its ID
     static constexpr uint8_t kDescriptor[] = {
