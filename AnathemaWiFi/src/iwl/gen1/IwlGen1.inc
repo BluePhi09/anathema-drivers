@@ -80,6 +80,10 @@ public:
 	bool readRfId() override;
 	bool pre9000() const override { return f8000; }
 	bool legacyInterrupt(int count) override;
+	void legacyCauses();
+	AnaStorm storm = {};
+	bool stormTick() override;
+	void stormOver() override;
 	bool causesWait() const override;
 	void maskRfKill() override;
 	void listenRfKill() override;

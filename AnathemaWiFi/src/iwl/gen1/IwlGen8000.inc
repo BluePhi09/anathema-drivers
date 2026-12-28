@@ -131,13 +131,45 @@ void IwlGen1Backend::listenRfKill()
 	setIntMask(CSR_INT_BIT_RF_KILL);
 }
 
-/* iwm_intr, without the interrupt cause table: CSR_INT itself is read */
-bool IwlGen1Backend::legacyInterrupt(int)
+/* A card whose cause can't be taken back sends the next message the moment its mask opens, and one gone wrong sends them
+ * without being asked: shared/irq_storm_wifi.h keeps it quiet then, and pollTick() looks instead. The 7000 family only */
+bool IwlGen1Backend::legacyInterrupt(int count)
 {
 	if (!f8000)
 		return false;
+	uint32_t before = rxRead;
+	legacyCauses();
+	if (f7000 && count > 0 && irqOn &&
+	    anaStormCount(&storm, nowMs() * 1000000, count, (rxRead - before) & (kRxQueueSize - 1), pci, irq)) {
+		if (storm.times == 1)
+			LOG("the card interrupts without end: polling for %d s each time", kAnaStormSeconds);
+		poller->setTimeoutMS(1);
+	}
+	return true;
+}
+
+bool IwlGen1Backend::stormTick()
+{
+	return f7000 && anaStormTick(&storm, nowMs() * 1000000, pci, irqOn ? irq : nullptr);
+}
+
+/* from the control thread: in the work loop, so that no message is being counted */
+void IwlGen1Backend::stormOver()
+{
+	if (!f7000 || !wl)
+		return;
+	wl->runAction([](OSObject *, void *be, void *, void *, void *) -> IOReturn {
+		auto *b = (IwlGen1Backend *)be;
+		anaStormOver(&b->storm, b->pci, nullptr);
+		return kIOReturnSuccess;
+	}, target, this);
+}
+
+/* iwm_intr, without the interrupt cause table: CSR_INT itself is read */
+void IwlGen1Backend::legacyCauses()
+{
 	if (!regs)
-		return true;
+		return;
 	wr(CSR_INT_MASK, 0);
 	uint32_t r1 = rd(CSR_INT), r2 = rd(CSR_FH_INT_STATUS);
 	if (r1 == 0xffffffff || (r1 & 0xfffffff0) == 0xa5a5a5a0) {
@@ -147,7 +179,7 @@ bool IwlGen1Backend::legacyInterrupt(int)
 			fwDead = true;
 			post(EV_FW_ERROR);
 		}
-		return true;
+		return;
 	}
 	if (irq)
 		irqCount++;
@@ -158,7 +190,7 @@ bool IwlGen1Backend::legacyInterrupt(int)
 		LOG("%s error (causes 0x%08x, fh 0x%08x)", r1 & CSR_INT_BIT_HW_ERR ? "hardware" : "firmware", r1, r2);
 		fwDead = true;
 		post(EV_FW_ERROR);
-		return true;                            /* masked until the next start */
+		return;                                 /* masked until the next start */
 	}
 	if (r1 & CSR_INT_BIT_RF_KILL)
 		post(EV_RF_KILL);
@@ -180,7 +212,6 @@ bool IwlGen1Backend::legacyInterrupt(int)
 	}
 	rxHandle();
 	wr(CSR_INT_MASK, intMask);
-	return true;
 }
 
 /* for pollTick(): these cards have none of the MSI-X registers */

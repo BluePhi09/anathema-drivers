@@ -35,6 +35,12 @@ try $G 'if (r && f7000 && !pairwise && !fwDead) {' 'if (false) {'
 try $E 'f7000 && ms < 250 &&' 'f7000 && ms < 0 &&'
 try $G $'		busOn();                                /* (the others: in confMsix()) */\n' ''
 try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return IwlBackend::causesWait();'
+RUN="storm"
+try $E 'if (f7000 && count > 0 && irqOn &&' 'if (false &&'
+try $E '(rxRead - before) & (kRxQueueSize - 1)' '0'
+try $E '		poller->setTimeoutMS(1);' ''
+try $E 'return f7000 && anaStormTick(' 'return f7000 && false && anaStormTick('
+try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''
 RUN="join pairRefused"
 try $I '			if (k) {                /* nothing' '			if (false) {                /* nothing'
 RUN="optIn dCard images badImages held scans stuckScan badNvm"

@@ -57,6 +57,7 @@ typedef uint64_t IOPMDriverAssertionID;
 #include "amrr.h"
 #include "../../../shared/fw_file.h"
 #include "../../../shared/pci_quiet.h"
+#include "../../../shared/irq_storm_wifi.h"
 #include "../../../shared/thread_end.h"
 #include "../mlme/tx_meter.h"
 #include "../mlme/card_back.h"
