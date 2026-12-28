@@ -13,6 +13,7 @@
 #include "anx_abi_gen.h"
 #include "wifi_backend.h"
 #include "anx_scan_plan.h"
+#include "anx_station_mac.h"
 #include "anx_back_to_strong.h"
 #include "anx_beacon.h"
 #include "anx_restart.h"
@@ -90,6 +91,7 @@ public:
 	/* from AnxStaInterface */
 	IOReturn infraRequest(bool isSet, int request, void *data);
 	IOReturn setStationMac(const uint8_t *mac);
+	int giveStationMac();
 	void linkStateUpdate(const apple80211_wcl_update_link_state *d);
 	int backendTx(const void *frame, size_t len) { return be ? be->send(frame, len) : -1; }
 	bool testLinkHeld() const { return testJoined && phase == kConnected; }
@@ -150,7 +152,7 @@ private:
 	uint32_t nameWaits = 0;
 	bool reregistered = false;
 	bool mockBackend = false;
-	uint8_t stationMac[6] = {};
+	AnxStationMac stationMac;
 	IOPCIDevice *pci = nullptr;
 	IO80211WorkQueue *wq = nullptr;
 	CCPipe *logPipe = nullptr, *dataPipe = nullptr;
