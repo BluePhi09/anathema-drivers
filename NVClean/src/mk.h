@@ -320,8 +320,9 @@ int nvc_head_flip(int head, int second);
 int nvc_head_flip_pending(int head);
 void nvc_head_flip_forget(int head);
 #define NVC_COLOURS 1024
-int nvc_head_crc(int head, uint32_t v[3]);  /* olut.h: the head's checksums of a frame, for tests */
-int nvc_head_colours(int head, const uint16_t *rgb);    /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: shown, 1: kept for the next mode set, -1: not taken */
+int nvc_head_crc(int head, uint32_t v[3], uint32_t is[3]);      /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
+int nvc_head_colours(int head, const uint16_t *rgb);    /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
+void nvc_head_table(int head, uint32_t is[2]);  /* olut.h: the table the card was told last for this screen: its place (1 to 4; 0: none) and its checksum */
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
 int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
 int nvc_head_memory(int head, uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
@@ -333,7 +334,8 @@ static inline int nvc_display_light(nvc_display *out) { return nvc_head_light(0,
 static inline int nvc_display_modes(nvc_modelist *l, const nvc_display *d) { return nvc_head_modes(0, l, d); }
 static inline int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want) { return nvc_head_set(0, d, l, want); }
 static inline uint64_t nvc_display_second(void) { return nvc_head_second(0); }
-static inline int nvc_display_crc(uint32_t v[3]) { return nvc_head_crc(0, v); }
+static inline int nvc_display_crc(uint32_t v[3], uint32_t is[3]) { return nvc_head_crc(0, v, is); }
+static inline void nvc_display_table(uint32_t is[2]) { nvc_head_table(0, is); }
 static inline int nvc_display_colours(const uint16_t *rgb) { return nvc_head_colours(0, rgb); }
 static inline int nvc_display_flip(int second) { return nvc_head_flip(0, second); }
 static inline int nvc_display_flip_pending(void) { return nvc_head_flip_pending(0); }

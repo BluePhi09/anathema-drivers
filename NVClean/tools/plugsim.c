@@ -34,25 +34,25 @@ struct made { NvU32 w, h, pitch, off, magic; const NvU8 *mem; };
 /* the head's colour table: how many surfaces there are for one, what the head was told last, how often, and what it shall refuse */
 static NvU32 lut_len = 1025;
 static volatile int luts, lut_on, lut_says, lut_no, lut_flips, lut_nomem;
-static const struct made *lut_su;
+static const NvU8 *lut_at;      /* where the head reads it from */
 /* as the chip does it: a request about the table counts from the next frame's start on, and one frame takes one request; until then the one before
  * it is on the screen */
-static struct { const struct made *su; NvU64 from; } lut_lines[4][64];                                    /* for each head */
+static struct { const NvU8 *at; NvU64 from; } lut_lines[4][64];                                    /* for each head */
 static unsigned lut_ns[4];
-static const struct made *lut_of[4];
-static int lut_in_use(NvU32 h, const struct made *lu, NvU64 now)
+static const NvU8 *lut_of[4];
+static int lut_in_use(NvU32 h, const NvU8 *at, NvU64 now)
 {
     const unsigned lut_n = lut_ns[h];
     for (unsigned i = lut_n > 64 ? lut_n - 64 : 0; i < lut_n; i++)
-        if (lut_lines[h][i % 64].su == lu && (i + 1 == lut_n || lut_lines[h][(i + 1) % 64].from > now)) return 1;
+        if (lut_lines[h][i % 64].at == at && (i + 1 == lut_n || lut_lines[h][(i + 1) % 64].from > now)) return 1;
     return 0;
 }
-static void lut_next(NvU32 h, const struct made *lu, NvU32 mhz)
+static void lut_next(NvU32 h, const NvU8 *addr, NvU32 mhz)
 {
     const unsigned lut_n = lut_ns[h];
     const NvU64 now = mk_now_ns(), frame = 1000000000000ULL / (mhz ? mhz : 60000), last = lut_n ? lut_lines[h][(lut_n - 1) % 64].from : 0;
     const NvU64 at = last > now ? last : now;
-    lut_lines[h][lut_n % 64].su = lu; lut_lines[h][lut_n % 64].from = (at / frame + 1) * frame; lut_ns[h]++; lut_of[h] = lu;
+    lut_lines[h][lut_n % 64].at = addr; lut_lines[h][lut_n % 64].from = (at / frame + 1) * frame; lut_ns[h]++; lut_of[h] = addr;
 }
 static struct made *volatile last_su;
 static struct NvKmsSize core_in;       /* what reached the modesetting core at the last set */
@@ -131,10 +131,14 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     r->flipResult = NV_KMS_FLIP_RESULT_SUCCESS;
     if (c->flags.activeChanged || c->flags.olutChanged) {       /* nvkms-kapi.c: a mode set always says it, a flip only when asked */
         const struct made *lu = (const void *)c->modeSetConfig.olut.lutSurface;
+        /* The place is the REQUEST's offset into the surface's memory. The surface's own offset counts for pictures and the cursor, not for a
+         * table (nvkms-hw-flip.c 618; nvkms-evo4.c 692, 86-106; before RTX 50: nvkms-evo3.c 5106, 5075-5090), and nobody complains about one. */
+        const NvU8 *at = lu ? lu->mem + c->modeSetConfig.olut.offset : NULL;
         if (c->modeSetConfig.olut.enabled && (!lu || lu->magic != 0x107 || c->modeSetConfig.olut.lutEntries > lut_len)) { printf("plugsim: a colour table that is gone\n"); bad++; return 0; }
-        if (c->modeSetConfig.olut.enabled && !c->flags.activeChanged && (lut_in_use(0, lu, mk_now_ns()) || lut_in_use(1, lu, mk_now_ns()) || lut_in_use(2, lu, mk_now_ns()) || lut_in_use(3, lu, mk_now_ns()))) { printf("plugsim: the shown colour table was written\n"); bad++; }
+        if (c->modeSetConfig.olut.enabled && !c->flags.activeChanged && (lut_in_use(0, at, mk_now_ns()) || lut_in_use(1, at, mk_now_ns()) || lut_in_use(2, at, mk_now_ns()) || lut_in_use(3, at, mk_now_ns()))) { printf("plugsim: the shown colour table was written\n"); bad++; }
+        if (c->modeSetConfig.olut.enabled && (c->modeSetConfig.olut.offset & 255 || c->modeSetConfig.olut.offset + 1029 * 8 > 0x10000)) { printf("plugsim: a colour table outside its memory\n"); bad++; return 0; }
         if (c->modeSetConfig.olut.enabled && lut_no) { r->flipResult = NV_KMS_FLIP_RESULT_INVALID_PARAMS; return 0; }
-        if (commit) { lut_on = c->modeSetConfig.olut.enabled; lut_su = lut_on ? lu : NULL; lut_says++; lut_next(h, lut_su, c->modeSetConfig.mode.timings.refreshRate); }
+        if (commit) { lut_on = c->modeSetConfig.olut.enabled; lut_at = lut_on ? at : NULL; lut_says++; lut_next(h, lut_at, c->modeSetConfig.mode.timings.refreshRate); }
         if (!c->flags.activeChanged) {
             lut_flips++;
             for (int k = 0; k < NVKMS_KAPI_LAYER_MAX; k++) if (c->layerRequestedConfig[k].flags.surfaceChanged) { printf("plugsim: the colours moved the picture\n"); bad++; }
@@ -254,6 +258,31 @@ static void *storm(void *x) { (void)x; while (storming) { report(1); usleep(50);
 #define main plugsim_main
 int main(int argc, char **argv);
 #endif
+/* The mock card's own head (nvc_mock, mocklut.h): five tables in turn through the four places. A table has the same checksum in every place, another one
+ * than the other tables, the plain picture and a black one; the compositor's, before the table, never moves. */
+static void mock_tables(void)
+{
+    static NvU16 g[3][NVC_COLOURS];
+    const struct NvKmsKapiFunctionsTable was = kapi;
+    uint32_t v[3], is[3], plain, black, of[5] = { 0 }, comp, places = 0;
+    NvU32 *pic = malloc(640 * 480 * 4);
+    for (int i = 0; i < 640 * 480; i++) pic[i] = (NvU32)i * 2654435761u;
+    heads[0].mock_va = pic; mock_head_on(heads, 640, 480, 640 * 4, 60000);
+    IS(nvc_display_crc(v, is), 7); comp = v[0]; plain = v[1]; IS(is[0], 0); IS(v[0] == v[1], 1);
+    IS(nvc_display_colours(g[0]), 0); nap(100); IS(nvc_display_crc(v, is), 7); black = v[1]; IS(black != plain, 1); IS(is[2], 1);
+    for (int k = 0; k < 20; k++) {
+        for (int i = 0; i < NVC_COLOURS; i++) for (int c = 0; c < 3; c++) g[c][i] = (NvU16)(k % 5 ? i * 64 * (c == k % 5 % 3 ? 5 - k % 5 : 5) / 6 : 65535 - i * 64);
+        IS(nvc_display_colours(g[0]), 0); nap(100); IS(nvc_display_crc(v, is), 7); IS(v[0], comp); IS(is[2], 1); places |= 1u << is[0];
+        if (k < 5) of[k] = v[1];
+        IS(v[1], of[k % 5]); IS(v[1] != black && v[1] != plain, 1);
+        for (int j = 0; j < 5; j++) if (j != k % 5 && of[j] == v[1]) { printf("plugsim: two tables with one checksum on the mock\n"); bad++; }
+    }
+    IS(places, 30);
+    IS(nvc_display_colours(NULL), 0); IS(nvc_display_crc(v, is), 7); IS(v[1], plain);
+    nvc_display_stop(); IS(heads[0].mock_va == NULL, 1); IS(oluts[0].va == NULL, 1); IS(nvc_display_colours(NULL), 1);
+    free(pic); kapi = was; oluts[0].can = 0;
+}
+
 int main(int argc, char **argv)
 {
     nvc_display d;
@@ -277,18 +306,33 @@ int main(int argc, char **argv)
         static NvU16 g[3][NVC_COLOURS];
         const NvU16 *e;
         int k;
-#define AT(i, c) (((const NvU16 *)(const void *)(lut_su->mem + lut_su->off))[((i) + 4) * 4 + (c)])
+#define AT(i, c) (((const NvU16 *)(const void *)lut_at)[((i) + 4) * 4 + (c)])
         for (k = 0; k < NVC_COLOURS; k++) { g[0][k] = (NvU16)(k * 64); g[1][k] = (NvU16)(k * 32); g[2][k] = (NvU16)(65535 - k * 64); }
         nap(9000); IS(lut_on, 0); IS(luts, 0); n = lut_says;
         for (k = 0; k < 9; k++) { g[0][5] = (NvU16)k; IS(nvc_display_colours(g[0]), 0); IS(lut_on, 1); IS(AT(5, 0), k); IS(lut_says, n + k + 1); }
-        e = (const void *)(lut_su->mem + lut_su->off);
+        e = (const void *)lut_at;
         for (k = 0; k < 16; k++) IS(e[k], 0);
         for (k = 0; k < 1025; k++) { const int j = k < 1024 ? k : 1023; IS(AT(k, 0), g[0][j]); IS(AT(k, 1), g[1][j]); IS(AT(k, 2), g[2][j]); IS(AT(k, 3), 0); }
-        IS(luts, 4); IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); IS(lut_says, n + 9);
+        IS(luts, 1); IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(1), 0); IS(nvc_display_flip_pending(), 0); IS(lut_says, n + 9);
         lut_no = 1; IS(nvc_display_colours(g[0]), -1); IS(lut_on, 1); lut_no = 0; IS(nvc_display_colours(g[0]), 0); IS(lut_on, 1);
+        {   /* five tables in turn through the four places: every place shows every one of them, and what the driver says about it is what the head reads */
+            const NvU8 *place[4] = { 0 }; unsigned seen[4] = { 0 }; uint32_t is[2], sum[5] = { 0 };
+            for (k = 0; k < 40; k++) {
+                g[0][6] = (NvU16)(1000 + k % 5); IS(nvc_display_colours(g[0]), 0); IS(AT(6, 0), 1000 + k % 5);
+                nvc_display_table(is); IS(is[0] >= 1 && is[0] <= 4, 1);
+                if (is[0] < 1 || is[0] > 4) continue;
+                if (!place[is[0] - 1]) place[is[0] - 1] = lut_at;
+                IS(place[is[0] - 1] == lut_at, 1); seen[is[0] - 1] |= 1u << k % 5;
+                if (k < 5) sum[k] = is[1];
+                IS(is[1], sum[k % 5]);
+            }
+            for (k = 0; k < 4; k++) IS(seen[k], 31);
+            for (k = 0; k < 20; k++) if (k % 5 != k / 5 && sum[k % 5] == sum[k / 5]) { printf("plugsim: two tables with one name\n"); bad++; }
+            for (k = 0; k < 6; k++) if (place[k % 4] == place[(k + 1 + k / 4) % 4]) { printf("plugsim: two places are one\n"); bad++; }
+        }
         for (k = 0; k < 60; k++) IS(nvc_display_colours(k % 7 == 6 ? NULL : g[0]), 0);          /* a program's burst: none is written while it is on the screen (f_set looks) */
         nap(100); lut_no = 1; for (k = 0; k < 6; k++) IS(nvc_display_colours(g[0]), -1); lut_no = 0; IS(nvc_display_colours(g[0]), 0);      /* refused ones don't use the shown one's place up */
-        {   uint32_t v[3] = { 0 }; IS(nvc_display_crc(v), 4); IS(v[2], 7 + heads[0].flip_head); }
+        {   uint32_t v[3] = { 0 }, is[3], now[2]; nap(100); IS(nvc_display_crc(v, is), 4); IS(v[2], 7 + heads[0].flip_head); nvc_display_table(now); IS(is[0], now[0]); IS(is[1], now[1]); IS(is[2], 1); }
         IS(nvc_display_colours(NULL), 0); IS(lut_on, 0); IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 0);
         sets = 1;                                       /* the count below goes on as if this had not been */
     }
@@ -453,7 +497,7 @@ int main(int argc, char **argv)
     {   /* the display stops and starts (sleep): the table is there from the first mode set; a chip without one, no memory: plain */
         static NvU16 g[3][NVC_COLOURS];
         g[2][9] = 99;
-        IS(nvc_display_colours(g[0]), 0); IS(luts, 4); nvc_display_stop(); IS(live, 0); IS(luts, 0);
+        IS(nvc_display_colours(g[0]), 0); IS(luts, 1); nvc_display_stop(); IS(live, 0); IS(luts, 0);
         IS(nvc_display_start(&d), 0); IS(lut_on, 1); IS(AT(9, 2), 99); nvc_display_stop(); IS(luts, 0);
         lut_len = 1024; IS(nvc_display_start(&d), 0); IS(lut_on, 0); IS(nvc_display_colours(g[0]), 1); IS(luts, 0); nvc_display_stop(); lut_len = 1025;
         lut_nomem = 1; IS(nvc_display_start(&d), 0); IS(lut_on, 0); IS(nvc_display_colours(g[0]), 1); nvc_display_stop(); lut_nomem = 0;
@@ -461,6 +505,7 @@ int main(int argc, char **argv)
         IS(nvc_display_colours(NULL), 0); IS(lut_on, 0);
     }
     nvc_display_stop(); IS(live, 0);
+    mock_tables();
     IS(nvc_display_start(&d), 0); IS(nvc_display_modes(&l, &d) > 1, 1);
     m = &l.m[1]; hang_mhz = m->t.mhz; hangs = 1; IS(nvc_display_set(&d, &l, m), -3); n = sets; i = freed;
     IS(nvc_display_free(), 0); nvc_display_stop(); IS(freed, i);

@@ -605,6 +605,13 @@ static void take_surfaces(struct head_state *hs, NvU32 w, NvU32 h, NvU32 pitch, 
 }
 
 #include "olut.h"
+#include "mocklut.h"
+
+static struct NvKmsKapiRequestedModeSetConfig *olut_request(struct head_state *hs)
+{
+    if (hs->mock_va) return mock_request(hs);
+    return kdev && hs->flip_req && hs->flip_req->headsMask ? hs->flip_req : NULL;
+}
 
 /* Lights display on head with this mode and surface; without commit NVKMS only says whether it could. The request is left in req. */
 static int set_mode(struct head_state *hs, struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
@@ -814,7 +821,7 @@ static int mock_look(struct head_state *hs, nvc_display *out, int any_size)
         if (!hs->plug.gone && !hs->dark) {
             DLOG("display: mock: the monitor of screen %d is unplugged", h);
             hs->plug.gone = 1;
-            if (heads_n > 1) { hs->dark = 1; hs->dark_flip_at = mk_now_ns(); }
+            if (heads_n > 1) { hs->dark = 1; hs->dark_flip_at = mk_now_ns(); mock_head_off(hs); }
         }
         return 0;
     }
@@ -843,6 +850,7 @@ static int mock_light(struct head_state *hs, nvc_display *out)
     out->size = hs->surf_cap + hs->mock_second;
     hs->surf_w = out->mode.width; hs->surf_h = out->mode.height;
     out->dark = 0;
+    mock_head_on(hs, hs->surf_w, hs->surf_h, hs->surf_pitch, out->shown.mhz);
     __sync_synchronize();
     hs->dark = hs->plug.gone = 0;
     out->serial = __sync_add_and_fetch(&hs->display_serial, 1);
@@ -973,6 +981,7 @@ int nvc_mock_display_start(nvc_display *out)
     mock_timing(&out->shown, w, h);
     hs->mock_lit = out->shown;
     hs->surf_w = w; hs->surf_h = h; hs->surf_pitch = pitch; hs->surf_cap = size - hs->mock_second;
+    mock_head_on(hs, w, h, pitch, out->shown.mhz);
     modes_tell(&out->mode, w, h, &out->shown);
     if (mk_boot_arg("nvc_mock_edid", 0)) mock_edid(out, (NvU32)mk_boot_arg("nvc_mock_edid", 0), 0);
     out->va = hs->mock_va;
@@ -1385,7 +1394,7 @@ int nvc_head_flip(int head, int second)
     struct head_state *hs = heads + head;
     struct NvKmsKapiModeSetReplyConfig *reply;
     int ok;
-    if (hs->mock_va) { flip_test(hs); hs->mock_flip_at = mk_now_ns(); return 0; }
+    if (hs->mock_va) { flip_test(hs); mock_head_of(hs)->second = second; hs->mock_flip_at = mk_now_ns(); return 0; }
     if (!nvc_head_second(head) || !(reply = mk_alloc(sizeof(*reply)))) return -1;
     mk_memset(reply, 0, sizeof(*reply));
     if (!plug_take()) { mk_free(reply, sizeof(*reply)); return -1; }
@@ -1795,6 +1804,7 @@ static void set_thread(void *arg)
         hs->surf_w = want->w; hs->surf_h = want->h;
         d->shown = want->t;
         modes_tell(&d->mode, want->w, want->h, &d->shown);
+        mock_head_on(hs, want->w, want->h, hs->surf_pitch, mhz);
         DLOG("display: mock: %ux%u at %u mHz", want->w, want->h, mhz);
         rc = 0;
         goto tell;
@@ -1911,7 +1921,7 @@ static void display_stop(void)
     hs->panic_surf.va = NULL;
     mk_picture_off();
     if (heads_n > 1) mk_test_switch("nvc_mock_screens", NULL, NULL);
-    for (; hs < heads + NVC_HEADS; hs++) if (hs->mock_va) { mk_unmap(hs->mock_va); hs->mock_va = NULL; }
+    for (; hs < heads + NVC_HEADS; hs++) if (hs->mock_va) { olut_free(hs); mock_head_off(hs); mk_unmap(hs->mock_va); hs->mock_va = NULL; }
     if (!kdev) return;
     for (hs = heads; hs < heads + NVC_HEADS; hs++) head_free(hs);
     kapi.releaseOwnership(kdev);

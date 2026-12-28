@@ -138,7 +138,7 @@ int main(int argc, char **argv)
     /* each screen has its own colours (macOS gives every framebuffer a table): told to its head alone, kept while it is pulled, for the next
      * monitor and over a sleep; and nobody's place is written while any head shows it (f_set looks) */
     {   static NvU16 g[4][3][NVC_COLOURS];
-#define HAS(h) (lut_of[heads[h].khead] ? ((const NvU16 *)(const void *)(lut_of[heads[h].khead]->mem + lut_of[heads[h].khead]->off))[(9 + 4) * 4 + 1] : -1)
+#define HAS(h) (lut_of[heads[h].khead] ? ((const NvU16 *)(const void *)lut_of[heads[h].khead])[(9 + 4) * 4 + 1] : -1)
 #define COLOURS(a, b, c, d) do { IS(HAS(0), a); IS(HAS(1), b); IS(HAS(2), c); IS(HAS(3), d); } while (0)
         int k;
         clean(); for (i = 0; i < 4; i++) sock[i].there = 1;
@@ -148,7 +148,19 @@ int main(int argc, char **argv)
         for (h = 0; h < 4; h++) IS(nvc_head_colours(h, g[h][0]), 0);
         COLOURS(1000, 2000, 3000, 4000); IS(sets, n);
         for (k = 0; k < 40; k++) IS(nvc_head_colours(k % 4, g[k % 4][0]), 0);
-        for (h = 0; h < 4; h++) { uint32_t v[3] = { 0 }; IS(nvc_head_crc(h, v), 4); IS(v[2], 7 + heads[h].khead); }
+        for (h = 0; h < 4; h++) { uint32_t v[3] = { 0 }, is[3]; IS(nvc_head_crc(h, v, is), 4); IS(v[2], 7 + heads[h].khead); }
+        {   /* five tables in turn on every screen, through each screen's own four places: its head reads the new one, the others read what they had */
+            uint32_t is[2], sum[4][5] = { { 0 } }; unsigned places[4] = { 0 }; int now[4] = { 1000, 2000, 3000, 4000 };
+            for (k = 0; k < 160; k++) {
+                h = k % 4; now[h] = 1000 * (h + 1) + 1 + k / 4 % 5; g[h][1][9] = (NvU16)now[h];
+                IS(nvc_head_colours(h, g[h][0]), 0); COLOURS(now[0], now[1], now[2], now[3]);
+                nvc_head_table(h, is); IS(is[0] >= 1 && is[0] <= 4, 1); places[h] |= 1u << (is[0] & 31);
+                if (k < 20) sum[h][k / 4] = is[1];
+                IS(is[1], sum[h][k / 4 % 5]);
+            }
+            for (h = 0; h < 4; h++) { IS(places[h], 30); IS(sum[h][0] != sum[(h + 1) % 4][0] && sum[h][0] != sum[h][1], 1); }
+            for (h = 0; h < 4; h++) { g[h][1][9] = (NvU16)(1000 * (h + 1)); IS(nvc_head_colours(h, g[h][0]), 0); }
+        }
         for (h = 0; h < 4; h++) IS(nvc_head_flip(h, 1), 0);
         COLOURS(1000, 2000, 3000, 4000);
         IS(nvc_head_colours(1, NULL), 0); COLOURS(1000, -1, 3000, 4000);
@@ -239,6 +251,34 @@ int main(int argc, char **argv)
       IS(MOCK(0xf), 1); IS(round_(), 2); IS(screen[1].va == va, 1); IS(nvc_head_serial(1) != s, 1); IS(nvc_head_seen(2), 1); IS(screen[2].mode.width, 1280); }
     IS(MOCK(0xe), 1); round_(); IS(nvc_head_seen(0), 0); IS(MOCK(0xf), 1); IS(round_(), 1); IS(nvc_head_seen(0), 1);
     down(); IS(!heads[1].mock_va && !heads[3].mock_va && !sim_switch, 1); IS(up(), 0); IS(nvc_head_seen(0) + nvc_head_seen(1) + nvc_head_seen(2) + nvc_head_seen(3), 4);
+    /* each made-up screen's tables and checksums: one screen's colours leave the others' alone, through all four places, over pulling and a sleep */
+    {   static NvU16 g[4][3][NVC_COLOURS];
+        uint32_t v[4][3], w3[3], is[3], plain[4], of[4][5];
+        unsigned places[4] = { 0 };
+        int k, j, c;
+        for (h = 0; h < 4; h++) { NvU32 *p = screen[h].va; for (i = 0; i < (int)(screen[h].pitch / 4 * screen[h].mode.height); i++) p[i] = (NvU32)(i + h) * 2654435761u; }
+        for (h = 0; h < 4; h++) { IS(nvc_head_crc(h, v[h], is), 7); IS(is[0], 0); IS(v[h][0] == v[h][1], 1); plain[h] = v[h][1]; for (i = 0; i < h; i++) IS(plain[i] != plain[h], 1); }
+        for (k = 0; k < 80; k++) {
+            h = k % 4; j = k / 4 % 5;
+            for (i = 0; i < NVC_COLOURS; i++) for (c = 0; c < 3; c++) g[h][c][i] = (NvU16)(i * 64 * (c == (h + j) % 3 ? 5 + j : 12) / 12);
+            IS(nvc_head_colours(h, g[h][0]), 0); nap(70);
+            for (i = 0; i < 4; i++) {
+                IS(nvc_head_crc(i, w3, is), 7); IS(w3[0], v[i][0]); IS(is[2], 1);
+                if (i != h) { IS(w3[1], v[i][1]); IS(w3[2], v[i][2]); continue; }
+                IS(w3[1] != plain[i], 1); places[i] |= 1u << (is[0] & 31);
+                if (k < 20) of[i][j] = w3[1];
+                IS(w3[1], of[i][j]); v[i][1] = w3[1]; v[i][2] = w3[2];
+            }
+        }
+        for (h = 0; h < 4; h++) { IS(places[h], 30); for (i = 0; i < 5; i++) for (j = 0; j < i; j++) IS(of[h][i] != of[h][j], 1); }
+        IS(nvc_head_flip(1, 0), 0); for (h = 0; h < 4; h++) { IS(nvc_head_crc(h, w3, is), 7); IS(memcmp(w3, v[h], 12), 0); }
+        /* pulled: no checksum, a table is kept, and the monitor that comes back has it */
+        IS(MOCK(0xd), 1); round_(); IS(nvc_head_crc(1, w3, is), 0); IS(nvc_head_colours(1, g[1][0]), 1); IS(nvc_head_crc(2, w3, is), 7); IS(w3[1], v[2][1]);
+        IS(MOCK(0xf), 1); IS(round_(), 1); nap(70); IS(nvc_head_crc(1, w3, is), 7); IS(w3[1], v[1][1]);
+        IS(nvc_head_colours(3, NULL), 0); nap(70); IS(nvc_head_crc(3, w3, is), 7); IS(w3[1], plain[3]); IS(nvc_head_crc(0, w3, is), 7); IS(w3[1], v[0][1]);
+        down(); for (h = 0; h < 4; h++) { IS(oluts[h].va == NULL, 1); IS(nvc_head_crc(h, w3, is), 0); }
+        IS(up(), 0); nap(70); for (h = 0; h < 4; h++) { uint32_t t[2]; nvc_head_table(h, t); IS(t[0] != 0, h != 3); IS(nvc_head_crc(h, w3, is), 7); }
+    }
     IS(sets, n); down(); sim_mock = 0;
 
     printf(bad ? "headsim: %d FAILED\n" : "headsim: ok (%d)\n", bad ? bad : sets);

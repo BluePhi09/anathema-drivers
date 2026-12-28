@@ -1069,16 +1069,20 @@ void NVCleanFB::crcWatch(void *ctx)
     NVCleanFB *fb = (NVCleanFB *)ctx;
     Card *card = fb->card;
     Head *s = fb->s;
-    uint32_t was[3] = {}, v[3] = {};
+    uint32_t was[6] = {}, v[6] = {};        // three checksums, then the table they were sent with: place, name, known
     unsigned looks = 0;
     for (unsigned said = 0; !card->stopped && said < 4000;) {
         const bool plain = fb->drawsPlain() && !(card->resting & 1u << s->n);
         IOSleep(plain ? 30 : 500);
         if (!plain) continue;
-        const int has = nvc_head_crc(s->n, v);
+        const int has = nvc_head_crc(s->n, v, v + 3);
         looks++;
-        if (!has || !memcmp(v, was, sizeof(v))) continue;
-        mk_log("crc: screen %d: %08x %08x %08x (%x) after %u looks", s->n, v[0], v[1], v[2], has, looks);
+        if (!has || (!memcmp(v, was, 12) && (!v[5] || !memcmp(v, was, sizeof(v))))) continue;
+        char with[48];
+        if (!v[5]) snprintf(with, sizeof(with), "tables changing");
+        else if (v[3]) snprintf(with, sizeof(with), "table %08x in place %u", v[4], v[3]);
+        else snprintf(with, sizeof(with), "no table");
+        mk_log("crc: screen %d: %08x %08x %08x (%x) after %u looks, %s", s->n, v[0], v[1], v[2], has, looks, with);
         memcpy(was, v, sizeof(v));
         looks = 0;
         said++;
