@@ -81,6 +81,26 @@ int nvc_bar1_taken(void);                           /* 1: BAR1 went back to phys
 int nvc_start_done(void);                           /* stops the limit; 0 if it already passed */
 void nvc_display_failed(void);                      /* after nvc_display_stop: BAR1 physical, drawing released */
 
+/* pm.c: a system sleep that keeps RM and its clients. Everybody else's way into RM leads through this gate (it lies in accel.c) */
+#include "cardgate.h"
+extern struct nvc_gate nvc_card_gate;
+static inline void nvc_gate_nap(unsigned ms) { mk_sleep_ms(ms); }
+#define nvc_card_enter() nvc_gate_enter(&nvc_card_gate, 1, nvc_gate_nap)
+#define nvc_card_leave() nvc_gate_leave(&nvc_card_gate)
+int nvc_accel_drain(NvU32 ms);                      /* accel.c: how many channels still had work after so long; the gate is shut */
+int nvc_display_rest(void);                         /* kms.c. 0: NVKMS has given its channels back */
+int nvc_display_wake(void);                         /* 0: NVKMS runs again; a screen that can't be lit is looked for by plugWatch */
+void nvc_display_lost(void);
+int nvc_gpu_quiet(void);                            /* gpu.c: no interrupt, timer or work item. 0: none is left */
+void nvc_gpu_listen(void);
+NvU32 nvc_gsp_ask(void);                            /* perf.c: nvc_gsp_answers without the gate */
+int nvc_gpu_save(void);                             /* gpu.c: RM's STANDBY. 0: done */
+int nvc_gpu_restore(void);                          /* its RESUME; 0: and the card's own processor answers */
+int nvc_vram_used(NvU64 *bytes);                    /* perf.c */
+NvU64 nvc_mock_used(void);                          /* kms.c: the made-up screens' pictures, saved and put back as RM does it with all of it */
+int nvc_mock_save(void);
+int nvc_mock_restore(void);
+
 /* firmware.c */
 int nvc_fw_get(nv_firmware_type_t type, nv_firmware_chip_family_t family, const void **data, NvU32 *size);
 void nvc_fw_release_all(void);

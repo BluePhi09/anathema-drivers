@@ -130,12 +130,16 @@ static void timer_free(struct nvkms_timer_t *t)
     mk_free(t, sizeof(*t));
 }
 
+/* NVKMS's own timers and events over a sleep, as nvkms_pm_lock on Linux: they wait from before its suspend until after its resume. */
+static struct nvc_gate kms_gate;
+
 static void timer_fire(void *arg)
 {
     struct nvkms_timer_t *t = arg;
     int free_it;
+    const int go = nvc_gate_enter(&kms_gate, 1, nvc_gate_nap);
     mk_mutex_lock(kms_lock);
-    if (!t->cancelled) {
+    if (go && !t->cancelled) {
         void *data = t->data;
         if (t->ref) data = t->ref->ptr;     /* NULL once the object is gone */
         if (!t->ref || data) t->proc(data, t->data32);
@@ -145,6 +149,7 @@ static void timer_fire(void *arg)
     free_it = t->ref || t->cancelled;
     if (!free_it) t->cancelled = -1;        /* ran: nvkms_free_timer frees it */
     mk_mutex_unlock(kms_lock);
+    if (go) nvc_gate_leave(&kms_gate);
     if (free_it) timer_free(t);
 }
 
@@ -182,7 +187,9 @@ struct nvkms_per_open { void *data; struct NvKmsKapiDevice *device; mk_timer *ev
 static void event_fire(void *arg)
 {
     struct nvkms_per_open *p = arg;
+    if (!nvc_gate_enter(&kms_gate, 1, nvc_gate_nap)) return;
     nvKmsKapiHandleEventQueueChange(p->device);     /* takes kms_lock itself, through ioctls */
+    nvc_gate_leave(&kms_gate);
 }
 
 struct nvkms_per_open *nvkms_open_from_kapi(struct NvKmsKapiDevice *device)
@@ -367,6 +374,7 @@ static mk_mutex *plug_lock;
 static mk_mutex *wait_lock;                         /* nvc_display_wait's own, so that it sleeps whoever holds the other */
 static volatile NvU64 plug_since;                   /* since when plug_lock is held (ns), 0: it is free */
 static volatile int plug_lost;                      /* the PC slept with an NVKMS call under way: the display is left alone until the next start */
+static volatile int plug_asleep;                    /* the PC sleeps with NVKMS suspended: nobody calls it, and nobody waits for that either */
 static volatile NvU32 plug_events;                  /* NVKMS says that something was plugged in or pulled */
 static volatile NvU32 plug_which;                   /* the displays it named, but for what our own mode set stirred up */
 static volatile NvU64 plug_own;                     /* until then (ns) a report is about our own mode set */
@@ -382,10 +390,10 @@ static int plug_take(void)
     if (!plug_lock) return 0;
     while (!mk_mutex_trylock(plug_lock)) {
         const NvU64 since = plug_since, now = mk_now_ns();
-        if (plug_lost || (since && now > since && now - since > PLUG_LIMIT_NS)) return 0;
+        if (plug_lost || plug_asleep || (since && now > since && now - since > PLUG_LIMIT_NS)) return 0;
         mk_sleep_ms(1);
     }
-    if (plug_lost) { mk_mutex_unlock(plug_lock); return 0; }
+    if (plug_lost || plug_asleep) { mk_mutex_unlock(plug_lock); return 0; }
     plug_since = mk_now_ns();
     return 1;
 }
@@ -1388,6 +1396,15 @@ uint64_t nvc_head_second(int head) { struct head_state *hs = heads + head; retur
 /* 1: the processor can draw into the second one too */
 int nvc_head_second_near(int head) { return nvc_head_second(head) && !heads[head].second_far; }
 
+/* Asleep the flip only says what the wake has to show, and counts as done: whoever draws the desktop does not take it for a card that refuses. */
+static int asleep_flip(struct head_state *hs, int second)
+{
+    if (!plug_asleep) return -1;
+    hs->shown2 = second;
+    hs->dark_flip_at = mk_now_ns();
+    return 0;
+}
+
 /* Shows the first (0) or second (1) surface from the next vertical blank on. Returns before that. 0: accepted. */
 int nvc_head_flip(int head, int second)
 {
@@ -1397,7 +1414,7 @@ int nvc_head_flip(int head, int second)
     if (hs->mock_va) { flip_test(hs); mock_head_of(hs)->second = second; hs->mock_flip_at = mk_now_ns(); return 0; }
     if (!nvc_head_second(head) || !(reply = mk_alloc(sizeof(*reply)))) return -1;
     mk_memset(reply, 0, sizeof(*reply));
-    if (!plug_take()) { mk_free(reply, sizeof(*reply)); return -1; }
+    if (!plug_take()) { mk_free(reply, sizeof(*reply)); return asleep_flip(hs, second); }
     if (!nvc_head_second(head)) { ok = 0; goto out; }
     if (hs->dark) {
         flip_test(hs);
@@ -1764,6 +1781,8 @@ int nvc_display_free(void)
     plug_lost = 1;
     return 0;
 }
+
+#include "restkms.h"
 
 /* The picture's memory stays, so the display pipe goes on: its flips wait for plug_lock meanwhile. */
 struct set_job {

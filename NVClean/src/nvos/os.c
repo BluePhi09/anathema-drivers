@@ -505,10 +505,6 @@ NV_STATUS NV_API_CALL os_get_page(NvU64 a) { return NV_ERR_NOT_SUPPORTED; }
 NV_STATUS NV_API_CALL os_put_page(NvU64 a) { return NV_ERR_NOT_SUPPORTED; }
 NvU32 NV_API_CALL os_get_page_refcount(NvU64 a) { return 0; }
 NvU32 NV_API_CALL os_count_tail_pages(NvU64 a) { return 0; }
-NV_STATUS NV_API_CALL os_allocate_temporary_file(void **f, NvU64 s) { return NV_ERR_NOT_SUPPORTED; }
-void NV_API_CALL os_close_file(void *f) {}
-NV_STATUS NV_API_CALL os_write_file(void *f, NvU8 *b, NvU64 s, NvU64 o) { return NV_ERR_NOT_SUPPORTED; }
-NV_STATUS NV_API_CALL os_read_file(void *f, NvU8 *b, NvU64 s, NvU64 o) { return NV_ERR_NOT_SUPPORTED; }
 nv_cap_t *NV_API_CALL os_nv_cap_create_dir_entry(nv_cap_t *p, const char *n, int m) { return NULL; }
 nv_cap_t *NV_API_CALL os_nv_cap_create_file_entry(nv_cap_t *p, const char *n, int m) { return NULL; }
 void NV_API_CALL os_nv_cap_destroy_entry(nv_cap_t *c) {}

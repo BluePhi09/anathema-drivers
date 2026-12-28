@@ -58,12 +58,15 @@ $(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(HERE
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
-OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf card
+OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf card pm
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
 .DEFAULT_GOAL := all
 $(OUT)/card.o: $(SRC)/doubt.h
+$(OUT)/pm.o: $(SRC)/pmseq.h $(SRC)/tmpfile.h
+$(OUT)/kms.o $(OUT)/plugsim $(OUT)/headsim: $(SRC)/restkms.h $(SRC)/tmpfile.h
+$(OBJS): $(SRC)/cardgate.h
 $(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h $(SRC)/../uapi/AnathemaGPU.h $(HERE)/../tools/agpu-shader.h
 	@mkdir -p $(OUT)
 	@echo CC $(notdir $<); $(CLANG) $(CFLAGS) -c $< -o $@

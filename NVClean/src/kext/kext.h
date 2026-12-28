@@ -94,6 +94,8 @@ public:
     void keepClientsOut() { noClients = true; }     // before begin: the card will be stopped for a sleep (cardsleep.h)
     void rest();                        // before a system sleep, with the display off: resource manager and GSP stopped
     bool startAgain();                  // after it, as at boot; false: undone
+    void pause();                       // nvc_sleep=2, the same two: resource manager and clients stay
+    bool goOn(bool there);              // false: the card is lost for this start
     void free() override;
     // The GPU user client (gpuclient.cpp, AnathemaGPU.h): type AGPU_CLIENT_TYPE once the GPU is up.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,

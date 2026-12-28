@@ -64,6 +64,23 @@ static int (*set_hook)(const struct NvKmsKapiRequestedModeSetConfig *q);        
 static int (*map_hook)(const void *m, NvU64 size, int on);                                  /* headsim.c: 0: no room */
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
 
+/* the core at rest over a sleep that keeps RM (restkms.h): what is lit goes out, and a call then is a mistake */
+static volatile int core_rests, core_naps;
+static void (*rest_hook)(void);                         /* headsim.c: its heads are off */
+#define AWAKE(what) do { if (core_rests) { printf("plugsim: " what " while the core rests\n"); bad++; } } while (0)
+void nvKmsSuspend(NvU32 id) { (void)id; AWAKE("a suspend"); core_rests = 1; core_naps++; on_heads = 0; if (rest_hook) rest_hook(); }
+void nvKmsResume(NvU32 id) { (void)id; if (!core_rests) { printf("plugsim: a resume of a core that runs\n"); bad++; } core_rests = 0; }
+void nvKmsKapiSuspendResume(NvBool on) { static int held; if (!!on == held || core_rests) { printf("plugsim: the client side is stopped in the wrong place\n"); bad++; } held = !!on; }
+/* the file RM saves into (pm.c); here for the simulated card's pictures */
+#include "../src/nvos/tmpfile.h"
+static void *file_get(unsigned long long n) { return malloc(n); }
+static void file_put(void *p, unsigned long long n) { (void)n; free(p); }
+static int file_go(void) { return 0; }
+NV_STATUS NV_API_CALL os_allocate_temporary_file(void **f, NvU64 size) { struct nvc_file *n = calloc(1, sizeof(*n)); if (nvc_file_make(n, size, file_get, file_put, file_go)) { free(n); return NV_ERR_NO_MEMORY; } n->open = 1; *f = n; return NV_OK; }
+void NV_API_CALL os_close_file(void *f) { nvc_file_drop(f, file_put); free(f); }
+NV_STATUS NV_API_CALL os_write_file(void *f, NvU8 *p, NvU64 n, NvU64 at) { return nvc_file_copy(f, p, n, at, 1) ? NV_ERR_INVALID_ARGUMENT : NV_OK; }
+NV_STATUS NV_API_CALL os_read_file(void *f, NvU8 *p, NvU64 n, NvU64 at) { return nvc_file_copy(f, p, n, at, 0) ? NV_ERR_INVALID_ARGUMENT : NV_OK; }
+
 static void report(int i)
 {
     struct NvKmsKapiEvent e;
@@ -88,7 +105,7 @@ static NvBool f_conn(struct NvKmsKapiDevice *d, NvKmsKapiConnector x, struct NvK
 static NvBool f_dyn(struct NvKmsKapiDevice *d, struct NvKmsKapiDynamicDisplayParams *p)
 {
     const int i = which(p->handle);
-    (void)d; asks++;
+    (void)d; asks++; AWAKE("a question about a monitor");
     { struct NvKmsQueryDpyDynamicDataParams q = { 0 }; struct nvkms_per_open o = { 0 }; q.request.dpyId = nvNvU32ToDpyId(p->handle); nvkms_ioctl_from_kapi(&o, NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA, &q, sizeof(q)); }
     p->connected = sock[i].there != 0;
     if (p->connected && !sock[i].noedid) { p->edid.bufferSize = 256; memset(p->edid.buffer, 0x40 + i + (int)sock[i].h % 100, 256); }
@@ -126,7 +143,7 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     const struct NvKmsKapiHeadRequestedConfig *c = &q->headRequestedConfig[h];
     const struct NvKmsKapiLayerConfig *l = &c->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config;
     const struct made *su = (const void *)l->surface;
-    (void)d;
+    (void)d; AWAKE("a mode set or flip");
     if (su && (su->magic != 0x5afe || (c->flags.activeChanged && (l->srcWidth != su->w || l->srcHeight != su->h)))) { printf("plugsim: a surface that is gone or of another size\n"); bad++; }
     r->flipResult = NV_KMS_FLIP_RESULT_SUCCESS;
     if (c->flags.activeChanged || c->flags.olutChanged) {       /* nvkms-kapi.c: a mode set always says it, a flip only when asked */

@@ -13,9 +13,9 @@ struct Card {
     bool lateAtStart = false, lateAtShow = false;
     int starts = 0, stops = 0, looks = 0, lostSaid = 0, awaySaid = 0, redraws = 0, waited = 0, surface = 1, server = 1;
     const CardState *state = nullptr;
-    bool lit() { CHECK(!state || *state == kCardAwake); return started && shown; }
+    bool lit() { CHECK(!state || *state == kCardAwake); return started && (shown || kept); }
     void hold() { CHECK(!held); held = true; }
-    void release() { CHECK(held && shown); held = false; }
+    void release() { CHECK(held && (shown || kept)); held = false; }
     void displayOff() { CHECK(held && started && shown && !asleep); shown = false; }
     void cardStop() { CHECK(held && started && !shown && !late); started = false; stops++; }
     bool answers() { if (awayFor > 0) return false; return there; }
@@ -42,6 +42,16 @@ struct Card {
     void away() { CHECK(held && !started && !shown); awaySaid++; }
     void lost() { lostSaid++; }
     void ms(unsigned n) { waited += n; awayFor -= (int)n; }
+    bool kept = false, restFails = false, againFails = false, saved = false;       // nvc_sleep=2
+    int rests = 0, agains = 0;
+    bool keeps() { return kept; }
+    void rest() { CHECK(kept && held && started); rests++; started = false; saved = !restFails; }
+    bool again(bool here)
+    {
+        CHECK(kept && held && !started && here == (there && awayFor <= 0));
+        agains++;
+        return started = here && saved && !againFails;
+    }
 };
 typedef CardSleep<Card> S;
 // a look for monitors at any time: only an awake card is asked
@@ -106,7 +116,23 @@ int main()
     // the switch: off by default, and never under somebody who draws on the card
     for (int i = 0; i < 8; i++) CHECK(sleepAllowed({(i & 1) != 0, (i & 2) != 0, (i & 4) != 0}) == (i == 1));
 
+    for (int i = 0; i < 8; i++) CHECK(sleepAllowed({(i & 1) != 0, (i & 2) != 0, (i & 4) != 0, true}) == ((i & 5) == 1));   // nvc_sleep=2: under whoever draws, too
+
     plugs();
+    // nvc_sleep=2: RM and its clients stay; decided at the wake, one way or the other, and never twice
+    for (int i = 0; i < 16; i++) {
+        snprintf(now, sizeof(now), "kept, case %d", i);
+        Card c; S s; c.kept = true; c.shown = i & 8 ? false : true; c.restFails = i == 1; c.againFails = i == 2;
+        const bool well = i != 1 && i != 2 && i != 3 && i != 4;
+        for (int n = 0; n < 3; n++) {
+            c.awayFor = i == 3 ? 1 << 30 : i == 4 ? kWakeKeptMs + 100 : i == 5 ? kWakeKeptMs - 100 : 0;
+            const bool down = s.down(c), up = s.up(c);
+            CHECK(down == (well || !n) && up == well && s.state == (well ? kCardAwake : kCardLost));
+            CHECK(!s.up(c));
+            look(s, c);
+        }
+        CHECK(!c.starts && !c.stops && c.rests == (well ? 3 : 1) && c.agains == c.rests && c.lostSaid == !well && !c.awaySaid && c.held == !well);
+    }
     snprintf(now, sizeof(now), "well"); { Card c; S s; c.of = &s.state; naps(s, c, 10); CHECK(s.state == kCardAwake && c.starts == 10 && c.stops == 10 && c.redraws == 10 && !c.lostSaid); }
     snprintf(now, sizeof(now), "never lit"); { Card c; S s; c.shown = false; CHECK(!s.down(c) && !s.up(c) && !c.starts && !c.stops && !c.held && s.state == kCardAwake); }
 

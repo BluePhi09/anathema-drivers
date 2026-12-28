@@ -11,7 +11,8 @@
 void *calloc(__SIZE_TYPE__, __SIZE_TYPE__);
 void free(void *);
 static int fails;
-void model_enter(void) {}
+static int asleep;                          /* the PC sleeps: nobody may be in RM or ring */
+void model_enter(void) { if (asleep) { printf("accelcheck: FAILED a call into RM while the PC sleeps\n"); fails++; } }
 void model_leave(void) {}
 void model_failed(const char *what, int line) { printf("accelcheck: FAILED %s (line %d)\n", what, line); fails++; }
 void *mk_alloc(size_t n) { return calloc(1, n); }
@@ -19,7 +20,10 @@ void mk_free(void *p, size_t n) { free(p); }
 void mk_log(const char *fmt, ...) {}
 void mk_trace_error(const char *fmt, ...) {}
 void mk_trace_pin(const char *fmt, ...) {}
-uint64_t mk_now_ns(void) { return 0; }
+static uint64_t now_ns;
+static void (*on_nap)(void);
+uint64_t mk_now_ns(void) { return now_ns; }
+void mk_sleep_ms(uint32_t ms) { now_ns += ms * 1000000ULL; if (on_nap) on_nap(); }
 void mk_delay_us(uint64_t us) {}
 uint64_t mk_boot_arg(const char *name, uint64_t def) { return def; }
 
@@ -106,6 +110,56 @@ static void completion64(nvc_accel_chan *ch)
     nvc_r = was;
 }
 
+/* the sleep that keeps RM (pm.c): what of it lies here */
+static nvc_accel_chan *working;
+static int naps, wake_to;
+static void ends_soon(void) { if (++naps == 5) *(volatile NvU32 *)(working->cpu + CHAN_SEM) = (NvU32)working->seq; }
+static void wakes_soon(void) { if (++naps == 5) { asleep = 0; nvc_gate_set(&nvc_card_gate, wake_to); } }
+static void falls_asleep(int back) { CHECK(nvc_gate_shut(&nvc_card_gate, 0, nvc_gate_nap)); asleep = 1; naps = 0; wake_to = back; on_nap = wakes_soon; doorbellReg = 0x5a5a5a5a; }
+static void sleeps(nvc_accel_conn *c, nvc_accel_chan *ch)
+{
+    nvc_accel_chan *ch2 = NULL;
+    static const uint32_t cls[1] = { 0xce97 }, sub[1] = { 0 };
+    volatile NvU32 *sem = (volatile NvU32 *)(ch->cpu + CHAN_SEM);
+    uint64_t s = 0, t;
+    nvc_accel_bo *b = NULL;
+    ch->seq = 7; ch->done = 0; *sem = 7;
+    CHECK(nvc_accel_chan_completed(ch) == 7 && !nvc_accel_drain(1000) && !now_ns);          /* nothing to wait for: no wait */
+    CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_OK && s == 8);
+    working = ch; on_nap = ends_soon; naps = 0;
+    CHECK(!nvc_accel_drain(1000) && naps == 5);                                             /* a job that ends */
+    CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_OK && s == 9);
+    on_nap = 0; t = now_ns;
+    CHECK(nvc_accel_drain(1000) == 1 && now_ns - t == 1000 * 1000000ULL);                  /* one that doesn't: its time and no more */
+    CHECK(!nvc_accel_chan_run(ch, 0)); t = now_ns;
+    CHECK(!nvc_accel_drain(1000) && now_ns == t);                                           /* one that was taken off the card is not waited for */
+    CHECK(!nvc_accel_chan_run(ch, 1));
+    /* asleep: who comes waits, and goes on where he was */
+    falls_asleep(NVC_GATE_OPEN);
+    CHECK(!nvc_accel_chan_error(ch) && asleep);                                              /* asleep is not gone, and to ask waits for nothing */
+    CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_OK && s == 10 && naps == 5 && doorbellReg != 0x5a5a5a5a);
+    falls_asleep(NVC_GATE_OPEN);
+    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, &b) == AGPU_OK && naps == 5);
+    falls_asleep(NVC_GATE_OPEN);
+    nvc_accel_bo_free(c, b);
+    CHECK(naps == 5);
+    /* a second channel, gone again: the list knows only those there are */
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch2) == AGPU_OK && ch2);
+    if (ch2) { nvc_accel_chan_free(c, ch2); }
+    { int n = 0; for (int i = 0; i < CHANS_KNOWN; i++) n += chan_list[i] != NULL; CHECK(n == 1); }
+    *sem = 10;
+    /* the card did not come back: everybody is told, nobody waits, nobody calls */
+    falls_asleep(NVC_GATE_LOST);
+    CHECK(nvc_accel_chan_push(ch, NULL, 0, &s) == AGPU_ENODEV && naps == 5 && doorbellReg == 0x5a5a5a5a && ch->seq == 10);
+    asleep = 1; naps = 0; b = NULL;
+    CHECK(nvc_accel_chan_error(ch) && nvc_accel_keep_pages());
+    CHECK(nvc_accel_bo_vram(c, 1 << 20, 4096, 0, &b) != AGPU_OK && !b);
+    CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch2) != AGPU_OK && !ch2);
+    CHECK(!naps);
+    asleep = 0; on_nap = 0; nvc_gate_set(&nvc_card_gate, NVC_GATE_OPEN);
+    CHECK(!nvc_accel_keep_pages());
+}
+
 int main(void)
 {
     static const uint32_t cls[1] = { 0xce97 }, sub[1] = { 0 };
@@ -137,7 +191,7 @@ int main(void)
     }
     CHECK(!mapped());
     CHECK(nvc_accel_chan_alloc(c, AGPU_ENGINE_RUNLIST_GR, cls, sub, 1, 0, &ch) == AGPU_OK && ch);
-    if (ch) { completion(ch); completion64(ch); nvc_accel_chan_free(c, ch); }
+    if (ch) { completion(ch); completion64(ch); sleeps(c, ch); nvc_accel_chan_free(c, ch); }
     /* refusals of its CPU mappings reach the caller and leave nothing behind */
     idle = count(0);
     failMap = NV_ERR_NO_MEMORY;

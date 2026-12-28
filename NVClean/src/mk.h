@@ -302,6 +302,14 @@ int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and t
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
 void nvc_display_ask(void);                 /* somebody wants a look now (Detect Displays): as if something had been plugged in; doesn't wait */
+/* A sleep that keeps RM, its clients and their video memory (nvc_sleep=2): pm.c */
+int nvc_pm_on(void);                        /* nvc_sleep=2 */
+int nvc_pm_prepare(void);                   /* while everything still runs: memory for what is in the card's. Up to 20 s. 0: reserved */
+void nvc_pm_unprepare(void);                /* no sleep after all */
+int nvc_pm_down(void);                      /* 0: at rest, nothing reaches the card any more; otherwise it is lost at the wake */
+int nvc_pm_up(int there);                   /* 0: programs, pictures and screens go on. Otherwise the card is lost, everybody is told */
+int nvc_pm_fits(void);                      /* 0: what is in the card's memory now is too much for a sleep */
+uint32_t nvc_card_peek(const nvc_gpu_desc *desc);   /* its ID by a single read, whatever the state */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
 uint32_t nvc_head_serial(int head);
 int nvc_head_seen(int head);                /* a monitor is lit and still there */
