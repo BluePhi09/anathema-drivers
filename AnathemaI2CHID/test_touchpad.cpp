@@ -1,5 +1,6 @@
 // host test for touchpad.h, touch_track.h and apple_trackpad.h: clang++ -std=gnu++17 -o /tmp/t test_touchpad.cpp && /tmp/t
 #include "apple_trackpad.h"
+#include <vector>
 #include "touch_track.h"
 #include <assert.h>
 #include <stdio.h>
@@ -286,6 +287,52 @@ static void besides(const Touchpad &t) {
     }
 }
 
+// what the trackpad says of its own reports against what frame() makes: bits of each input report without its ID, and where its fields are
+static void saysWhatItSends() {
+    struct { unsigned bits, button, x; } said[256] = {};
+    unsigned size = 0, times = 0, page = 0, id = 0, depth = 0; int low = 0, high = 0; std::vector<unsigned> usage;
+    const uint8_t *d = AppleTrackpad::kDescriptor, *end = d + sizeof(AppleTrackpad::kDescriptor);
+    while (d < end) {
+        const unsigned n = (*d & 3) == 3 ? 4 : *d & 3, tag = *d & 0xfc;
+        assert(d + 1 + n <= end);
+        unsigned v = 0;
+        for (unsigned i = 0; i < n; ++i) v |= (unsigned)d[1 + i] << 8 * i;
+        const int s = n == 1 ? (int8_t)v : n == 2 ? (int16_t)v : (int)v;
+        switch (tag) {
+        case 0x04: page = v; break;
+        case 0x08: usage.push_back(v); break;
+        case 0x14: low = s; break;
+        case 0x24: high = s; break;
+        case 0x74: size = v; break;
+        case 0x84: id = v; assert(v && !said[v].bits); break;
+        case 0x94: times = v; break;
+        case 0xa0: ++depth; usage.clear(); break;
+        case 0xc0: assert(depth); --depth; break;
+        case 0x80:
+            assert(depth && id && size && times);
+            if (!(v & 1)) {                                 // a field, not filling: it has a meaning and limits its bits can hold
+                assert(!usage.empty() && low < high && high < 1 << size);
+                if (page == 9) { assert(size == 1 && times == 1 && usage[0] == 1); said[id].button = said[id].bits + 1; }
+                if (page == 1) { assert(size == 8 && times == 2 && usage[0] == 0x30 && usage[1] == 0x31 && (v & 4)); said[id].x = said[id].bits; }
+            }
+            said[id].bits += size * times;
+            usage.clear();
+            break;
+        default: assert(!"an item this table does not need");
+        }
+        d += 1 + n;
+    }
+    assert(!depth);
+    const auto &mouse = said[AppleTrackpad::kMouseReport];
+    AppleTrackpad::Reports r = {};
+    AppleTrackpad::frame(r, nullptr, 0, 0, true, false);
+    assert(r.bytes[0][0] == AppleTrackpad::kMouseReport && r.bytes[0][1] == 1 << (mouse.button - 1));   // the button's bit
+    assert(mouse.x == 8 && mouse.bits == 8 * 7);            // dx and dy are bytes 2 and 3, the frame starts at byte 8
+    unsigned longest = 0;
+    for (const auto &one : said) { assert(one.bits % 8 == 0); if (one.bits > longest) longest = one.bits; }
+    assert(longest / 8 + 1 > AppleTrackpad::kReportSize);   // room for every finger
+}
+
 int main() {
     uint8_t d[1024], p[20], out[80];
     const size_t n = bytes(kCirque, d);
@@ -399,5 +446,6 @@ int main() {
     feed({{0, 3000, 100}}, 9000);
     assert(r.count == 4 && finger(r, 0, 0).state == 7 && finger(r, 3, 0).state == 3);
     assert(m.expire(r) && r.count == 3 && !m.mask && !m.expire(r));
+    saysWhatItSends();
     puts("touchpad ok");
 }
