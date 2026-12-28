@@ -347,8 +347,8 @@ xkpi_main(void *dev, const char *mode)
 	if (!unload && xb_boot_arg("radeonapps", any, sizeof(any)) > 0 && (any[0] == '1' || any[0] == '2')) {
 		xkpi_step("apps");
 		r = gate_open = xkpi_gate_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
-		/* radeonpresent=1: the copy engine also takes the desktop's frames to the panel (xkpi_present.c) */
-		if (r && xb_boot_arg("radeonpresent", any, sizeof(any)) > 0 && any[0] == '1')
+		/* the copy engine also takes the desktop's frames to the screens (xkpi_present.c). radeonpresent=0: the processor does */
+		if (r && !(xb_boot_arg("radeonpresent", any, sizeof(any)) > 0 && any[0] == '0'))
 			xkpi_present_enable(drm_to_adev((struct drm_device *)pci_get_drvdata(xkpi_pci_attached())));
 	}
 	xkpi_steps_end();

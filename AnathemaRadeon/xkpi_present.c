@@ -1,17 +1,18 @@
 /* SPDX-License-Identifier: MIT */
-/* The desktop's finished frame, copied to the panel by the GPU's copy engine (radeonpresent=1, after the gate opened). The
+/* The desktop's finished frame, copied to the panel by the GPU's copy engine (after the gate opened; radeonpresent=0: never). The
  * processor reads such a frame at some 60 MB/s, the copy engine at memory speed.
  * The source is a surface in system memory, given as its physical pages: they are entered read-only and snooped in a range of
- * GART that amdgpu's own allocator gave us, so nothing of amdgpu's moves there. The destination is never taken from the caller:
- * it is the address the display pipe itself scans out (DCN's register), and only while that lies in the part of VRAM the
- * display guard reserved. Any failure is for the caller to answer with its own copy. */
+ * GART that amdgpu's own allocator gave us, so nothing of amdgpu's moves there. The destination is one of the hidden screens the
+ * display guard set aside for AnathemaFB (xkpi_screens.h), no other place. Any failure is for the caller to answer with its own copy. */
 #include "amdgpu.h"
 #include "amdgpu_ttm.h"
 #include "amdgpu_gart.h"
 #include <drm/drm_mm.h>
 #include <linux/dma-fence.h>
 #include "xb/xb.h"
+#include "lkpi/xkpi_screens.h"
 
+int xkpi_desk_state(uint64_t *off, uint64_t *room);
 int xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, uint64_t *reserved);	/* xkpi_guard.c */
 
 struct source {
@@ -20,7 +21,8 @@ struct source {
 };
 
 static struct amdgpu_device *present_dev;
-static uint64_t panel_addr, panel_size;
+static uint64_t panel_size;
+static struct xkpi_screens screens;
 static uint32_t panel_row, panel_w, panel_h;
 
 /* after the gate opened: 1 when frames may be copied */
@@ -39,20 +41,20 @@ xkpi_present_enable(struct amdgpu_device *adev)
 		printf("AnathemaRadeon: present: not exactly one 32-bit pipe is scanning out\n");
 		return (0);
 	}
+	pitch &= ~63u;	/* linear rows are whole 64 pixels; firmware leaves the pixels in the register, not pixels - 1 (AnathemaFB/adisp.cpp) */
 	/* (u64) pitch is in pixels, 4 bytes each */
-	if (addr < adev->gmc.vram_start || addr - adev->gmc.vram_start + (uint64_t)pitch * 4 * h > reserved || w > pitch) {
-		printf("AnathemaRadeon: present: the panel's %#llx (%u, %ux%u) is not in the reserved %#llx bytes of VRAM\n",
-		    (unsigned long long)addr, pitch, w, h, (unsigned long long)reserved);
+	if (!(xkpi_desk_state(&screens.off, &screens.room) & 1) || w > pitch || (uint64_t)pitch * 4 * h > screens.room) {
+		printf("AnathemaRadeon: present: no screens for %ux%u, %u pixels a row\n", w, h, pitch);
 		return (0);
 	}
-	panel_addr = addr;
+	screens.n = 3;
 	panel_row = pitch * 4;
 	panel_w = w;
 	panel_h = h;
 	panel_size = (uint64_t)panel_row * h;
 	smp_store_release(&present_dev, adev);
-	printf("AnathemaRadeon: present: the copy engine (%s) may write the panel at %#llx, %ux%u, %u bytes/row\n", ring->name,
-	    (unsigned long long)addr, w, h, panel_row);
+	printf("AnathemaRadeon: present: the copy engine (%s) may write the screens at %#llx, %ux%u, %u bytes/row\n", ring->name,
+	    (unsigned long long)screens.off, w, h, panel_row);
 	return (1);
 }
 
@@ -106,11 +108,11 @@ xkpi_present_unbind(void *cookie)
 	kfree(s);
 }
 
-/* Copies the whole panel from offset off of a bound source and waits for the fence. Returns a positive errno; after ETIMEDOUT the
- * copy may still run, so the source must stay bound and wired for good, and nothing more is copied. */
-int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h);
+/* Copies a whole frame from offset off of a bound source into the screen at offset to of VRAM and waits for the fence. Returns a
+ * positive errno; after ETIMEDOUT the copy may still run, so the source must stay bound and wired for good, and nothing more is copied. */
+int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
 int
-xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h)
+xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h, uint64_t to)
 {
 	struct amdgpu_device *adev = smp_load_acquire(&present_dev);
 	struct source *s = cookie;
@@ -123,9 +125,11 @@ xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t
 	if (row != panel_row || w != panel_w || h != panel_h || (off & 3) != 0 ||
 	    off > (uint64_t)s->pages << PAGE_SHIFT || panel_size > ((uint64_t)s->pages << PAGE_SHIFT) - off)
 		return (EINVAL);
+	if (!xkpi_screens_ours(&screens, 0, to))
+		return (EINVAL);
 	mutex_lock(&adev->mman.gtt_window_lock);	/* amdgpu's own copies go to the same scheduler entity under it */
 	r = amdgpu_copy_buffer(adev->mman.buffer_funcs_ring, adev->gmc.gart_start + ((uint64_t)s->node.start << PAGE_SHIFT) + off,
-	    panel_addr, (uint32_t)panel_size, NULL, &fence, false, false, 0);
+	    adev->gmc.vram_start + to, (uint32_t)panel_size, NULL, &fence, false, false, 0);
 	mutex_unlock(&adev->mman.gtt_window_lock);
 	if (r != 0 || fence == NULL)
 		return (r < 0 ? -r : EIO);

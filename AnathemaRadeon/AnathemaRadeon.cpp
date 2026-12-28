@@ -33,7 +33,7 @@ int xkpi_gate_munmap(void *cookie, uint64_t addr);
 // xkpi_present.c: 0 or a positive errno
 int xkpi_present_bind(const uint64_t *phys, uint32_t n, void **out);
 void xkpi_present_unbind(void *cookie);
-int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h);
+int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
 void xkpi_thread_release(void);	// lkpi/bsd_thread.c
 extern unsigned int xkpi_dcn_base;
 }
@@ -348,7 +348,7 @@ gate_body(void *p)
 	case gate_call::MUNMAP: return xkpi_gate_munmap(c->cookie, c->addr);
 	case gate_call::BIND: return xkpi_present_bind((const uint64_t *)c->data, (uint32_t)c->size, &c->cookie);
 	case gate_call::UNBIND: xkpi_present_unbind(c->cookie); return 0;
-	case gate_call::COPY: return xkpi_present_copy(c->cookie, c->offset, c->row, c->w, c->h);
+	case gate_call::COPY: return xkpi_present_copy(c->cookie, c->offset, c->row, c->w, c->h, c->addr);
 	}
 	return EINVAL;
 }
@@ -371,7 +371,7 @@ gate_enter(gate_call *c)
 	return r;
 }
 
-// ---- the desktop's frames (radeonpresent=1, xkpi_present.c) ----
+// ---- the desktop's frames (xkpi_present.c) ----
 
 // WindowServer takes turns with a few surfaces: each stays wired and entered in GART until another one needs its place. The
 // descriptor is retained, so its address cannot come to mean another surface.
@@ -461,8 +461,8 @@ present_source_for(IOMemoryDescriptor *md, uint64_t off, uint64_t need, present_
 	return 0;
 }
 
-// "AnathemaRadeonPresent"(descriptor, offset of the first pixel, bytes per row, height << 32 | width): the whole panel from a
-// surface, done when it returns success. Anything else: the caller copies the frame itself.
+// "AnathemaRadeonPresent"(descriptor, offset of the first pixel, screen's offset in VRAM << 32 | bytes per row, height << 32 | width):
+// a whole frame from a surface into one of the hidden screens, done when it returns success. Anything else: the caller copies the frame itself.
 IOReturn
 AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4)
 {
@@ -489,6 +489,7 @@ AnathemaRadeon::callPlatformFunction(const OSSymbol *name, bool wait, void *p1, 
 	// ENXIO: not up yet (or not asked for); EINVAL: not a frame of the panel's layout. The rest does not get better.
 	if (r != 0 && r != ENXIO && r != EINVAL) {
 		presentDead = true;
+		c.addr = (uintptr_t)p3 >> 32;
 		IOLog("AnathemaRadeon: present: failed (%d), the processor copies from now on\n", r);
 	}
 	IOLockUnlock(presentLock);

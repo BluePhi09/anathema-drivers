@@ -133,6 +133,47 @@ static void stuckAgain()
 	{ IOMemoryDescriptor *m = amdFlipMemory(&h); bool clean = true; for (uint64_t i = 0; i < m->n; i++) clean &= !m->p[i]; CHECK(clean); }     // the kernel's old memory isn't handed on
 	down();
 }
+// AnathemaRadeon with its copy engine, as strict as xkpi_present.c: one of the three screens, a whole frame, the panel's rows
+struct Engine : IOService {
+	int asked = 0, copied = 0; IOReturn answer = 0; bool right = true, late = false;
+	OSObject *metaCast(const char *n) override { return strcmp(n, "AnathemaRadeon") ? nullptr : this; }
+	IOReturn callPlatformFunction(const OSSymbol *n, bool wait, void *p1, void *p2, void *p3, void *p4) override
+	{
+		const uint64_t to = (uint64_t)p3 >> 32, off = (uint64_t)p2;
+		asked++;
+		right &= n->s == "AnathemaRadeonPresent" && wait && p1 == surf && (uint32_t)(uint64_t)p3 == W * 4 && (uint64_t)p4 == ((uint64_t)H << 32 | W) &&
+		         (to == OFF || to == OFF + ROOM || to == OFF + 2 * ROOM) && surf->wired == 1 && (late || to != (((uint64_t)R(0x626) << 32 | R(0x625)) - VRAM));
+		if (answer || !right) return answer;
+		copied++;
+		memcpy(mem.data() + to, surf->p + off, (size_t)W * 4 * H);
+		memcpy(mem.data() + to + W * 4 + 4, "byE", 4);              // whose copy it is
+		return 0;
+	}
+};
+static void engine()
+{
+	AnaScanoutFrame f;
+	Engine e;
+	up(true); pci.radeon = &e; CHECK(amdProbe(&h) && amdStart(&h));
+	for (int i = 1; i <= 8; i++) { shown(i); CHECK(screenIs(i) && shot(1, 1) == 0x457962 && e.asked == i && e.copied == i); }
+	CHECK(e.right && e.refs == 2);
+	f = frame(9); f.format = 'l10r'; CHECK(amdFlipShow(&h, &f) == 0 && e.asked == 8); live(20);     // 10 bits a channel: the processor's
+	f = frame(10); f.h = H - 1; CHECK(amdFlipShow(&h, &f) == 0 && e.asked == 8); live(20);        // so is a frame that doesn't cover the screen
+	f = frame(10); f.w = W - 1; CHECK(amdFlipShow(&h, &f) == 0 && e.asked == 8); live(20); CHECK(shot(W - 1, 9) == 0);
+	f = frame(10); f.h = H - 1; CHECK(amdFlipShow(&h, &f) == 0 && e.asked == 8); live(20);
+	CHECK(shot(0, H - 1) == 0 && shot(5, 0) == ((10 + 15) & 0xffffff));
+	e.answer = 7; shown(11); CHECK(screenIs(11) && e.asked == 9 && e.copied == 8);              // it refuses: the picture comes all the same
+	shown(12); CHECK(screenIs(12) && e.asked == 9);                                             // and it isn't asked for every frame
+	e.answer = 0; live(1100); shown(13); CHECK(screenIs(13) && e.asked == 10 && e.copied == 9);
+	live(1100); CHECK(strstr(pci.flips.c_str(), "frames 15, by the copy engine 9, "));
+	e.late = deaf = true; shown(14); live(300); f = frame(15); CHECK(amdFlipShow(&h, &f) == 0); live(300); CHECK(screenIs(15));   // no flip comes any more: into the picture shown
+	CHECK(e.right && e.refs == 2); down(); CHECK(e.refs == 1);
+
+	up(true); CHECK(amdProbe(&h) && amdStart(&h));              // no flip ever comes: frames go into the firmware's screen, which isn't the engine's
+	e.late = deaf = true; for (int i = 0; i < 8; i++) { f = frame(1); CHECK(amdFlipShow(&h, &f) == 0); live(300); } e.asked = 0;
+	f = frame(2); CHECK(amdFlipShow(&h, &f) == 0 && f.seq == 0 && e.asked == 0); live(10); CHECK(screenIs(2));
+	pci.radeon = nullptr; down(); CHECK(e.refs == 1);
+}
 static void down() { amdStop(&h); amdFree(&h); OSSafeReleaseNULL(h.mmioMap); CHECK(maps == 0 && surf->wired == 0); }
 
 int main()
@@ -142,6 +183,7 @@ int main()
 	person();
 #ifndef AMD_TEST_OLD
 	stuckAgain();
+	engine();
 	for (int have = 0; have < 4; have++) for (int l = 0; l < 2; l++) {
 		const RadeonOffer o = radeonDeskOffer(have, l);
 		CHECK(o.screens == ((have & 1) && !l) && o.gpu == (have == 3 && !l));

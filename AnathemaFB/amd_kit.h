@@ -20,7 +20,7 @@ static int bad;
 typedef int IOReturn;
 typedef uint64_t IOPhysicalAddress;
 typedef int task_t;
-enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress5 = 0x24, kIOMapWriteCombineCache = 2, kIODirectionOut = 2, kIODirectionInOut = 3 };
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnNotReady = 2, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress5 = 0x24, kIOMapWriteCombineCache = 2, kIODirectionOut = 2, kIODirectionInOut = 3 };
 static const task_t TASK_NULL = 0;
 static const uint64_t page_size = 4096;
 static std::string logged;
@@ -42,7 +42,7 @@ static void IOSleep(unsigned m) { pass(m * 1000); }
 static uint64_t mach_absolute_time() { pass(tick); return ns; }
 static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *o) { *o = t; }
 
-struct OSObject { int refs = 1; virtual ~OSObject() {} void retain() { refs++; } void release() { if (!--refs) delete this; } };
+struct OSObject { int refs = 1; virtual ~OSObject() {} virtual OSObject *metaCast(const char *) { return nullptr; } void retain() { refs++; } void release() { if (!--refs) delete this; } };
 struct OSData : OSObject { std::vector<uint8_t> b; unsigned getLength() { return (unsigned)b.size(); } const void *getBytesNoCopy() { return b.data(); } };
 #define OSDynamicCast(T, x) dynamic_cast<T *>(x)
 static int maps;
@@ -61,9 +61,16 @@ struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	void *getBytesNoCopy() { return p; }
 	static IOBufferMemoryDescriptor *withOptions(int, uint64_t len, uint64_t) { auto d = new IOBufferMemoryDescriptor; d->v.assign(len, 0xa5); d->p = d->v.data(); d->n = len; return d; }
 };
+struct OSSymbol : OSObject { std::string s; static const OSSymbol *withCString(const char *c) { auto o = new OSSymbol; o->s = c; return o; } void release() const { delete this; } };
+struct IOService : OSObject {
+	virtual IOReturn callPlatformFunction(const OSSymbol *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
+};
+struct OSIterator : OSObject { std::vector<OSObject *> v; size_t i = 0; OSObject *getNextObject() { return i < v.size() ? v[i++] : nullptr; } };
 struct IODeviceMemory { uint64_t getPhysicalAddress() { return 0xe0000000; } uint64_t getLength() { return WIN; } };
 struct IOPCIDevice {
-	IODeviceMemory m; OSData *screens = nullptr;
+	IODeviceMemory m; OSData *screens = nullptr; IOService *radeon = nullptr; std::string flips;
+	OSIterator *getClientIterator() { static IOService other; auto i = new OSIterator; i->v = {&other}; if (radeon) i->v.push_back(radeon); return i; }
+	bool setProperty(const char *k, const char *v) { CHECK(!strcmp(k, "AnathemaRadeonFlips")); flips = v; return true; }
 	IODeviceMemory *getDeviceMemoryWithRegister(int r) { CHECK(r == 0x10); return &m; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int r) { CHECK(r == 0x24); return new IOMemoryMap(regs, REGS); }
 	OSObject *getProperty(const char *k) { CHECK(!strcmp(k, "AnathemaRadeonScreens")); return screens; }

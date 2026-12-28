@@ -23,6 +23,9 @@ struct Amd {
 	uint64_t backNS;                                // when a card that was given up was asked last
 	uint64_t said, softNS;                          // softNS: when WindowServer said that software draws now
 	uint32_t row, from, to;                         // the copy into the screen shown (amdLook)
+	IOService *engine;                              // AnathemaRadeon, whose copy engine takes the frames to the screens
+	uint64_t engineNS;                              // not asked again before then
+	struct { uint64_t frames, engine, waitNS, copyNS, worstNS, saidNS, said; } n;   // kFlipsKey
 };
 static Amd *A(FBHW *h) { return (Amd *)h->amd; }
 
@@ -42,6 +45,7 @@ static void wr(void *c, uint32_t r, uint32_t v)
 static void wait(void *, uint32_t us) { if (us >= 1000) IOSleep(us / 1000); else IODelay(us); }
 static uint64_t nowNS() { uint64_t ns; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 static const uint64_t kLateFrameNS = 500000000, kLookNS = 5000000, kBackNS = 1000000000;
+static const char kFlipsKey[] = "AnathemaRadeonFlips";  // how the frames got to the screens, for whoever asks why drawing is slow
 static uint64_t nowUs(void *) { return nowNS() / 1000; }
 
 static IOMemoryMap *window(FBHW *h, uint64_t off, uint64_t len)
@@ -126,6 +130,27 @@ static uint8_t *at(FBHW *h, uint32_t off)
 struct Surface { IOMemoryDescriptor *md; uint64_t base; };
 static bool readSurface(void *c, uint64_t from, void *to, uint32_t n) { Surface *s = (Surface *)c; return s->md->readBytes(s->base + from, to, n) == n; }
 
+// lock held. A whole frame by the card's copy engine; false: the processor copies it. The processor reads a surface that is write combined
+// far slower than the engine does.
+static bool engineCopy(FBHW *h, const AnaScanoutFrame *f, uint32_t to)
+{
+	Amd *a = A(h);
+	const FBMode *m = &h->modes[0];
+	if (to == a->p.home || f->stride != h->stride || f->w != m->srcW || f->h != m->srcH || nowNS() < a->engineNS) return false;
+	if (!a->engine) {
+		OSIterator *it = h->pci->getClientIterator();
+		while (OSObject *o = it ? it->getNextObject() : nullptr)
+			if (o->metaCast("AnathemaRadeon")) { a->engine = (IOService *)o; o->retain(); break; }
+		OSSafeReleaseNULL(it);
+	}
+	const OSSymbol *call = a->engine ? OSSymbol::withCString("AnathemaRadeonPresent") : nullptr;
+	const IOReturn r = call ? a->engine->callPlatformFunction(call, true, f->md, (void *)f->mdOffset,
+	                              (void *)((uint64_t)to << 32 | f->stride), (void *)((uint64_t)f->h << 32 | f->w)) : kIOReturnNotReady;
+	OSSafeReleaseNULL(call);
+	if (r != kIOReturnSuccess) a->engineNS = nowNS() + kBackNS;     // asking costs time too
+	return r == kIOReturnSuccess;
+}
+
 static APDone look(Amd *a)       // lock held
 {
 	const uint64_t frame = a->p.seq;
@@ -141,10 +166,12 @@ static APDone look(Amd *a)       // lock held
 }
 
 // lock held, screens there. A frame on its way to the panel; false: the surface can't be read
-static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, uint32_t rows, int format, uint64_t *seq)
+static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, uint32_t rows, int format, uint64_t *seq,
+                const AnaScanoutFrame *f = nullptr)
 {
 	Amd *a = A(h);
 	uint32_t to;
+	const uint64_t t0 = nowNS();
 	*seq = 0;
 	// The frame before, or the way home, comes first. The others may have the lock meanwhile; it ends when that is given up
 	while (look(a) == kAPWait && !a->p.stuck) {
@@ -155,14 +182,23 @@ static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, ui
 	// a last frame that comes after software took over would hide everything software draws from then on
 	if (a->stopped || (a->softNS && nowNS() - a->softNS < kLateFrameNS)) return true;
 	apAgain(&a->p, nowNS());
+	const uint64_t t1 = nowNS();
+	bool engine = false;
 	// a card that is gone takes frames and shows none: nothing waits for it
 	for (int i = 0; i < 2 && apTarget(&a->p, &to); i++) {
 		bool busy;
-		if (!flipCopy(at(h, to), h->stride, h->modes[0].srcW, h->modes[0].srcH, from, stride, w, rows, format, a->line)) return false;
+		engine = f && format == 1 && engineCopy(h, f, to);
+		if (!engine && !flipCopy(at(h, to), h->stride, h->modes[0].srcW, h->modes[0].srcH, from, stride, w, rows, format, a->line)) return false;
 		__asm__ volatile("sfence" ::: "memory");
 		*seq = apShow(&a->p, to, nowNS(), &busy);
 		if (!busy) break;
 	}
+	const uint64_t copy = nowNS() - t1;
+	a->n.frames++;
+	a->n.engine += engine;
+	a->n.waitNS += t1 - t0;
+	a->n.copyNS += copy;
+	if (copy > a->n.worstNS) a->n.worstNS = copy;
 	return true;
 }
 
@@ -176,7 +212,7 @@ IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f)
 	if (f->mdOffset < f->md->getLength() && screens(h)) {
 		Surface src = {f->md, f->mdOffset};
 		const FlipSource from = {&src, readSurface, f->md->getLength() - f->mdOffset};
-		if (put(h, &from, f->stride, f->w, f->h, format, &f->seq)) r = kIOReturnSuccess;
+		if (put(h, &from, f->stride, f->w, f->h, format, &f->seq, f)) r = kIOReturnSuccess;
 	}
 	IOLockUnlock(a->lock);
 	f->md->complete(kIODirectionOut);
@@ -263,7 +299,16 @@ uint32_t amdLook(FBHW *h)
 			if (a->row >= rows) { a->row = 0; apCopied(&a->p, to); }
 		} else a->row = 0;
 	}
+	char text[160] = "";
+	if (a->n.frames != a->n.said && nowNS() - a->n.saidNS >= kBackNS) {
+		a->n.said = a->n.frames;
+		a->n.saidNS = nowNS();
+		snprintf(text, sizeof text, "frames %llu, by the copy engine %llu, us waited %llu, us copied %llu, longest %llu", a->n.frames, a->n.engine,
+		         a->n.waitNS / 1000, a->n.copyNS / 1000, a->n.worstNS / 1000);
+		a->n.worstNS = 0;
+	}
 	IOLockUnlock(a->lock);
+	if (text[0]) h->pci->setProperty(kFlipsKey, text);
 	return ms;
 }
 
@@ -356,6 +401,7 @@ void amdFree(FBHW *h)
 	OSSafeReleaseNULL(a->homeMap);
 	OSSafeReleaseNULL(a->scrMap);
 	OSSafeReleaseNULL(a->wire);
+	OSSafeReleaseNULL(a->engine);
 	if (a->line) IOFree(a->line, kLine);
 	if (a->lock) IOLockFree(a->lock);
 	IODelete(a, Amd, 1);
