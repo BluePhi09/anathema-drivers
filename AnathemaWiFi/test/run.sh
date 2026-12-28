@@ -8,6 +8,8 @@ CF="-Wno-pointer-sign -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -g -
 clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,sae}.c test/test_wpa.c -o "$t/test_wpa"
 clang $CF -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c test/test_pmf.c -o "$t/test_pmf"
 "$t/test_pmf"
+clang $CF -Isrc/crypto -Iinclude src/crypto/{aes,ccmp}.c test/host/test_ccmp.c -o "$t/test_ccmp"
+"$t/test_ccmp"
 "$t/test_wpa"
 clang $CF test/test_ccmp_replay.c -o "$t/test_ccmp_replay"
 "$t/test_ccmp_replay"
