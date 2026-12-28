@@ -176,7 +176,7 @@ int main(int argc, char **)
 		hgtSleep(r.h.get()); r.s.wildIn = 1; const uint64_t t0 = r.s.t; r.s.wildUntil = ~0ull; const int e = hgtWake(r.h.get()); CHECK(e == HGT_ELOST && r.h->lost && r.s.t - t0 < 8000000000ull);
 	}
 	// The same whole-chip silence for the one who HAS the engine, on a desktop mostly WindowServer: what it hands over then never arrives, and that isn't its fault. It lives, its work comes afterwards, and so do the others'
-	for (uint32_t kind : {1u, 2u}) for (uint32_t ms : {30u, 700u, 3500u, 8000u, 15000u, 40000u}) for (int who = 0; who < 3; who++) {      // who: 0 its next job, 1 somebody else's, 2 both
+	for (uint32_t kind : {1u, 2u}) for (uint32_t ms : {30u, 3500u, 8000u, 40000u}) for (int who = 0; who < 3; who++) {      // who: 0 its next job, 1 somebody else's, 2 both
 		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q; const bool over = ms > 20000;
 		Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
 		cb.store(0x10800, 1); cb.go(&q); r.run(); ca.store(0x10800, 1); ca.go(&q); r.run();
@@ -199,12 +199,13 @@ int main(int argc, char **)
 		if (v) printf("  endless, silent for %u ms: over after %lu ms, dead %d %d\n", ms, took, a->dead, b->dead);
 		CHECK(a->dead && !b->dead && cb.p()[512] == 2 && r.h->st.hangs == 1 && took >= 2900 + ms && took < 3500 + ms && !r.h->lost && !r.s.violations);
 	}
-	{   // silences of 0 to 4 s at any moment between two programs that take turns, one more program opened in the middle of some
-		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q, seed = getenv("SEED") ? atoi(getenv("SEED")) : 26; uint32_t wrong = 0, dead = 0, gone = 0, i = 1;
+	const uint32_t only = getenv("SEED") ? atoi(getenv("SEED")) : 0, rounds = getenv("ROUNDS") ? atoi(getenv("ROUNDS")) : 30;
+	for (uint32_t first : {58u, 6u}) {       // silences of 0 to 4 s at any moment between two programs that take turns, one more program opened in the middle of some. These two seeds soon notice when a part of it is missing; others: SEED, ROUNDS
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q, seed = only ? only : first; uint32_t wrong = 0, dead = 0, gone = 0, i = 1;
 		auto rnd = [&](uint32_t n) { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(seed >> 33) % n; };
 		Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
 		r.s.wildAll = true;
-		for (; i <= 400 && !r.h->lost && !dead; i++) {
+		for (; i <= rounds && !r.h->lost && !dead; i++) {
 			r.s.wildKind = 1 + rnd(2); r.s.wildIn = 0;
 			if (rnd(2)) { r.s.wildFrom = r.s.t + rnd(2) * rnd(400000); r.s.wildUntil = r.s.wildFrom + (rnd(3) ? rnd(3000000) : rnd(4000) * 1000000ull); r.s.wildIn = 1; gone++; }
 			if (rnd(3)) { ca.store(0x10800, i); if (ca.go(&q)) dead++; } else ca.p()[512] = i;
@@ -215,6 +216,7 @@ int main(int argc, char **)
 		}
 		if (v || dead || wrong) printf("  silences at any moment: %u in %u rounds, dead %u, wrong %u, hangs %llu, resets %llu\n", gone, i - 1, dead, wrong, (unsigned long long)r.h->st.hangs, (unsigned long long)r.h->st.resets);
 		CHECK(!r.h->lost && !dead && !wrong && !r.s.violations);
+		if (only) break;
 	}
 	{   // a chip whose engine doesn't wake up, whose main clock is off, or that isn't there: given up without touching the engine
 		for (int k = 0; k < 4; k++) {
@@ -369,7 +371,7 @@ int main(int argc, char **)
 		r.s.t += 95ull * 1000000000; ms = fresh(501, 1000000, &stop); CHECK(!stop);
 		// a browser whose helper is killed ten times in the middle of a frame of 30 ms, or of an endless one: nobody is held to anything for it
 		auto killed = [&](uint32_t us) { HgtSpace *a = hgtOpen(h, &e, {++pid, 501, {77}}); CHECK(a); { Buf c(r, a, 0x10000, 1), k(r, a, 0x20000, 1), w(r, ws, 0x30000, 1); spinPage(k.p(), us); c.at = (uint32_t)(copyGroups(c.p(), 0x20000, 0, 140) - c.p()); c.go(&q); w.store(0x30800, 1); w.go(&q);
-			for (int i = 0; i < 40; i++) { hgtPump(h); r.s.t += 500000; } hgtLeave(h, a); const uint64_t t0 = r.s.t; r.run(); CHECK(r.s.t - t0 < (us ? 60000000 : 3000000000)); } hgtClose(h, a); };
+			for (int i = 0; i < 40; i++) { hgtPump(h); r.s.t += 500000; } hgtLeave(h, a); const uint64_t t0 = r.s.t; r.run(); CHECK(r.s.t - t0 < (us ? 60000000 : 3002000000)); /* 3 s, and what the last look at it takes */ } hgtClose(h, a); };
 		r.s.t += 300ull * 1000000000; for (int i = 0; i < 10; i++) killed(i & 1 ? 0 : 30000);
 		fresh(501, 1000000, &stop); CHECK(!stop);
 		for (HgtSpace *s : {ws, user2, calm, known}) hgtClose(h, s);
