@@ -73,6 +73,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
@@ -754,6 +755,11 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaRGE::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaRGE::getHardwareAddress(IOEthernetAddress *addr) {
