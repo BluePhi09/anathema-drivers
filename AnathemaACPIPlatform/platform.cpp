@@ -1,4 +1,5 @@
 // The ACPI platform expert: tables, CPUs, interrupt routing, device nubs, clock and power. Copyright Anathema.
+#include "device_power.h"
 #include "anacpi.h"
 #include "identity.h"
 #include "irq.h"
@@ -801,9 +802,18 @@ void AnathemaPlatform::PMRegisterDevice(IOService *nub, IOService *device) {
 
 IOReturn AnathemaPlatform::setDevicePowerState(IOACPIPlatformDevice *device, UInt32 state) {
     static const char *method[] = { "_PS0", "_PS1", "_PS2", "_PS3" };
-    if (state > 3) return kIOReturnBadArgument;
-    AcpiEvaluateObject((ACPI_HANDLE)device->getDeviceHandle(), (char *)method[state], NULL, NULL);
-    return kIOReturnSuccess;
+    ACPI_HANDLE handle = (ACPI_HANDLE)device->getDeviceHandle(), found;
+    ACPI_STATUS status = AE_OK;
+    // looked up first: a method that uses a name nobody has fails with AE_NOT_FOUND too
+    switch (devicePower(state, [&](unsigned s) { return ACPI_SUCCESS(AcpiGetHandle(handle, (char *)method[s], &found)); },
+                        [&](unsigned s) { status = AcpiEvaluateObject(handle, (char *)method[s], NULL, NULL); return ACPI_SUCCESS(status); })) {
+        case kPowerDone: return kIOReturnSuccess;
+        case kPowerNoSuchState: return kIOReturnBadArgument;
+        case kPowerUnsupported: return kIOReturnUnsupported;
+        case kPowerFailed: break;
+    }
+    IOLog("AnathemaACPI: %s of %s failed: %s\n", method[state], device->getName(), AcpiFormatException(status));
+    return kIOReturnIOError;
 }
 IOReturn AnathemaPlatform::getDevicePowerState(IOACPIPlatformDevice *device, UInt32 *state) {
     UInt32 v = 0;
