@@ -11,6 +11,9 @@ from pathlib import Path
 # a spare place in a class's table that a later macOS uses for a real function: the kext linker puts that one in, the old name is not looked up
 SPARE = re.compile(r"__ZN\d+(\w+?)\d+_RESERVED\1\d+Ev")
 
+# names a kext takes from another one without naming it in OSBundleLibraries: the collection linker looks through every kext in the collection
+ELSEWHERE = {"net.summyt.anathema.radeon": {"_AcpiGetTable"}}  # AnathemaACPIPlatform has it (ACPICA)
+
 
 def nm(f, *a): return {l.split()[-1] for l in subprocess.run(["llvm-nm", *a, "-arch", "x86_64", f], capture_output=True, text=True, check=True).stdout.splitlines() if l.strip() and not l.endswith(":")}
 def info(k): return plistlib.loads(next(p for p in (Path(k) / "Contents/Info.plist", Path(k) / "Info.plist") if p.exists()).read_bytes())
@@ -43,7 +46,7 @@ def main(kexts):
             if lib.startswith("com.apple.kpi."): continue
             if where.get(lib): have |= nm(where[lib], "-g", "--defined-only")
             else: missing.append(lib)
-        need = nm(f, "-u"); lost = sorted(x for x in need - have if not SPARE.fullmatch(x))
+        need = nm(f, "-u"); lost = sorted(x for x in need - have - ELSEWHERE.get(i.get("CFBundleIdentifier"), set()) if not SPARE.fullmatch(x))
         if not need: print(f"{k}: no names needed at all? not checked", file=sys.stderr); bad += 1
         if lost:
             bad += 1; print(f"{k}: {len(lost)} names that neither the kernel nor its OSBundleLibraries have" + (f" (not found: {', '.join(missing)})" if missing else ""), file=sys.stderr)
