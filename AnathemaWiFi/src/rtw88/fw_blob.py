@@ -11,6 +11,7 @@ import sys
 
 # linux-firmware's rtw88/, unpacked: name -> SHA-256 and size
 FILES = {
+    "rtw8723b_fw.bin": ("9ed919e9a6977b3d0cb05e7bbf5e8b1bd8edb20db6d4bc1b279273aa333ab9e4", 32272),
     "rtw8723d_fw.bin": ("9c64e079815a333a3f7b731be7cc0be65206ebc883891659dc8ff5ed36a5e2f5", 28884),
     "rtw8821c_fw.bin": ("2ef409bc418549fcf294061dd0cae1fc22fd9da79b60524950b25de18732f3f0", 139472),
     "rtw8822b_fw.bin": ("a72da690597bfa99d8eb6fc2ab090d18d8ad92ac2befd35db1c9e3662d8d8418", 161240),

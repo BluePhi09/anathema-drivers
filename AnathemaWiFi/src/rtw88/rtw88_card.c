@@ -12,7 +12,7 @@
 #include "rtw88_card.h"
 
 /* (their headers can't be read together) */
-extern const struct rtw_chip_info rtw8723d_hw_spec, rtw8821c_hw_spec, rtw8822b_hw_spec, rtw8822c_hw_spec;
+extern const struct rtw_chip_info rtw8723b_hw_spec, rtw8723d_hw_spec, rtw8821c_hw_spec, rtw8822b_hw_spec, rtw8822c_hw_spec;
 
 /* ---- complaints: so many at once, then one in a while ---- */
 #define SAY_MOST 20
@@ -126,7 +126,7 @@ u32 rtw_take_back(struct ieee80211_hw *hw)
 #define CARD(id, chip) { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, id), .driver_data = (kernel_ulong_t)&chip }
 static const struct pci_device_id cards[] = {
 	CARD(0xb821, rtw8821c_hw_spec), CARD(0xc821, rtw8821c_hw_spec), CARD(0xb822, rtw8822b_hw_spec),
-	CARD(0xc822, rtw8822c_hw_spec), CARD(0xc82f, rtw8822c_hw_spec), CARD(0xd723, rtw8723d_hw_spec), {}
+	CARD(0xc822, rtw8822c_hw_spec), CARD(0xc82f, rtw8822c_hw_spec), CARD(0xd723, rtw8723d_hw_spec), CARD(0xb723, rtw8723b_hw_spec), {}
 };
 static const struct pci_driver driver = {
 	.name = "rtw88", .id_table = cards, .probe = rtw_pci_probe, .remove = rtw_pci_remove, .driver.pm = &rtw_pm_ops, .shutdown = rtw_pci_shutdown,
