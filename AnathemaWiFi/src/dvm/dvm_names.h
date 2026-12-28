@@ -44,6 +44,7 @@
 #define rtw_os_kick dv_rtw_os_kick
 #define rtw_os_lock dv_rtw_os_lock
 #define rtw_os_log dv_rtw_os_log
+#define rtw_os_machine dv_rtw_os_machine
 #define rtw_os_now_ns dv_rtw_os_now_ns
 #define rtw_os_random dv_rtw_os_random
 #define rtw_os_self dv_rtw_os_self
