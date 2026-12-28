@@ -431,7 +431,8 @@ bool NVCleanFB::start(IOService *provider)
         return false;
     }
     if (nvc_heads() > 1) startHeads(provider);
-    if (card->offerPipe && mk_boot_arg("nvc_early", 1)) offerCard("before the card's start");
+    // Several screens: always at once. An accelerator that starts once their framebuffers are up finds none of them, and no screen has a display pipe.
+    if (card->offerPipe && (nvc_heads() > 1 || mk_boot_arg("nvc_early", 1))) offerCard("before the card's start");
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
 
     card->gpu = NVCleanGPU::create(pci, &card->desc);
@@ -757,7 +758,7 @@ void NVCleanFB::displayUp(const nvc_display &d)
 
 // The accelerator matches the card by "AnathemaHeads". WindowServer asks the GPU wrangler for the graphics cards before it
 // opens the framebuffer, and keeps that answer: an accelerator that comes only when the display is lit, seconds later,
-// is missing from it. So the card is offered at once (nvc_early=0: only when lit). Nobody uses the accelerator before the
+// is missing from it. So the card is offered at once (nvc_early=0, one screen: only when lit). Nobody uses the accelerator before the
 // display is lit: the opens of the framebuffer and of the GPU's user client wait for that, and the display pipe is made
 // at the framebuffer's open.
 void NVCleanFB::offerCard(const char *when)
