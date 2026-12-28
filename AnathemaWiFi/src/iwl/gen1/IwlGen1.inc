@@ -80,6 +80,7 @@ public:
 	bool readRfId() override;
 	bool pre9000() const override { return f8000; }
 	bool legacyInterrupt() override;
+	bool causesWait() const override;
 	void maskRfKill() override;
 	void listenRfKill() override;
 	void rxPut(uint32_t slot, uint32_t vid) override;
@@ -406,6 +407,7 @@ bool IwlGen1Backend::nicInit()
 		apmgStart();
 	fwDead = false;
 	if (f8000) {
+		busOn();                                /* (the others: in confMsix()) */
 		setIntMask(CSR_INT_BIT_RF_KILL);        /* iwm_enable_rfkill_int */
 	} else {
 		setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_RFKILL_WAKE_L1A_EN); /* the radio switch may wake the link */
@@ -497,7 +499,8 @@ bool IwlGen1Backend::loadChunk(uint32_t dst, const uint8_t *data, uint32_t len)
 	if (ext)
 		wrPrph(LMPM_CHICK, rdPrph(LMPM_CHICK) & ~LMPM_CHICK_EXTENDED_ADDR_SPACE);
 	if (!done)
-		LOG("firmware chunk for 0x%08x (%u bytes) did not load", dst, len);
+		LOG("firmware chunk for 0x%08x (%u bytes) did not load: %u interrupts, causes 0x%08x of 0x%08x, fh 0x%08x, "
+		    "control 0x%08x", dst, len, irqCount, rd(CSR_INT), rd(CSR_INT_MASK), rd(CSR_FH_INT_STATUS), rd(CSR_GP_CNTRL));
 	return done;
 }
 

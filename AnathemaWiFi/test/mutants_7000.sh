@@ -29,6 +29,12 @@ try() {         # FILE, the text, what it becomes, [which occurrence]
 whole() { build && run || { echo "mutants_7000: $PROG fails without a mutant: $(grep FAIL "$t/out" | head -1)"; exit 1; }; }
 whole
 I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = M ]; then             # the bus and its messages, for all cards without MSI-X
+RUN="join noMessages"
+try $G $'		busOn();                                /* (the others: in confMsix()) */\n' ''
+try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return IwlBackend::causesWait();'
+RUN="optIn dCard images badImages held scans stuckScan badNvm"
+fi
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = B ]; then
 try $G '(!PE_parse_boot_argn("anxwifi_7000", &on, sizeof on) || !on)' 'false'
 try $E '(hwRev & 0xfff0) == 0x210' 'false'

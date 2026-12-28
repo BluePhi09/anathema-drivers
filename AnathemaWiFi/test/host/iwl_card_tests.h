@@ -120,6 +120,19 @@ struct Locked : Card {
 	void bothWays(uint8_t m) { T(out(m), "0x%x: not out", m); T(in(m) == 1, "0x%x: not in", m); T(in(m, true) == 1, "0x%x: broadcast not in", m); }
 };
 
+/* no interrupt ever arrives (messages lost): slower, but the card starts, scans and joins */
+static void noMessages()
+{
+	what = "every interrupt lost";
+	Card c CARD; if (!c.b) { T(false, "no backend"); return; }
+	c.deaf = true;
+	int r = c.b->powerOn();
+	T(r == kWiFiOK, "powerOn %d", r); if (r) return;
+	r = c.scan(); T(r == kWiFiOK, "scan %d", r);
+	r = c.join(); T(r == kWiFiOK && c.b->linkState == kLinkUp, "join %d", r);
+	c.rules();
+}
+
 static void locked(const char *name, bool keepMic)
 {
 	what = name;

@@ -140,8 +140,15 @@ bool IwlGen1Backend::legacyInterrupt()
 		return true;
 	wr(CSR_INT_MASK, 0);
 	uint32_t r1 = rd(CSR_INT), r2 = rd(CSR_FH_INT_STATUS);
-	if (r1 == 0xffffffff || (r1 & 0xfffffff0) == 0xa5a5a5a0)
-		return true;                            /* the card is gone or has no power: it stays masked */
+	if (r1 == 0xffffffff || (r1 & 0xfffffff0) == 0xa5a5a5a0) {
+		/* gone or without power: it stays masked, and the control thread hears of it, as with the MSI-X cards */
+		if (!fwDead) {
+			LOG("the card does not answer (0x%08x)", r1);
+			fwDead = true;
+			post(EV_FW_ERROR);
+		}
+		return true;
+	}
 	if (irq)
 		irqCount++;
 	if (r1 || r2)
@@ -174,6 +181,12 @@ bool IwlGen1Backend::legacyInterrupt()
 	rxHandle();
 	wr(CSR_INT_MASK, intMask);
 	return true;
+}
+
+/* for pollTick(): these cards have none of the MSI-X registers */
+bool IwlGen1Backend::causesWait() const
+{
+	return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();
 }
 
 /* ---- receive --------------------------------------------------------------------------------------------------- */

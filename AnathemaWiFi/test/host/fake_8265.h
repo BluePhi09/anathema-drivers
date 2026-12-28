@@ -79,6 +79,7 @@ struct Fake8265 {
 	/* ---- what the test gives ---- */
 	std::vector<Sect> init, rt;             /* firmware sections in file order, with the two separators */
 	void (*onIrq)() = nullptr;
+	IOPCIDevice *bus = nullptr;            /* set: without bus mastering no DMA and no message, as on a real bus */
 	std::function<void(const uint8_t *, uint32_t)> onFrame;  /* every frame the driver sends, as it is on the air */
 	/* a WPA2 AP's view of a protected data frame it could decrypt: header (Protected bit cleared) and payload */
 	std::function<void(const uint8_t *, uint32_t)> onPlain;
@@ -203,7 +204,7 @@ struct Fake8265 {
 		if (!dead) pumpRx();
 		pumpIct();
 		inStep = false;
-		if (onIrq && !inIrq && !kitSpin && (intStatus & intMask)) {
+		if (onIrq && !inIrq && !kitSpin && (intStatus & intMask) && (!bus || bus->master())) {
 			inIrq = true; onIrq(); inIrq = false;
 		}
 	}
@@ -353,6 +354,7 @@ private:
 
 	uint8_t *dma(uint64_t pa, size_t len, const char *what)
 	{
+		if (bus && !bus->master()) { violate("DMA %s: bus mastering is off", what); return nullptr; }
 		uint8_t *p = kitDma(pa, len);
 		if (!p) violate("DMA %s: 0x%llx+%zu is not inside a live block", what, (unsigned long long)pa, len);
 		return p;

@@ -536,7 +536,8 @@ public:
 	virtual void handleTxResp(const uint8_t *p, uint32_t len);
 	void interrupt(IOInterruptEventSource *, int);
 	virtual void fhCauses(uint32_t) {}      /* DMA causes a generation has of its own, as interrupt() read them */
-	bool causesWait() const;
+	void busOn();
+	virtual bool causesWait() const;
 	void pollTick(IOTimerEventSource *);
 
 	void post(uint32_t ev);
@@ -1264,14 +1265,20 @@ bool IwlBackend::transInit()
 	return loadFirmware();
 }
 
-/* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
- * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
- * ever left over on the real card so far (it would be logged). Only after a reset, so this is also where the card may
- * use the bus: it holds no ring address then but the ones it gets from us; transStop() ends it */
-void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
+/* From here on the card may use the bus: to fetch what it is told to, and for its interrupt messages. Only after a reset, when
+ * it holds no ring address but the ones it gets from us; transStop() ends it */
+void IwlBackend::busOn()
 {
 	ran = true;
 	anaPCIMaster(pci, !gate.late());
+}
+
+/* MSI-X: every cause on vector 0 (iwl_pcie_conf_msix_hw with one vector: shared, no auto-clear); which ones are on.
+ * A reset clears the table and the masks. Error causes are cleared here too, as iwlwifi does before a start; none was
+ * ever left over on the real card so far (it would be logged). */
+void IwlBackend::confMsix(uint32_t fhOn, uint32_t hwOn)
+{
+	busOn();
 	wrUmacPrph(UREG_CHICK, UREG_CHICK_MSIX_ENABLE);
 	for (int i = 0; i < 16; i++)
 		wr8(CSR_MSIX_RX_IVAR(i), MSIX_NON_AUTO_CLEAR_CAUSE);

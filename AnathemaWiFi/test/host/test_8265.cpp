@@ -68,7 +68,7 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; IwlBackend *b = nullptr;
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false; IwlBackend *b = nullptr;
 	Card()
 	{
 		it() = this;
@@ -77,7 +77,7 @@ struct Card {
 		kitRegs = none; kitRegsLen = sizeof none;       /* the card's BAR is 8 KiB; nothing reads this memory */
 		pci = new IOPCIDevice;
 		pci->configWrite16(kIOPCIConfigVendorID, 0x8086); pci->configWrite16(kIOPCIConfigDeviceID, 0x24fd);
-		hw.onIrq = [] { it()->irq(); };
+		hw.bus = pci; hw.onIrq = [] { it()->irq(); };
 		b = (IwlBackend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 		if (b) b->ctlThread = current_thread();         /* the test asks as the driver's own thread does */
 	}
@@ -85,6 +85,11 @@ struct Card {
 	void irq()
 	{
 		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
+		if (deaf) {                                     /* the message is lost: the timer has to find the cause */
+			if (!b->poller->due || kitNs < b->poller->due) return;
+			b->wl->closeGate(); b->pollTick(b->poller); b->wl->openGate();
+			return;
+		}
 		b->wl->closeGate(); b->interrupt(b->irq, 1); b->wl->openGate();
 	}
 	void idle(int ms) { for (int i = 0; i < ms; i++) IOSleep(1); }
@@ -189,7 +194,7 @@ static void softCcmp()
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
-		{ "wholeWay", wholeWay }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
+		{ "wholeWay", wholeWay }, { "noMessages", noMessages }, { "chunk", chunk }, { "silent", silent }, { "nvm", nvm }, { "gone", gone },
 		{ "fwError", fwError }, { "radioSwitch", radioSwitch }, { "longFrame", longFrame }, { "noMemory", noMemory },
 		{ "softCcmp", softCcmp }, { "theLoop", theLoop }, { "groupCard", groupCard }, { "groupLeft", groupLeft }, { "groupSoft", groupSoft },
 		{ "wpa2", wpa2 }, { "wpa2Stripped", wpa2Stripped }, { "wrongPassword", wrongPassword }, { "msg1Twice", msg1Twice },

@@ -67,7 +67,7 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; IwlGen1Backend *b = nullptr; std::string log;
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false; IwlGen1Backend *b = nullptr; std::string log;
 	explicit Card(int k = 0, uint32_t hwRev = 0, uint16_t id = 0)
 	{
 		it() = this;
@@ -79,7 +79,7 @@ struct Card {
 		kitRegs = none; kitRegsLen = sizeof none;       /* the card's BAR is 8 KiB; nothing reads this memory */
 		pci = new IOPCIDevice;
 		pci->configWrite16(kIOPCIConfigVendorID, 0x8086); pci->configWrite16(kIOPCIConfigDeviceID, id ? id : kinds[k].id);
-		hw.onIrq = [] { it()->irq(); };
+		hw.bus = pci; hw.onIrq = [] { it()->irq(); };
 		b = (IwlGen1Backend *)anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl);
 		if (b) b->ctlThread = current_thread();         /* the test asks as the driver's own thread does */
 	}
@@ -87,6 +87,11 @@ struct Card {
 	void irq()
 	{
 		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
+		if (deaf) {                                     /* the message is lost: the timer has to find the cause */
+			if (!b->poller->due || kitNs < b->poller->due) return;
+			b->wl->closeGate(); b->pollTick(b->poller); b->wl->openGate();
+			return;
+		}
 		b->wl->closeGate(); b->interrupt(b->irq, 1); b->wl->openGate();
 	}
 	void idle(int ms) { for (int i = 0; i < ms; i++) IOSleep(1); }
@@ -348,7 +353,7 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
-		{ "join", each<wholeWay> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
+		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
 		{ "groupCard", each<groupCard> }, { "groupLeft", each<groupLeft> }, { "groupSoft", each<groupSoft> },
 		{ "msg1Twice", each<msg1Twice> }, { "msg4Lost", each<msg4Lost> }, { "msg3Again", each<msg3Again> }, { "msg3Clear", each<msg3Clear> },
 	};
