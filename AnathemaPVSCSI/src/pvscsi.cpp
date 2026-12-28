@@ -121,7 +121,7 @@ bool Pvscsi::setup()
 	// The device writes down how large it takes the rings to be. That is also the proof that it reaches our memory.
 	uint32_t rq = __atomic_load_n(&fState->req_num_entries_log2, __ATOMIC_ACQUIRE), cq = fState->cmp_num_entries_log2;
 	if (rq >= 32 || cq >= 32 || 1u << rq != PV_REQS || 1u << cq != PV_CMPS) {
-		os.log(os.ctx, "the controller didn't take the rings (2^%u requests, 2^%u completions)", rq, cq);
+		if (fTries < 3) os.log(os.ctx, "the controller didn't take the rings (2^%u requests, 2^%u completions)", rq, cq);
 		return false;
 	}
 
@@ -164,9 +164,10 @@ bool Pvscsi::bringUp(uint32_t ms)
 bool Pvscsi::lose()
 {
 	os.lock(os.ctx);
-	if (!fUp || !absent()) { os.unlock(os.ctx); return false; }
+	if ((!fUp && !fTries) || !absent()) { os.unlock(os.ctx); return false; }
 	os.log(os.ctx, "the controller is gone, %u commands under way", fBusy);
 	__atomic_store_n(&fUp, false, __ATOMIC_RELAXED);
+	__atomic_store_n(&fTries, 0, __ATOMIC_RELAXED);
 	os.master(os.ctx, false);
 	uint32_t n = endAll(true);
 	os.lost(os.ctx);
@@ -200,7 +201,7 @@ int Pvscsi::take(void *owner)
 {
 	os.lock(os.ctx);
 	int s = -1;
-	if (fUp && fFrees) {
+	if ((fUp || (fTries && owner)) && fFrees) {
 		s = fFree[--fFrees];
 		Slot &t = fSlot[s];
 		t.owner = owner; t.state = TAKEN; t.late = t.own = false;
@@ -228,7 +229,7 @@ bool Pvscsi::post(int s, const PvCmd &c)
 	if (c.cdbLen > 16 || c.target >= PV_TARGETS || c.segments > PV_SG || (c.bytes && !c.segments)) return false;
 	os.lock(os.ctx);
 	Slot &t = fSlot[s];
-	if (!fUp || fBroken || t.state != TAKEN) {
+	if (((!fUp || fBroken) && !fTries) || t.state != TAKEN) {
 		os.unlock(os.ctx);
 		return false;
 	}
@@ -260,6 +261,7 @@ bool Pvscsi::post(int s, const PvCmd &c)
 	t.state = POSTED;
 	__atomic_store_n(&fBusy, fBusy + 1, __ATOMIC_RELAXED);
 	count.commands++;
+	if (fTries) { os.unlock(os.ctx); return true; } // waits with the others and comes back once the controller runs, to be sent again
 	__atomic_store_n(&fState->req_prod_idx, ++fReqProd, __ATOMIC_RELEASE);
 	// With the lock: a reset can't come between the ring and the bell.
 	os.write(os.ctx, isRW(c.cdb[0]) ? PVSCSI_REG_OFFSET_KICK_RW_IO : PVSCSI_REG_OFFSET_KICK_NON_RW_IO, 0);
@@ -421,7 +423,7 @@ uint32_t Pvscsi::endAll(bool dead)
 	return n + collectLost(fAll + n, PV_SLOTS - n, dead);
 }
 
-// The controller starts anew. Nothing is handed back before it runs again: whoever gets a command back sends the next.
+// The controller starts anew; if it can't, revive() goes on trying. Nothing is handed back before it runs again: whoever gets a command back sends the next.
 bool Pvscsi::restart()
 {
 	os.lock(os.ctx);
@@ -434,12 +436,50 @@ bool Pvscsi::restart()
 	for (int i = 0; i < 2 && !ok; i++) { silence(); ok = setup(); }         // one bad try must cost nobody the disks
 	__atomic_store_n(&fUp, ok, __ATOMIC_RELAXED);
 	if (ok) enableInterrupts();
-	else {                                  // it didn't take the reset, perhaps: keep it from the memory given back now
-		silence();
-		os.master(os.ctx, false);
+	else off();
+	if (ok) n += collectLost(fAll + n, PV_SLOTS - n, false);
+	else if (!absent()) {
+		os.log(os.ctx, "the controller doesn't start, %u commands wait for it", fBusy);
+		__atomic_store_n(&fTries, 1, __ATOMIC_RELAXED);
+		os.down(os.ctx);
+	} else {
+		n += collectLost(fAll + n, PV_SLOTS - n, true);
 		os.lost(os.ctx);
 	}
-	n += collectLost(fAll + n, PV_SLOTS - n, !ok);
+	os.unlock(os.ctx);
+	hand(fAll, n);
+	return ok;
+}
+
+// With the lock. It didn't take the reset, perhaps: keep it from our memory. Its ring's contents mean nothing from here on.
+void Pvscsi::off()
+{
+	silence();
+	os.master(os.ctx, false);
+	fBroken = true;
+}
+
+// Without its start disk macOS is dead, so a controller that still answers is tried again and again, once a second.
+// Commands wait meanwhile, those sent now too: an error each would use up the few times the system asks again.
+bool Pvscsi::revive()
+{
+	if (lose()) return false;
+	os.lock(os.ctx);
+	if (!fTries) { os.unlock(os.ctx); return fUp; }
+	silence();
+	os.master(os.ctx, true);
+	bool ok = setup();
+	if (!ok) {
+		off();
+		__atomic_store_n(&fTries, fTries + 1, __ATOMIC_RELAXED);
+		if (fTries <= PV_TRIES || __atomic_load_n(&fKeep, __ATOMIC_RELAXED)) { os.unlock(os.ctx); return false; }
+	}
+	os.log(os.ctx, ok ? "the controller runs again, %u commands waited" : "the controller never started again, %u commands waited", fBusy);
+	__atomic_store_n(&fTries, 0, __ATOMIC_RELAXED);
+	__atomic_store_n(&fUp, ok, __ATOMIC_RELAXED);
+	if (ok) enableInterrupts();
+	else os.lost(os.ctx);
+	uint32_t n = collectLost(fAll, PV_SLOTS, !ok);
 	os.unlock(os.ctx);
 	hand(fAll, n);
 	return ok;
@@ -448,8 +488,9 @@ bool Pvscsi::restart()
 void Pvscsi::stop()
 {
 	os.lock(os.ctx);
-	bool was = fUp;
+	bool was = fUp || fTries;
 	__atomic_store_n(&fUp, false, __ATOMIC_RELAXED);
+	__atomic_store_n(&fTries, 0, __ATOMIC_RELAXED);
 	silence();
 	os.master(os.ctx, false);
 	uint32_t n = was ? endAll() : 0;
@@ -532,6 +573,7 @@ bool Pvscsi::waitIdle(uint32_t ms)
 {
 	for (uint32_t t = 0;; t++) {
 		(void)service();
+		if (trying() && t % 1000 == 0) (void)revive();
 		if (!busy() || lose()) return true;
 		if (t >= ms) return false;
 		os.sleepMs(os.ctx, 1);
@@ -541,6 +583,7 @@ bool Pvscsi::waitIdle(uint32_t ms)
 // All disks at once: before sleep, disks that hang mustn't add up. One that lost its flush to the reset for another is asked again.
 bool Pvscsi::flush(uint32_t ms)
 {
+	if (trying()) (void)revive();
 	uint8_t tries[PV_TARGETS] = {};
 	for (;;) {
 		bool sent = false;
