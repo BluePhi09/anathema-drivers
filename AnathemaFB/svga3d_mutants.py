@@ -55,7 +55,8 @@ for m in re.finditer(r'if \(((?:[^()]|\((?:[^()]|\([^()]*\))*\))*)\) (?:return|\
     if obj[m.start(1):m.end(1)] in ('r == S3_OK',): continue
     M.append((f'objects line {obj.count(chr(10), 0, m.start()) + 1}: without "{m[1]}"', obj[:m.start(1)] + 'false' + obj[m.end(1):], 'svga3d_objects'))
 for a, b in [('h.unid(S3_BO, o->id);', ''), ('h.unpages(p); h.uncharge(bytes);', 'h.uncharge(bytes);'), ('h.unpages(p); h.uncharge(bytes);', 'h.unpages(p);'), ('h.strand(bytes); ', ''), ('if (r != S3_LOST) h.unid', 'h.unid'),
-             ('if (r != S3_LOST) h.unid(S3_SURFACE, o->id);', ''), ('!= S3_OK) r = S3_LOST;', '== S3_NO_ROOM) r = S3_LOST;'), ('!lim.surface', '')][:-1]:
+             ('if (r != S3_LOST) h.unid(S3_SURFACE, o->id);', ''), ('if (e == S3_LOST) r = e;', ''), ('if (e == S3_REFUSED) return r;', 'if (e == S3_REFUSED) r = S3_LOST;'),
+             ('		const uint64_t now = h.done();\n		if (h.refused(number)) return S3_REFUSED;\n', '		if (h.refused(number)) return S3_REFUSED;\n		const uint64_t now = h.done();\n'), ('!lim.surface', '')][:-1]:
     assert obj.count(a) == 1, a
     M.append((f'objects: {a[:50]!r} -> {b[:30]!r}', obj.replace(a, b), 'svga3d_objects'))
 first = run('ok', src); print('unchanged:', *first)
