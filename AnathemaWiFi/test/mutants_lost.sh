@@ -16,7 +16,7 @@ try() {         # WHAT, the text, what it becomes
 try 'nobody takes lost ones back in the wait' 'lost = takeBack(now, kTxQuietMs);' ';'
 try 'no frame is sent behind the last one' 'sendNull() == kWiFiOK' 'false'
 try 'the empty frame is marked encrypted' 'return sendFrame(buf, 24, 24, TX_EAPOL, false' 'buf[1] |= 0x40; return sendFrame(buf, 24, 24, TX_EAPOL, true'
-try 'taken back though nothing overtook it' '(int32_t)(txDoneNth[tokenSent[t].mgmt] - tokenSent[t].nth) <= 0)' 'false)'
+try 'taken back though nothing overtook it' '(int32_t)(done - tokenSent[t].nth) <= 0)' 'false)'
 try 'a second is all a new key gets' 'txDrained(2500, false)' 'txDrained(1000, false)'
 try 'the wait for a new key is taken as done' 'the chip keeps some");' 'the chip keeps some"); return true;'
 try 'a lost management report is waited for' ' || !mgmtToo || quiet)' ' || !mgmtToo)'

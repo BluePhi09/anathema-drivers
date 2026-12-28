@@ -2351,8 +2351,9 @@ void Mt76Backend::handleMgmt(const uint8_t *f, uint32_t len, int8_t rssi, uint8_
 		client->wifiScanResult(b.r);
 		return;
 	}
-	if (memcmp(f + 16, cur.r.bssid, 6) || linkState == kLinkDown) {
-		if (linkState != kLinkDown && !memcmp(f + 10, cur.r.bssid, 6))
+	const bool sender = !memcmp(f + 10, cur.r.bssid, 6), network = !memcmp(f + 16, cur.r.bssid, 6);
+	if (!sender || !network || linkState == kLinkDown) {
+		if (linkState != kLinkDown && (sender || network))
 			stats.rxDropped++;              /* only half in our access point's name */
 		return;
 	}

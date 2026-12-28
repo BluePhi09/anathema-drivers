@@ -183,9 +183,29 @@ static void rigNew()
 	refuseAt = 0; onChannel = 0; keyed = false;
 }
 
+/* what only this driver can get wrong */
+static void own()
+{
+	/* an open farewell counts without protection, but only our access point's */
+	begin("WPA2, farewells of others", false, kPlain, 0, 2); T(go() == kWiFiOK, "%s", kitLastLog);
+	for (int at : { 10, 16 }) { Bytes f = AP.frame(0xc0, kBye7); f[at] ^= 1; AP.to(f, false); run(100); lives(at == 10 ? "another sender" : "another network"); }
+	AP.clear(0xc0, kBye7); run(100); T(!joined() && CL.reason == 7, "its own: reason %d", CL.reason); clean();
+	/* data under the same key runs ahead: the farewells have a counter of their own */
+	begin("its counters", false); T(go() == kWiFiOK, "%s", kitLastLog);
+	for (int tid = 0; tid < 16; tid++) T(anx_ccmp_replay_check(&B0->rxPtk, tid, 100000), "data number 100000");
+	AP.ours(0xc0, kBye7); run(100); T(!joined(), "a real farewell after much data");
+	T(!B0->pmf.on && !B0->pmf.keyed, "protection is still on without a link"); clean();
+	/* sealed is what the standard calls robust, and nothing else */
+	begin("what is sealed", false); T(go() == kWiFiOK, "%s", kitLastLog);
+	const Bytes auth = B({ 0, 0, 1, 0, 0, 0 }); unsigned n = AP.count(0xb0);
+	B0->sendMgmt(0xb0, (const uint8_t *)auth.data(), 6); run(20);
+	T(AP.count(0xb0) == n + 1 && !AP.last(0xb0)->marked, "an authentication is sealed"); leave(); clean();
+}
+
 int main()
 {
 	kitQuiet = !getenv("LOUD");
+	own();
 	allWpa3();
 	T(!away && !unkeyed, "%u frames after the channel was gone, %u to be protected without a key", away, unkeyed);
 	printf(bad ? "test_wpa3_mt76: %d FAILED\n" : "test_wpa3_mt76: ok\n", bad);
