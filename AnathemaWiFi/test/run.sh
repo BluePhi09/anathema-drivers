@@ -142,7 +142,7 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_groupkey"
 OBJS=$O INC=$t/rekey bash test/mutants_groupkey.sh
 # and the Qualcomm driver's station code, on a card that keeps numbers as qwx_xnu.c does
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,sae}.c src/iwl/bss_params.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31,ccmp}.c src/wpa/{wpa,sae,pmf}.c src/iwl/bss_params.c; do
 	clang $CF -w -Isrc/crypto -Isrc/iwl -c $f -o "$t/rekey/q-$(basename $f).o"; O="$O $t/rekey/q-$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"

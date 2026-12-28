@@ -51,6 +51,7 @@ struct qwx_join {
 	uint16_t beacon_interval, capinfo;
 	uint8_t nrates, rates[16];
 	int rsn;			/* keys will follow */
+	int pmf;			/* protected management frames agreed on */
 	struct qwx_bss_params bss;
 };
 int	qwx_card_auth(struct qwx_softc *, const struct qwx_join *);	/* vdev on the channel, the AP as a peer */
@@ -61,6 +62,7 @@ int	qwx_card_key(struct qwx_softc *, int pairwise, uint8_t index, const uint8_t 
 /* FRAME is a whole 802.11 frame without FCS, copied. 0 or an errno (ENOSPC: full) */
 int	qwx_card_tx_mgmt(struct qwx_softc *, const uint8_t *frame, size_t len);
 int	qwx_card_tx_waiting(struct qwx_softc *);
+int	qwx_card_mgmt_waiting(struct qwx_softc *);		/* management frames not reported yet */
 uint32_t qwx_card_tx_mark(struct qwx_softc *);
 int	qwx_card_tx_before(struct qwx_softc *, uint32_t mark);
 int	qwx_card_tx_take_back(struct qwx_softc *, uint32_t mark, uint64_t at);

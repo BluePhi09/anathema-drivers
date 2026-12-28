@@ -4,7 +4,8 @@
  *
  * The test that includes this gives: BACKEND (the class), rigNew() (B0 without a link; the first time also makes it),
  * rigNetwork() (AP's beacon was just heard) rigRefuse() (the Kth request for
- * memory from now on is refused, all with -1; returns what was left) and rigBeacon() (its beacons were heard all the time). Above it: the access point (wpa3_ap.h).
+ * memory from now on is refused, all with -1; returns what was left) and rigBeacon() (its beacons were heard all the time). RIG_NO_BLOCKACK: a driver that
+ * agrees to no block ack. Above it: the access point (wpa3_ap.h).
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -305,8 +306,11 @@ static void frames(bool cardOpens)
 	  n = AP.count(0xd0); AP.clear(0xd0, q); run(100); T(AP.count(0xd0) == n, "a question in clear is answered"); lives("a question in clear"); }
 	/* block ack: asked for under the key it is agreed to under the key, in clear not at all */
 	{ const Bytes ba = B({ 3, 0, 9, 2, 0x10, 0, 0, 0x10, 0 }); unsigned n = AP.count(0xd0); AP.clear(0xd0, ba); run(100); T(AP.count(0xd0) == n, "block ack asked for in clear is answered");
+#ifndef RIG_NO_BLOCKACK
 	  AP.ours(0xd0, ba); run(100); const Ap::Sent *s = AP.last(0xd0);
-	  T(AP.count(0xd0) > n && s->open && s->body.size() >= 9 && s->body[0] == 3 && s->body[1] == 1 && s->body[2] == 9, "block ack: %u answers", AP.count(0xd0) - n); }
+	  T(AP.count(0xd0) > n && s->open && s->body.size() >= 9 && s->body[0] == 3 && s->body[1] == 1 && s->body[2] == 9, "block ack: %u answers", AP.count(0xd0) - n);
+#endif
+	}
 	/* an old farewell again */
 	{ up(); Bytes f = AP.sealed(0xd0, B({ 8, 1, 9, 9 }), ++AP.pn, cardOpens); AP.to(f, cardOpens); f = AP.sealed(0xc0, kBye7, AP.pn, cardOpens); AP.to(f, cardOpens); run(100); lives("an old packet number"); }
 	AP.ours(0xa0, kBye7); run(100); T(!joined() && CL.downs == 1 && CL.reason == 7, "a real disassociation: reason %d", CL.reason); clean();
