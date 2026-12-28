@@ -127,6 +127,7 @@ struct Fake8265 {
 	fw2::Authenticator wpa;                 /* the AP's side of the handshakes: switches, counters, state */
 	int assocStatus = -1;                   /* status code of the last association response of a WPA2 AP */
 	std::string assocRefusal;               /* why it was not 0 */
+	int refuseKeys = 0;                     /* 1: the group keys, 2: the pairwise ones */
 	int keyInstalls = 0, keyRemovals = 0;   /* ADD_STA_KEY commands */
 	int hwEncrypted = 0, hwDecrypted = 0;   /* frames the card's CCMP did */
 	int apDecrypted = 0, apDeauthsHeard = 0;
@@ -828,6 +829,7 @@ private:
 			w32(&rsp[0], 1);
 			break;
 		case ADD_STA_KEY:
+			if (refuseKeys & (r16(d + 2) & 1 << 14 ? 1 : 2) && !(r16(d + 2) & 1 << 11)) { w32(&rsp[0], 2); break; }
 			addStaKey(d, len);
 			w32(&rsp[0], 1);
 			break;

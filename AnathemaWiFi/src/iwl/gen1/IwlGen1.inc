@@ -1606,6 +1606,10 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 	}
 	int r = sendCmd(ADD_STA_KEY, 0, &k, sizeof k);
 	LOG("%s key %u installed in the firmware (%s)", pairwise ? "pairwise" : "group", idx, r ? "failed" : "ok");
+	if (r && f7000 && !pairwise && !fwDead) {       /* the card won't have it: from now on the group frames are ours to read */
+		swGroup = true;
+		return installKey(pairwise, idx, key, len, rsc);
+	}
 	keyTaken(pairwise, idx, key, len, !r);
 	return r;
 }

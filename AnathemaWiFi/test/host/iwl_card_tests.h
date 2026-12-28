@@ -271,6 +271,30 @@ static void broadcasts(const char *name, bool card, bool soft, const char *line,
 	}
 	kitBootArgs = args;
 }
+/* the card refuses the group keys: the driver reads the broadcasts itself, and those after a new key too */
+static void groupRefused()
+{
+	what = "the card refuses the group keys";
+	Locked c CARD; c.hw.groupInCard = false; c.hw.refuseKeys = 1;
+	if (!c.on() || c.join2()) { T(false, "no link"); return; }
+	T(c.hw.keyInstalls == 1, "%d keys in the card", c.hw.keyInstalls);
+	T(c.in(0x31, true), "broadcast");
+	T(c.in(0x34, true, Fake8265::Replay) == 0, "a packet number twice got in");
+	T(c.in(0x35, true, Fake8265::Plain) == 0, "one in the clear got in");
+	T(c.hw.rekeyGroup(), "no rekey"); c.serve(100); T(c.in(0x41, true), "after a new key");
+	T(c.in(0x37) == 1 && c.out(0x38), "to this computer and from it");
+	c.b->powerOff(); c.rules();
+}
+/* the card refuses the pairwise key: nothing could be read, so that is no link */
+static void pairRefused()
+{
+	what = "the card refuses the pairwise key";
+	Locked c CARD; c.hw.refuseKeys = 2;
+	if (!c.on()) { T(false, "no start"); return; }
+	int r = c.join2(); T(r != kWiFiOK && c.b->linkState != kLinkUp, "join %d, link %u", r, c.b->linkState);
+	c.hw.refuseKeys = 0; r = c.join2(); T(r == kWiFiOK && c.b->linkState == kLinkUp, "the next join %d", r);
+	c.b->powerOff(); c.rules();
+}
 static void groupCard() { broadcasts("broadcasts, read by the card", true, false, "broadcasts under WPA2: decrypted by the card", " 2 left encrypted, 0 decrypted by the driver, 0 unreadable"); }
 static void groupLeft() { broadcasts("broadcasts, left encrypted", false, false, "broadcasts under WPA2: the card left one encrypted", " 0 decrypted by the card, "); }
 static void groupSoft() { broadcasts("broadcasts, read by the driver", true, true, "broadcasts under WPA2: decrypted by the driver", " 0 decrypted by the card, 0 left encrypted, "); }
