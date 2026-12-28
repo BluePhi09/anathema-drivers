@@ -81,6 +81,8 @@ static bool up(const char *name, const char *sw = "")
 	scene = name; light(sw);
 	const bool ok = amdProbe(&h);
 	OK(writes == 0);                                     // looking changes nothing on the chip
+	// the rate is the clock the firmware set, to the kHz (DP_DTO0_PHASE)
+	if (ok && !*sw) OK(h.native.pclkKHz == rd(&h, 0x141) / 1000 && A(&h)->p.d.measuredKHz * 100ull / h.native.pclkKHz - 98 < 4);
 	return ok && amdStart(&h) && amdFlipMemory(&h);
 }
 static void down()

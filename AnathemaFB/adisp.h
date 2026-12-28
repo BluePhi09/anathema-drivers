@@ -20,6 +20,7 @@ struct ADisp {
 	uint32_t base;            // the display block's segment 2, from IP discovery (Cezanne: 0x34c0)
 	int pipe;                 // HUBP and OTG 0..3
 	FBMode mode;              // the firmware's timing; pclkKHz only after adMeasure
+	uint32_t measuredKHz;     // what adMeasure counted, also where it took the firmware's number
 	uint32_t strideBytes;
 	uint64_t fwAddr;          // the firmware's picture, address as the GPU sees it
 	uint32_t fwFlip;          // its FLIP_CONTROL
@@ -32,7 +33,7 @@ struct ADisp {
 enum ADResult { kADOk = 0, kADGone, kADNoPicture, kADNotPlain, kADStuck, kADBusy, kADBadArg };
 
 ADResult adTakeOver(ADisp *d);                                  // writes nothing. d->io and d->base are set by the caller
-ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx));     // the refresh rate by the frame counter, sets mode.pclkKHz
+ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx));     // the refresh rate: counted frames, and the firmware's pixel clock if it fits them. Sets mode.pclkKHz
 ADResult adFlip(ADisp *d, uint64_t addr);                       // at the next vertical blank. kADBusy: the last one isn't through
 bool adFlipDone(ADisp *d);                                      // the asked for picture is the one being scanned out
 ADResult adFlipWait(ADisp *d, uint32_t us);                     // kADStuck: went back to the firmware's picture, dead

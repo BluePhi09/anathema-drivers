@@ -85,7 +85,7 @@ bool amdProbe(FBHW *h)
 	h->pipe = d.pipe;
 	h->native = d.mode;
 	apInit(&a->p, base);
-	FB_LOG("radeon: pipe %d, %ux%u, %u kHz, row %u, picture at 0x%llx of the window", d.pipe, d.mode.srcW, d.mode.srcH, d.mode.pclkKHz, h->stride, h->surfOffset);
+	FB_LOG("radeon: pipe %d, %ux%u, %u kHz (counted: %u), row %u, picture at 0x%llx of the window", d.pipe, d.mode.srcW, d.mode.srcH, d.mode.pclkKHz, d.measuredKHz, h->stride, h->surfOffset);
 	return true;
 }
 

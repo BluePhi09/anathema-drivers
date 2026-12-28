@@ -9,6 +9,7 @@ enum {
 	kPitch = 0x607, kAddr = 0x60a, kAddrHigh = 0x60b, kSurfCntl = 0x61a, kFlipCntl = 0x61b, kEarliest = 0x625,
 	kHTotal = 0x1b2a, kHBlank = 0x1b2b, kHSync = 0x1b2c, kVTotal = 0x1b2f, kVBlank = 0x1b36, kVSync = 0x1b37,
 	kOtgCntl = 0x1b41, kFrame = 0x1b4c, kCrcCntl = 0x1b68, kCrcWindow = 0x1b6a, kCrcRG = 0x1b6e, kCrcB = 0x1b6f,
+	kDtoCntl = 0x140, kDtoStep = 4,          // OTG_PIXEL_RATE_CNTL, DP_DTO_PHASE, DP_DTO_MODULO; not from d->base: the display's segment 1, 0xc0 (renoir_ip_offset.h)
 	kLamp = 0x2883,                          // LVTMA_PWRSEQ_CNTL: one for all pipes
 };
 enum : uint32_t {
@@ -102,15 +103,29 @@ ADResult adTakeOver(ADisp *d)
 
 // A change of the frame counter: it happened between lo, before the last look that showed the old number, and hi, after the first that showed the new one
 struct Edge { uint64_t lo, hi; uint32_t f; };
-static uint64_t mid(const Edge &e) { return e.lo + (e.hi - e.lo) / 2; }
+
+// The pixel clock the firmware asked for, in kHz: DP_DTO_PHASE in Hz, as long as DP_DTO_MODULO is the 600 MHz reference (less its spread), by an agreement
+// with AMD's firmware (get_pixel_clk_frequency_100hz in dce_clock_source.c, MIT). 0: the pipe's clock comes from elsewhere, or the answers are odd
+static uint32_t asked(ADisp *d)
+{
+	const uint32_t at = (uint32_t)d->pipe * kDtoStep;
+	uint32_t v[3];
+	for (uint32_t i = 0; i < 3; i++) {
+		v[i] = d->io.rd(d->io.ctx, kDtoCntl + at + i);
+		for (int k = 0; k < 2; k++) if (d->io.rd(d->io.ctx, kDtoCntl + at + i) != v[i]) return 0;
+	}
+	return v[0] != kGone && (v[0] & 0x10) && v[2] >= 590000000 && v[2] <= 606000000 && v[1] < v[2] * 4ull ? v[1] / 1000 : 0;
+}
 
 ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 {
 	if (!d->taken) return kADNoPicture;
 	// The processor may be taken away between any two steps here, for longer than a frame. That makes the time in which a change must have happened
-	// longer, never wrong: so the two changes count that leave the least doubt about the rate. At least 10 frames, at most 40, 100 ms for each
+	// longer, never wrong. So any two changes say between what and what a frame's length lies, and all together say it closely. 10 to 40 frames, 100 ms for each
 	Edge e[41];
-	uint64_t best = ~0ull, period = 0, t = nowUs(d->io.ctx);        // ns
+	uint64_t least = 2000000, most = 50000000, t = nowUs(d->io.ctx);         // ns: 500 and 20 Hz
+	bool any = false;
+	int jumps = 0;
 	uint32_t f = sr(d, kFrame);
 	for (int i = 0; i < 8 && f >> 24; i++) f = sr(d, kFrame);
 	if (gone(d)) return kADGone;
@@ -129,20 +144,34 @@ ADResult adMeasure(ADisp *d, uint64_t (*nowUs)(void *ctx))
 			if (g >> 24 || again >> 24 || again - g > 100) g = f;            // an odd answer: it says nothing about when
 		}
 		if (g == f) return kADStuck;
+		if (((g - f) & 0xffffff) > 100 && jumps++ < 8) {                 // the numbers before were odd answers, or these are: from the beginning
+			f = g;
+			n = -1;
+			least = 2000000;
+			most = 50000000;
+			any = false;
+			continue;
+		}
 		e[n].f = f = g;
 		for (int i = 0; i < n; i++) {
 			const uint32_t frames = (f - e[i].f) & 0xffffff;
-			const uint64_t us = mid(e[n]) - mid(e[i]), doubt = (e[n].hi - e[n].lo + e[i].hi - e[i].lo) * 500000;       // half of both, millionths
-			if (!frames || us < frames * 2000ull || us > frames * 50000ull || doubt / us >= best) continue;             // 20 to 500 Hz
-			best = doubt / us;
-			period = us * 1000 / frames;
+			if (!frames || frames > 1000) continue;
+			const uint64_t lo = e[n].lo > e[i].hi ? (e[n].lo - e[i].hi) * 1000 / frames : 0, hi = (e[n].hi - e[i].lo) * 1000 / frames;
+			if (lo > most || hi < least) continue;                       // an odd answer that stayed for a while
+			if (lo > least) least = lo;
+			if (hi < most) most = hi;
+			any = true;
 		}
-		if (n >= 10 && best < 1000) break;
+		if (n >= 10 && most - least < most / 500) break;
 	}
-	if (!period) return kADStuck;
+	if (!any) return kADStuck;
+	const uint64_t period = (least + most) / 2;
 	const uint64_t px = (uint64_t)(d->mode.hActive + d->mode.hBlank) * (d->mode.vActive + d->mode.vBlank), kHz = px * 1000000 / period;
 	if (kHz < 10000 || kHz > 2000000) return kADStuck;
-	d->mode.pclkKHz = (uint32_t)kHz;
+	d->measuredKHz = d->mode.pclkKHz = (uint32_t)kHz;
+	// Exact, and no clock of ours is needed for it: that one can be wrong too (a virtual machine on a busy host: 12 %). The frames only have to agree roughly
+	const uint32_t k = asked(d);
+	if (k && kHz * 100 > k * 85ull && kHz * 100 < k * 115ull) d->mode.pclkKHz = k;
 	return kADOk;
 }
 

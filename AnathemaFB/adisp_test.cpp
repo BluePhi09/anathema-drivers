@@ -9,6 +9,8 @@ static int bad;
 
 struct Chip {
 	int late;
+	int zero;                            // so many reads of the frame counter give 0
+	uint32_t skew;                       // the processor's clock, in hundredths of the real one
 	uint32_t stop, seed;                 // the processor is taken away before or after any step, one time in `stop`, for up to 40 ms
 	uint32_t r[0x6000]; uint64_t us, frameAt; int writes; bool gone, frozen, deaf; uint32_t oddAt; int odd; int pipe; uint64_t next, early; uint32_t earlyIn, highIs; bool armed, held;
 	uint32_t &hubp(uint32_t o) { return r[0x34c0 + o + 0xdc * pipe]; }
@@ -30,6 +32,7 @@ static void frame(Chip *c)
 static void away(Chip *c);
 static uint32_t rd1(void *x, uint32_t o) { Chip *c = (Chip *)x; if (c->odd && o == c->oddAt) { c->odd--; return 0xffffffff; }
 	if (c->gone || o >= 0x6000) return 0xffffffff;
+	if (c->zero && o == 0x34c0 + 0x1b4cu + 0x80 * c->pipe) { c->zero--; return 0; }
 	// a low half read holds its high half still for the next read of that one
 	if (o == 0x34c0 + 0x621u + 0xdc * c->pipe || o == 0x34c0 + 0x622u + 0xdc * c->pipe) return 0;      // SURFACE_INUSE on a laptop's panel the firmware lit (read 2026-12-27)
 	if (o == 0x34c0 + 0x625u + 0xdc * c->pipe) { c->highIs = c->hubp(0x626); c->held = true; }
@@ -63,7 +66,7 @@ static void away(Chip *c)
 	c->late = 0; dly(c, 200 + (c->seed >> 8) % 40000); c->late = late;
 }
 static uint32_t rd(void *x, uint32_t o) { away((Chip *)x); const uint32_t v = rd1(x, o); away((Chip *)x); return v; }
-static uint64_t now(void *x) { away((Chip *)x); const uint64_t t = ((Chip *)x)->us; away((Chip *)x); return t; }
+static uint64_t now(void *x) { away((Chip *)x); const uint64_t t = ((Chip *)x)->us * (((Chip *)x)->skew ? ((Chip *)x)->skew : 100) / 100; away((Chip *)x); return t; }
 
 static Chip c;
 static ADisp d;
@@ -203,13 +206,26 @@ int main()
 		for (c.late = 100; c.late < 400; c.late += 7) CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
 		c.late = 0;
 		for (c.seed = 1, c.stop = 2000; c.stop > 20; c.stop -= c.stop / 8) for (int i = 0; i < 40; i++) {
-			CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > (c.stop > 90 ? 146800 : 145500) && d.mode.pclkKHz < (c.stop > 90 ? 150200 : 151500));
+			CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > (c.stop > 90 ? 147600 : 146700) && d.mode.pclkKHz < (c.stop > 90 ? 149400 : 150300));
 		}
 		c.stop = 0;
 		for (int i = 1; i < 300; i++) {                      // one to three odd answers in the middle of it
 			c.oddAt = 0x34c0 + 0x1b4c + 0x80 * p; c.odd = 0; dly(&c, i * 77); c.odd = 1 + i % 3;
 			CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
 		}
+		// the firmware's own number, whatever this processor's clock says; not when it can't be true, isn't in use, or is an odd answer
+		uint32_t *dto = &c.r[0x140 + 4 * p];
+		dto[0] = 0x10; dto[1] = 148500000; dto[2] = 598875000;
+		for (c.skew = 88; c.skew <= 112; c.skew++) CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz == 148500 && d.measuredKHz > 1470 * 88 && d.measuredKHz < 1500 * 114);
+		c.skew = 100; dto[1] = 74250000; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000);
+		dto[1] = 148000000; dto[0] = 0; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148100);
+		dto[0] = 0x10; dto[2] = 100000000; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148100);
+		dto[2] = 600000000;
+		for (uint32_t i = 0; i < 3; i++) { c.oddAt = 0x140 + 4 * p + i; c.odd = 1; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148100 && !c.odd); }
+		dto[0] = dto[1] = dto[2] = 0; c.skew = 0;
+		c.otg(0x1b4c) = 5000;                               // a number that stands for a while: zero at the start
+		for (int i = 20; i < 2000; i += 90) { c.zero = i; CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 148000 && d.mode.pclkKHz < 149000); }
+		c.zero = 0;
 		c.late = 1;                                         // never on time: a rate all the same
 		CHECK(adMeasure(&d, now) == kADOk && d.mode.pclkKHz > 100000 && d.mode.pclkKHz < 200000);
 		c.late = 0;
