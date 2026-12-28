@@ -13,7 +13,8 @@ MODELS = {
     "igb": ("EM", "", "igb"), "i210": ("EM", "", "igb"),
     "e1000": ("GbE", "", "e1000"), "e1000-em": ("EM", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
     "igc": ("IGC", "", "igc"), "x520": ("IX", "", "ix"), "x550": ("IX", "", "ix"),
-    "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
+    "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "aqc107-108": ("AQ", "device-id=0x08b1,speed=10000", "aq"),   # a 5 Gbit/s part whose link says 10
+    "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
     "rtl8168": ("RE", "", "re"), "rtl8125": ("RGE", "", "rge"), "rtl8126": ("RGE", "", "rge"), "ar8171": ("ALC", "", "alc"),
     "vmxnet3": ("VMX", "", "vmx"), "vmxnet3-tap": ("VMX", "", "vmx"),   # -tap: on a tap device in a network namespace of our own, so that QEMU offers large receive and checked sums
 }

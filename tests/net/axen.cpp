@@ -65,7 +65,8 @@ struct IOUSBHostPipe : IOUSBHostIOSource {
 	void fail(IOReturn r) { halted = true; if (r == kUSBHostReturnPipeStalled && !chip.noClear) chipHalted = true; end(r, 0); }
 };
 static IOUSBHostPipe *pipes[3]; static std::deque<std::vector<uint8_t>> toHost; static std::vector<std::vector<uint8_t>> up, wire; static std::deque<mbuf_t> waiting; static bool serviceAsked;
-struct IOUSBHostDevice : IOService { StandardUSB::DeviceDescriptor d{0x0b95, 0x1790, 0x100}; const StandardUSB::DeviceDescriptor *getDeviceDescriptor() { return &d; } };
+static uint16_t revision = 0x100;	// 0x300: AX88772D
+struct IOUSBHostDevice : IOService { StandardUSB::DeviceDescriptor d{0x0b95, 0x1790, revision}; const StandardUSB::DeviceDescriptor *getDeviceDescriptor() { return &d; } };
 struct IOUSBHostInterface : IOService {
 	IOUSBHostDevice dev; bool isopen = false; IOUSBHostDevice *getDevice() { return &dev; } bool open(IOService *) { return isopen = true; } void close(IOService *) override { isopen = false; }
 	const StandardUSB::ConfigurationDescriptor *getConfigurationDescriptor() { static StandardUSB::ConfigurationDescriptor c; return &c; } const StandardUSB::InterfaceDescriptor *getInterfaceDescriptor() { static StandardUSB::InterfaceDescriptor c; return &c; }
@@ -169,6 +170,13 @@ int main(int c, char **v) {
 	if (begin("unloaded while frames come")) { for (int i = 0; i < 2000; i++) toHost.push_back(frame(100)); go(1); leave(); }
 	if (begin("sleep")) { dut->setPowerState(0, dut); for (auto *p : pipes) CHECK(p->q.empty(), "transfers left in the sleep"); int r = chip.requests; go(5000); CHECK(r == chip.requests, "%d requests in the sleep", chip.requests - r); chip.reset(); dut->setPowerState(1, dut); after(6, kLimit, 6); }
 	if (begin("down and up")) { for (int i = 0; i < 3; i++) { took([] { dut->disable(netif); }); go(100); took([] { dut->enable(netif); }); } after(4, kLimit, 12); }
+	if (begin("another address")) { IOEthernetAddress m = {{2, 0xaa, 0xbb, 0xcc, 0xdd, 1}}; for (int i = 0; i < 2; i++) { CHECK(dut->setHardwareAddress(&m) == kIOReturnSuccess, "refused"); CHECK(!memcmp(chip.reg + 0x10, m.bytes, 6), "the chip has another one"); }
+		dut->disable(netif); dut->enable(netif); CHECK(!memcmp(chip.reg + 0x10, m.bytes, 6), "lost by down and up"); dut->disable(netif); m.bytes[5] = 9; dut->setHardwareAddress(&m); dut->enable(netif); CHECK(!memcmp(chip.reg + 0x10, m.bytes, 6), "asked while down"); }
+	if (begin("frames with a tag")) { CHECK(dut->getFeatures() & kIONetworkFeatureSoftwareVlan, "macOS isn't told"); auto a = frame(1518); a[12] = 0x81; a[13] = 0; up.clear(); wire.clear(); toHost.push_back(a); send(1518); go(5); CHECK(up.size() == 1 && up[0] == a && wire.size() == 1 && wire[0].size() == 1518, "1518 bytes don't pass whole"); }
+	for (int r : {0x100, 0x200, 0x300}) { revision = r; IONetworkMedium::offers = 0; what = "speeds of revision " + std::to_string(r >> 8); if (!begin(what.c_str(), false)) continue; dut->enable(netif); go(3000); bool gig = false;	// a choice that offers the other end nothing leaves no link
+		for (unsigned i = 0; i < IONetworkMedium::offers; i++) { auto *m = IONetworkMedium::offered[i]; gig |= m->speed == 1000000000; dut->selectMedium(m); dut->link = 0; CHECK((chip.phy[4] & 0x1e0) || (r != 0x300 && chip.phy[9] & 0x200), "%llu Mbit/s offers the other end nothing", (unsigned long long)m->speed / 1000000); }
+		CHECK(gig == (r != 0x300), "1000 Mbit/s %s", gig ? "offered" : "missing"); dut->selectMedium(IONetworkMedium::offered[0]); }
+	revision = 0x100;
 	int n = 0; for (;; n++) { clean(); what = "no memory, request " + std::to_string(n + 1); chip = Adapter(); chip.reset(); usb = new IOUSBHostInterface; dut = fakeDriver(); if (!dut) break; dut->init(); asked = 0; failAt = n + 1; bool ok = dut->start(usb); if (ok) { dut->enable(netif); go(3000); if (asked < failAt) break; failAt = 0; int s = works(6); CHECK(s >= 0, "no frame moves any more"); leave(); } if (n > 300) break; }
 	printf("%s  axen: %d memory requests, %d faults\n", bugs ? "FAIL" : "ok", n, bugs); fflush(stdout); _exit(bugs != 0);
 }
