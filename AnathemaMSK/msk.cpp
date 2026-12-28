@@ -1343,6 +1343,18 @@ again:
 	return (served);
 }
 
+/* Write Source Address 1 and 2: the chip takes frames for both, so the card's own must not stay in the second one */
+void
+msk_set_lladdr(struct sk_if_softc *sc_if)
+{
+	int i;
+
+	for (i = 0; i < 6; i++)
+		SK_YU_WRITE_2(sc_if, (i < 3 ? YUKON_SAL1 : YUKON_SAL2) + i % 3 * 4,
+			      sc_if->sk_enaddr[i % 3 * 2] |
+			      sc_if->sk_enaddr[i % 3 * 2 + 1] << 8);
+}
+
 static void
 msk_init_yukon(struct sk_if_softc *sc_if)
 {
@@ -1387,21 +1399,7 @@ msk_init_yukon(struct sk_if_softc *sc_if)
 	SK_YU_WRITE_2(sc_if, YUKON_SMR, reg);
 
 	/* Setup Yukon's address */
-	for (i = 0; i < 3; i++) {
-		/* Write Source Address 1 (unicast filter) */
-		SK_YU_WRITE_2(sc_if, YUKON_SAL1 + i * 4,
-			      sc_if->sk_enaddr[i * 2] |
-			      sc_if->sk_enaddr[i * 2 + 1] << 8);
-	}
-
-	for (i = 0; i < 3; i++) {
-		int again = 3;
-
-		do reg = sk_win_read_2(sc_if->sk_softc,
-				    SK_MAC1_0 + i * 2 + sc_if->sk_port * 8);
-		while (reg == 0xffff && --again);
-		SK_YU_WRITE_2(sc_if, YUKON_SAL2 + i * 4, reg);
-	}
+	msk_set_lladdr(sc_if);
 
 	/* Program promiscuous mode and multicast filters */
 	msk_iff(sc_if);
