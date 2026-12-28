@@ -193,6 +193,7 @@ public:
 	IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
 	void publishModeSize();
 	IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
+	IOReturn requestProbe(IOOptionBits options) override;
 	IOReturn newUserClient(task_t task, void *security, UInt32 type, IOUserClient **client) override;
 	void close() override;
 	void deskWait();
@@ -1130,6 +1131,16 @@ IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOU
 	if (desk && rc == kIOReturnSuccess) { deskPid = proc_selfpid(); deskTask = task; intelMarksReset(&hw); intelFlipAsked(&hw, true); deskAt = nowNs(); }
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
 	return rc;
+}
+
+// "Detect Displays", and with kSetTransform a rotated picture (the flags in the upper half). No screen here can turn its picture,
+// and none says it could (kIOScaleCanRotate in kIOFBScalerInfoKey); IOFramebuffer takes the wish all the same, and WindowServer
+// then looks for that key. Refused before it is noted; "not rotated" always passes.
+static const IOOptionBits kSetTransform = 0x400, kRotateFlags = 0xf;      // kIOFBSetTransform, kIOFBRotateFlags: not in the SDK's headers
+IOReturn AnathemaFB::requestProbe(IOOptionBits options)
+{
+	if ((options & kSetTransform) && ((options >> 16) & (kRotateFlags | kIOScaleRotateFlags))) return kIOReturnUnsupported;
+	return IOFramebuffer::requestProbe(options);
 }
 
 IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
