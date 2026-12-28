@@ -1967,7 +1967,6 @@ static void set_thread(void *arg)
     struct NvKmsKapiSurface *surface = NULL, *a = NULL, *b = NULL;      /* a, b: of the new size; after it the old ones */
     const NvU64 t0 = mk_now_ns();
     const NvU32 mhz = want->t.mhz, was = d->shown.mhz, want_w = want->w, want_h = want->h;     /* the job may be gone at the end */
-    const int own_size = want->t.h == want->w && want->t.v == want->h;
     int late = 0;
     NvU32 pitch = 0;
     int rc = -1, i, locked = 0, touched = 0, back = 0, resize = 0;
@@ -1982,7 +1981,7 @@ static void set_thread(void *arg)
         hs->surf_w = want->w; hs->surf_h = want->h;
         if (mock_kind_of(hs)) {
             hs->surf_pitch = d->pitch = want->pitch;
-            if (own_size) plug_remember(choices, hs->lit_sum, want->w, want->h, mhz, &choices_used);
+            plug_remember(choices, hs->lit_sum, want->w, want->h, mhz, &choices_used);
             if (hs == heads) mk_picture_on(hs->mock_va, hs->surf_pitch, want->w, want->h, NULL);
         }
         d->shown = want->t;
@@ -2046,7 +2045,7 @@ tell:
         if (back) goto again;
     }
     if (resize && locked && !rc && !late) take_surfaces(hs, want_w, want_h, pitch, &a, &b);
-    if (locked && !rc && !late && own_size) plug_remember(choices, hs->lit_sum, want_w, want_h, mhz, &choices_used);
+    if (locked && !rc && !late) plug_remember(choices, hs->lit_sum, want_w, want_h, mhz, &choices_used);
     if (b) kapi.destroySurface(kdev, b);
     if (a) kapi.destroySurface(kdev, a);
     if (touched) {

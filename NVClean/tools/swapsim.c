@@ -24,7 +24,7 @@ static int look_once(void)
     on = d; nvc_display_modes(&list, &on);
     return 1;
 }
-static int wait_lit(int ms) { const NvU64 t0 = mk_now_ns(); while (mk_now_ns() - t0 < ms * 1000000ull) { if (!nvc_display_wait(2000000) && nvc_display_seen()) continue; if (look_once()) return 1; } return 0; }
+static int wait_lit(int ms) { const NvU64 t0 = mk_now_ns(); while (mk_now_ns() - t0 < ms * 1000000ull) { if (!nvc_display_wait(3000000) && nvc_display_seen()) continue; if (look_once()) return 1; } return 0; }
 /* plugsim.c's EDID differs by the height's last two digits only */
 static void monitor(int i, NvU32 w, NvU32 h) { sock[i].w = w; sock[i].h = h; }
 static void swap(NvU32 w, NvU32 h) { plugit(1, 0); nap(700); look_once(); monitor(1, w, h); plugit(1, 1); }
@@ -54,6 +54,11 @@ int main(void)
     /* larger than the memory macOS knows of: its largest mode that fits, or the picture there is */
     calm(); sock[1].more[0] = 3; swap(5120, 2890); IS(wait_lit(9000), 1); SHOWS(2560, 1440, 2560);
     calm(); sock[1].more[0] = 0; swap(5120, 2891); IS(wait_lit(9000), 1); SHOWS(2560, 1440, 5120);
+    /* one small mode that fits: not that tiny one by itself, but whoever chooses it has it; the scaled size chosen after it counts as a choice too */
+    calm(); sock[1].more[0] = 2; swap(5120, 2892); IS(wait_lit(9000), 1); SHOWS(2560, 1440, 5120); IS(listed(800, 600) && listed(2560, 1440), 1);
+    if (listed(800, 600)) IS(nvc_display_set(&on, &list, listed(800, 600)), 0);
+    if (listed(2560, 1440)) IS(nvc_display_set(&on, &list, listed(2560, 1440)), 0);
+    calm(); swap(2560, 1440); IS(wait_lit(9000), 1); calm(); swap(5120, 2892); IS(wait_lit(9000), 1); SHOWS(2560, 1440, 5120); sock[1].more[0] = 0;
     calm(); swap(1920, 1080); IS(wait_lit(9000), 1); SHOWS(1920, 1080, 1920);
     /* the card says no to the new size: soon the picture there was, scaled */
     calm(); no_width = 2560; swap(2560, 1440); IS(wait_lit(20000), 1); SHOWS(1920, 1080, 2560); no_width = 0;
