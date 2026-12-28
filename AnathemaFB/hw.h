@@ -124,6 +124,7 @@ IOReturn svgaFlipShow(FBHW *h, AnaScanoutFrame *f);               // the display
 class IOService;
 void svgaMarksPublish(IOService *fb, FBHW *h);                     // with the 3D side: "AnathemaFBSurfaceBusy" (AnaBusyMarks.h)
 uint64_t svgaFrames(FBHW *h);                                      // frames of the display pipe that went to the screen
+uint64_t svgaFramesChanged(FBHW *h);                               // of these, the ones that changed something on it
 void svgaServer(FBHW *h, const void *task);                        // another WindowServer
 bool svgaSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
 IOMemoryDescriptor *svgaFlipMemory(FBHW *h);                       // not retained

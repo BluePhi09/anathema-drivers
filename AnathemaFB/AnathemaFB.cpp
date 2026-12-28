@@ -1448,6 +1448,7 @@ IOReturn AnathemaFB::opShow(IOService *s, AnaScanoutFrame *f)
 	if (fb && f && fb->hw.kind == kFBSvga) {
 		const IOReturn rc = fb->metalOn() ? svgaFlipShow(&fb->hw, f) : kIOReturnUnsupported;
 		fb->setProperty("Anathema,PipeFrames", svgaFrames(&fb->hw), 64);
+		fb->setProperty("Anathema,PipeChanged", svgaFramesChanged(&fb->hw), 64);
 		return rc;
 	}
 	if (!fb || fb->hw.kind != kFBVirtio || !f) return kIOReturnUnsupported;

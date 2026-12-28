@@ -47,7 +47,7 @@ struct Svga {
 	uint32_t *band;                // 16 rows of a display pipe frame on their way
 	uint32_t bandW;
 	IOBufferMemoryDescriptor *wire; // what the pipe copies into when show() declines a frame
-	uint64_t frames, frameNS, frameWorst;
+	uint64_t frames, changed, frameNS, frameWorst;    // changed: of frames, those that differed from what the screen showed
 	AnaPCIBack back;               // the card's config space as it was while it ran
 	IOLock *markLock;              // the five below, and one frame at a time to the screen; taken before `lock`
 	AnaBusyMarks marks;            // surfaces WindowServer's 3D work still draws into
@@ -375,6 +375,7 @@ static bool svgaPut(Svga *s, SvgaFrameSource &src)
 	uint64_t ns = 0;
 	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
 	s->frames++;
+	if (n) s->changed++;
 	s->frameNS += ns;
 	if (ns > s->frameWorst) s->frameWorst = ns;
 	if (s->frames == 1 || s->frames % 3600 == 0)
@@ -478,6 +479,7 @@ void svgaMarksPublish(IOService *fb, FBHW *h)
 
 // Ordinary pages: the accelerator's family can't wire the card's own memory. Asked again after each mode set.
 uint64_t svgaFrames(FBHW *h) { Svga *s = S(h); return s ? s->frames : 0; }
+uint64_t svgaFramesChanged(FBHW *h) { Svga *s = S(h); return s ? s->changed : 0; }
 
 IOMemoryDescriptor *svgaFlipMemory(FBHW *h)
 {
