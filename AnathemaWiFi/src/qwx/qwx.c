@@ -320,7 +320,6 @@ qwx_add_sta_key(struct qwx_softc *sc, struct ieee80211_node *ni,
 	struct qwx_node *nq = (struct qwx_node *)ni;
 	struct ath11k_peer *peer;
 	struct qwx_vif *arvif = &sc->sc_vif;
-	uint8_t pdev_id = 0; /* TODO: derive pdev ID somehow? */
 	int ret = 0;
 	uint32_t flags = 0;
 
@@ -356,15 +355,15 @@ qwx_add_sta_key(struct qwx_softc *sc, struct ieee80211_node *ni,
 		return ret;
 	}
 
-	if (k->k_flags & IEEE80211_KEY_GROUP) {
-		ret = qwx_wmi_vdev_set_param_cmd(sc, arvif->vdev_id, pdev_id,
-		    WMI_VDEV_PARAM_DEF_KEYID, k->k_id);
-		if (ret) {
-			printf("%s: failed to set vdev %d def key ID %d: %d\n",
-			    sc->sc_dev.dv_xname, arvif->vdev_id, k->k_id, ret);
-		}
+	/*
+	 * (OpenBSD makes the group key the interface's key for sending as
+	 * well: WMI_VDEV_PARAM_DEF_KEYID, with WMI_KEY_TX_USAGE above. Linux
+	 * does neither. One without the other names a key for sending that is
+	 * none, and a station sends with its pairwise key only.)
+	 */
+	if (k->k_flags & IEEE80211_KEY_GROUP)
 		nq->flags |= QWX_NODE_FLAG_HAVE_GROUP_KEY;
-	} else
+	else
 		nq->flags |= QWX_NODE_FLAG_HAVE_PAIRWISE_KEY;
 
 	return 0;
@@ -24812,6 +24811,13 @@ qwx_dp_peer_rx_pn_replay_config(struct qwx_softc *sc, struct qwx_vif *arvif,
 	struct dp_rx_tid *rx_tid;
 	uint8_t tid;
 	int ret = 0;
+
+	/*
+	 * Only for the pairwise key, as Linux: group frames are checked by
+	 * the host, and the queues count the pairwise key's packet numbers.
+	 */
+	if (k->k_flags & IEEE80211_KEY_GROUP)
+		return 0;
 
 	cmd.flag |= HAL_REO_CMD_FLG_NEED_STATUS;
 	cmd.upd0 |= HAL_REO_CMD_UPD0_PN |
