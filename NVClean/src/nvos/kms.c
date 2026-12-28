@@ -803,12 +803,14 @@ static void mock_edid(nvc_display *out, NvU32 mm, int which)
 
 /* Several screens on the simulated card (nvc_heads=N): bit n of nvc_mock_screens = screen n has a monitor, bit 8+n = the card refuses it.
  * A boot-arg for the start, and in the running macOS `sysctl debug.nvc_mock_screens=N` plugs and pulls. */
-static volatile NvU32 mock_screens;
+static volatile NvU32 mock_screens, mock_word;      /* what counts now, and what was asked for last. Bit 30: not before the next wake */
 static int mock_screens_set;
 static void mock_changed(void)
 {
     int h;
-    for (h = 0; h < NVC_HEADS; h++) heads[h].mock_no = 0;
+    if (mock_word >> 30 & 1) return;
+    mock_screens = mock_word;
+    for (h = 0; h < NVC_HEADS; h++) heads[h].mock_no = heads[h].mock_asked = 0;
     __sync_fetch_and_add(&plug_events, 1);
     mk_wakeup((void *)&plug_events, 1);
 }
@@ -838,8 +840,74 @@ static void mock_monitor(struct head_state *hs, nvc_display *out, int any_size)
     modes_tell(&out->mode, out->shown.h, out->shown.v, &out->shown);
 }
 
+/* nvc_mock_swap=1: monitors that are swapped, on one screen too. Four bits a screen from bit 16 of nvc_mock_screens name the made-up monitor in its socket
+ * (0: the screen's usual one). They answer as the modesetting core does, so the choice of the mode, the list and what is remembered are the real ones. */
+static const struct { NvU16 w, h, mm; } mock_kind[16] = { { 0, 0, 0 }, { 1280, 1024, 380 }, { 1920, 1080, 530 }, { 2560, 1440, 600 }, { 3840, 2160, 610 }, { 5120, 2880, 600 },
+    { 0, 0, 0 }, { 1920, 1080, 530 }, { 2560, 1440, 600 } };
+enum { MOCK_5K = 5, MOCK_NO_EDID, MOCK_BAD_EDID, MOCK_SLOW_EDID, MOCK_ROOM = 68 << 20 };
+static int mock_swap(void) { return mk_boot_arg("nvc_mock_swap", 0) == 1; }
+static NvU32 mock_kind_of(const struct head_state *hs) { return mock_swap() ? mock_screens >> (16 + 4 * (hs - heads)) & 15 : 0; }
+
+/* display: 1 + 16 x its kind + the screen */
+static int mock_get_mode(struct NvKmsKapiDevice *dev, NvKmsKapiDisplay display, NvU32 i, struct NvKmsKapiDisplayMode *m, NvBool *valid, NvBool *preferred)
+{
+    static const NvU16 more[][2] = { { 2560, 1440 }, { 1920, 1080 }, { 1280, 1024 }, { 1280, 720 }, { 1024, 768 } };
+    const NvU32 k = (display - 1) >> 4, w = mock_kind[k].w, h = mock_kind[k].h;
+    nvc_timing t;
+    NvU32 n;
+    (void)dev;
+    if (!w || k == MOCK_BAD_EDID || (k == MOCK_SLOW_EDID && heads[(display - 1) & 15].mock_asked < 3)) return 0;
+    *valid = NV_TRUE; *preferred = !i;
+    mock_timing(&t, w, h);
+    if (i == 1) { t.mhz = 120000; t.pclk_hz *= 2; }
+    for (n = 0; i > 1; n++) {
+        if (n == sizeof(more) / sizeof(more[0])) return 0;
+        if (more[n][0] < w && more[n][1] < h && !(--i - 1)) { mock_timing(&t, more[n][0], more[n][1]); break; }
+    }
+    mode_from(m, &t);
+    return 1;
+}
+
+static NvBool mock_takes(struct NvKmsKapiDevice *dev, NvKmsKapiDisplay display, const struct NvKmsKapiDisplayMode *m) { (void)dev; (void)display; (void)m; return NV_TRUE; }
+
+/* The EDID of the monitor in the socket now, and its sum as edid_sum's. */
+static NvU32 mock_kind_edid(struct head_state *hs, nvc_display *out)
+{
+    const NvU32 k = mock_kind_of(hs), w = mock_kind[k].w;
+    NvU32 i, sum = 2166136261u;
+    NvU8 c = 0;
+    out->edid_len = 0;
+    if (!w || (k == MOCK_SLOW_EDID && hs->mock_asked < 3)) return 0;
+    mock_timing(&out->shown, k == MOCK_5K ? 2560 : w, k == MOCK_5K ? 1440 : mock_kind[k].h);       /* one block has no room for the 5K timing */
+    mock_edid(out, mock_kind[k].mm, 0);
+    out->edid[12] = (NvU8)(k << 4 | (NvU32)(hs - heads));
+    out->edid[89] = (NvU8)('0' + k);
+    for (i = 0; i < 127; i++) c += out->edid[i];
+    out->edid[127] = (NvU8)-c;
+    if (k == MOCK_BAD_EDID) for (i = 20; i < 128; i++) out->edid[i] ^= (NvU8)(0x5a + i);
+    for (i = 0; i < out->edid_len; i++) sum = (sum ^ out->edid[i]) * 16777619u;
+    return sum;
+}
+
+static int next_mode(struct head_state *hs, NvKmsKapiDisplay display, NvU32 sum, int any_size, int tries, NvU32 keep_mhz);
+static int mock_swap_look(struct head_state *hs, nvc_display *out, int any_size, NvU32 keep_mhz)
+{
+    const NvU32 k = mock_kind_of(hs);
+    NvU32 sum;
+    hs->mock_asked++;
+    sum = mock_kind_edid(hs, out);
+    if (!hs->dark && !hs->plug.gone && (!sum || sum == hs->lit_sum)) return 0;
+    kapi.getDisplayMode = mock_get_mode;
+    kapi.validateDisplayMode = mock_takes;
+    if (!next_mode(hs, 1 + 16 * k + (NvU32)(hs - heads), sum, any_size, 0, keep_mhz)) { DLOG("display: mock: no mode for monitor %u on screen %d", k, (int)(hs - heads)); return 0; }
+    say_mode(out, &hs->next.mode, hs->next.scaled ? hs->surf_w : hs->next.mode.timings.hVisible, hs->next.scaled ? hs->surf_h : hs->next.mode.timings.vVisible);
+    hs->next_sum = sum;
+    DLOG("display: mock: monitor %u on screen %d, EDID %u bytes: %ux%u%s", k, (int)(hs - heads), out->edid_len, out->shown.h, out->shown.v, hs->next.scaled ? ", scaled" : "");
+    return 1;
+}
+
 /* nvc_head_look, _start and _light for the simulated card; plug_lock is held. */
-static int mock_look(struct head_state *hs, nvc_display *out, int any_size)
+static int mock_look(struct head_state *hs, nvc_display *out, int any_size, NvU32 keep_mhz)
 {
     const int h = (int)(hs - heads), there = mock_screens >> h & 1;
     if (!there) {
@@ -850,8 +918,9 @@ static int mock_look(struct head_state *hs, nvc_display *out, int any_size)
         }
         return 0;
     }
-    if (hs->mock_no || (!hs->dark && !hs->plug.gone)) return 0;
+    if (hs->mock_no || (!hs->dark && !hs->plug.gone && !mock_kind_of(hs))) return 0;
     if (!hs->mock_va) return 2;
+    if (mock_kind_of(hs)) return mock_swap_look(hs, out, any_size, keep_mhz);
     mock_monitor(hs, out, any_size);
     return 1;
 }
@@ -868,7 +937,16 @@ static int mock_refuses(struct head_state *hs)
 static int mock_light(struct head_state *hs, nvc_display *out)
 {
     if (!hs->mock_va || mock_refuses(hs)) return -1;
-    if (hs != heads && (out->mode.width != hs->surf_w || out->mode.height != hs->surf_h)) hs->surf_pitch = out->mode.width * 4u;
+    if ((hs != heads || mock_kind_of(hs)) && (out->mode.width != hs->surf_w || out->mode.height != hs->surf_h)) {
+        hs->surf_pitch = out->mode.width * 4u;
+        if (mock_swap()) mk_memset(hs->mock_va, 0, hs->surf_cap);
+    }
+    if (mock_kind_of(hs)) {
+        hs->mock_lit = out->shown;
+        hs->lit_sum = hs->next_sum;
+        blind_looks = hs->lit_sum ? 0 : BLIND_LOOKS;
+        if (hs == heads) mk_picture_on(hs->mock_va, hs->surf_pitch, out->mode.width, out->mode.height, NULL);
+    }
     out->va = hs->mock_va;
     out->phys = mk_mapped_phys(hs->mock_va);
     out->pitch = hs->surf_pitch;
@@ -887,7 +965,8 @@ static int mock_head_start(struct head_state *hs, nvc_display *out)
 {
     const int h = (int)(hs - heads);
     const NvU32 most_w = mock_size[h].w > 1920 ? mock_size[h].w : 1920, most_h = mock_size[h].h > 1080 ? mock_size[h].h : 1080;
-    const NvU64 one = ((NvU64)most_w * 4 * most_h + 0xffff) & ~0xffffULL, off = MOCK_FIRST + (NvU64)(h - 1) * MOCK_EACH;
+    const NvU64 one = mock_swap() ? DARK_CAP : ((NvU64)most_w * 4 * most_h + 0xffff) & ~0xffffULL;
+    const NvU64 off = mock_swap() ? 80ULL * (1 << 20) + (NvU64)(h - 1) * MOCK_ROOM : MOCK_FIRST + (NvU64)(h - 1) * MOCK_EACH;
     const NvU64 second = mk_boot_arg("nvc_pipeflip", 0) == 1 ? one : 0;
     nvc_dev *d = nvc_the_dev;
     mk_memset(out, 0, sizeof(*out));
@@ -902,9 +981,12 @@ static int mock_head_start(struct head_state *hs, nvc_display *out)
     mk_memset(hs->mock_va, 0, one + second);
     hs->surf_cap = one;
     DLOG("display: mock: screen %d, surface at BAR1 offset 0x%llx, %llu bytes", h, (unsigned long long)off, (unsigned long long)one);
+    hs->surf_align = 256;
     if (mock_screens >> h & 1) {
-        mock_monitor(hs, out, 1);
-        if (!mock_light(hs, out)) return 0;
+        int there = 1;
+        if (mock_kind_of(hs)) there = mock_swap_look(hs, out, 1, 0);
+        else mock_monitor(hs, out, 1);
+        if (there && !mock_light(hs, out)) return 0;
     }
     /* as display_start: 1920x1080 for nobody */
     mk_memset(out, 0, sizeof(*out));
@@ -944,6 +1026,7 @@ int nvc_mock_display_start(nvc_display *out)
     w = sc.width; h = sc.height;
     pitch = (w * 4 + 255) & ~255u;
     size = ((NvU64)pitch * h + 0xffff) & ~0xffffULL;
+    if (mock_swap() && size < DARK_CAP) size = DARK_CAP;        /* as display_start */
     hs->mock_second = mk_boot_arg("nvc_pipeflip", 0) == 1 ? size : 0;
     size += hs->mock_second;
     off = mk_boot_arg("nvc_mock_surface", 0);
@@ -993,14 +1076,16 @@ int nvc_mock_display_start(nvc_display *out)
 
     STEP("mock: mode set");
     if (!plug_lock) plug_lock = mk_mutex_alloc();
-    if (nvc_heads() > 1) {
+    if (nvc_heads() > 1 || mock_swap()) {
         struct head_state *g;
         if (!wait_lock) wait_lock = mk_mutex_alloc();
         plug_over = 0;
         heads_n = nvc_heads();
         for (g = heads; g < heads + NVC_HEADS; g++) { plug_init(&g->plug, -1); g->mock_no = 0; g->dark = g != heads; }
-        if (!mock_screens_set++) mock_screens = (NvU32)mk_boot_arg("nvc_mock_screens", 1);
-        mk_test_switch("nvc_mock_screens", &mock_screens, mock_changed);
+        if (!mock_screens_set++) mock_word = (NvU32)mk_boot_arg("nvc_mock_screens", 1);
+        mock_word &= 0xbfffffffu;
+        mock_screens = mock_word;
+        mk_test_switch("nvc_mock_screens", &mock_word, mock_changed);
     }
     if (nvc_mock_at("modeset")) { DFAIL("display: mock: injected failure at stage modeset"); goto done; }
     mock_timing(&out->shown, w, h);
@@ -1009,6 +1094,26 @@ int nvc_mock_display_start(nvc_display *out)
     mock_head_on(hs, w, h, pitch, out->shown.mhz);
     modes_tell(&out->mode, w, h, &out->shown);
     if (mk_boot_arg("nvc_mock_edid", 0)) mock_edid(out, (NvU32)mk_boot_arg("nvc_mock_edid", 0), 0);
+    hs->surf_align = 256;
+    if (mock_swap() && !(mock_screens & 1)) {           /* nobody there: as display_start */
+        mock_timing(&out->shown, 1920, 1080);
+        modes_tell(&out->mode, 1920, 1080, &out->shown);
+        hs->mock_lit = out->shown;
+        hs->surf_w = 1920; hs->surf_h = 1080; hs->surf_pitch = pitch = 1920 * 4;
+        hs->dark = out->dark = 1;
+        mock_head_off(hs);
+        DLOG("display: mock: no monitor: 1920x1080 for nobody until one comes");
+    } else if (mock_kind_of(hs)) {
+        hs->dark = 1;
+        if (mock_swap_look(hs, out, 1, 0)) {
+            hs->surf_w = out->mode.width; hs->surf_h = out->mode.height; hs->surf_pitch = pitch = hs->surf_w * 4u;
+            hs->mock_lit = out->shown;
+            hs->lit_sum = hs->next_sum;
+            mock_head_on(hs, hs->surf_w, hs->surf_h, pitch, out->shown.mhz);
+        }
+        hs->dark = 0;
+    }
+    if (mock_swap()) mk_picture_on(hs->mock_va, pitch, hs->surf_w, hs->surf_h, NULL);
     out->va = hs->mock_va;
     out->pitch = pitch;
     out->size = size;
@@ -1577,10 +1682,10 @@ int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz)
     NvU32 n = PLUG_MAX, i, which;
     int at, gone, to, asked, rc = 0;
 
-    if (!plug_lock || (hs->mock_va && heads_n < 2) || !(dyn = mk_alloc(sizeof(*dyn)))) return 0;
+    if (!plug_lock || (hs->mock_va && heads_n < 2 && !mock_swap()) || !(dyn = mk_alloc(sizeof(*dyn)))) return 0;
     mk_memset(out, 0, sizeof(*out));
     if (!plug_take()) { mk_free(dyn, sizeof(*dyn)); return 0; }
-    if (nvc_mock()) { rc = !plug_over && head < heads_n && heads_n > 1 ? mock_look(hs, out, any_size) : 0; goto out; }
+    if (nvc_mock()) { rc = !plug_over && head < heads_n && (heads_n > 1 || mock_swap()) ? mock_look(hs, out, any_size, keep_mhz) : 0; goto out; }
     hs->next_ok = 0;
     if (plug_over || !kdev || (!hs->ksurf && hs == heads) || hs >= heads + heads_n || nvc_card_given_up() || !kapi.getDisplays(kdev, &n, displays)) goto out;
     which = __sync_lock_test_and_set(&plug_which, 0);           /* before the questions: what comes meanwhile is for the next look */
@@ -1765,6 +1870,19 @@ int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d)
         nvc_timing t = hs->mock_lit;
         /* after a change of size: what is lit, then the monitor's own */
         modes_add(l, d->mode.width, d->mode.height, &d->shown, 0, d->shown.mhz);
+        if (mock_kind_of(hs)) {
+            const int scaled = d->shown.h != d->mode.width || d->shown.v != d->mode.height;
+            for (i = 0; !hs->dark; i++) {
+                NvBool valid = NV_FALSE, preferred = NV_FALSE;
+                if (mock_get_mode(NULL, 1 + 16 * mock_kind_of(hs) + (NvU32)head, i, &mode, &valid, &preferred) <= 0) break;
+                t = timing_of(&mode.timings);
+                if (scaled && t.h == d->shown.h && t.v == d->shown.v) modes_add(l, d->mode.width, d->mode.height, &t, 0, d->shown.mhz);
+                if (plug_pitch(t.h, t.v, hs->surf_align, hs->surf_cap)) modes_add(l, t.h, t.v, &t, preferred, d->shown.mhz);
+            }
+            modes_number(l);
+            for (i = 0; i < l->n; i++) l->m[i].pitch = plug_pitch(l->m[i].w, l->m[i].h, hs->surf_align, hs->surf_cap);
+            return (int)l->n;
+        }
         if (t.h != d->mode.width || t.v != d->mode.height) modes_add(l, t.h, t.v, &t, 1, d->shown.mhz);
         for (i = 0; mk_boot_arg("nvc_mock_modes", 0) && i < sizeof(more) / sizeof(more[0]); i++) {
             t.mhz = more[i];
@@ -1862,6 +1980,11 @@ static void set_thread(void *arg)
         if (mk_boot_arg("nvc_mock_nomode", 0) == mhz / 1000) { DLOG("display: mock: no to %u mHz", mhz); goto tell; }
         if (heads_n > 1 && (hs->dark || hs->plug.gone)) { DLOG("display: mock: no monitor on screen %d: no other mode", (int)(hs - heads)); goto tell; }
         hs->surf_w = want->w; hs->surf_h = want->h;
+        if (mock_kind_of(hs)) {
+            hs->surf_pitch = d->pitch = want->pitch;
+            if (own_size) plug_remember(choices, hs->lit_sum, want->w, want->h, mhz, &choices_used);
+            if (hs == heads) mk_picture_on(hs->mock_va, hs->surf_pitch, want->w, want->h, NULL);
+        }
         d->shown = want->t;
         modes_tell(&d->mode, want->w, want->h, &d->shown);
         mock_head_on(hs, want->w, want->h, hs->surf_pitch, mhz);
