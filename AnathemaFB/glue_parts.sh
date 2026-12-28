@@ -15,3 +15,7 @@ for f in showToAccelerator irqFilter mirrorLook flipTick pullLeft monitorBack sw
 done
 grep 'struct IrqClient {\|typedef FBIrqClient\|IrqClient irqClient\[2\];' AnathemaFB.cpp > "$1/fb_client.inc"
 [ -s "$1/fb_client.inc" ] || { echo "glue_parts: no irqClient in AnathemaFB.cpp"; exit 1; }
+# who lets the machine sleep: the rule, and that both the kernel and the start-up job are told by it
+grep '^	bool \(restoresPicture\|hd4600Wakes\)()' AnathemaFB.cpp > "$1/fb_sleep.inc" || { echo "glue_parts: no restoresPicture in AnathemaFB.cpp"; exit 1; }
+[ "$(grep -c 'registerPowerDriver(this, restoresPicture() ? canSleep : keepsAwake, 3);\|"AnathemaSystemSleep", restoresPicture() ? kOSBooleanTrue : kOSBooleanFalse' AnathemaFB.cpp)" = 2 ] ||
+	{ echo "glue_parts: the sleep rule isn't what the kernel and the start-up job are told"; exit 1; }
