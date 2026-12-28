@@ -9,6 +9,8 @@ export J=${J:-4} F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefin
  -Wall -Wno-pointer-sign -Wno-unused-function -Wno-unused-variable -Wno-unused-but-set-variable -Wno-unused-const-variable -Wno-address-of-packed-member
  -Wno-gnu-variable-sized-type-not-at-end -Wno-missing-braces -Wno-initializer-overrides"
 N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/rtw88_80211.h -Isrc/rtw88/include -Isrc/rtw89/include"
+# (an object is kept while neither its source nor any header is newer)
+export HN=$(ls -t src/rtw88/*.h src/rtw88/*/*.h src/rtw89/*.h src/rtw89/*/*.h include/*.h test/rtw89/*.h test/host/*.h 2>/dev/null | head -n 1)
 {
 	for f in src/rtw88/linux/*.c src/rtw88/rtw88_card.c; do echo "$(basename $f .c) $Z -c $f"; done
 	echo "rtw88_mac $Z -DRTW88_EXTRA_C -c src/rtw88/rtw88_mac.c"
@@ -16,7 +18,7 @@ N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/
 	echo "os_host $N -c test/rtw89/os_host.c"
 	echo "test_card $N -c test/rtw88/test_card.c"
 	echo "unset -c test/host/unset.c"
-} | xargs -P "${J:-4}" -L 1 sh -c 'o=$O/$0.o; for s; do :; done; [ "$o" -nt "$s" ] && [ "$0" != test_card ] || nice -n 39 clang $F "$@" -o "$o"'
+} | xargs -P "${J:-4}" -L 1 sh -c 'o=$O/$0.o; for s; do :; done; [ "$o" -nt "$s" ] && [ "$o" -nt "$HN" ] && [ "$0" != test_card ] || nice -n 39 clang $F "$@" -o "$o"'
 nice -n 39 clang -fsanitize=address,undefined "$O"/*.o -lpthread -Wl,--wrap=ieee80211_stop_queue -o "$O/test_card"
 mkdir -p "$O/odd"; nice -n 39 clang $F $N -c test/rtw88/test_odd.c -o "$O/odd/test_odd.o"; objs=(); for f in "$O"/*.o; do [ "$f" = "$O/test_card.o" ] || objs+=("$f"); done
 export OL="-lpthread -Wl,--wrap=ieee80211_stop_queue -Wl,--wrap=r88_rtw_os_alloc"

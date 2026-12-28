@@ -161,13 +161,14 @@ const char *host_fw_dir;
 int rtw_os_firmware(const char *name, const uint8_t **p, size_t *n)
 {
 	char path[1024];
-	const char *b = strrchr(name, '/');
+	/* what the kext strips, and no more (rtw89_xnu.cpp): another folder is not found there either */
+	const char *b = strncmp(name, "rtw89/", 6) ? name : name + 6;
 	FILE *f;
 	long len;
 	uint8_t *d;
-	if (!host_fw_dir)
+	if (!host_fw_dir || strchr(b, '/'))
 		return -1;
-	snprintf(path, sizeof path, "%s/%s", host_fw_dir, b ? b + 1 : name);
+	snprintf(path, sizeof path, "%s/%s", host_fw_dir, b);
 	if (!(f = fopen(path, "rb")))
 		return -1;
 	fseek(f, 0, SEEK_END);
