@@ -4,7 +4,7 @@
 checked by SHA-256 (never committed, never in the repo).
 
 The files are AMD's, under LICENSE.amdgpu (redistributable in binary form with that notice), which is written next
-to them. build.py embeds them only when FIRMWARE points at OUT_DIR; without it the kext has no firmware (QEMU tests).
+to them. A file that is there already with the right hash is kept. build.py embeds them only when FIRMWARE points at OUT_DIR; without it the kext has no firmware (QEMU tests).
 
 usage: fetch_firmware.py OUT_DIR [krackan,strix,raven,raven2,picasso,renoir,green_sardine]   (default krackan) writes OUT_DIR/amdgpu/<name>.bin and OUT_DIR/LICENSE.amdgpu
        then: FIRMWARE=OUT_DIR RADEON_CHIPS=<same list> build.py OUT
@@ -119,6 +119,20 @@ def get(path):
             time.sleep(wait)
 
 
+def have(path, want=None):
+    """is the file there from an earlier run, whole (want: its hash)? A second build then needs no server"""
+    try:
+        data = open(path, "rb").read()
+    except OSError:
+        return False
+    return hashlib.sha256(data).hexdigest() == want if want else b"Advanced Micro Devices" in data
+
+
+def put(path, data):
+    open(path + ".part", "wb").write(data)
+    os.replace(path + ".part", path)
+
+
 def main():
     if len(sys.argv) not in (2, 3):
         sys.exit(__doc__)
@@ -131,12 +145,16 @@ def main():
         FILES.update(SETS[c])
     os.makedirs(os.path.join(out, "amdgpu"), exist_ok=True)
     for n, want in FILES.items():
+        path = os.path.join(out, "amdgpu", n + ".bin")
+        if have(path, want):
+            continue
         data = get(f"amdgpu/{n}.bin")
         h = hashlib.sha256(data).hexdigest()
         if h != want:
             sys.exit(f"amdgpu/{n}.bin: sha256 {h}, expected {want}")
-        open(os.path.join(out, "amdgpu", n + ".bin"), "wb").write(data)
-    open(os.path.join(out, "LICENSE.amdgpu"), "wb").write(get("LICENSES/LICENSE.amdgpu"))
+        put(path, data)
+    if not have(os.path.join(out, "LICENSE.amdgpu")):
+        put(os.path.join(out, "LICENSE.amdgpu"), get("LICENSES/LICENSE.amdgpu"))
     print(f"{len(FILES)} files from linux-firmware {TAG} in {out}/amdgpu (AMD, LICENSE.amdgpu): do not commit")
 
 
