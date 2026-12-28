@@ -21,6 +21,16 @@ static u64 cmd_at[256];
 static struct { bool on; u8 mac[6], key[16]; u16 off; bool has_key; } nodes[16]; static bool rated[16], powered, rxon_five; static u32 rxon_filter; static u16 rxon_chan;
 static struct { u8 done[256], tries[256]; } aggr_of[20]; static u8 wptr[20];
 static u32 rx_at, ict_at;
+/* the list of attempts each station was given. WEAK: how far the access point hears: 1 only the oldest rates (1 to 11 Mbit/s), 2 everything but 802.11n. The list is walked
+ * from its first entry to its last, a frame of an aggregate alone from the first old rate on (as if_iwn.c of OpenBSD fills it too; what the real firmware does there is not known) */
+static struct iwn_cmd_link_quality lists[16]; static u32 weak, on_air[3];	/* ON_AIR: attempts with 802.11n, with 6 to 54, with 1 to 11 */
+static u8 entry_flags(u32 id, u32 try) { return lists[id & 15].retry[try < 15 ? try : 15].rflags; }
+static bool ap_hears(u8 rflags)
+{
+	const u32 kind = rflags & IWN_RFLAG_MCS ? 0 : rflags & IWN_RFLAG_CCK ? 2 : 1;
+	on_air[kind]++;
+	return !weak || kind == 2 || (weak == 2 && kind);
+}
 static struct { u8 type, qid, idx; u16 n; u8 d[560]; } owed_notes[64]; static u32 nnotes;
 static struct { bool on, abort; u32 n, at, active; u64 until, home; u16 chan[64], ms[64]; u8 essids, probe[600]; u32 probe_n; struct { u8 n, d[32]; } name[20]; } scan;
 #define now_turns() __atomic_load_n(&turns, __ATOMIC_ACQUIRE)
@@ -154,12 +164,14 @@ static void card_aggregate(int q)
 		const u8 *f = sent[k].d; const u16 sn = get_unaligned_le16(f + 22) >> 4;
 		if ((f[0] & 0x8c) != 0x88 || (f[24] & 15) != tid || (sn & 255) != i) FAULT("place %u of queue %d has number %u, tid %u", i, q, sn, f[24] & 15);
 		if (!any) first = (u16)(sn - (u8)(i - from)) & 0xfff;
+		const u8 with = entry_flags(IWN_ID_BSS, aggr_of[q].tries[i]);
+		if (weak && n && !(with & IWN_RFLAG_MCS)) break;
 		any = true; at[n] = i; status[n++] = 1;
 		if (aggr_of[q].tries[i]++ > tries) tries = aggr_of[q].tries[i];
 		in_aggregate = true;
-		if (ap_takes(f, sent[k].len, sent[k].key)) { taken++; aggr_of[q].done[i] = 1; }
+		if (ap_hears(with) && ap_takes(f, sent[k].len, sent[k].key)) { taken++; aggr_of[q].done[i] = 1; }
 		in_aggregate = false;
-		if (aggr_of[q].tries[i] > 12 && n == 1) break;			/* the last tries it makes alone, as a whole */
+		if ((aggr_of[q].tries[i] > 12 || (weak && !(with & IWN_RFLAG_MCS))) && n == 1) break;	/* the last tries it makes alone, as a whole */
 	}
 	if (!n) { S_(0x68 + 4 * q) = wptr[q]; return; }
 	if (n == 1 && !taken && aggr_of[q].tries[at[0]] > 16) aggr_of[q].done[at[0]] = gave_up = true, t->skipped++;
@@ -188,9 +200,10 @@ static void card_tx(void)							/* one frame, or an aggregate, of the highest qu
 	if (!(tx = frame_of(q, i, &k))) return;
 	bool ok = false; u32 tries = 0;						/* it tries again by itself, each time the same number */
 	u8 f[2400]; memcpy(f, sent[k].d, sent[k].len);
-	for (; tries <= tx->data_ntries && !ok; tries++) { ok = ap_takes(f, sent[k].len, sent[k].key); f[1] |= 8; }
+	for (; tries <= tx->data_ntries && !ok; tries++) { ok = ap_hears(tx->flags & IWN_TX_LINKQ ? entry_flags(tx->id, tx->linkq + tries) : tx->rflags) && ap_takes(f, sent[k].len, sent[k].key); f[1] |= 8; }
 	status = ok ? 1 : 0x83;
-	tx_report(q, i, 1, &status, 0, tries - 1, tx->flags & IWN_TX_LINKQ ? 0xd : tx->plcp, tx->flags & IWN_TX_LINKQ ? 1 << 6 : tx->rflags);
+	if (weak && tx->flags & IWN_TX_LINKQ) tx_report(q, i, 1, &status, 0, tries - 1, lists[tx->id].retry[tries - 1].plcp, lists[tx->id].retry[tries - 1].rflags);
+	else tx_report(q, i, 1, &status, 0, tries - 1, tx->flags & IWN_TX_LINKQ ? 0xd : tx->plcp, tx->flags & IWN_TX_LINKQ ? 1 << 6 : tx->rflags);
 }
 
 /* ---- commands ---- */
@@ -269,7 +282,10 @@ static void card_command(void)
 		if (rxon_five != (r->chan > 14)) FAULT("channel %u in the wrong band", r->chan);
 		break; }
 	case IWN_CMD_TXPOWER_DBM: powered = true; break;
-	case IWN_CMD_LINK_QUALITY: if (p[0] > 15 || !nodes[p[0] & 15].on) FAULT("rates for station %u, which it doesn't know", p[0]); else rated[p[0]] = true; break;
+	case IWN_CMD_LINK_QUALITY: if (p[0] > 15 || !nodes[p[0] & 15].on) { FAULT("rates for station %u, which it doesn't know", p[0]); break; }
+		rated[p[0]] = true; memcpy(&lists[p[0]], p, sizeof lists[0]);
+		for (u32 i = 0; i < 16; i++) if (!(entry_flags(p[0], i) & (3 << 6)) || (rxon_five && entry_flags(p[0], i) & IWN_RFLAG_CCK)) FAULT("attempt %u of station %u: flags %02x on channel %u", i, p[0], entry_flags(p[0], i), rxon_chan);
+		break;
 	case IWN_CMD_ADD_NODE: {
 		const struct iwn_node_info *a = (const void *)p; const u8 id = a->id & 15;
 		if (n != sizeof *a || a->id > 15 || (!(a->control & 1) && nodes[id].on) || ((a->control & 1) && !nodes[id].on)) FAULT("station %u: %s", a->id, a->control & 1 ? "changed but not there" : "there twice");
