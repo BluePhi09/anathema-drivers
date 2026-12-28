@@ -35,22 +35,35 @@ template <typename Send, typename Next, typename Keep> static inline bool ps2_ac
 struct PS2Keyboard {
     uint8_t modifiers;
     uint8_t keys[6];
-    uint8_t consumer;   /* bit 0 mute, 1 volume down, 2 volume up */
+    uint16_t consumer;  /* what ps2_consumer[] lists, a bit each */
     uint8_t prefix;     /* 0xe0 seen */
     uint8_t skip;       /* bytes left of the pause key sequence */
 };
 
-enum { PS2_NOTHING = 0, PS2_KEYS = 1, PS2_CONSUMER = 2 };
+enum { PS2_NOTHING = 0, PS2_KEYS = 1, PS2_CONSUMER = 2, PS2_PLUGGED = 4 /* a keyboard that has just got power */ };
 
 /* scancode set 1 (the controller's translation of set 2) to keyboard page usages */
-static const uint8_t ps2_usage[0x59] = {
+static const uint8_t ps2_usage[0x80] = {
     0,    0x29, 0x1e, 0x1f, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x2d, 0x2e, 0x2a, 0x2b, /* 00 */
     0x14, 0x1a, 0x08, 0x15, 0x17, 0x1c, 0x18, 0x0c, 0x12, 0x13, 0x2f, 0x30, 0x28, 0xe0, 0x04, 0x16, /* 10 */
     0x07, 0x09, 0x0a, 0x0b, 0x0d, 0x0e, 0x0f, 0x33, 0x34, 0x35, 0xe1, 0x31, 0x1d, 0x1b, 0x06, 0x19, /* 20 */
     0x05, 0x11, 0x10, 0x36, 0x37, 0x38, 0xe5, 0x55, 0xe2, 0x2c, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e, /* 30 */
     0x3f, 0x40, 0x41, 0x42, 0x43, 0x53, 0x47, 0x5f, 0x60, 0x61, 0x56, 0x5c, 0x5d, 0x5e, 0x57, 0x59, /* 40 */
-    0x5a, 0x5b, 0x62, 0x63, 0,    0,    0x64, 0x44, 0x45,                                           /* 50 */
+    0x5a, 0x5b, 0x62, 0x63, 0,    0,    0x64, 0x44, 0x45, 0x67, 0,    0,    0,    0,    0,    0,    /* 50: 59 keypad = */
+    0,    0,    0,    0,    0x68, 0x69, 0x6a, 0x6b, 0x6c, 0x6d, 0x6e, 0x6f, 0x70, 0x71, 0x72, 0,    /* 60: F13 to F23 */
+    0x88, 0,    0,    0x87, 0,    0,    0x73, 0,    0,    0x8a, 0,    0x8b, 0,    0x89, 0x85, 0,    /* 70: F24, and the keys only Japanese and Brazilian keyboards have */
 };
+
+/* the keys of the consumer page: e0 and this code, usage. Their place here is their bit in the report */
+static const struct { uint8_t code, usage; } ps2_consumer[] = {
+    {0x20, 0xe2}, {0x2e, 0xea}, {0x30, 0xe9},                   /* mute, volume down, up */
+    {0x22, 0xcd}, {0x24, 0xb7}, {0x19, 0xb5}, {0x10, 0xb6},     /* play or pause, stop, next, previous */
+    {0x5e, 0x30}, {0x5f, 0x32},                                 /* power, sleep */
+};
+/* Power and Sleep, as bits. macOS 27.3 (loginwindow) takes less than 350 ms for a mistake and more than 1500 ms for the
+   wish to be asked; a tap on a key made for it is neither, so it looks at least this long */
+enum { PS2_HELD_KEYS = 3 << 7, PS2_HELD_MS = 750 };
+enum { PS2_CONSUMER_KEYS = sizeof(ps2_consumer) / sizeof(ps2_consumer[0]) };
 
 static inline uint8_t ps2_usage_e0(uint8_t c) {
     switch (c) {
@@ -75,20 +88,22 @@ static inline int ps2_key_byte(PS2Keyboard *k, uint8_t b) {
     if (b == 0xaa && !e0 && !(k->modifiers & 2)) {
         uint8_t held = k->modifiers;
         for (uint8_t &key : k->keys) { held |= key; key = 0; }
+        const int consumer = k->consumer ? PS2_CONSUMER : 0;
         k->modifiers = 0;
-        return held ? PS2_KEYS : PS2_NOTHING;
+        k->consumer = 0;
+        return PS2_PLUGGED | (held ? PS2_KEYS : 0) | consumer;
     }
     uint8_t code = b & 0x7f;
     int down = !(b & 0x80);
     if (e0) {
-        uint8_t bit = code == 0x20 ? 1 : code == 0x2e ? 2 : code == 0x30 ? 4 : 0;
-        if (bit) {
-            uint8_t before = k->consumer;
+        for (int i = 0; i < PS2_CONSUMER_KEYS; i++) {
+            if (ps2_consumer[i].code != code) continue;
+            const uint16_t before = k->consumer, bit = (uint16_t)(1 << i);
             k->consumer = down ? (before | bit) : (before & ~bit);
             return before != k->consumer ? PS2_CONSUMER : PS2_NOTHING;
         }
     }
-    uint8_t u = e0 ? ps2_usage_e0(code) : (code < sizeof(ps2_usage) ? ps2_usage[code] : 0);
+    uint8_t u = e0 ? ps2_usage_e0(code) : ps2_usage[code];
     if (!u) return PS2_NOTHING;
     if (u >= 0xe0) {
         uint8_t before = k->modifiers, bit = (uint8_t)(1 << (u - 0xe0));
