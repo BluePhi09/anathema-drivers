@@ -93,6 +93,10 @@ clang++ -std=gnu++17 $CF test/host/test_fake_wpa2.cpp -o "$t/test_fake_wpa2"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_8265.cpp $O -o "$t/test_8265"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_8265"
+# the 7260, 3160 and 7265 on the same card's 7000 side
+clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
+	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_7260.cpp $O -o "$t/test_7260"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_7260"
 # the kit for the first real 8265
 sh test/test_kit.sh
 # the tester report: no names, no addresses
@@ -223,6 +227,8 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_intel_faults"
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/iwl test/host/test_country.cpp $OI -o "$t/test_country"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_country"
 OBJS=$OI INC=$t/rekey bash test/mutants_bz.sh
+# the 7000 family: power, firmware, commands held awake, NVM, scan
+OBJS=$OI bash test/mutants_7000.sh
 # every byte that a card is given has been written by somebody
 bash test/unset.sh
 # both front ends match the same cards, each Intel one has a row
