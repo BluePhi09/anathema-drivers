@@ -373,6 +373,8 @@ xkpi_ring_restart(struct amdgpu_ring *ring, u32 pasid)
 
 /* Called with the hung ring's scheduler stopped and its job, bad, off the list. 0: the block works again, the guilty program's jobs have ended with
  * an error, those of others go on or say that they are lost. Time-outs run one at a time (reset_domain->wq), so this does, too. */
+int xkpi_block_resets;
+
 int
 xkpi_block_reset(struct amdgpu_device *adev, struct amdgpu_job *bad, u32 pasid)
 {
@@ -399,6 +401,7 @@ xkpi_block_reset(struct amdgpu_device *adev, struct amdgpu_job *bad, u32 pasid)
 	atomic_set(&adev->reset_domain->in_gpu_reset, 1);	/* the queues' descriptors come from their copies then (gfx_v9_0_kiq_init_queue) */
 	ret = registers(adev, gfx);
 	atomic_set(&adev->reset_domain->in_gpu_reset, 0);
+	xkpi_block_resets++;					/* one at a time: kiq_lock */
 	atomic_inc(&adev->gpu_reset_counter);			/* every address space is set up anew at its next job */
 	for (i = 0; i < 16; i++)
 		amdgpu_gmc_flush_gpu_tlb(adev, i, AMDGPU_GFXHUB(0), 0);

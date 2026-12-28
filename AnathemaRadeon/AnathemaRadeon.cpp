@@ -28,6 +28,7 @@ int xb_guarded_call(int (*fn)(void *), void *arg, int *aborted);
 int xb_copyin(const void *uaddr, void *kaddr, size_t len);
 int xb_copyout(const void *kaddr, void *uaddr, size_t len);
 // xkpi_gate.c: 0 or a positive errno
+int xkpi_apps_use(uint64_t *v);	// xkpi_apps.c: eight numbers
 int xkpi_gate_open(int pid, int system, void **out);
 void xkpi_gate_close(void *cookie);
 int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
@@ -151,11 +152,26 @@ public:
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
 	    IOUserClient **handler) override;
 	void info(anradeon_info *i);
+	bool serializeProperties(OSSerialize *s) const override;
 	using IOService::callPlatformFunction;
 	IOReturn callPlatformFunction(const OSSymbol *name, bool wait, void *p1, void *p2, void *p3, void *p4) override;
 };
 
 OSDefineMetaClassAndStructors(AnathemaRadeon, IOService)
+
+// Counted at the moment somebody reads the registry (ioreg), so that a report shows what is held and what was stopped
+bool
+AnathemaRadeon::serializeProperties(OSSerialize *s) const
+{
+	uint64_t v[8];
+	char t[256];
+
+	xkpi_apps_use(v);
+	snprintf(t, sizeof(t), "programs %llu, %llu KB; system %llu, %llu KB; closed with memory left %llu; jobs ended: left behind %llu, "
+	    "hung %llu; resets %llu", v[0], v[1] >> 10, v[2], v[3] >> 10, v[4], v[5], v[6], v[7]);
+	const_cast<AnathemaRadeon *>(this)->setProperty("AnathemaRadeonUse", t);
+	return IOService::serializeProperties(s);
+}
 
 IOService *
 AnathemaRadeon::probe(IOService *provider, SInt32 *score)

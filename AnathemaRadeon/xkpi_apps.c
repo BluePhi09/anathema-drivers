@@ -11,6 +11,8 @@ LIST_HEAD(xkpi_apps);		/* and calls, owned, the totals: all under the lock */
 DEFINE_SPINLOCK(xkpi_apps_lock);
 static LIST_HEAD(calls);
 static uint64_t apps_bytes;	/* of all that aren't system */
+static uint64_t system_bytes;	/* of those that are */
+static int held;		/* closed connections whose buffers somebody still has */
 
 /* ---- who has how much ---- */
 
@@ -64,6 +66,8 @@ charge(uint64_t bytes, struct xkpi_app **app)
 		a->bytes += bytes;
 		if (!a->system)
 			apps_bytes += bytes;
+		else
+			system_bytes += bytes;
 		a->refs++;
 	}
 	spin_unlock_irqrestore(&xkpi_apps_lock, f);
@@ -81,8 +85,11 @@ discharge(struct xkpi_app *a, uint64_t bytes)
 	a->bytes -= bytes;
 	if (!a->system)
 		apps_bytes -= bytes;
+	else
+		system_bytes -= bytes;
 	unref(a);
-	last = a->refs == 0;
+	last = a->refs == 0;	/* only after xkpi_app_gone: the connection itself is a reference */
+	held -= last;
 	spin_unlock_irqrestore(&xkpi_apps_lock, f);
 	if (last)
 		kfree(a);
@@ -306,7 +313,29 @@ xkpi_app_gone(struct xkpi_app *a)
 	list_del(&a->link);
 	unref(a);
 	last = a->refs == 0;
+	held += !last;
 	spin_unlock_irqrestore(&xkpi_apps_lock, f);
 	if (last)
 		kfree(a);
+}
+
+/* Totals for the registry (AnathemaRadeon.cpp), no program by name: what doesn't go back when programs quit is a leak */
+int
+xkpi_apps_use(uint64_t *v)
+{
+	struct xkpi_app *a;
+	unsigned long f;
+
+	memset(v, 0, XKPI_USE * sizeof(*v));
+	spin_lock_irqsave(&xkpi_apps_lock, f);
+	list_for_each_entry(a, &xkpi_apps, link)
+		v[a->system ? 2 : 0]++;
+	v[1] = apps_bytes;
+	v[3] = system_bytes;
+	v[4] = held;
+	spin_unlock_irqrestore(&xkpi_apps_lock, f);
+	v[5] = READ_ONCE(xkpi_ended_left);
+	v[6] = READ_ONCE(xkpi_ended_hung);
+	v[7] = READ_ONCE(xkpi_block_resets);
+	return (XKPI_USE);
 }
