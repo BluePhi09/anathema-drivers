@@ -296,7 +296,7 @@ void svgaRefresh(FBHW *h, bool *sent)
 	if (s->card.up && !s->watching) {
 		const uint64_t t0 = mach_absolute_time();
 		SvgaRect r[16] = {{0, 0, s->card.width, s->card.height}};
-		const uint32_t n = s->shadow ? svgaChanged(s->vram, s->card.stride, s->shadow, s->card.width, s->card.height, r, 16) : 1;
+		const uint32_t n = s->shadow ? svgaLook(s->vram, s->card.stride, s->shadow, s->card.width, s->card.height, r, 16, [](uint32_t) {}) : 1;
 		bool ok = true;
 		for (uint32_t i = 0; i < n && ok; i++) { ok = s->card.update(r[i]); s->st.rects++; s->st.pixels += (uint64_t)r[i].w * r[i].h; }
 		if (n && ok) { s->card.kick(); s->st.frames++; *sent = true; }

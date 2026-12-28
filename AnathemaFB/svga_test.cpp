@@ -185,6 +185,28 @@ int main(int argc, char **argv)
 	  CHECK(s.probe() && !c.reg[kSvgaRegEnable] && s.setMode(1234, 777) && c.reg[kSvgaRegEnable] && !s.watch(true));
 	  uint32_t px[1] = {1}; CHECK(!s.cursor(px, 1, 1, 0, 0) && s.update({1233, 776, 1, 1}) && !s.update({1234, 0, 1, 1}) && !s.update({0, 777, 1, 1}));
 	  CHECK(!s.update({1, 0, 0xffffffffu, 1}) && !s.update({0, 1, 1, 0xffffffffu}) && !s.update({0, 0, 0, 1})); }
+	{ // macOS still draws while the picture is compared: what the card is told must be one picture, not strips of two
+	  const uint32_t w = 320, h = 200; long quiet = 0;
+	  for (int i = 0; i < 3000; i++) {
+		std::vector<uint32_t> old(w * h, 5), next(old), fb, shadow, card;
+		const uint32_t x = rand() % 200, y0 = rand() % 100, y1 = y0 + 40 + rand() % 60;       // a window that moved
+		for (uint32_t y = y0; y < y1; y++) for (uint32_t c = 0; c < 100; c++) { old[y * w + x + c] = 100 + c; next[y * w + x + 8 + c] = 100 + c; }
+		fb = card = shadow = old;
+		uint32_t left = y1;                                                            // drawn from below, so each pass has seen the old rows above; 8 rows or more at a time
+		auto draw = [&](uint32_t rows) { const uint32_t to = rows + 8 + y0 >= left ? y0 : left - rows; memcpy(&fb[to * w], &next[to * w], (left - to) * w * 4ull); left = to; };
+		draw(8 + rand() % 40);
+		uint32_t passes = 0, stages = 1 + rand() % 3; SvgaRect r[16];
+		const uint32_t n = svgaLook((uint8_t *)fb.data(), w * 4, shadow.data(), w, h, r, 16, [&](uint32_t k) { CHECK(k == ++passes); if (k == stages) draw(h); else if (k < stages) draw(8); });
+		for (uint32_t j = 0; j < n; j++) { CHECK(r[j].x + r[j].w <= w && r[j].y + r[j].h <= h); for (uint32_t y = r[j].y; y < r[j].y + r[j].h; y++) memcpy(&card[y * w + r[j].x], &fb[y * w + r[j].x], r[j].w * 4ull); }
+		CHECK(left == y0 && shadow == fb && card == fb && passes <= 3);
+		quiet += passes == 1;
+		CHECK(svgaLook((uint8_t *)fb.data(), w * 4, shadow.data(), w, h, r, 16, [&](uint32_t) { CHECK(!"nothing new, looked at twice"); }) == 0);
+	  }
+	  CHECK(quiet > 100);
+	  std::vector<uint32_t> fb(w * h), shadow(w * h, 1); SvgaRect r[4]; uint32_t passes = 0;       // a program that never stops
+	  CHECK(svgaLook((uint8_t *)fb.data(), w * 4, shadow.data(), w, h, r, 4, [&](uint32_t) { passes++; for (auto &v : fb) v++; }) > 0 && passes == 3);
+	  SvgaRect o[2]; uint32_t n = 0; for (uint32_t i = 0; i < 5; i++) n = svgaAdd(o, n, 2, { i * 10, i * 10, 2, 2 });   // no room left: the last one grows
+	  CHECK(n == 2 && o[0].w == 2 && o[1].x == 10 && o[1].y == 10 && o[1].w == 32 && o[1].h == 32); }
 	// a card that answers anything: whatever is accepted stays inside the picture memory and the ring
 	Liar::run();
 	printf("svga: ok\n");
