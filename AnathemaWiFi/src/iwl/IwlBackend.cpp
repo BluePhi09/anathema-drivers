@@ -472,8 +472,8 @@ public:
 #endif
 	void setBit(uint32_t r, uint32_t m) { wr(r, rd(r) | m); }
 	bool poll(uint32_t r, uint32_t mask, uint32_t want, uint32_t us);
-	bool grabNic();
-	void releaseNic();
+	virtual bool grabNic();
+	virtual void releaseNic();
 	virtual bool readRfId();
 	/* where the 8000 family differs from everything newer (gen1/IwlGen8000.inc); these are the newer ones' answers */
 	virtual bool pre9000() const { return false; }  /* an 8 KiB BAR and no MSI-X */
