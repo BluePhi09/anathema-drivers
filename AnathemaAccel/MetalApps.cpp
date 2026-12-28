@@ -20,6 +20,7 @@
 #include <kern/thread_call.h>
 #include "metal_policy.h"
 #include "../shared/intel_desk.h"
+#include "../shared/radeon_desk.h"
 
 class AnathemaMetalApps : public IOAccelerator {
 	OSDeclareDefaultStructors(AnathemaMetalApps)
@@ -53,7 +54,8 @@ static bool toCome()                                    // on any card: a second
 	for (auto &c : gAccel)
 		if (IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, c.pci)) {
 			// in this order: the key is set before the wait ends
-			const bool waits = pci->getProperty(kIntelDeskWait) == kOSBooleanTrue, key = pci->getProperty(kAnaIntelKey) != nullptr;
+			const bool waits = pci->getProperty(kIntelDeskWait) == kOSBooleanTrue || pci->getProperty(kRadeonDeskWait) == kOSBooleanTrue,
+			           key = pci->getProperty(kAnaIntelKey) || pci->getProperty(kRadeonGPUKey);
 			any |= anaAcceleratorToCome(pci->configRead32(kIOPCIConfigVendorID), c.named, c.decided, waits, key);
 			if (waits) lookAgain();         // nobody calls when it is over
 		}

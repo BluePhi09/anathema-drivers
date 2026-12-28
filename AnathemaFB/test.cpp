@@ -30,6 +30,10 @@ int main()
 	assert(fbProbeWay(virtio[0], virtio[1], true, 0) == kFBWayOff);
 	assert(fbProbeWay(virtio[0], virtio[1], true, 4) == kFBWayOff);
 	assert(fbProbeWay(virtio[0], virtio[1], true, 5) == kFBWayArg);
+	// a Radeon laptop's panel: only when somebody asks, and the installer's 5 is nobody asking
+	assert(fbProbeWay(0x1002, 0x1638, false, 0) == kFBWayDefault && fbProbeWay(0x1002, 0x1638, true, 5) == kFBWayDefault && fbProbeWay(0x1002, 0x1638, true, 0) == kFBWayOff);
+	assert(fbFlagsOf(kFBWayDefault, 0x1002, 0x1638, 5) == 1 && fbProbeWay(0x1002, 0x1637, false, 0) == kFBWayOptIn);
+	assert(fbProbeWay(0x1002, 0x1638, true, 1) == kFBWayArg && fbProbeWay(0x1002, 0x1637, true, 5) == kFBWayArg);
 	// VMware's card is a VM's too: taken, also with the anfb=5 every installation writes; its neighbours are not ours
 	assert(fbProbeWay(0x15ad, 0x0405, false, 0) == kFBWayDefault && fbProbeWay(0x15ad, 0x0405, true, 0) == kFBWayOff);
 	assert(fbProbeWay(0x15ad, 0x0405, true, 5) == kFBWayArg && fbFlagsOf(kFBWayDefault, 0x15ad, 0x0405, 0) == 1);
