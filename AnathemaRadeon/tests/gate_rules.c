@@ -32,13 +32,17 @@ main(void)
 		int at = wait[nr][1];
 
 		memset(d, 0xff, sizeof(d));
-		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == now + slice && d[at - 1] == ~0ull && d[at + 1] == ~0ull);
+		if (wait[nr][0] == 0x52)
+			d[1] = XKG_FENCES;	/* fence_count, wait_all */
+		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == now + slice && d[at - 1] == (wait[nr][0] == 0x52 ? XKG_FENCES : ~0ull) && d[at + 1] == ~0ull);
 		d[at] = now + 10;
 		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == now + 10);
 		d[at] = 5;
 		T(xkg_check(CMD(wait[nr][0]), d, sizeof(d), now, slice) && d[at] == 5);
 		T(!xkg_check(CMD(wait[nr][0]), d, at * 8 + 4, now, slice));
 	}
+	d[1] = XKG_FENCES + 1;
+	T(!xkg_check(CMD(0x52), d, 24, now, slice));
 	memset(d, 0, sizeof(d));
 	T(xkg_check(CMD(0x54), d, 32, now, slice));
 	d[3] = 1;	/* what = GET_SYNCOBJ_FD */
