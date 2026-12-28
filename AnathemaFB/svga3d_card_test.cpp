@@ -452,6 +452,13 @@ int main()
 		w.f.silent = false; w.f.slow = 0; w.f.inNap = nullptr; }
 		w.over("a slow card");
 	}
+	for (uint64_t each : { 1, 7 }) {      // a context's command that finds every buffer taken, and none comes back
+		World w; { User u(w.card, w.f, &who1); draws(u, "before the full queue"); CHECK(w.card.done == w.card.sent && !w.card.queued, "quiet before");
+		w.f.each = each; const uint32_t had = w.card.frees; w.card.frees = 0; const uint64_t t0 = w.f.now;
+		const S3Result r = u.c.tell(SVGA_3D_CMD_DX_DEFINE_CONTEXT, SVGA3dCmdDXDefineContext{}); const uint64_t took = w.f.now - t0; w.card.frees = had;
+		CHECK(r == S3_LOST && w.card.lost && took >= S3_WAIT_MS && took <= S3_WAIT_MS + 200, "no buffer, naps of %llu ms: result %d after %llu ms", (unsigned long long)each, (int)r, (unsigned long long)took); }
+		w.over("no buffer");
+	}
 	{	// the machine stood still for a minute in the middle of a wait: the card gets its time all the same
 		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
 		w.f.silent = true; w.f.slow = 1; int k = 0; w.f.inNap = [&] { if (++k == 20) w.f.now += 60000; if (k == 200) w.f.silent = false; };
