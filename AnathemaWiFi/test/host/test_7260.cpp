@@ -308,6 +308,16 @@ static void badNvm()
 	nvmLacks("no channels", [](Fake8265 &h) { memset(&h.nvm[1][0x40], 0, 78); }, "no channels");
 	nvmLacks("no address", [](Fake8265 &h) { memset(&h.nvm[0][0x2a], 0, 6); }, "no MAC address");
 	nvmLacks("an address of ones", [](Fake8265 &h) { memset(&h.nvm[0][0x2a], 0xff, 6); }, "no MAC address");
+	/* every other channel allowed: a table that is off by one gives all the wrong ones */
+	what = "each channel by its own flag";
+	for (int odd = 0; odd < 2; odd++) {
+		static const uint8_t order[39] = { 1,2,3,4,5,6,7,8,9,10,11,12,13,14,36,40,44,48,52,56,60,64,100,104,108,112,116,120,124,128,132,136,140,144,149,153,157,161,165 };
+		std::vector<uint8_t> may;
+		Card c(0); if (!c.b) { T(false, "no backend"); return; }
+		for (int i = 0; i < 39; i++) { c.hw.nvm[1][0x40 + 2 * i] = (i & 1) == odd ? 0x0b : 0; if ((i & 1) == odd) may.push_back(order[i]); }
+		T(!c.b->powerOn() && std::vector<uint8_t>(c.b->chan, c.b->chan + c.b->nChan) == may, "%u channels, not the %zu", c.b->nChan, may.size());
+		c.rules();
+	}
 	what = "a SKU without 5 GHz";
 	Card c(1); if (!c.b) { T(false, "no backend"); return; }
 	c.hw.nvm[1][4] = 1; c.hw.nvm[1][3] = 0x11;      /* and one antenna: the 3160 */
