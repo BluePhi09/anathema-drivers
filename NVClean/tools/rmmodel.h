@@ -62,6 +62,7 @@ static struct chan {
     NvU64 busyUntil;                    /* the one it is at */
     NvU64 ctx, ctxSize;                 /* buffers for being interrupted inside a job: with them others go on meanwhile */
     NvU64 gpfifo;
+    NvU64 errorAt;                      /* model_late_error: its error is written then */
 } chans[NCHAN];
 static NvU64 tokensGiven;              /* bit i: channel slot i has had its token */
 static struct { NvHandle h; int kernel; } clients[4096];       /* never used again */
@@ -86,6 +87,7 @@ int model_solid;        /* 1: jobs that can't be interrupted, buffers or not: on
 int model_next_any;     /* 1: the next one on the card may be anybody's channel, the newest; 0: WindowServer's */
 int model_endless;      /* 1: the next work that starts is a draw that never ends, and nothing else runs until the time limit ends it */
 int model_interleaved, model_limit_ms = 4295;   /* the policy; RM's own limit */
+int model_late_error;   /* so many ms after the time limit has ended a job the channel's error is written: the others' jobs run meanwhile */
 static int stuckChan = -1, firstChan;
 static NvU64 stuckSince;
 static NvU64 modelMs(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (NvU64)t.tv_sec * 1000 + (NvU64)t.tv_nsec / 1000000; }
@@ -506,9 +508,11 @@ static void rm(nvidia_kernel_rmapi_ops_t *o, int kernel)
     case NV04_MAP_MEMORY_DMA: *st = mapDma(o); break;
     case NV04_UNMAP_MEMORY_DMA: {
         int i;
+        NvU64 wide = 0;
+        for (i = 0; i < NOBJ; i++) if (dmas[i].size && dmas[i].client == o->params.unmapMemoryDma.hClient && dmas[i].va == o->params.unmapMemoryDma.dmaOffset) wide = dmas[i].size;
         for (i = 0; i < NCHAN; i++)     /* a channel's buffers go after it */
             CHECK(!chans[i].h || !chans[i].ctx || chans[i].client != o->params.unmapMemoryDma.hClient || o->params.unmapMemoryDma.dmaOffset >= chans[i].ctx + chans[i].ctxSize ||
-                  o->params.unmapMemoryDma.dmaOffset + 0x200000 <= chans[i].ctx);
+                  o->params.unmapMemoryDma.dmaOffset + wide <= chans[i].ctx);
         for (i = 0; i < NOBJ; i++)
             if (dmas[i].size && dmas[i].client == o->params.unmapMemoryDma.hClient && dmas[i].hDma == o->params.unmapMemoryDma.hDma &&
                 dmas[i].va == o->params.unmapMemoryDma.dmaOffset) break;
@@ -526,11 +530,23 @@ void NV_API_CALL nvc_rm_user_op(void *ops) { rm(ops, 0); }
 int model_channels(int level) { int n = 0; for (int i = 0; i < NCHAN; i++) n += chans[i].h && chans[i].level == level; return n; }
 /* one look at the doorbell and at the channels that wait; nonzero if there was something to do */
 int model_bound(void) { int n = 0; for (int i = 0; i < NCHAN; i++) n += chans[i].h && chans[i].ctx; return n; }
+static void limitError(struct chan *s)
+{
+    NvU8 *n = memAt(s->err, 0);
+    s->errorAt = 0;
+    *(NvU32 *)(n + 8) = 109;
+    __atomic_store_n((NvU16 *)(n + 14), 0xffff, __ATOMIC_RELEASE);
+}
 int model_gpu(void)
 {
     NvU32 token = __atomic_exchange_n(&doorbellReg, 0, __ATOMIC_ACQ_REL);
     int waiting = 0, rung = 0;
     for (int i = 0; i < NCHAN; i++) waiting |= __atomic_load_n(&chans[i].waiting, __ATOMIC_RELAXED);
+    if (model_late_error) {
+        model_enter();
+        for (int i = 0; i < NCHAN; i++) if (chans[i].h && chans[i].errorAt && modelMs() >= chans[i].errorAt) limitError(&chans[i]);
+        model_leave();
+    }
     if (!token && !waiting && stuckChan < 0) return 0;
     model_enter();
     /* a draw that never ends has the engine: the limit runs while somebody else wants it, then that channel dies */
@@ -545,9 +561,7 @@ int model_gpu(void)
                     others |= chans[i].get != ((volatile NvU32 *)memAt(chans[i].userd, CHAN_USERD))[USERD_GP_PUT / 4];
             if (!others) stuckSince = modelMs();
             else if (modelMs() - stuckSince >= (NvU64)model_limit_ms) {
-                NvU8 *n = memAt(s->err, 0);
-                *(NvU32 *)(n + 8) = 109;
-                __atomic_store_n((NvU16 *)(n + 14), 0xffff, __ATOMIC_RELEASE);
+                if (model_late_error) s->errorAt = modelMs() + (NvU64)model_late_error; else limitError(s);
                 s->dead = 1;
                 stuckChan = -1;
             }
@@ -606,7 +620,7 @@ int nvc_card_given_up(void) { return model_given_up; }
 /* the card falls off the bus: every register reads as all ones, and no work gets done any more */
 void model_fall_off(void) { __atomic_store_n(&boot0Reg, 0xffffffffu, __ATOMIC_RELEASE); model_hang = 1; }
 /* kms.c is not part of this model: nothing is lit */
-int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size) { (void)hClient; (void)hMem; (void)size; return 0; }
+int nvc_head_memory(int head, uint32_t *hClient, uint32_t *hMem, uint64_t *size) { (void)head; (void)hClient; (void)hMem; (void)size; return 0; }
 NvU32 NV_API_CALL nvc_rm_chan_state(NvHandle hClient, NvHandle hChannel, NvBool ramfc, nvc_chan_state *s)
 {
     struct chan *ch;

@@ -15,6 +15,10 @@ void mk_init(void);
 void mk_maps_init(void);
 uint64_t mk_load_ns(void);              // nanoseconds since the driver loaded
 void trace_init(void);
+// keep.cpp: every line of the kernel's log that is ours, also as the property "NVClean log" of the card's PCI device
+void keep_init(void);
+void keep_card(IOPCIDevice *pci, bool taken);
+void keep_line(const char *stamp, const char *line);
 // When the platform gave the boot screen as the low 32 bits of an address inside BAR1 (bar1 above 4 GB), use the full
 // address from then on.
 void mk_boot_screen_rebase(IOPCIDevice *card, uint64_t bar1, uint64_t size);
@@ -47,6 +51,7 @@ void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 bool screen_wanted(void);       // somebody waits for the framebuffer, or has it (mk.cpp)
 void persist_result(const char *result);
+void persist_not_started(const char *at);       // the start ended before its thread, at this stage (a literal): the record says so
 void persist_restart_reason(const char *why);                       // both for the history line
 void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
 void persist_close(void);

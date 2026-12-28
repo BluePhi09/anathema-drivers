@@ -35,6 +35,8 @@ void IOMemoryDescriptor::unwireUser() {}
 
 /* the card: a copy pushed now is done `late` ms later (0: never), or its channel is lost after `lost` ms */
 static uint64_t pushed, seqs, late, lost;
+static int bosAt;
+static uint64_t boVa;
 extern "C" {
 uint64_t mk_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000ull + t.tv_nsec; }
 uint64_t mk_boot_arg(const char *, uint64_t def) { return def; }
@@ -49,8 +51,8 @@ int nvc_accel_chan_error(nvc_accel_chan *) { return lost && mk_now_ns() - pushed
 int nvc_accel_open(nvc_accel_conn **out) { return -1; }
 void nvc_accel_close(nvc_accel_conn *c) {  }
 int nvc_accel_vm_init(nvc_accel_conn *c, uint64_t kernel_addr, uint64_t kernel_size) { return -1; }
-int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size) { return -1; }
-int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *off) { return -1; }
+int nvc_accel_bo_lit(nvc_accel_conn *c, int, nvc_accel_bo **out, uint64_t *size) { return -1; }
+int nvc_accel_bo_at(nvc_accel_conn *from, uint64_t va, uint64_t size, nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *off) { bosAt++; boVa = va; return -1; }
 int nvc_accel_bo_pages(nvc_accel_conn *c, const uint64_t *phys, uint64_t npages, int cached, nvc_accel_bo **out) { return -1; }
 void nvc_accel_bo_free(nvc_accel_conn *c, nvc_accel_bo *bo) {  }
 int nvc_accel_map(nvc_accel_conn *c, nvc_accel_bo *bo, uint64_t bo_offset, uint64_t va, uint64_t size, uint32_t kind) { return -1; }
@@ -118,6 +120,16 @@ int main()
     card_copy_resize(&c, 32, 8, 128);
     CHECK(c.w == 32 && c.twin[0].sid == 7 && c.twin[0].fresh && unmapped == 2);
     card_copy_resize(nullptr, 1, 1, 4);
+    /* a twin is taken over by another screen's copy: only a surface it has, only from one that works. Here the card's side always says no */
+    static CardCopy a, b;
+    make(&a); make(&b);
+    b.twin[0].sid = 0;
+    CHECK(card_twin_known(&a, 7) && !card_twin_known(&a, 8) && !card_twin_known(&a, 0) && !card_twin_known(&b, 7));
+    a.twin[0].size = 0x3000;                                // as a real one: without a size every share is refused, whatever was asked for
+    CHECK(card_twin_share(&b, &a, 8) == AGPU_EINVAL && card_twin_share(&b, &a, 0) == AGPU_EINVAL && !bosAt);
+    CHECK(card_twin_share(&b, &a, 7) && bosAt == 1 && boVa == kSlotVA && !card_twin_known(&b, 7) && card_twin_known(&a, 7));
+    a.dead = true;
+    CHECK(card_twin_share(&b, &a, 7) == AGPU_EINVAL && bosAt == 1);
     make(&silent);
     CHECK(!once(&silent, 0, 0, &ms) && ms >= 2900 && ms < 6000 && card_copy_dead(&silent));      // a card that never answers: not for ever
     if (!fails) puts("copycheck: ok");

@@ -12,6 +12,7 @@ class CardColours {
     volatile bool over;
     volatile UInt32 watches;        // a thread waits for a black table's time to be up
     unsigned said, most;            // lines in the log
+    int head;
 
     static uint64_t nowUS() { return mk_now_ns() / 1000; }
     void put(const char *why)       // with the lock
@@ -19,17 +20,17 @@ class CardColours {
         const AnaRamp &t = rules->next;
         const bool on = t.active && !left;
         if (!on && !shown) return;
-        const int rc = nvc_display_colours(on ? t.v[0] : nullptr);
+        const int rc = nvc_head_colours(head, on ? t.v[0] : nullptr);
         if (rc >= 0) shown = on;
         if (said < most) {
             said++;
             uint32_t is[2] = {};
-            if (!rc) nvc_display_table(is);
+            if (!rc) nvc_head_table(head, is);
             char took[64];
             if (rc) snprintf(took, sizeof(took), "%s", rc > 0 ? "kept for the next mode set" : "the card did not take it");
             else if (is[0]) snprintf(took, sizeof(took), "request taken, table %08x in place %u", is[1], is[0]);
             else snprintf(took, sizeof(took), "request taken, no table");
-            mk_log("colours: %s: %s, black %04x %04x %04x, white %04x %04x %04x: %s", why, on ? "a table" : "plain", t.v[0][0], t.v[1][0], t.v[2][0],
+            mk_log("colours: screen %d: %s: %s, black %04x %04x %04x, white %04x %04x %04x: %s", head, why, on ? "a table" : "plain", t.v[0][0], t.v[1][0], t.v[2][0],
                    t.v[0][1023], t.v[1][1023], t.v[2][1023], took);
         }
     }
@@ -56,9 +57,10 @@ class CardColours {
 
 public:
     OSObject *fb;
-    bool init(OSObject *o)
+    bool init(OSObject *o, int n)
     {
         fb = o;
+        head = n;
         most = mk_boot_arg("nvc_crc", 0) ? 1000 : 40;
         lock = mk_mutex_alloc();
         rules = (AnaColourRules<AnaRamp> *)IOMallocZero(sizeof(*rules));
@@ -72,7 +74,7 @@ public:
         left = false;
         const bool ok = rules->set(channels, count, width, data, current_task() == kernel_task, nowUS());
         if (ok) { put("macOS"); guard(); }
-        else if (said < most) { said++; mk_log("colours: a table of %u x %u, %u bits refused", channels, count, width); }
+        else if (said < most) { said++; mk_log("colours: screen %d: a table of %u x %u, %u bits refused", head, channels, count, width); }
         mk_mutex_unlock(lock);
         return ok;
     }
@@ -102,7 +104,7 @@ public:
         over = true;
         if (!lock || !rules) return;
         mk_mutex_lock(lock);        // whoever is at it is through
-        if (shown) nvc_display_colours(nullptr);
+        if (shown) nvc_head_colours(head, nullptr);
         shown = false;
         mk_mutex_unlock(lock);
     }

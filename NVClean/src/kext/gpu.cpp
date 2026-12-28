@@ -321,7 +321,7 @@ bool NVCleanGPU::begin(UpFn fn, void *ctx, RecordFn record)
     pci->retain();      // never given back: RM reads the card's config space through it and is not stopped once it runs
     pci->setMemoryEnable(true);
     pci->setBusMasterEnable(true);
-    if (!setUpInterrupt()) { mk_log("no interrupt source"); return false; }
+    if (!setUpInterrupt()) { mk_log("no interrupt source"); persist_not_started("interrupt"); return false; }
     retain();
     // Never given back once the thread runs: RM's threads, timers and the card's writes into memory go on without this object, and
     // an unload would take the code away under them. It is refused instead ("outstanding references").
@@ -458,7 +458,9 @@ IOService *NVCleanRender::probe(IOService *provider, SInt32 *score)
 {
     mk_init();
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
-    if (!pci || !mk_boot_arg("nvc", 1) || !nvc_kernel_ok()) return nullptr;
+    if (!pci) return nullptr;
+    keep_card(pci, false);
+    if (!mk_boot_arg("nvc", 1) || !nvc_kernel_ok()) return nullptr;
     nvc_gpu_desc d;
     pci->setMemoryEnable(true);
     if (!nvc_check_device(pci, &d) || !d.headless) return nullptr;
@@ -476,6 +478,7 @@ bool NVCleanRender::start(IOService *provider)
     IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, provider);
     nvc_gpu_desc d;
     if (!pci || !IOService::start(provider) || !nvc_check_device(pci, &d)) return false;
+    keep_card(pci, true);
     mk_console("nvclean: 10de:%04x without outputs; GPU start %s", d.device, d.bars_ok ? "follows" : "skipped (BARs not usable)");
     persist_init(this);
     gpu = NVCleanGPU::create(pci, &d);

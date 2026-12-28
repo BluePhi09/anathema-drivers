@@ -238,7 +238,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_clientlog=1` | logs the GPU user client's calls as they start and end (the first 8 of each kind on a connection, later ones only if they fail), with the kernel stack each left unused |
 | `nvc_worklog=S` | logs every S seconds, for each channel with news, its process and how many of its submissions the card has finished (the number the card writes itself): the sign that the card draws, and not the processor |
 | `nvc_settle=MS` | a pause (at most 10 s) after the display is lit and before WindowServer's first open, to look for what else the accelerated path needs |
-| `nvc_early=0` | offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
+| `nvc_early=0` | one screen only (several are always offered at the start): offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
 | `nvc_pipecopy=0` | the processor copies the frames to the screen. By default the card's copy engine brings the frames to the screen instead of the processor; after one failure the processor does it again. With a Metal layer that knows surface twins the frames never leave video memory: on a GB206 at 2560x1440, 59.95 Hz, scrolling went from 28 to 59 frames a second |
 | `nvc_pipelog=1` | every 10 s while frames are shown: how many, how long the copy, the waits and the flips took. Off by default: on a PC with a serial log each line holds the display up |
 | `nvc_crc=1` | for tests: the head's own checksums (compositor, raster generator, output) go to the log whenever they change, while macOS draws without Metal; the output's dithering is off, or every frame would have another one |
@@ -266,6 +266,14 @@ Every line in the kernel log starts with `nvclean` and the seconds since the dri
 logs how long it took. Short progress lines go to the screen console too (seen with `-v`). From the GPU
 start until the new mode is lit, or the boot screen is back, nothing is drawn: the screen stands still (at most
 `nvc_timeout` seconds), and the record has the progress.
+
+The kernel's log is one ring for the whole system, and other parts of it can push these lines out within minutes. So the driver keeps them
+itself, for as long as the system runs, in the property `NVClean log` of the card's PCI device: the first 10 KB of the start for good, then
+the newest 14 KB, and how many lines in between are gone. It is there when the driver refused the card or its start failed, and needs no root:
+
+    ioreg -rw0 -d1 -k "NVClean log" | grep '"NVClean log"' | tr '|' '\n'
+
+A reset loses it, and the files below are what is left then. The UUID of the card and the serial number of a monitor are written as `x` in all of them.
 
 What survives a reset: `/private/var/db/nvclean.state`, 32 KiB of text. It holds:
 

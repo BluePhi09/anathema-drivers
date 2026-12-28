@@ -58,6 +58,22 @@ static bool room(uint64_t have, uint64_t limit, uint64_t n) { return !n || (have
 static const char *const kWhat[GL_KINDS] = { "system memory", "video memory", "channels", "connections", "waits", "imports" };
 static const char *const kArg[GL_KINDS] = { "nvc_lim_sys", "nvc_lim_vram", "nvc_lim_chan", "nvc_lim_conn", "nvc_lim_hook", "nvc_lim_import" };
 
+uint64_t glimit_left(GAccount *a, GLimit what)
+{
+    auto left = [](uint64_t have, uint64_t limit) { return have < limit ? limit - have : 0; };
+    IOLockLock(gl);
+    uint64_t n = left(a->used[what], perProgram[what]), all = left(used[what], inTotal[what]), others = left(usedByOthers[what], forOthers[what]);
+    if (all < n) n = all;
+    if (!a->windowServer && others < n) n = others;
+#ifdef AGPU_USER_QUARTERS
+    uint64_t users = 0;
+    for (GAccount *x = accounts; x; x = x->next) if (x->uid == a->uid) users += x->used[what];
+    if (left(users, inTotal[what] / 4 * AGPU_USER_QUARTERS) < n) n = left(users, inTotal[what] / 4 * AGPU_USER_QUARTERS);
+#endif
+    IOLockUnlock(gl);
+    return n;
+}
+
 // a refusal in the log, the first 16 times a boot: which limit, what was asked, what is in use, the boot argument for it
 static void tellRefused(GAccount *a, GLimit what, uint64_t n, bool program)
 {

@@ -101,6 +101,8 @@ void mk_mutex_unlock(mk_mutex *m);
 /* sleep on ev with m held (released while asleep); 1 if woken, 0 on timeout (timeout_us 0: none) */
 int mk_mutex_sleep(mk_mutex *m, void *ev, uint64_t timeout_us);
 void mk_wakeup(void *ev, int all);
+/* tests: `sysctl debug.NAME=N` in macOS changes *value and calls changed. One at a time; value NULL takes it away again */
+void mk_test_switch(const char *name, volatile uint32_t *value, void (*changed)(void));
 
 typedef struct mk_rwlock mk_rwlock;
 mk_rwlock *mk_rw_alloc(void);
@@ -291,34 +293,54 @@ void nvc_stack_report(const char *when);           /* stack use of the other thr
  * until the caller has moved the console to the surface and calls mk_screen_release. Otherwise everything is undone:
  * BAR1 physical, drawing released. */
 int nvc_display_start(nvc_display *out);
+/* Several monitors on one card (kms.c). Screen 0 is the one nvc_display_start makes; the others start after it, each by itself. */
+enum { NVC_SCREENS = 4 };                   /* the most there can be */
+int nvc_heads(void);                        /* how many screens there may be (boot-arg nvc_heads, 1 without it); the card may have fewer heads */
+int nvc_head_start(int head, nvc_display *out);     /* 0: it has its memory, and is lit or out->dark. Otherwise: no memory for it, the others are as before */
 void nvc_display_stop(void);
 int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
 void nvc_display_ask(void);                 /* somebody wants a look now (Detect Displays): as if something had been plugged in; doesn't wait */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
-uint32_t nvc_display_serial(void);
-int nvc_display_seen(void);                 /* a monitor is lit and still there */
-int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz);    /* 1: there is a monitor to light, with this mode and EDID; any_size=0: the picture keeps its size, scaled if need be */
-int nvc_display_light(nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
+uint32_t nvc_head_serial(int head);
+int nvc_head_seen(int head);                /* a monitor is lit and still there */
+int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz);    /* 1: there is a monitor to light, with this mode and EDID; 2: there is one for a screen without memory: nvc_head_start; any_size=0: the picture keeps its size, scaled if need be */
+int nvc_head_light(int head, nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
 /* The modes of the lit monitor that the picture d shows can change to: so far the other rates at its size. The caller keeps l (zeroed at first) for as long as the
  * machine runs, for the numbers. Returns how many, 0: d is not what the card shows any more. */
-int nvc_display_modes(nvc_modelist *l, const nvc_display *d);
+int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d);
 /* Changes to want, a mode of l whose picture has d's size; d is told what is shown then. 0: done. -1: refused, nothing has changed. -2: failed; the mode before is back with its picture,
  * or the screen is dark and nvc_display_look finds the monitor again. */
-int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want);
+int nvc_head_set(int head, nvc_display *d, const nvc_modelist *l, const nvc_listed *want);
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
-uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
-int nvc_display_flip(int second);
+uint64_t nvc_head_second(int head);         /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
+int nvc_head_second_near(int head);         /* 1: the processor can draw into it too */
+int nvc_head_flip(int head, int second);
+int nvc_head_flip_pending(int head);
+void nvc_head_flip_forget(int head);
 #define NVC_COLOURS 1024
-int nvc_display_crc(uint32_t v[3], uint32_t is[3]);    /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
-int nvc_display_colours(const uint16_t *rgb);   /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
-void nvc_display_table(uint32_t is[2]);        /* olut.h: the table the card was told last: its place (1 to 4; 0: none) and its checksum */
-int nvc_display_flip_pending(void);
-void nvc_display_flip_forget(void);
+int nvc_head_crc(int head, uint32_t v[3], uint32_t is[3]);      /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
+int nvc_head_colours(int head, const uint16_t *rgb);    /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
+void nvc_head_table(int head, uint32_t is[2]);  /* olut.h: the table the card was told last for this screen: its place (1 to 4; 0: none) and its checksum */
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
 int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
-int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
+int nvc_head_memory(int head, uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */
+/* the same for screen 0 */
+static inline uint32_t nvc_display_serial(void) { return nvc_head_serial(0); }
+static inline int nvc_display_seen(void) { return nvc_head_seen(0); }
+static inline int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz) { return nvc_head_look(0, out, any_size, keep_mhz); }
+static inline int nvc_display_light(nvc_display *out) { return nvc_head_light(0, out); }
+static inline int nvc_display_modes(nvc_modelist *l, const nvc_display *d) { return nvc_head_modes(0, l, d); }
+static inline int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *want) { return nvc_head_set(0, d, l, want); }
+static inline uint64_t nvc_display_second(void) { return nvc_head_second(0); }
+static inline int nvc_display_crc(uint32_t v[3], uint32_t is[3]) { return nvc_head_crc(0, v, is); }
+static inline void nvc_display_table(uint32_t is[2]) { nvc_head_table(0, is); }
+static inline int nvc_display_colours(const uint16_t *rgb) { return nvc_head_colours(0, rgb); }
+static inline int nvc_display_flip(int second) { return nvc_head_flip(0, second); }
+static inline int nvc_display_flip_pending(void) { return nvc_head_flip_pending(0); }
+static inline void nvc_display_flip_forget(void) { nvc_head_flip_forget(0); }
+static inline int nvc_display_memory(uint32_t *hClient, uint32_t *hMem, uint64_t *size) { return nvc_head_memory(0, hClient, hMem, size); }
 
 /* The GPU tests (gputest.c): start their own threads if nvc_gputest is 1 to 4, once the display is up. */
 void nvc_gputest_start(void);
