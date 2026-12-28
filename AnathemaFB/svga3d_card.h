@@ -157,7 +157,7 @@ template <class Os> struct S3Card {
 		h->flags = cid == SVGA3D_INVALID_ID ? SVGA_CB_FLAG_NONE : SVGA_CB_FLAG_DX_CONTEXT;
 		h->length = length + 8;
 		h->ptr.pa = os.pa(b.data, 0);
-		h->dxContext = cid;
+		h->dxContext = cid == SVGA3D_INVALID_ID ? 0 : cid;      // without the flag it must be 0: VMware refuses the header otherwise (CB_HEADER_ERROR)
 		queue[queued++] = (uint8_t)i;
 		issue(i);
 		return b.number;
@@ -185,7 +185,6 @@ template <class Os> struct S3Card {
 		h->flags = SVGA_CB_FLAG_NO_IRQ;
 		h->length = words * 4;
 		h->ptr.pa = os.pa(device, 256);
-		h->dxContext = SVGA3D_INVALID_ID;
 		os.barrier();
 		os.command(os.pa(device, 0) | SVGA_CB_CONTEXT_DEVICE);
 	}

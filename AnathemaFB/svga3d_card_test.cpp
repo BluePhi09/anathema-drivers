@@ -143,7 +143,9 @@ struct Fake {
 		CHECK(c == 0 && started, "work for a queue that isn't started");
 		CHECK(q.size() < 32, "more than 32 buffers in the queue");
 		CHECK(h->length && h->length <= 512 << 10 && !(h->length & 3), "length %u", h->length);
-		CHECK(!!(h->flags & SVGA_CB_FLAG_DX_CONTEXT) == (h->dxContext != ~0u), "flag and context");
+		// VMware Workstation 26.0.1 answers CB_HEADER_ERROR to a context number without the flag, 0xffffffff included
+		if (!(h->flags & SVGA_CB_FLAG_DX_CONTEXT) && h->dxContext) { bad("context %u without the flag", h->dxContext); h->status = SVGA_CB_STATUS_CB_HEADER_ERROR; return; }
+		CHECK(!(h->flags & SVGA_CB_FLAG_DX_CONTEXT) || h->dxContext != ~0u, "flag without a context");
 		for (uint32_t o = 0; o < h->length; o += 4096) host(h->ptr.pa + o);
 		q.push_back(a);
 		if (!slow) run(100);
@@ -162,7 +164,7 @@ struct Fake {
 			while (i < w.size()) {
 				if (w[i] == SVGA_CMD_FENCE && i + 2 == w.size()) { if (!noFence) word = w[i + 1]; i += 2; continue; }
 				if (i + 2 > w.size() || i + 2 + w[i + 1] / 4 > w.size()) { ok = false; bad("a command runs over the end"); break; }
-				if (!one(h->dxContext, w[i], &w[i + 2], w[i + 1])) { ok = false; break; }
+				if (!one(h->flags & SVGA_CB_FLAG_DX_CONTEXT ? h->dxContext : ~0u, w[i], &w[i + 2], w[i + 1])) { ok = false; break; }
 				i += 2 + w[i + 1] / 4;
 			}
 			q.erase(q.begin());
