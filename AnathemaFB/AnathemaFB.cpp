@@ -113,6 +113,7 @@ class AnathemaFB : public IOFramebuffer {
 	// they sit with it the way the framebuffers of one GPU do
 	AnathemaFB *heads[16];
 	MirrorEnd mirrorEnd;           // output 0's, for all
+	void mirrorLook();
 	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
 	static uint64_t nowNS() { uint64_t ns = 0; absolutetime_to_nanoseconds(mach_absolute_time(), &ns); return ns; }
 	uint32_t headCount;
@@ -438,10 +439,7 @@ void AnathemaFB::refresh(OSObject *owner, IOTimerEventSource *t)
 		virtioRefresh(&fb->hw, &sent);
 		virtioCollect(&fb->hw);
 		if (virtioPlugLook(&fb->hw)) fb->virtioPlugged();
-		if (!fb->poweredOff && fb->mirror().due(fb->hw.head, nowNS())) {
-			FB_LOG("output %u: mirroring has ended, macOS is asked to draw this display in full", fb->hw.head);
-			fb->irqClient[1].call();
-		}
+		if (!fb->poweredOff) fb->mirrorLook();
 		const uint32_t m = fb->hw.curMode;
 		if (m < FB_MAX_MODES) fb->pace.rate(fb->hw.modes[m].refreshMilliHz());
 	}
@@ -511,6 +509,14 @@ void AnathemaFB::stop(IOService *provider)
 	IOFramebuffer::stop(provider);
 }
 
+// about once a second and output, see shared/mirror_end.h
+void AnathemaFB::mirrorLook()
+{
+	if (!mirror().due(hw.head, nowNS())) return;
+	FB_LOG("output %u: mirroring has ended, macOS is asked to draw this display in full", hw.head);
+	irqClient[1].call();
+}
+
 void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 {
 	AnathemaFB *fb = (AnathemaFB *)owner;
@@ -528,6 +534,7 @@ void AnathemaFB::flipTick(OSObject *owner, IOTimerEventSource *t)
 			const uint32_t *w = intelIrqSaw(&fb->hw);
 			FB_LOG("intel: interrupts had stopped: on again (%08x, pipe %08x %08x %08x, sockets %08x %08x)", w[0], w[1], w[2], w[3], w[4], w[5]);
 		}
+		fb->mirrorLook();
 	}
 	t->setTimeoutMS(1000);
 }

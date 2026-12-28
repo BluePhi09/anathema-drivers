@@ -10,6 +10,7 @@
 #include <thread>
 #if __has_include("irq_client.h")
 #include "irq_client.h"
+#include "../shared/mirror_end.h"
 #endif
 
 #pragma GCC diagnostic ignored "-Wunused-function"      // of the kit below
@@ -103,6 +104,10 @@ static bool changed;
 static uint32_t lookIn;
 static bool intelSocketsChanged(FBHW *) { return changed; }
 static uint32_t intelLookAgain(FBHW *) { return lookIn; }
+static uint32_t intelDry(FBHW *) { return 0; }
+static void intelFlipCheck(FBHW *) {}
+static bool intelIrqCheck(FBHW *) { return false; }
+static const uint32_t *intelIrqSaw(FBHW *) { static const uint32_t none[6] = {}; return none; }
 static bool intelCursorImage(FBHW *, const uint32_t *p) { memcpy(plane, p, sizeof plane); shown++; return true; }
 
 static int painted;
@@ -141,6 +146,12 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t outputs() { return hw.kind == kFBVirtio ? scanouts : hw.intel ? outputsN : 1; }
 	void blanked() { vblanks++; vblankAt = 1; irqClient[0].call(); }
 	IOTimerEventSource *plugTimer = nullptr;
+	uint32_t gtStormsSaid = 0, irqBack = 0, drySeen = 0, drySaid = 0;
+	MirrorEnd mirrorEnd = {};
+	MirrorEnd &mirror() { return first ? first->mirrorEnd : mirrorEnd; }
+	uint64_t nowNS() { return ms * 1000000; }
+	void mirrorLook();
+	static void flipTick(OSObject *owner, IOTimerEventSource *t);
 	bool plugAsked = true, probeAsked = false;
 	void probeAsk();
 	IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value);
@@ -339,6 +350,39 @@ static void testTwoIntel()
 	outputsN = 1;
 	free(a.cursorPlane);
 	free(b.cursorPlane);
+}
+
+// mirroring has ended on an Intel card: the output that kept its size asks macOS to draw it in full, once, by its own tick
+static void testMirrorEnd()
+{
+	AnathemaFB a, b;
+	IOFilterInterruptEventSource src;
+	IOTimerEventSource t, plug;
+	int chip;
+	Listener la, lb;
+	void *ra = nullptr, *rb = nullptr;
+	AnathemaFB *const both[] = {&a, &b};
+	for (AnathemaFB *fb : both) { fb->hw.kind = kFBIntelGen9; fb->hw.intel = &chip; fb->plugTimer = &plug; }
+	a.irqSource = &src;
+	b.hw.head = 1;
+	b.first = &a;
+	CHECK(a.registerForInterruptType(kIOFBConnectInterruptType, vblank, &la, nullptr, &ra) == kIOReturnSuccess &&
+	      b.registerForInterruptType(kIOFBConnectInterruptType, vblank, &lb, nullptr, &rb) == kIOReturnSuccess);
+	a.mirror().inMirror(0);
+	b.mirror().inMirror(1);
+	b.mirror().newMode(1, b.nowNS());
+	auto ticks = [&] { AnathemaFB::flipTick(&b, &t); AnathemaFB::flipTick(&a, &t); CHECK(t.ms == 1000); };
+	ticks();
+	CHECK(!la.calls && !lb.calls);                  // not in the middle of the change
+	a.ms = b.ms = 6000;
+	a.poweredOff = true;
+	ticks();
+	CHECK(!la.calls && !lb.calls);                  // off: when it is on again
+	a.poweredOff = false;
+	ticks();
+	ticks();
+	CHECK(la.calls == 1 && !lb.calls);
+	CHECK(a.unregisterInterrupt(ra) == kIOReturnSuccess && b.unregisterInterrupt(rb) == kIOReturnSuccess);
 }
 
 static void testPlugAsleep()
@@ -616,6 +660,7 @@ int main()
 	testStartRefused();
 	testTwoOutputs();
 	testTwoIntel();
+	testMirrorEnd();
 	testPlugAsleep();
 	testProbe();
 	testPlugTold();
