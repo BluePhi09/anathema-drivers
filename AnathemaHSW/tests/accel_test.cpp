@@ -107,7 +107,7 @@ int main()
 		// killed while its shader turns for ever: stopped soon, before anything waits for it (its buffers are unmapped first), and that's no hang of its own
 		{ self = {90, 501, {9}}; Prog k; self = {}; CHECK(!nvc_accel_map(k.c, k.b, 0, 0x30000, 8192, 0)); spinPage(k.p() + 1024, 0); uint32_t n = (uint32_t)(copyGroups(k.p(), 0x11000, 0, 140) - k.p()); k.p()[n] = MI(OP_BATCH_END, 0); k.p()[n + 1] = 0; agpu_exec_push x = {0x10000, (n + 2) * 4, 0}; CHECK(!nvc_accel_chan_push(k.ch, &x, 1, &k.seq));
 		  hswSleepMs(5); CHECK(h->cur && h->cur->prog && h->issued != h->done); const uint64_t t0 = s->t, hangs = h->st.hangs; nvc_accel_leave(k.c); CHECK(nvc_accel_chan_push(k.ch, &x, 1, &q) == AGPU_ENODEV && nvc_accel_chan_error(k.ch));
-		  CHECK(!nvc_accel_unmap(k.c, 0x30000, 8192) && s->t - t0 < 260000000 && h->st.hangs == hangs + 1); for (HgtUser &u : h->user) CHECK(u.uid != 501 || !u.lost); }        // and nobody else waited
+		  CHECK(!nvc_accel_unmap(k.c, 0x30000, 8192) && s->t - t0 < 3100000000 && h->st.hangs == hangs + 1); for (HgtUser &u : h->user) CHECK(u.uid != 501 || !u.lost); }        // and nobody else waited
 		// an unmap waits for the jobs sent before it, also for those that aren't on the ring yet. A signal ends the wait with nothing changed; a kill drops them
 		{ Prog k; spinPage(k.p() + 1024, 20000); uint32_t *e = copyGroups(k.p(), 0x11000, 0, 140); *e++ = MI(OP_BATCH_END, 0); *e++ = 0; agpu_exec_push x = {0x10000, (uint32_t)((char *)e - (char *)k.p()), 0}; const int bad = s->violations;
 		  auto send = [&] { for (int i = 0; i < 6; i++) CHECK(!nvc_accel_chan_push(k.ch, &x, 1, &k.seq)); }; send();

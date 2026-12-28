@@ -234,14 +234,15 @@ static void left(uint32_t n)
 	for (auto *m : held) m->release();
 	a.close(); const uint64_t t1 = now(); while (glimit_used(GL_SYSTEM) && now() - t1 < 60000000000ull) usleep(10000); printf("  unmapped: all of them given back after %.0f ms\n", ms(now() - t1)); CHECK(!glimit_used(GL_SYSTEM));
 }
-// A program that is killed while it waits in VM_BIND for its own jobs: when is it gone? The same without that call
+// A program that is killed while it waits in VM_BIND for its own jobs: when is it gone? The same without that call.
+// The job that runs may end (HGT_LEAVE_MS), none of the 15 behind it may begin: under 0.7 s, two of them would take 1.35
 static void killed(bool binds)
 {
 	program = (task_t)2; test_uid = 501; Conn a; CHECK(a.ready() && slow(a, 700000, 16));
 	std::thread u([&] { program = (task_t)2; if (binds) a.bind(AGPU_VM_BIND_OP_UNMAP, 0, 0x20000000, 4096, 16); });
 	usleep(50000); const uint64_t t = now(); a.close(); const double x = ms(now() - t); u.join();
 	printf("killed with 16 jobs of 0.7 s, %s: gone after %.0f ms\n", binds ? "while its other thread takes 16 pages out of a buffer" : "no other call", x);
-	if (x > 500) { printf("FAIL open: a killed program stays, and its jobs go on\n"); fails++; }
+	if (x > 1000) { printf("FAIL open: a killed program stays, and its jobs go on\n"); fails++; }
 }
 // The same for a program of one thread: it is in that call when it is killed, and nobody closes its connection before the call returns
 static void killedInside()
@@ -249,7 +250,7 @@ static void killedInside()
 	program = (task_t)2; test_uid = 501; Conn a; CHECK(a.ready() && slow(a, 700000, 16)); std::atomic<int> sig{HSW_STAYS}; uint64_t t = 0;
 	std::thread u([&] { usleep(50000); t = now(); sig = HSW_GOES; }); signalled = &sig; a.bind(AGPU_VM_BIND_OP_UNMAP, 0, 0x20000000, 4096, 16); u.join(); a.close(); signalled = nullptr;
 	const double x = ms(now() - t); printf("killed with 16 jobs of 0.7 s, its only thread takes 16 pages out of a buffer: gone after %.0f ms\n", x);
-	if (x > 500) { printf("FAIL open: a killed program stays, and its jobs go on\n"); fails++; }
+	if (x > 1000) { printf("FAIL open: a killed program stays, and its jobs go on\n"); fails++; }
 }
 // How many threads found an empty page where their program was, once everything that a program sent has ended?
 static int ranEmpty(int before) { for (bool idle = false; !idle; usleep(1000)) { hswLock(); idle = hgtIdle(h); hswUnlock(); } hswLock(); const int more = sim->violations - before; sim->violations = before; hswUnlock(); return more; }
