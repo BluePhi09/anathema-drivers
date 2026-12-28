@@ -328,6 +328,7 @@ bool AnathemaFB::start(IOService *provider)
 	if (!ok) return false;
 	// Intel with Metal shows frames that never pass through the memory macOS draws into with the processor
 	if ((hw.kind == kFBBochs || (hw.intel && !metalOn())) && (colours = AnathemaFBColourScreen::make(this, "AnathemaFB"))) {
+		if (hw.intel) colours->hardware([](void *me, const AnaRamp *t, bool all) { return intelColour(&((AnathemaFB *)me)->hw, t, all); }, this);
 		setProperty(kIOFBGammaWidthKey, 16, 32);
 		setProperty(kIOFBGammaCountKey, 256, 32);
 	}
@@ -682,6 +683,7 @@ void AnathemaFB::plugSettled(OSObject *owner, IOTimerEventSource *)
 	fb->monitorSeen(fb->monitorIn);                            // before macOS hears of it
 	if (!r) { fb->plugTimer->setTimeoutMS(500); return; }      // the chip is off: after the wake
 	fb->plugAsked = false;
+	if (r != 5 && fb->colours) fb->colours->again();           // another monitor: its pipe has forgotten the table
 	if (r == 1) fb->goneAt = fb->uptimeMS();
 	if (fb->swapAt && (r == 1 || !fb->swapLeft())) {           // pulled again meanwhile: macOS needs its display for the lock
 		fb->swapAt = 0;
@@ -1002,6 +1004,7 @@ IOReturn AnathemaFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 	if (irqSource) setProperty("AnathemaFBVblanks", vblanks, 64);
 	if (ok) publishModeSize();
 	if (ok) mirror().newMode(hw.head, nowNS());
+	if (colours) colours->again();
 	return ok ? kIOReturnSuccess : kIOReturnError;
 }
 

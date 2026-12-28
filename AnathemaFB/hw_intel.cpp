@@ -17,6 +17,7 @@
 #include "flip.h"
 #include "AnaBusyMarks.h"
 #include "AnaScanout.h"
+#include "intel_colour.h"
 #include "idisp.h"
 #include <libkern/OSAtomic.h>
 #include <stdarg.h>
@@ -79,6 +80,9 @@ struct Intel {
 	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
 	AnaBusyMarks marks;                    // surfaces the 3D side still draws into
+	IntelColour colour;                    // the pipe's own colour table
+	uint32_t colourSaid; uint64_t colourAt; // lines about it, and when the last one came
+	uint32_t changing;                     // under RegLock: an output is being set up or turned off, its colour table is not to be touched
 };
 Intel *I(FBHW *h) { return (Intel *)h->intel; }
 
@@ -101,6 +105,12 @@ struct RegLock {
 		in->owner = nullptr;
 		IOSimpleLockUnlockEnableInterrupt(in->lock, st);
 	}
+};
+
+struct Changing {
+	FBHW *h;
+	explicit Changing(FBHW *h_) : h(I(h_) ? h_ : nullptr) { if (h) { RegLock l(h); I(h)->changing++; } }
+	~Changing() { if (h) { RegLock l(h); I(h)->changing--; } }
 };
 uint32_t iRd(FBHW *h, uint32_t r) { RegLock l(h); return rd32(h, r); }
 void iWr(FBHW *h, uint32_t r, uint32_t v) { RegLock l(h); wr32(h, r, v); }
@@ -225,6 +235,7 @@ bool intelProbe(FBHW *h)
 	bzero(in, sizeof(*in));
 	h->intel = in;
 	if (!(in->lock = IOSimpleLockAlloc()) || !(in->flipLock = IOLockAlloc()) || !(in->markLock = IOLockAlloc())) return false;
+	in->colour.init();
 	in->d.io = IDIO{h, ioRd, ioWr, ioDelay, ioLog};
 	in->d.gen = h->kind == kFBIntelHSW ? kIDHaswell : kIDGen9;
 	in->d.ultULX = h->kind == kFBIntelHSW && (h->deviceID & 0xff00) == 0x0a00;
@@ -759,6 +770,7 @@ bool intelPower(FBHW *h, bool on)
 {
 	Intel *in = I(h);
 	if (!in) return true;
+	Changing c(h);
 	if (!in->setsModes) return !in->d.g9.armed || idSetPower(&in->d, on);
 	intelFlipHome(h, false);
 	h->curVisible = false;
@@ -775,6 +787,7 @@ bool intelPower(FBHW *h, bool on)
 bool intelWake(FBHW *h)
 {
 	Intel *in = I(h);
+	Changing c(h);
 	if (in && in->setsModes && !idResume(&in->d)) { FB_LOG("intel: the display engine doesn't start after the sleep"); return false; }
 	return intelPower(h, true);
 }
@@ -883,6 +896,7 @@ static uint32_t modeFor(FBHW *h, const FBMode &was)
 // ask about, the mode list may be new, 4: nothing to tell (still none, or not yet sure that it is gone)
 int intelReplug(FBHW *h)
 {
+	Changing c(h);
 	Intel *in = I(h);
 	IDisp *d = &in->d;
 	const uint32_t plugged = idPlugged(d), here = in->none || d->ddi < 0 ? 0 : plugged & 1u << d->ddi;
@@ -973,6 +987,7 @@ int intelReplug(FBHW *h)
 // Firmware timing: only the source size, the plane and the scaler change; the link keeps running as it is.
 bool intelSetMode(FBHW *h, uint32_t idx)
 {
+	Changing c(h);
 	intelFlipHome(h, !I(h)->setsModes);
 	if (I(h)->setsModes) return setReal(h, idx);
 	if (!I(h)->d.on && !intelPower(h, true)) return false;         // else the output would come back with the old mode's registers
@@ -1025,10 +1040,47 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	uint32_t pos = 0;
 	pos |= x < 0 ? 0x8000u | ((uint32_t)-x & 0x7fff) : (uint32_t)x & 0x7fff;
 	pos |= (y < 0 ? 0x8000u | ((uint32_t)-y & 0x7fff) : (uint32_t)y & 0x7fff) << 16;
-	iWr(h, CUR_CTL + po, visible ? 0x27 : 0);       // 64x64 ARGB
+	iWr(h, CUR_CTL + po, visible ? 0x27 | in->colour.cursorBits() : 0);       // 64x64 ARGB
 	iWr(h, CUR_POS + po, pos);
 	iWr(h, CUR_BASE + po, h->curGGTT);              // arms the update
 	h->curVisible = visible;
+}
+
+// ---- the pipe's colour table (intel_colour.h)
+static bool colourOps(void *c, ICOp *op, uint32_t n)
+{
+	FBHW *h = (FBHW *)c;
+	Intel *in = I(h);
+	RegLock l(h);
+	if (in->changing || !in->d.on || ((in->setsModes || in->d.g9.armed) && !idClockOn(&in->d))) return false;
+	for (; n--; op++) {
+		if (op->what == ICOp::kWrite) { iWr(h, op->reg, op->val); continue; }
+		const uint32_t v = iRd(h, op->reg);
+		if (op->what == ICOp::kRead) { op->val = v; continue; }
+		if (v == ~0u) return false;                // the card is gone
+		if (op->what == ICOp::kSetCursor && !(v & 0x3f)) continue;
+		iWr(h, op->reg, op->what == ICOp::kClear ? v & ~op->val : v | op->val);     // also with no bit at all: that arms the others
+	}
+	return true;
+}
+static void colourWait(void *, uint32_t ms) { IOSleep(ms); }
+
+int intelColour(FBHW *h, const AnaRamp *t, bool all)
+{
+	const ICIO io = {h, colourOps, colourWait};
+	if (!I(h)) return IntelColour::kNever;
+	IntelColour &c = I(h)->colour;
+	const int r = c.load(io, h->pipe, t, all);
+	static const uint32_t at[3] = {0, 512, 1023};
+	uint32_t v[3];
+	bool through;
+	const uint64_t now = nowNS();                                   // a fade is up to 60 tables a second
+	if (all && c.pipe >= 0 && I(h)->colourSaid < 200 && (!t || !I(h)->colourAt || now - I(h)->colourAt > 1000000000ull) && c.back(io, h->pipe, at, v, &through)) {
+		I(h)->colourSaid++; I(h)->colourAt = now;
+		FB_LOG("intel: colour table %s: the chip's black %08x, middle %08x, white %08x, %s", !t ? "none" : r == IntelColour::kTaken ? "set" : "not taken",
+		       v[0], v[1], v[2], through ? "in use" : "passed by");
+	}
+	return r;
 }
 
 void intelStop(FBHW *h)

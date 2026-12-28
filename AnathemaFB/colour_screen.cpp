@@ -91,9 +91,8 @@ AnathemaFBColourScreen *AnathemaFBColourScreen::make(IOService *owner, const cha
 	s->who = who;
 	s->owner = owner;
 	s->awake = true;
-	s->next.identity();
+	s->rules.init();
 	s->use.identity();
-	s->stood.identity();
 	s->lock = IOLockAlloc();
 	s->loop = IOWorkLoop::workLoop();
 	s->timer = IOTimerEventSource::timerEventSource(s, tick);
@@ -112,26 +111,20 @@ void AnathemaFBColourScreen::free()
 	OSObject::free();
 }
 
-uint64_t AnathemaFBColourScreen::age()
+static uint64_t nowUS()
 {
 	uint64_t ns = 0;
-	absolutetime_to_nanoseconds(mach_absolute_time() - nextAt, &ns);
+	absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
 	return ns / 1000;
 }
 
 IOReturn AnathemaFBColourScreen::setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data)
 {
 	IOLockLock(lock);                            // no memory is asked for: a table that ends an inversion must always get in
-	if (age() >= FBColourPolicy::kStandUS && !next.black()) stood = next;
-	const bool ok = next.set(channels, count, width, data);
-	// macOS makes the screen black before it sleeps, and after a wake the kernel gives the last table again, that black one. The
-	// program's table that ends it comes about a second later, but not always: in 22 of 50 wakes of a VM the
-	// screen's table was still black after 12 s, whether we carry tables out or not. So this black is not taken: the last table that stood counts.
-	const bool again = ok && woke && next.black() && current_task() == kernel_task;
-	if (again) next = stood;
-	if (ok) woke = left = false;
+	const bool ok = rules.set(channels, count, width, data, current_task() == kernel_task, nowUS());
+	const FBColour &next = rules.next;
 	const bool changes = next.active;
-	if (ok) { nextAt = mach_absolute_time(); fresh = true; }
+	if (ok) { fresh = true; tries = 0; }
 	const bool say = logged < 6 || (ok && changes != said) || (!ok && logged < 40);
 	if (say) { logged++; said = changes; }
 	const uint32_t low = next.lut[0][0] | next.lut[1][0] | next.lut[2][0], high = next.lut[0][255] | next.lut[1][255] | next.lut[2][255];
@@ -145,15 +138,17 @@ IOReturn AnathemaFBColourScreen::setTable(uint32_t channels, uint32_t count, uin
 void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
 {
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
-	if (!s->aper || !s->awake) return;           // the next mode, or waking, starts the timer again
+	if (!s->awake || (!s->aper && !s->load)) return;     // the next mode, or waking, starts the timer again
 	const uint64_t t0 = mach_absolute_time();
 	IOLockLock(s->lock);
+	if (s->rules.tooDark(nowUS())) { s->fresh = true; IOLog("%s: colours: the table was black for too long, the one before it counts\n", s->who); }
 	const bool all = s->fresh;
-	if (all) { s->use = s->next; s->fresh = false; }
-	const uint64_t age = s->age();
+	if (all) { s->use = s->rules.next; s->fresh = false; }
+	const uint64_t age = s->rules.age(nowUS());
 	IOLockUnlock(s->lock);
+	if (s->byChip(all) || !s->aper) return;
 	bool changed = false;
-	switch (s->policy.next(s->use.active, age)) {
+	switch (s->policy.next(s->use.bytes, age)) {
 	case FBColourPolicy::kOn:
 		if (s->on()) { s->policy.on = true; s->policy.failed = 0; }
 		else s->policy.failed++;
@@ -167,7 +162,7 @@ void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
 	case FBColourPolicy::kLook: changed = s->look(all, kPassUS); break;
 	case FBColourPolicy::kNothing: break;
 	}
-	uint32_t us = s->policy.waitUS(s->use.active, age);
+	uint32_t us = s->policy.waitUS(s->use.bytes, age);
 	if (s->policy.on) {
 		uint64_t ns = 0;
 		absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
@@ -175,6 +170,35 @@ void AnathemaFBColourScreen::tick(OSObject *me, IOTimerEventSource *t)
 		if (ns > 100000000) us = (uint32_t)(ns < 1000000000 ? ns / 250 : 4000000);     // a card this slow: a fifth of a processor
 	}
 	if (us) t->setTimeoutUS(us);
+}
+
+bool AnathemaFBColourScreen::byChip(bool all)
+{
+	if (!load) return false;
+	const int r = load(chip, use.active ? &use : nullptr, all);
+	if (r == kNever) {
+		CS_LOG("the chip does not keep a colour table: the picture is copied through ours");
+		load = nullptr;
+		return false;
+	}
+	IOLockLock(lock);
+	if (r == kLater) fresh = true;
+	const bool wait = fresh ? tries++ < 10 : use.active;       // an output that stays dark: whoever turns it on says so
+	const uint32_t us = r == kLater ? 200000 : fresh ? 1 : 1000000;
+	IOLockUnlock(lock);
+	if (wait) timer->setTimeoutUS(us);
+	return true;
+}
+
+void AnathemaFBColourScreen::hardware(int (*f)(void *, const AnaRamp *, bool), void *ctx) { chip = ctx; load = f; }
+
+void AnathemaFBColourScreen::again()
+{
+	IOLockLock(lock);
+	fresh = true;
+	tries = 0;
+	IOLockUnlock(lock);
+	timer->setTimeoutUS(1);
 }
 
 // Does the card keep what is written to it? A dead link reads as ones and drops writes. Nobody else writes through `screen`.
@@ -403,10 +427,7 @@ void AnathemaFBColourScreen::shape(uint32_t nw, uint32_t nh, uint32_t ns)
 		}
 	}
 	w = nw; h = nh; stride = ns;
-	IOLockLock(lock);
-	fresh = true;
-	IOLockUnlock(lock);
-	timer->setTimeoutUS(1);
+	again();
 }
 
 IOReturn AnathemaFBColourScreen::wakeOnLoop(OSObject *me, void *on, void *, void *, void *)
@@ -415,10 +436,9 @@ IOReturn AnathemaFBColourScreen::wakeOnLoop(OSObject *me, void *on, void *, void
 	s->awake = on != nullptr;
 	if (!s->awake) return kIOReturnSuccess;
 	IOLockLock(s->lock);
-	s->fresh = true;                             // the card may have forgotten its picture
-	s->woke = true;
+	s->rules.awake();
 	IOLockUnlock(s->lock);
-	s->timer->setTimeoutUS(1);
+	s->again();                                  // the card may have forgotten its picture
 	return kIOReturnSuccess;
 }
 
@@ -426,6 +446,8 @@ IOReturn AnathemaFBColourScreen::stopOnLoop(OSObject *me, void *, void *, void *
 {
 	AnathemaFBColourScreen *s = (AnathemaFBColourScreen *)me;
 	s->timer->cancelTimeout();
+	if (s->load) s->load(s->chip, nullptr, true);
+	s->load = nullptr;
 	if (s->policy.on) { s->use.identity(); s->look(true, kLastUS); s->off(true); s->policy.on = false; s->drop(); }
 	OSSafeReleaseNULL(s->aper);
 	return kIOReturnSuccess;
@@ -433,16 +455,12 @@ IOReturn AnathemaFBColourScreen::stopOnLoop(OSObject *me, void *, void *, void *
 
 void AnathemaFBColourScreen::setAwake(bool yes) { loop->runAction(wakeOnLoop, this, yes ? this : nullptr); }
 
-// When only the display sleeps the kernel repeats nothing at the wake: the black table from before just stays, and the program's
-// next one can be missing here too (2 of 110 wakes). A black table that comes while the display is asleep is meant.
 void AnathemaFBColourScreen::setLit(bool yes)
 {
 	IOLockLock(lock);
-	const bool back = yes && left;
-	if (back) { next = stood; nextAt = mach_absolute_time(); fresh = true; }
-	left = !yes && next.black();
+	const bool back = rules.setLit(yes, nowUS());
 	IOLockUnlock(lock);
-	if (back) timer->setTimeoutUS(1);
+	if (back || (yes && load)) again();
 }
 
 void AnathemaFBColourScreen::stop() { loop->runAction(stopOnLoop, this); }

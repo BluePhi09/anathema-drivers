@@ -51,13 +51,13 @@ class AnathemaFBColourScreen : public OSObject
 	friend struct Screen;            // colour_screen_test.cpp
 	IOWorkLoop *loop;
 	IOTimerEventSource *timer;
-	IOLock *lock;                   // next, nextAt, fresh, stood, woke, left: setTable comes from another thread
-	FBColour next, use;
-	FBColour stood;                 // the last table that stood for a while and was not black: what a wake goes back to
-	uint64_t nextAt;
+	IOLock *lock;                   // rules, fresh, tries: setTable comes from another thread
+	AnaColourRules<FBColour> rules; // which table counts
+	FBColour use;
 	bool fresh, awake;
-	bool woke;                      // no table has come since the wake
-	bool left;                      // the display went to sleep with the black table, and no table has come since
+	int (*load)(void *, const AnaRamp *, bool);     // the chip's own table, null: none, or it did not keep what was written
+	void *chip;
+	uint32_t tries;
 	FBColourPolicy policy;
 	FBRefreshPace pace;
 	uint32_t band, due;             // where the next pass begins; bands it writes in any case
@@ -89,7 +89,7 @@ class AnathemaFBColourScreen : public OSObject
 	bool answers();
 	static const uint32_t kBand = 4, kPassUS = 60000, kLastUS = 500000;
 	bool look(bool all, uint32_t limitUS);
-	uint64_t age();
+	bool byChip(bool all);          // the chip has done it, nothing is left to do here
 public:
 	static bool wanted();           // ancolour=0: no
 	static AnathemaFBColourScreen *make(IOService *owner, const char *who);      // null too when not wanted
@@ -98,6 +98,12 @@ public:
 	IODeviceMemory *aperture(IODeviceMemory *range, uint64_t bytes, uint32_t width, uint32_t height, uint32_t rowBytes);
 	IODeviceMemory *vram(IODeviceMemory *whole);     // for getVRAMRange, after aperture()
 	IOReturn setTable(uint32_t channels, uint32_t count, uint32_t width, const void *data);
+	// A chip with a table of its own gets it, and only if that one fails the picture is copied through ours. `load` comes from the timer's
+	// thread, once a second while a table is in use: `all` a new one, or the chip may have lost it; else it looks whether it is still there.
+	// null: nothing changes the picture any more. Before the first table and before anything is drawn.
+	enum { kTaken, kLater, kNever };         // kLater: the output does not run now
+	void hardware(int (*load)(void *chip, const AnaRamp *t, bool all), void *chip);
+	void again();                   // the output was set up anew
 	void setAwake(bool yes);        // no: the card's memory is not to be touched; yes: everything is drawn anew
 	void setLit(bool yes);          // only the display sleeps or wakes, the card stays on
 	void stop();                    // macOS's mappings point to the card again, the timer is gone

@@ -41,9 +41,39 @@ struct Screen {
 	~Screen() { if (c) c->stop(); OSSafeReleaseNULL(ws); OSSafeReleaseNULL(cursor); OSSafeReleaseNULL(ap); OSSafeReleaseNULL(c); owner->release(); }
 };
 
+static struct { int ret, calls, looks; bool has; uint32_t top, low; } chip;
+static int chipLoad(void *, const AnaRamp *t, bool all)
+{
+	chip.calls++;
+	if (chip.ret) return chip.ret;
+	if (!all) { chip.looks++; return 0; }
+	chip.has = t; chip.top = t ? t->v[0][1023] : 65535; chip.low = t ? t->v[0][0] : 0;
+	return 0;
+}
 static Screen *drawn; static int asked;
 int main()
 {
+	{   // a chip with a table of its own: it gets every table, the picture is never copied, and one look a second finds what was lost
+		Screen s; s.c->hardware(chipLoad, nullptr); chip = {};
+		s.table(false); s.run(3000); CHECK(chip.calls && !chip.has && s.still());                  // a straight line: nothing, and no timer
+		s.draw(s.ws, 1, 1, 0x112233); s.table(true); s.run(10); CHECK(chip.has && chip.top == 0);     // at once, no wait as for the copy
+		s.run(5000); CHECK(!s.owner->shown && s.card(1, 1) == 0x112233);
+		const int n = chip.looks; s.run(10000); CHECK(chip.looks - n >= 9 && chip.looks - n <= 11);
+		chip.has = false; s.c->again(); s.run(10); CHECK(chip.has);
+		s.c->setAwake(false); s.run(5000); const int m = chip.calls; s.run(5000); CHECK(chip.calls == m);     // asleep: not touched
+		chip.has = false; s.c->setAwake(true); s.run(10); CHECK(chip.has);
+		s.mode(12); chip.has = false; s.run(10); CHECK(chip.has);
+		// the output is off for long: a few tries, then quiet until it comes on again
+		chip.ret = s.c->kLater; chip.has = false; s.c->setLit(false); s.c->again(); s.run(60000); CHECK(s.still());
+		chip.ret = 0; s.c->setLit(true); s.run(10); CHECK(chip.has && chip.top == 0);
+		s.fade(); s.run(1000); CHECK(chip.has && chip.top == 0 && chip.low == 0); s.run(25000); CHECK(chip.has && chip.low == 65535);      // black for ever: no
+		s.c->stop(); CHECK(!chip.has); s.table(true); s.run(3000); CHECK(!chip.has && s.still());
+	}
+	{   // a chip that keeps nothing: the copy does it
+		Screen s; s.c->hardware(chipLoad, nullptr); chip = {}; chip.ret = s.c->kNever;
+		s.draw(s.ws, 1, 1, 0x112233); s.table(true); s.run(1000); CHECK(s.owner->shown && s.card(1, 1) == 0xeeddcc && chip.calls == 1);
+		s.fade(); s.run(1000); CHECK(s.card(1, 1) == 0); s.run(25000); CHECK(s.card(1, 1) == 0xeeddcc);
+	}
 	{
 		Screen s;
 		s.draw(s.ws, 3, 3, 0x102030);
