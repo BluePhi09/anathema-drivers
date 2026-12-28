@@ -29,7 +29,7 @@ int card_begin(void); void card_anew(void); void card_time(unsigned n); void car
 unsigned card_ies(const uint8_t **); void card_events(const struct rtw_sta_events *e, void *ctx);
 extern int host_mem_fail; extern __thread bool host_mem_spare;
 #ifdef CARD_RTW88
-unsigned card_channel(void); unsigned card_device(void); unsigned card_faults(void); void card_pull(bool out); extern bool card_failed;
+unsigned long long rtw_os_now_ns(void); unsigned card_channel(void); unsigned card_device(void); unsigned card_faults(void); void card_pull(bool out); extern bool card_failed;
 #endif
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
@@ -84,9 +84,16 @@ static void rigNew()
 		B0 = new Rtw89Backend(&pci, &CL, rtw89_card_find(DEVICE));
 #endif
 		KIT_CHECK(B0->attach(), "attach");
+		KIT_CHECK(B0->w3.saeCan && B0->w3.pmfCan, "WPA3 is on with this card");	/* (the cases switch it themselves) */
 		card_events(&staEvents, B0);
+#ifdef CARD_RTW88
+		kitNs = rtw_os_now_ns();		/* this card has started already: what it has planned comes due */
+#endif
 		kitOnSleep = tick; card_on_sleep(tick); host_clock = [] { return kitNs; };
-		card_sent = [](const uint8_t *f, unsigned n, bool enc) { onAir.push_back({ Bytes((const char *)f, n), enc }); };
+		card_sent = [](const uint8_t *f, unsigned n, bool enc) {
+			T((f[0] & 0x0c) != 8 || !(f[1] & 0x40) || enc, "a data frame marked as protected goes out in clear");
+			onAir.push_back({ Bytes((const char *)f, n), enc });
+		};
 		memcpy(B0->mac, "\x00\xe0\x4c\x12\x34\x56", 6);
 		memcpy(AP.us, B0->mac, 6); memcpy(AP.mac, "\2\0\0\0\0\1", 6);
 		const uint8_t *p; unsigned n = card_ies(&p); AP.ies = Bytes((const char *)p, n);
@@ -124,16 +131,39 @@ static void unverified(const char *name, int akm, Net net)
 	}
 	leave(); run(20);
 }
+
+/* the card is pulled out (every register reads ones): in the middle of the exchange, or of a link. It ends in time and leaves no key */
+static void pulled(bool linked)
+{
+	begin(linked ? "pulled out of a link" : "pulled out in the middle of the exchange", false, kRequired, linked ? 0 : (int)kNoConfirm);
+	if (!linked) rigIn(300, [] { card_pull(true); });
+	int r = go();
+	T(linked ? r == kWiFiOK : r < 0, "%d", r);
+	if (linked) {
+		card_pull(true);
+		for (int i = 0; i < 300 && !(B0->events & EV_FW_ERROR); i++) { run(100); rtw_sta_poll(); }
+		T(B0->events & EV_FW_ERROR, "nobody notices");
+	}
+	const uint64_t t = nowMs();
+	leave();
+	T(!joined() && nowMs() - t < 2000 && took() < 40000, "%llu ms, leaving %llu", took(), (unsigned long long)(nowMs() - t));
+	clean();
+	card_pull(false); B0->events = 0;
+}
 #endif
 
 int main()
 {
 	kitQuiet = !getenv("LOUD");
 	if (!card_begin()) { puts("test_wpa3: not run (RTW89_FW not set)"); return 0; }
+#ifdef CARD_RTW88
+	if (getenv("PULL_LINK") && *getenv("PULL_LINK")) { pulled(true); printf("test_wpa3: %s\n", bad ? "FAILED" : "ok"); return !!bad; }
+#endif
 	allWpa3();
 #ifdef CARD_RTW88
 	unverified("WPA3, an unverified frame", 8, kRequired); unverified("WPA2, an unverified frame", 2, kPlain);
 	what = "the card"; T(!card_faults(), "%u complaints", card_faults());
+	pulled(false);		/* (a card that was out needs a new start: the last one; PULL_LINK=1 does the other) */
 #endif
 	printf(bad ? "test_wpa3: %d FAILED\n" : "test_wpa3: ok\n", bad);
 	fflush(stdout); _exit(bad != 0);
