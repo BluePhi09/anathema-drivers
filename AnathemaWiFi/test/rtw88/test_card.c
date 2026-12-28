@@ -54,6 +54,16 @@ static struct { u8 q, rpt; u32 len, w[10]; u16 chan; u8 d[1700]; } sent[2048]; s
 
 static bool irq_line(void) { return on && (R(0xb4) & R(0xb0) || R(0xbc) & R(0xb8) || R(0x10bc) & R(0x10b8)); }
 
+static u8 page_next[256]; static bool page_known[256];
+/* one chain from page 0 to the first reserved page (0x209), that ends, and a circle through all the others */
+static bool pages_linked(void)
+{
+	u32 first = card[0x209], i, p;
+	for (i = p = 0; i < 256 && page_known[p] && page_next[p] != 0xff; i++) p = page_next[p];
+	if (i != first - 1 || !page_known[p]) return false;
+	for (i = 0, p = first; i < 256 - first; i++) { if (!page_known[p] || (!i != (p == first))) return false; p = page_next[p]; }
+	return p == first;
+}
 static u32 txbase(int q) { return R(C->linked ? lnk[q].base : txr[q].base); }
 /* has the driver given this queue something the card has not fetched? */
 static bool tx_waits(int q)
@@ -293,6 +303,7 @@ static void card_tx(int q)
 	if (stuck && q != 6)					/* it answers, but fetches no frame any more */
 		return;
 	if (C->linked && card[0x301]) return;
+	if (C->linked && !pages_linked()) { FAULT("queue %d: a frame, but the pages are not linked", q); return; }
 	while (tx_waits(q) && !(slow.on && q < 4 && slow.in - slow.out >= 30)) {
 		const u8 *bd, *d, *p; u8 head[40];
 		if (C->linked) {
@@ -348,7 +359,7 @@ static bool pcie(u32 a) { return a < 0x100 || (a >= 0x300 && a < 0x400) || (a >=
 #define LDO25_ON (C->id == 0xc822 ? 1u << 8 : 1u << 31)
 static void reset_card(void)
 {
-	running = false; nrep = repout = 0; fws.on = false; old_at = 0;
+	running = false; nrep = repout = 0; fws.on = false; old_at = 0; memset(page_known, 0, sizeof page_known);
 	for (u32 a = 0; a < sizeof card; a += 4) if (!pcie(a)) R(a) = 0;
 	R16(0x80) = 0;
 }
@@ -398,7 +409,8 @@ static void card_wrote(u32 a, u32 old)
 		break;
 	case 0x204: if (C->old) R16(a) = (u16)old; else R(a) = (R(a) & ~0x8000u) | (old & ~R(a) & 0x8000); break;
 	case 0x208: if (!C->old) R(a) &= ~1u; else R(a) = (R(a) & ~0x10000u) | (old & ~R(a) & 0x10000); break;
-	case 0x224: R(a) &= ~0x10000u; break;
+	case 0x224: if (!C->linked) R(a) &= ~0x10000u; break;		/* the 8723BE's pages are linked by hand */
+	case 0x1e0: if (C->linked && R(a) >> 30 == 1) { page_next[R(a) >> 8 & 0xff] = (u8)R(a); page_known[R(a) >> 8 & 0xff] = on; R(a) &= 0x3fffffff; } break;
 	case 0x22c: for (int i = 0; i < 5; i++) R16(0x232 + 4 * i) = R16(0x230 + 4 * i); break;
 	case 0x380: if (R(a) >> 24 & 0x10) { R(a) &= ~0x10000000u; card_page(); } break;
 	case 0x39c: for (int q = 0; q < 6; q++) { txhw[q] = 0; R(txr[q].idx) = 0; } rxhw = 0; R(RXIDX) = 0; R(a) = 0; break;

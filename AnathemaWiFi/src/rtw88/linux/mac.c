@@ -1234,6 +1234,24 @@ static int __priority_queue_cfg(struct rtw_dev *rtwdev,
 	return 0;
 }
 
+/* ANX: the RTL8723BE does not link the pages of its transmit buffer by itself (only its USB and SDIO sisters do): one chain for frames,
+ * that ends, and a circle for the reserved pages. After FreeBSD's rtwn(4), rtl8192c/r92c_init.c and r92c_llt.c, which its RTL8723BE
+ * uses (Copyright (c) 2010 Damien Bergamini, Copyright (c) 2015-2016 Andriy Voskoboinyk, ISC; see THIRD_PARTY.md)
+ */
+static int rtw88_link_pages(struct rtw_dev *rtwdev, u32 pages, u32 boundary)
+{
+	u32 i, next;
+
+	for (i = 0; i < pages; i++) {
+		next = i + 1 == boundary ? 0xff : i + 1 == pages ? boundary : i + 1;
+		rtw_write32(rtwdev, REG_LLT_INIT, BIT(30) | i << 8 | next);
+		if (!check_hw_ready(rtwdev, REG_LLT_INIT, GENMASK(31, 30), 0))
+			return -EBUSY;
+	}
+
+	return 0;
+}
+
 static int __priority_queue_cfg_legacy(struct rtw_dev *rtwdev,
 				       const struct rtw_page_table *pg_tbl,
 				       u16 pubq_num)
@@ -1253,6 +1271,9 @@ static int __priority_queue_cfg_legacy(struct rtw_dev *rtwdev,
 	rtw_write8(rtwdev, REG_BCNQ_BDNY, fifo->rsvd_boundary);
 	rtw_write8(rtwdev, REG_MGQ_BDNY, fifo->rsvd_boundary);
 	rtw_write8(rtwdev, REG_WMAC_LBK_BF_HD, fifo->rsvd_boundary);
+
+	if (chip->id == RTW_CHIP_TYPE_8723B && rtw_hci_type(rtwdev) == RTW_HCI_TYPE_PCIE)
+		return rtw88_link_pages(rtwdev, fifo->txff_pg_num, fifo->rsvd_boundary);
 
 	rtw_write32_set(rtwdev, REG_AUTO_LLT, BIT_AUTO_INIT_LLT);
 
