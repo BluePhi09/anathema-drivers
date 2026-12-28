@@ -228,18 +228,9 @@ static unsigned int refused_logged;
 static int
 first_time(unsigned int cmd, long r)
 {
-	static struct { unsigned int cmd; long r; } seen[32];
-	static unsigned int n;
-	unsigned int i;
+	static struct xkg_seen seen;
 
-	for (i = 0; i < n; i++)
-		if (seen[i].cmd == cmd && seen[i].r == r)
-			return (0);
-	if (n == 32)
-		return (0);
-	seen[n].cmd = cmd;
-	seen[n++].r = r;
-	return (1);
+	return (xkg_first(&seen, cmd, r));
 }
 
 /* A command submission is a tree: a list of pointers to pieces, each with a length and a pointer to its data. amdgpu reads it with the

@@ -49,6 +49,31 @@ static const struct xkg_rule xkg_rules[] = {
 	{ 0xcd, XKG_YES, 0 },	/* SYNCOBJ_TIMELINE_SIGNAL */
 };
 
+/* Which failures were seen already. Several threads come here at the same time: one of them uses the table, the others go on */
+struct xkg_seen { unsigned int busy, n; struct { unsigned int cmd; long r; } s[32]; };
+
+/* 1: the first time this command fails this way. 0 also when the table is full, or another thread is in it (a log line less) */
+static inline int
+xkg_first(struct xkg_seen *t, unsigned int cmd, long r)
+{
+	const unsigned int most = sizeof(t->s) / sizeof(t->s[0]);
+	unsigned int i;
+	int first = 0;
+
+	if (__atomic_exchange_n(&t->busy, 1, __ATOMIC_ACQUIRE) != 0)
+		return (0);
+	for (i = 0; i < t->n && i < most && (t->s[i].cmd != cmd || t->s[i].r != r); i++)
+		;
+	if (i == t->n && i < most) {
+		t->s[i].cmd = cmd;
+		t->s[i].r = r;
+		t->n = i + 1;
+		first = 1;
+	}
+	__atomic_store_n(&t->busy, 0, __ATOMIC_RELEASE);
+	return (first);
+}
+
 /* a command buffer the ring's packets can carry: whole dwords, and a length that fits its 20 bits (soc15d.h, INDIRECT_BUFFER) */
 static inline int
 xkg_ib_ok(unsigned long long va, unsigned int bytes)
