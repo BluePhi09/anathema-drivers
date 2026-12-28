@@ -348,6 +348,7 @@ int	msk_intr(struct sk_softc *);
 int	msk_init(struct sk_if_softc *);
 void	msk_stop(struct sk_if_softc *, int);
 void	msk_iff(struct sk_if_softc *);
+void	msk_set_lladdr(struct sk_if_softc *);
 void	msk_tick(struct sk_if_softc *);
 void	msk_fill_rx_tick(struct sk_if_softc *);
 unsigned int msk_tx_free(struct sk_if_softc *);

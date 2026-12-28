@@ -45,7 +45,7 @@ int sysctlbyname(const char *name, void *oldp, size_t *oldlenp, void *newp, size
 #define MBUF_DONTWAIT 1
 #define MBUF_TSO_IPV4 0x100000
 #define MBUF_TSO_IPV6 0x200000
-enum { kIONetworkFeatureMultiPages = 8, kIONetworkFeatureTSOIPv4 = 0x10, kIONetworkFeatureTSOIPv6 = 0x20 };
+enum { kIONetworkFeatureSoftwareVlan = 4, kIONetworkFeatureMultiPages = 8, kIONetworkFeatureTSOIPv4 = 0x10, kIONetworkFeatureTSOIPv6 = 0x20 };
 
 typedef uint8_t UInt8; typedef uint16_t UInt16; typedef uint32_t UInt32; typedef uint64_t UInt64; typedef int32_t SInt32;
 typedef int IOReturn; typedef UInt32 IOOptionBits; typedef uint64_t IOByteCount; typedef uint64_t IOPhysicalAddress;
@@ -263,7 +263,8 @@ struct IOEthernetStats { struct { UInt32 alignmentErrors, fcsErrors, singleColli
 struct IONetworkData : OSObject { uint64_t room[64] = {}; void *getBuffer() { return room; } };
 struct IONetworkMedium : OSObject { IOMediumType type; uint64_t speed; UInt32 index;
 	static IONetworkMedium *medium(IOMediumType t, uint64_t s, UInt32 = 0, UInt32 i = 0, const char * = 0) { if (fakeFail()) return NULL; auto *m = new IONetworkMedium; m->type = t; m->speed = s; m->index = i; return m; }
-	static bool addMedium(OSDictionary *, const IONetworkMedium *m) { const_cast<IONetworkMedium *>(m)->retain(); return true; }
+	static bool addMedium(OSDictionary *, const IONetworkMedium *m) { const_cast<IONetworkMedium *>(m)->retain(); if (offers < 16) offered[offers++] = m; return true; }
+	static inline const IONetworkMedium *offered[16]; static inline unsigned offers;   // what the driver offers macOS; a medium that isn't in here is gone
 	IOMediumType getType() const { return type; } uint64_t getSpeed() const { return speed; } UInt32 getIndex() const { return index; } };
 struct ifnet_fake; typedef ifnet_fake *ifnet_t;
 struct ifnet_stat_increment_param { uint32_t packets_in, bytes_in, errors_in, packets_out, bytes_out, errors_out, collisions, dropped; };
@@ -293,8 +294,9 @@ struct IOEthernetController : IOService {
 	virtual UInt32 getFeatures() const { return 0; } virtual IOReturn setMaxPacketSize(UInt32) { return 0; } virtual const OSString *newRevisionString() const { return NULL; }
 	IOOutputQueue *getOutputQueue() { return fq; } mbuf_t allocatePacket(UInt32 n); void freePacket(mbuf_t m, IOOptionBits = 0);
 	bool attachInterface(IONetworkInterface **i, bool = true); void detachInterface(IONetworkInterface *, bool = true) {}
-	bool publishMediumDictionary(const OSDictionary *) { return true; } bool setLinkStatus(UInt32 s, const IONetworkMedium * = NULL, uint64_t sp = 0, OSObject * = NULL) { link = s; speed = sp; return true; }
-	bool setSelectedMedium(const IONetworkMedium *) { return true; } bool setCurrentMedium(const IONetworkMedium *) { return true; } const IONetworkMedium *getCurrentMedium() { return NULL; } const IONetworkMedium *getSelectedMedium() { return NULL; }
+	bool publishMediumDictionary(const OSDictionary *) { return true; } bool setLinkStatus(UInt32 s, const IONetworkMedium *m = NULL, uint64_t sp = 0, OSObject * = NULL) { link = s; speed = sp; if (m) known(m); return true; }
+	bool badMedium = false; void known(const IONetworkMedium *m) { for (unsigned i = 0; i < IONetworkMedium::offers; i++) if (IONetworkMedium::offered[i] == m) return; badMedium = true; }
+	bool setSelectedMedium(const IONetworkMedium *m) { if (m) known(m); return true; } bool setCurrentMedium(const IONetworkMedium *m) { if (m) known(m); return true; } const IONetworkMedium *getCurrentMedium() { return NULL; } const IONetworkMedium *getSelectedMedium() { return NULL; }
 	void getPacketBufferConstraints(void *) {} void getChecksumDemand(const mbuf_t m, UInt32, UInt32 *d, void * = NULL) { *d = fakeDemand(m); } bool setChecksumResult(mbuf_t m, UInt32, UInt32, UInt32 good, UInt32 = 0, UInt32 = 0) { fakeResult(m, good); return true; }
 };
 IOEthernetController *fakeDriver();

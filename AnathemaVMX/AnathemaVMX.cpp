@@ -198,6 +198,7 @@ private:
 
     uint8_t mac[ETHER_ADDR_LEN];
     uint32_t mcCount, mtu;
+    uint8_t groups[kMaxMulticast][ETHER_ADDR_LEN];   /* the page the device reads is cleared at each start */
     bool enabled;        /* the interface is up */
     bool running;        /* and the device took our rings */
     bool promisc, allMulti, asleep, linkUp, linkKnown;
@@ -440,12 +441,13 @@ void AnathemaVMX::setFilter(bool address) {
     if (promisc) mode |= VMXNET3_RXMODE_PROMISC;
     if (promisc || allMulti) mode |= VMXNET3_RXMODE_ALLMULTI;
     else if (mcCount) mode |= VMXNET3_RXMODE_MCAST;
+    memcpy(shared.va + kMcastTable, groups, mcCount * ETHER_ADDR_LEN);
     ds->mcast_tablelen = (promisc || allMulti) ? 0 : (uint16_t)(mcCount * ETHER_ADDR_LEN);
     ds->rxmode = mode;
     writeCmd(VMXNET3_CMD_SET_FILTER);
     writeCmd(VMXNET3_CMD_SET_RXMODE);
     if (address) {
-        bzero(ds->vlan_filter, sizeof(ds->vlan_filter));
+        memset(ds->vlan_filter, 0xff, sizeof(ds->vlan_filter));   /* one bit a VLAN; macOS sorts the tagged frames itself */
         writeCmd(VMXNET3_CMD_VLAN_FILTER);
     }
 }
@@ -594,6 +596,7 @@ bool AnathemaVMX::hwInit() {
     ringBarrier();
     wr0(VMXNET3_BAR0_RXH1(0), rx[0].fill);
     wr0(VMXNET3_BAR0_RXH2(0), rx[1].fill);
+    setAddress();   /* QEMU takes the address of the machine again at ENABLE */
     setFilter(true);
     updateLink();
     irqOn(true);
@@ -970,7 +973,7 @@ IOWorkLoop *AnathemaVMX::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaVMX::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 UInt32 AnathemaVMX::getFeatures() const {
-    return kIONetworkFeatureMultiPages | (noTso ? 0 : kIONetworkFeatureTSOIPv4 | kIONetworkFeatureTSOIPv6);
+    return kIONetworkFeatureSoftwareVlan | kIONetworkFeatureMultiPages | (noTso ? 0 : kIONetworkFeatureTSOIPv4 | kIONetworkFeatureTSOIPv6);
 }
 
 /* the device says which kinds it can do and who masks it (VMXNET3_CMD_GET_INTRCFG); MSI-X, else MSI, else the line */
@@ -1207,7 +1210,7 @@ IOReturn AnathemaVMX::setMulticastList(IOEthernetAddress *addrs, UInt32 count) {
     allMulti = count > kMaxMulticast;
     mcCount = allMulti ? 0 : count;
     for (UInt32 i = 0; i < mcCount; i++)
-        memcpy(shared.va + kMcastTable + i * ETHER_ADDR_LEN, addrs[i].bytes, ETHER_ADDR_LEN);
+        memcpy(groups[i], addrs[i].bytes, ETHER_ADDR_LEN);
     if (running) setFilter(false);
     return kIOReturnSuccess;
 }
