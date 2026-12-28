@@ -10,13 +10,21 @@ while IFS= read -r line; do
     FROM="${line%% =>*}" TO="${line#*=>}" python3 -I -c 'import os,sys; s=open("buttons.h").read(); f,t=os.environ["FROM"],os.environ["TO"]; assert f in s, f; open(sys.argv[1],"w").write(s.replace(f,t,1))' "$O/buttons.h"
     if go >/dev/null 2>&1; then echo "NOT NOTICED: $line"; exit 1; fi
 done <<'M'
-        clear(h, pressed); =>
-        stuck |= read(h) & pressed; =>
+            clear(h, pressed); =>
+            stuck |= read(h) & pressed; =>
         stuck &= now; =>
 return bits & has; =>return bits & 0x300;
 if (v != 0xffff) bits =>bits
-h.out(port, v & ~has); =>{}
         clear(h, has); =>
+        arm(h, has & ~stuck); =>
+h.out(port, v | bits); =>h.out(port, bits);
+h.in(enable[0]) == 0xffff ? 0 : =>
+return pressed | taken; =>return pressed;
+ & ~stuck & ~counted; => & ~stuck;
+ & ~stuck & ~counted; => & ~counted;
+has & ~armed & ~stuck =>has & ~armed
+        armed &= ~off; =>
+arm(h, again); =>;
 flags & 1u << 20 =>false
 || size < 4 =>
 length < 116 =>length < 90

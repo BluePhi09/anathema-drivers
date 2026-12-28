@@ -11,6 +11,8 @@ struct FixedButtons {
     uint16_t status[2] = {}, enable[2] = {};    // ports of the blocks a and b, 0: none
     uint16_t has = 0;                           // the buttons this PC has this way
     uint16_t stuck = 0;                         // could not be cleared: not a press until it was seen clear
+    uint16_t armed = 0;                         // events we switched on
+    uint16_t counted = 0;                       // seen in the status register the last time
 
     static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
 
@@ -44,22 +46,43 @@ struct FixedButtons {
     template <class H> void clear(H &h, uint16_t bits) {                // writing 1 clears a bit, 0 leaves the others
         for (uint16_t port : status) if (port && bits) h.out(port, bits);
     }
-    // the buttons pressed since the last call, each once however long it was held
-    template <class H> uint16_t poll(H &h) {
-        const uint16_t now = read(h), pressed = now & ~stuck;
-        stuck &= now;
-        if (!pressed) return 0;
-        clear(h, pressed);
-        stuck |= read(h) & pressed;
-        return pressed;
-    }
-    // After a sleep: the press that woke the PC is not another one. And ACPICA switches the power button's event on when it
-    // wakes; with ACPI events running it would swallow the next press, for nobody has asked it for that event.
-    template <class H> void woke(H &h) {
+    template <class H> uint16_t enabled(H &h) {
+        uint16_t bits = 0;
         for (uint16_t port : enable) {
             const uint16_t v = port ? h.in(port) : 0;
-            if (v != 0xffff && v & has) h.out(port, v & ~has);
+            if (v != 0xffff) bits |= v;
         }
+        return bits & has;
+    }
+    // The events have to be on: QEMU latches a press only then (a real chip always). Nobody has to take the interrupt.
+    template <class H> void arm(H &h, uint16_t bits) {
+        for (uint16_t port : enable) {
+            const uint16_t v = port ? h.in(port) : 0xffff;
+            if (v != 0xffff && (v & bits) != bits) h.out(port, v | bits);
+        }
+        armed |= enabled(h) & bits;
+    }
+    // The buttons pressed since the last call, each once however long it was held. With ACPI events running ACPICA is
+    // mostly faster: nobody has asked it for this event, so it clears the press and switches the event off
+    // (AcpiEvFixedEventDispatch). An event of ours that went off is therefore a press too.
+    template <class H> uint16_t poll(H &h) {
+        const uint16_t off = h.in(enable[0]) == 0xffff ? 0 : armed & ~enabled(h), now = read(h), pressed = now & ~stuck;
+        const uint16_t taken = off & ~stuck & ~counted;                 // counted: that press, ACPICA was the slower one
+        armed &= ~off;
+        stuck &= now;
+        counted = pressed;
+        if (pressed) {
+            clear(h, pressed);
+            stuck |= read(h) & pressed;
+        }
+        if (const uint16_t again = has & ~armed & ~stuck) arm(h, again);    // not while stuck: ACPICA would take it at once
+        return pressed | taken;
+    }
+    // At the start and after a sleep: what is latched is old (the press that woke the PC is not another one).
+    template <class H> void woke(H &h) {
         clear(h, has);
+        armed = counted = 0;
+        stuck = read(h);
+        arm(h, has & ~stuck);
     }
 };

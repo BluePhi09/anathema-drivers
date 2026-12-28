@@ -112,7 +112,7 @@ struct IOACPIPlatformDevice : IOService {
     template <class H> IOReturn registerAddressSpaceHandler(int, H, void *who, int) { if (refused("handler")) return kIOReturnNoMemory; handler = who; return 0; }
     void *handler;
 };
-static uint16_t pm1; static int reports;
+static uint16_t pm1, pm1on; static int reports;
 struct IOPMPowerSource : IOService {
     void setBatteryInstalled(bool) {} void setExternalConnected(bool) {} void setExternalChargeCapable(bool) {} void setIsCharging(bool) {} void setCurrentCapacity(unsigned) {}
     void setMaxCapacity(unsigned) {} void setVoltage(unsigned) {} void setAmperage(int) {} void setCycleCount(unsigned) {} void setTimeRemaining(int) {} void setAtCriticalLevel(bool) {}
@@ -204,7 +204,7 @@ int main()
     pm1 = 0x100; look(0, "pressed before the start"); pm1 = 0x100; look(2, "a press"); look(0, "once only");
     pm1 = 0x200; look(2, "Sleep");
     b->setPowerState(0, nullptr); pm1 = 0x100; look(0, "while asleep");
-    b->setPowerState(1, nullptr); look(0, "the press that woke it"); pm1 = 0x100; look(2, "the first after a sleep");
+    b->setPowerState(1, nullptr); look(0, "the press that woke it"); pm1 = 0x100; look(2, "the first after a sleep"); if (pm1on != 0x300) { printf("  FAILED: buttons, events on: %x\n", pm1on); bad++; }
     fadt->b[112] = 0x30; if ((new AnathemaButtons)->start(panel)) { puts("  FAILED: started without buttons"); bad++; }
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;
