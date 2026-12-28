@@ -141,7 +141,9 @@ class NVCleanFB : public IOFramebuffer {
     const nvc_listed *listed(IODisplayModeID id) const { return s->cur == kBootMode ? nullptr : modes_find(s->list, id); }
     Mode mode(IODisplayModeID id) const;
     bool validMode(IODisplayModeID id) const { return id == s->cur || listed(id); }
-    void modeAgain(uint32_t w, uint32_t h, uint32_t mhz);
+    struct Shown { uint32_t w, h, mhz, monitor; bool on; };     // monitor: its EDID's sum
+    Shown shownNow() const { return { s->native.w, s->native.h, s->now.shown.mhz, crc32(0, s->edid, s->edidLen), s->cur != kBootMode }; }
+    void modeAgain(const Shown &was);
     // IOFramebuffer's connection-change handler, which it hands us through registerForInterruptType
     IOFBInterruptProc connectProc;
     OSObject *connectTarget;
@@ -577,7 +579,7 @@ struct PlugIo {
     bool light()
     {
         ScanPipe *pipe = fb->s->pipe;
-        if (!pipe || !fb->several()) return nvc_head_light(fb->s->n, d) == 0;
+        if (!pipe) return nvc_head_light(fb->s->n, d) == 0;
         const bool rests = scan_rest(pipe);
         const bool lit = rests && nvc_head_light(fb->s->n, d) == 0;
         if (!rests) mk_log("screen %d: not lit: its display pipe does not stop", fb->s->n);
@@ -630,7 +632,8 @@ void NVCleanFB::mirrorEnds(Card *card)
         if (card->mirror.due((uint32_t)i, mk_now_ns())) { mk_log("screen %d: mirroring has ended: macOS looks at the screens again", i); card->fbs[i]->displayChanged(); }
 }
 
-// Monitors that are switched on or plugged in later, and one that was pulled and comes back: they get the picture there is, in the size it has.
+// Monitors that are switched on or plugged in later, and one that was pulled and comes back: another one than the last gets its own size (kms.c, next_mode),
+// and macOS reads the list of modes again.
 // NVKMS reports a change (nvc_display_wait: once it is quiet again). In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
 // nothing moves, as reading a monitor's EDID holds up the flips.
 void NVCleanFB::plugWatch(void *ctx)
@@ -679,10 +682,10 @@ void NVCleanFB::plugWatch(void *ctx)
 void NVCleanFB::monitorCame(const nvc_display &d)
 {
     const bool other = d.edid_len != s->edidLen || memcmp(d.edid, s->edid, d.edid_len);
-    const bool wasGone = !s->told;
+    const bool wasGone = !s->told, sized = d.mode.width != s->native.w || d.mode.height != s->native.h;
     displayUp(d);
     s->told = true;
-    if (other || wasGone) displayChanged();
+    if (other || wasGone || sized) displayChanged();
 }
 
 void NVCleanFB::fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys)
@@ -711,9 +714,11 @@ Mode NVCleanFB::mode(IODisplayModeID id) const
     return m;
 }
 
-// After a sleep the card starts with the monitor's own choice.
-void NVCleanFB::modeAgain(uint32_t w, uint32_t h, uint32_t mhz)
+// After a sleep the card starts with the monitor's own choice. The one it had goes on with what it showed, another one with what was chosen for it.
+void NVCleanFB::modeAgain(const Shown &was)
 {
+    uint32_t w = was.w, h = was.h, mhz = was.mhz;
+    if (was.monitor != shownNow().monitor && !nvc_head_chosen(s->n, &w, &h, &mhz)) return;
     const nvc_listed *l = modes_lit(s->list, w, h, mhz);
     if (l && l->id != s->cur) setDisplayMode(l->id, 0);
 }
@@ -1301,11 +1306,11 @@ IODeviceMemory *NVCleanFB::getApertureRange(IOPixelAperture aperture)
     return IODeviceMemory::withRange(m.phys, round_page((uint64_t)m.pitch * m.h));
 }
 
-// Asked for once, at the first open: a screen without a monitor says how much there is for one that comes.
+// Asked for once, at the first open: it says how much there is for a larger monitor that comes later.
 IODeviceMemory *NVCleanFB::getVRAMRange()
 {
-    if (s->n && s->cur != kBootMode) return IODeviceMemory::withRange(s->memAt, round_page(s->memSize));
-    return getApertureRange(kIOFBSystemAperture);
+    if (s->cur == kBootMode) return getApertureRange(kIOFBSystemAperture);
+    return IODeviceMemory::withRange(s->n ? s->memAt : s->native.phys, round_page(s->n ? s->memSize : s->now.size));
 }
 
 IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info)
@@ -1477,21 +1482,18 @@ struct SleepIo {
     bool mayRetry() { return !nvc_start_late(); }
     void redraw()
     {
-        const uint32_t w = s->native.w, h = s->native.h, mhz = s->now.shown.mhz;
+        const NVCleanFB::Shown first = fb->shownNow();
         fb->displayUp(d);
-        fb->modeAgain(w, h, mhz);
+        fb->modeAgain(first);
         fb->displayChanged();
         if (!fb->several()) return;
-        struct { uint32_t w, h, mhz; bool on; } was[NVC_SCREENS] = {};
-        for (int i = 1; i < card->heads; i++) {
-            NVCleanFB::Head *o = card->fbs[i]->s;
-            was[i] = { o->native.w, o->native.h, o->now.shown.mhz, o->cur != kBootMode };
-        }
+        NVCleanFB::Shown was[NVC_SCREENS] = {};
+        for (int i = 1; i < card->heads; i++) was[i] = card->fbs[i]->shownNow();
         NVCleanFB::lightOthers(card, &d);
         for (int i = 1; i < card->heads; i++) {
             NVCleanFB *o = card->fbs[i];
             if (o->s->cur == kBootMode) continue;
-            if (was[i].on) o->modeAgain(was[i].w, was[i].h, was[i].mhz);
+            if (was[i].on) o->modeAgain(was[i]);
             if (o->s->told) o->displayChanged();
         }
         NVCleanFB::tellScreens(card);
