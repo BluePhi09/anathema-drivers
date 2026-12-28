@@ -45,6 +45,9 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "../shared/radeon_desk.h"
 #include <sys/proc.h>
 
+// kIOMessageGraphicsProbeAccelerator, iog_msg(0x2002) in Apple's published IOGraphicsTypesPrivate.h (no KDK header has it)
+static const UInt32 kFBProbeAccelerator = (UInt32)(sys_iokit | sub_iokit_graphics | 0x2002);
+
 // the display pipe hands its frame over as an AnaScanoutFrame; virtio-gpu reads it as a VPipeFrame
 static_assert(offsetof(VPipeFrame, seq) == offsetof(AnaScanoutFrame, seq) && sizeof(VPipeFrame) <= sizeof(AnaScanoutFrame),
               "AnaScanoutFrame must start with VPipeFrame");
@@ -179,6 +182,8 @@ public:
 	void free() override;
 
 	IOReturn enableController() override;
+	IOReturn message(UInt32 type, IOService *provider, void *argument) override;
+	bool acceleratorUp();
 	// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the
 	// function belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
 	IOReturn setPowerState(unsigned long state, IOService *who) override { return IOFramebuffer::setPowerState(state, who); }
@@ -797,6 +802,35 @@ void AnathemaFB::free()
 	if (hw.kind == kFBVirtio) virtioFree(&hw);
 	svgaFree(&hw);
 	IOFramebuffer::free();
+}
+
+// Is there an accelerator on this GPU that can take framebuffers? The search is IOFramebuffer::probeAccelerator's. Ours carries IOAccelIndex from the
+// end of its start on (AnathemaGA.cpp).
+bool AnathemaFB::acceleratorUp()
+{
+	OSIterator *it = hw.pci ? IORegistryIterator::iterateOver(hw.pci, gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
+	if (!it) return false;
+	bool up = false;
+	while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject()))
+		if (e->metaCast("IOAccelerator")) {
+			up = !e->metaCast("AnathemaGA") || e->getProperty("IOAccelIndex");
+			break;
+		}
+	it->release();
+	return up;
+}
+
+// macOS asks a GPU's framebuffer to show the accelerator its framebuffers once everything on the device has started, and the first open asks again if
+// that has not been. IOGraphics does it once for a group of framebuffers (IOFBDependentID) and counts an attempt that found no accelerator: Intel's
+// comes after its engines, later than this message, and then no output had a display pipe (no flips, black shadows; HD 4600 with 3 outputs).
+// A framebuffer alone has no group yet when the message comes, so its open asked again. Now an early message isn't passed on, and the open asks.
+IOReturn AnathemaFB::message(UInt32 type, IOService *provider, void *argument)
+{
+	if (type == kFBProbeAccelerator && !acceleratorUp()) {
+		FB_LOG("output %u: asked for the accelerator before it is up: left to the first open", hw.head);
+		return kIOReturnNotFound;
+	}
+	return IOFramebuffer::message(type, provider, argument);
 }
 
 IOReturn AnathemaFB::enableController()
