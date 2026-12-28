@@ -104,7 +104,8 @@ struct Fake8265 {
 	size_t aliveLen = 68;                   /* ALIVE notice, version 1: 44 bytes, 2: 64, 3: 68; else: a form nobody knows */
 	uint32_t aliveStatus = f8265reg::ALIVE_OK;
 	bool scdRegister = true;                /* the scheduler's memory is in its register as well as in ALIVE */
-	bool needHold = false;                  /* and that is a rule */
+	bool asleep = false;                    /* the MAC clock doesn't come, whoever asks for it */
+	int nCmds = 0;                          /* kicks of the command queue */
 	int cmdsHeld = 0;                       /* commands that ran with the MAC held awake from the kick to the answer */
 	uint8_t mac[6] = { 0x02, 0x11, 0x22, 0x33, 0x44, 0x55 };
 	std::map<uint16_t, std::vector<uint8_t>> nvm;
@@ -260,7 +261,7 @@ struct Fake8265 {
 				if (!nicReady) violate("INIT_DONE set before the NIC_READY handshake");
 				initAt = kitNs;
 			}
-			if (cmdOpen && cmdHeld && !(v & MAC_ACCESS)) { cmdHeld = false; if (needHold) violate("the MAC let go while a command is under way"); }
+			if (cmdOpen && cmdHeld && !(v & MAC_ACCESS)) { cmdHeld = false; violate("the MAC let go while a command is under way"); }
 			csr[r] = v;
 			break;
 		case GP1_SET: csr[GP1] |= v; break;
@@ -370,7 +371,7 @@ private:
 		wpaAp = nullptr; wpa.reset();           /* the timers went with the events */
 	}
 
-	bool clockReady() { return (csr[f8265reg::GP_CNTRL] & f8265reg::INIT_DONE) && kitNs >= initAt + 20000; }
+	bool clockReady() { return !asleep && (csr[f8265reg::GP_CNTRL] & f8265reg::INIT_DONE) && kitNs >= initAt + 20000; }
 
 	/* PRPH, SRAM and FH need the MAC kept awake; iwm kicks queues and the RX write pointer without it */
 	bool accessOk(uint32_t r, bool wr)
@@ -641,8 +642,8 @@ private:
 		if (n == 0 && fam7000) {
 			if (!sram[0x800000 + 0x600 + 4]) violate("the command queue's context isn't in the scheduler's memory");
 			if (prph[APMG_PCIDEV] & 0x800) violate("a command with L1 still off");
-			cmdOpen = true; cmdHeld = csr[GP_CNTRL] & MAC_ACCESS;
-			if (!cmdHeld && needHold) violate("a command kicked without the MAC held awake");
+			nCmds++; cmdOpen = true; cmdHeld = csr[GP_CNTRL] & MAC_ACCESS;
+			if (!cmdHeld) violate("a command kicked without the MAC held awake");
 		}
 		x.wr = wr;
 		after(20, [this, n] { runQueue(n); });

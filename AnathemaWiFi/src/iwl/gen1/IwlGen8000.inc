@@ -96,7 +96,8 @@ void IwlGen1Backend::stopCard8000()
 	stopRxDma8000();
 	if (f7000)
 		apmgStop();
-	releaseNic();
+	else
+		releaseNic();                           /* (the 7000's are counted: this one would be somebody else's) */
 	setBit(CSR_DBG_LINK_PWR_MGMT_REG, CSR_RESET_LINK_PWR_MGMT_DISABLED);
 	setBit(CSR_HW_IF_CONFIG_REG, CSR_HW_IF_CONFIG_REG_PREPARE | CSR_HW_IF_CONFIG_REG_ENABLE_PME);
 	IOSleep(1);

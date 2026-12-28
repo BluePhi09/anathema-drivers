@@ -44,6 +44,8 @@ public:
 		if (fh & MSIX_FH_INT_CAUSES_D2S_CH0_NUM)
 			post(EV_CHUNK);
 	}
+	bool grabNic() override;
+	void releaseNic() override;
 	void handlePacket(const uint8_t *pkt, uint32_t len) override;
 	void handleTxResp(const uint8_t *p, uint32_t len) override;
 	int sendCmd(uint16_t id, uint8_t version, const void *data, uint32_t len, void *resp = nullptr,
@@ -98,6 +100,8 @@ private:
 	bool oscCard() const { return f7000 && dev->device < 0x095a; }  /* 7260 and 3160, not the 7265 */
 	uint32_t aliveScd = 0;                          /* the scheduler's memory as the ALIVE notice names it */
 	void apmgStart();
+	IOSimpleLock *nicLock = nullptr;
+	unsigned nicHold = 0;                   /* who needs the MAC awake: register accesses, and a command until its answer */
 	void apmgStop();
 	void alive7000(const uint8_t *p, uint32_t n);
 	void stopRxDma8000();
@@ -220,6 +224,9 @@ IwlGen1Backend::~IwlGen1Backend()
 	static_assert(6 + NUM_OF_FW_PAGING_BLOCKS <= sizeof left / sizeof *left, "no room for the blocks");
 	leave(fwBuf); leave(kwPage); leave(scdBc); leave(cmdRing); leave(dataRing); leave(idleRing);
 	for (auto &b : paging) leave(b);
+	if (nicLock)
+		IOSimpleLockFree(nicLock);
+	nicLock = nullptr;                      /* (the base's destructor has its own releaseNic) */
 }
 
 bool IwlGen1Backend::allocRings()
@@ -280,6 +287,8 @@ bool IwlGen1Backend::attach()
 		return false;
 	}
 	swGroup = f8000 && PE_parse_boot_argn("anxwifi_swgroup", &sw, sizeof sw) && sw;
+	if (f7000 && !nicLock && !(nicLock = IOSimpleLockAlloc()))
+		return false;
 	if (!IwlBackend::attach())
 		return false;
 	const uint8_t *img;
@@ -707,6 +716,13 @@ int IwlGen1Backend::sendCmd(uint16_t id, uint8_t, const void *data, uint32_t len
 	putTfd(cmdRing, idx, cmdBuf.pa + (uint64_t)slot * kCmdBufSize, hdr + len);
 	bcEntry(IWL_MVM_DQA_CMD_QUEUE, idx, 0, 0);
 
+	/* iwm_send_cmd, apmg_wake_up_wa: the 7000 family may sleep over a command unless it is held awake until it answered */
+	if (f7000 && !grabNic()) {
+		IOLockUnlock(cmdLock);
+		LOG("command %02x.%02x not sent: the card doesn't wake up", group, cmd);
+		fwFailed("no access to the NIC");
+		return kWiFiErrIO;
+	}
 	IOLockLock(evLock);
 	events &= ~EV_CMD_DONE;
 	cmdWaitSeq = seq;
@@ -718,7 +734,10 @@ int IwlGen1Backend::sendCmd(uint16_t id, uint8_t, const void *data, uint32_t len
 	wr(HBUS_TARG_WRPTR, (uint32_t)IWL_MVM_DQA_CMD_QUEUE << 8 | (cmdWrite & (kQueueSize - 1)));
 
 	int ret = kWiFiOK;
-	if (!(waitEvents(EV_CMD_DONE, ms) & EV_CMD_DONE)) {
+	uint32_t got = waitEvents(EV_CMD_DONE, ms);
+	if (f7000)
+		releaseNic();
+	if (!(got & EV_CMD_DONE)) {
 		bool cut = givesUp();
 		if (!cut)
 			LOG("command %02x.%02x (seq 0x%04x) %s", group, cmd, seq, fwDead ? "lost: the firmware is gone" : "timed out");

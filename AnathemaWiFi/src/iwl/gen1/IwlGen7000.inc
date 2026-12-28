@@ -7,6 +7,38 @@
  * Copyright (c) 2026 the Anathema project.
  */
 
+/* ---- the MAC held awake --------------------------------------------------------------------------------------- */
+
+/* The other families may let the MAC go after each register access. Here a command holds it until its answer, while the
+ * interrupt side and other threads reach for registers: the request goes away with the last who needs it. */
+bool IwlGen1Backend::grabNic()
+{
+	if (!nicLock)
+		return IwlBackend::grabNic();
+	IOSimpleLockLock(nicLock);
+	nicHold++;
+	setBit(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_ACCESS_REQ);
+	IOSimpleLockUnlock(nicLock);
+	if (poll(CSR_GP_CNTRL, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, CSR_GP_CNTRL_REG_FLAG_MAC_CLOCK_READY, 15000))
+		return true;
+	releaseNic();
+	return false;
+}
+
+void IwlGen1Backend::releaseNic()
+{
+	if (!nicLock) {
+		IwlBackend::releaseNic();
+		return;
+	}
+	IOSimpleLockLock(nicLock);
+	if (nicHold)
+		nicHold--;
+	if (!nicHold)
+		IwlBackend::releaseNic();
+	IOSimpleLockUnlock(nicLock);
+}
+
 /* ---- power ----------------------------------------------------------------------------------------------------- */
 
 /* iwm_apm_init, after the MAC clock runs */

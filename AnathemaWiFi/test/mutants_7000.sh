@@ -51,5 +51,12 @@ try $E 'if (oscCard())' 'if (f7000)'
 try $E 'if (oscCard())' 'if (false)'
 try $G $'	if (f7000) {                                    /* no secure boot' $'	if (false) {                                    /* no secure boot'
 fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = C ]; then
+try $G 'if (f7000 && !grabNic()) {' 'if (false) {'
+try $G $'	if (f7000)\n		releaseNic();' ''
+try $S $'	if (!nicHold)\n		IwlBackend::releaseNic();' $'	IwlBackend::releaseNic();'
+try $S $'	if (nicHold)\n		nicHold--;' $'	nicHold--;'
+try $S $'	releaseNic();\n	return false;' $'	return false;'
+fi
 echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
 exit $bad

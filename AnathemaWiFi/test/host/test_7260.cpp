@@ -185,11 +185,57 @@ static void badImages()
 	c.rules();
 }
 
+/* a command holds the MAC awake from its kick to its answer, whoever else reads registers meanwhile, and nobody longer */
+static void held()
+{
+	static void (*was)(); static int reads;
+	for (int k = 0; k < kKinds; k++) {
+		what = std::string("commands of the ") + kinds[k].name;
+		Card c(k); if (!c.b) { T(false, "no backend"); return; }
+		IwlGen1Backend *b = c.b;
+		b->bootInit = true;
+		T(b->allocRings() && b->transInit() && !b->waitAlive("INIT") && b->postAlive(), "no start");
+		auto awake = [&] { return !!(c.hw.csr[f8265reg::GP_CNTRL] & f8265reg::MAC_ACCESS); };
+		T(!awake() && !b->nicHold, "held without a reason, %u", b->nicHold);
+		uint8_t sw[64]; int before = c.hw.cmdsHeld;
+		T(b->nvmSection(NVM_SECTION_TYPE_SW, sw, sizeof sw) == 64 && c.hw.cmdsHeld > before, "the command alone");
+		T(!awake() && !b->nicHold, "held after the answer, %u", b->nicHold);
+		/* somebody else's register accesses while the command waits */
+		was = kitOnSleep; reads = 0; before = c.hw.cmdsHeld;
+		kitOnSleep = [] { if (Card::it()->b->cmdWaiting) { uint32_t v; reads++; Card::it()->b->rdPrph(SCD_SRAM_BASE_ADDR); Card::it()->b->readMem(0x800100, &v, 1); } was(); };
+		T(b->nvmSection(NVM_SECTION_TYPE_SW, sw, sizeof sw) == 64 && c.hw.cmdsHeld > before && reads, "with %d accesses inside", reads);
+		kitOnSleep = was;
+		T(!awake() && !b->nicHold, "held after the answer, %u", b->nicHold);
+		/* the other way round: the command ends inside somebody's access */
+		T(b->grabNic(), "no access");
+		T(b->nvmSection(NVM_SECTION_TYPE_SW, sw, sizeof sw) == 64, "the command inside an access");
+		T(awake(), "the command's end took the access away");
+		b->releaseNic();
+		T(!awake() && !b->nicHold, "held at the end, %u", b->nicHold);
+		b->releaseNic();                /* one too many does no harm */
+		T(!b->nicHold, "%u", b->nicHold);
+		/* no answer */
+		c.hw.muteCmd = f8265reg::NVM_ACCESS;
+		T(b->nvmSection(NVM_SECTION_TYPE_SW, sw, sizeof sw) < 0 || b->fwDead, "an answer from nowhere");
+		T(!awake() && !b->nicHold, "held after the time-out, %u", b->nicHold);
+		b->transStop();
+		c.hw.muteCmd = -1; b->events = 0; b->fwDead = false; c.hw.initRan = false;
+		/* a card that doesn't wake up: nothing is sent, and it is told as a fault */
+		T(b->transInit() && !b->waitAlive("INIT") && b->postAlive(), "no second start");
+		c.hw.asleep = true; before = c.hw.nCmds;
+		T(b->nvmSection(NVM_SECTION_TYPE_SW, sw, sizeof sw) < 0, "an answer from a card asleep");
+		T(c.hw.nCmds == before && b->fwDead && !b->nicHold && c.log.find("doesn't wake up") != std::string::npos, "%d commands, dead %d", c.hw.nCmds - before, b->fwDead);
+		c.hw.asleep = false;
+		b->transStop();
+		c.rules();
+	}
+}
+
 /* a name: that test only, with the driver's log; "list": the names */
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
-		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages },
+		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages }, { "held", held },
 	};
 	int ran = 0;
 	kitQuiet = argc < 2;
