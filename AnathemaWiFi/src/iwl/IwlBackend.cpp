@@ -1760,6 +1760,11 @@ void IwlBackend::handleData(const uint8_t *f, uint32_t len, uint32_t status)
 			return;
 		}
 		const uint8_t *ch = f + hl;
+		/* to us alone only the pairwise key counts, number 0: everybody on the network has the group key */
+		if (!(f[4] & 1) && ch[3] >> 6) {
+			stats.rxDropped++;
+			return;
+		}
 		/* per key (a rekeyed group key starts again from its RSC) and, within a key, per TID: PNs of different
 		 * TIDs are not ordered among themselves, so one counter for all of them drops genuine frames */
 		struct anx_ccmp_replay *rc = (f[4] & 1) ? &rxGtk[ch[3] >> 6] : &rxPtk;

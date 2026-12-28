@@ -52,6 +52,7 @@ extern uint32_t	qwx_debug;
 #endif
 
 #include "../mlme/tx_meter.h"
+#include "qwx_rxkey.h"
 
 struct qwx_softc;
 
@@ -865,6 +866,7 @@ struct qwx_rx_msdu {
 	uint8_t is_frag;
 	uint8_t tid;
 	uint8_t keep_iv;	/* its packet number is the host's to check */
+	uint8_t ring;		/* REO ring, or DP_REO_DST_RING_MAX: none */
 	uint16_t peer_id;
 	uint16_t seq_no;
 };
@@ -1843,6 +1845,7 @@ struct qwx_softc {
 	uint32_t			sc_flags;
 	void				*sc_os;		/* the backend (QwxBackend.cpp) */
 	struct timeout			*sc_timeouts;	/* every timeout_set() one */
+	struct qwx_rx_mpdu		sc_rx_mpdu[DP_REO_DST_RING_MAX + 1];
 	int				sc_running;	/* the virtual interface is up: frames and scans may go */
 	int				sc_joined;	/* how far qwx_card_auth/assoc/run got: 0..3 */
 	struct qwx_node			sc_bss;		/* the one node: the AP we are with */
