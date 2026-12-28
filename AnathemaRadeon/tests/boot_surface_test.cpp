@@ -55,6 +55,38 @@ int main()
     const auto goodBoot=boot;
     const auto goodBar=bar;
     const auto goodDst=dst;
+    // Exercise bootHead directly so later packet checks cannot mask a bad handoff.
+    auto reject = [&](BootSurface b, Aperture a, PinnedSurface d) {
+        Head h{};
+        h.storage.va=123;
+        assert(!bootHead(b,a,space,d,h));
+        assert(h.storage.va==123);
+    };
+    auto other=boot;
+    auto moved=bar;
+    other.before.adapter=moved.adapter=78; // the aperture agrees, active VM does not
+    reject(other,moved,dst);
+    moved=bar; moved.bytes/=2;
+    reject(boot,moved,dst);
+    other=boot; other.address=base+bar.bytes;
+    reject(other,bar,dst);
+    other.address+=4;
+    auto past=dst; past.offset=bar.bytes+4;
+    reject(other,bar,past);
+    auto bad=dst;
+    bad.offset+=20;
+    reject(boot,bar,bad);
+    // An unchecked subtraction would wrap to a small, apparently valid delta.
+    bad.offset=UINT64_MAX-3; bad.gpu.bytes=2*mib+60;
+    reject(boot,bar,bad);
+    bad=dst; bad.gpu.bytes=bar.bytes-bad.offset+4;
+    reject(boot,bar,bad);
+    bad=dst; bad.gpu.va=space.end;
+    reject(boot,bar,bad);
+    bad.gpu.va+=4;
+    reject(boot,bar,bad);
+    other=boot; other.bytes+=4; // visible rows fit but the full boot allocation does not
+    reject(other,bar,dst);
     boot.address=0; assert(!plan());
     boot.address=0x80000000; assert(!plan()); // virtual VGA
     boot.address=bar.base; assert(!plan()); // stale CPU address after relocation

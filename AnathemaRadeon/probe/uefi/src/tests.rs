@@ -73,3 +73,18 @@ fn pcir_must_fit_its_own_image() {
     d.copy_within(32..56, 510);
     assert!(images(&d).is_none());
 }
+
+#[test]
+fn pci_header_must_follow_the_rom_header() {
+    // The PCIR signature and fields are otherwise valid at either offset.
+    for off in [16usize, 26] {
+        let mut d = [0u8; 512];
+        d[..2].copy_from_slice(&[0x55, 0xaa]);
+        d[24] = off as u8;
+        d[off..off + 4].copy_from_slice(b"PCIR");
+        d[off + 10] = 22;
+        d[off + 16] = 1;
+        d[off + 21] = 128;
+        assert_eq!(images(&d).is_some(), off == 26);
+    }
+}

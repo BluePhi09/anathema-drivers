@@ -10,6 +10,7 @@ int main()
         assert(present_page_count(max, max - 1, 1, p) == 1);
         assert(present_page_count(max, max - p, p, p) == 2);
         assert(!present_page_count(max, max - 3, 4, p));
+        assert(!present_page_count(p, p+1, 1, p));
         assert(!present_page_count(p, 0, 0, p));
         assert(!present_page_count(max, 0, (64ull << 20) + 1, p));
         assert(present_page_count(2*p, p-1, 2, p) == 2);

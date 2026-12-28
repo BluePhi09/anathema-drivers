@@ -129,6 +129,18 @@ static void test_mp0(void)
 	r.count = RP_MAX_BLOCKS;
 	assert(SAMPLE() < 0);
 	r.count = 1;
+	r.ip_version = 4;
+	assert(SAMPLE() < 0);
+	r.ip_version = 3;
+	r.num_dies = 2;
+	assert(SAMPLE() < 0);
+	r.num_dies = 1;
+	b->major = 14;
+	assert(SAMPLE() < 0);
+	b->major = 13;
+	b->harvest = 1;
+	assert(SAMPLE() < 0);
+	b->harvest = 0;
 	b->base0++;
 	assert(SAMPLE() < 0);
 	b->base0--;
