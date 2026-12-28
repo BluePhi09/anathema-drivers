@@ -20,8 +20,10 @@ try 'the request keeps it' '		dropSecret();
 try 'the stack keeps it' 'anxWipe(&jp, sizeof jp);' "$@"
 try 'a failed join keeps the key' '			if (e)
 				anxWipe(&wpa, sizeof wpa);' "$@"
-try 'the key outlives the link' '	if (state == kLinkDown)
-		anxWipe(&wpa, sizeof wpa);' "$@"
+down='	if (state == kLinkDown)
+		anxWipe(&wpa, sizeof wpa);'
+[ $def = QUALCOMM ] && down="anxWipe(&wpa, sizeof wpa);      /* the network's key is not kept: a join brings its own */"       # the if has more lines there
+try 'the key outlives the link' "$down" "$@"
 # WPA3 (Intel so far): what the making of the password element leaves on the stack, one file's wiping at a time
 c_file() {      # WHAT "FILE..." OBJECT...
 	local w=$1 fs=$2 o=() m=() x f; shift 2
