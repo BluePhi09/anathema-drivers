@@ -116,6 +116,7 @@ static uint64_t nowNs()
 static uint64_t nowMs() { return nowNs() / 1000000; }
 
 }
+#include "../crypto/ccmp.h"
 #include "../wpa/wpa3_join.h"
 namespace {
 
