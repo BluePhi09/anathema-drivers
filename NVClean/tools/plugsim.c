@@ -399,6 +399,7 @@ int main(int argc, char **argv)
         IS(nvc_display_colours(NULL), 0); IS(lut_on, 0);
     }
     /* somebody asks for a look (Detect Displays): nothing new, nothing is lit; another monitor whose report was lost is found, and only by asking */
+    nap(61000);                                                         /* the monitors just lit above make the watch wait longer each time, up to 8 s, until it was calm for a minute (PLUG_CALM) */
     k = asks; for (i = 0; asks == k && i < 1200; i++) nap(10);
     nap(300); n = sets; i = lit_count; k = asks; nvc_display_ask(); nap(2000); IS(asks > k, 1); IS(sets, n); IS(lit_count, i);
     sock[1].w = sock[1].w == 1280 ? 1920 : 1280; sock[1].h = sock[1].w == 1280 ? 720 : 1080; k = asks; nap(2000); IS(asks, k); IS(lit_count, i);
