@@ -43,6 +43,11 @@ $(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g -fsanitize=address $< -o $@ -lpthread
 
+# another monitor than the one before, over the same made-up core
+$(OUT)/swapsim: $(HERE)/../tools/swapsim.c $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/olut.h $(SRC)/mocklut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g -fsanitize=address $< -o $@ -lpthread
+
 # several monitors on one card, over the same made-up core
 $(OUT)/headsim: $(HERE)/../tools/headsim.c $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/heads.h $(SRC)/olut.h $(SRC)/mocklut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
 	@mkdir -p $(OUT)
