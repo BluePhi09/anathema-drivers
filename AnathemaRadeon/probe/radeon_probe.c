@@ -101,6 +101,22 @@ int rp_parse_discovery(const uint8_t *bin, size_t len, struct rp_result *out, ch
 			at = next;
 		}
 	}
+	// v3/v4 moved harvesting out of the per-IP nibble. Record exclusions
+	// from the separately checksummed table without dropping the IP version.
+	// No die is encoded here, so conservatively flag every matching pair.
+	const uint16_t hoff = bh->table_list[HARVEST_INFO].offset;
+	if (hoff && ih->version >= 3) {
+		const struct harvest_table *ht = (const struct harvest_table *)(bin + hoff);
+		for (size_t j = 0; j < sizeof(ht->list) / sizeof(ht->list[0]); ++j) {
+			const struct harvest_info *entry = &ht->list[j];
+			if (!entry->hw_id) continue;
+			for (int k = 0; k < out->count; ++k) {
+				struct rp_block *b = &out->block[k];
+				if (b->hw_id == entry->hw_id && b->instance == entry->number_instance)
+					b->harvest = 1;
+			}
+		}
+	}
 	return 0;
 }
 
@@ -224,10 +240,22 @@ int rp_read_discovery(const struct rp_mmio *m, uint8_t *buf, size_t len, uint32_
 	*vram_mb = mb;
 	if (mb == ~0u) { say(err, errlen, "MMIO reads all ones (BAR off or not this ASIC's layout)"); return -5; }
 	if (!mb) { say(err, errlen, "RCC_CONFIG_MEMSIZE 0 (table only via ACPI TMR, not read)"); return -19; }
-	if (len & 3) return -22;
+	// Neither an unreadable status register nor a timed-out wait proves that
+	// the firmware has finished populating the discovery table.
+	if (msg == ~0u) { say(err, errlen, "C2PMSG_33 unreadable"); return -5; }
+	if (!(msg & 0x80000000u)) { say(err, errlen, "timed out waiting for C2PMSG_33 firmware readiness"); return -110; }
+	if (!len || (len & 3) || len > RP_DISCOVERY_TMR_SIZE) {
+		say(err, errlen, "invalid discovery read length");
+		return -22;
+	}
 	uint64_t pos = ((uint64_t)mb << 20) - RP_DISCOVERY_TMR_OFFSET;
 	if (m->aper && m->aper(m->ctx, pos, buf, len) == 0) return RP_SRC_APERTURE;
+#ifdef RADEON_P0_APERTURE_ONLY
+	say(err, errlen, "discovery unavailable through BAR0 (aperture-only build)");
+	return -1;
+#else
 	if (!m->allow_index) { say(err, errlen, "table beyond the BAR0 aperture, MM_INDEX not allowed (boot-arg radeonprobe=mmindex)"); return -1; }
+	if (!m->wr) { say(err, errlen, "MM_INDEX writer unavailable"); return -22; }
 	// amdgpu_device_mm_access, read direction; afterwards the window points back where it was
 	uint32_t old = m->rd(m->ctx, RP_mmMM_INDEX), oldhi = m->rd(m->ctx, RP_mmMM_INDEX_HI), hi = ~0u;
 	for (size_t i = 0; i < len; i += 4) {
@@ -240,4 +268,5 @@ int rp_read_discovery(const struct rp_mmio *m, uint8_t *buf, size_t len, uint32_
 	m->wr(m->ctx, RP_mmMM_INDEX_HI, oldhi);
 	m->wr(m->ctx, RP_mmMM_INDEX, old);
 	return RP_SRC_MM_INDEX;
+#endif
 }
