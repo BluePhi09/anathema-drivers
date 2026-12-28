@@ -126,7 +126,7 @@ when `anametal` is set, since a broken one can take the display with it. That wa
 | `lkpi/` | our FreeBSD base layer: threads/curthread, locks, sleepq, callout, malloc, time, printf console, sysinits | MIT |
 | `xb/` | the narrow bridge to XNU/IOKit (`xb.h` has only C types); `xb_host.c` is a pthreads mock for host tests | MIT |
 | `xkpi_guard.c`, `lkpi/fbguard.c` | display guard: keeps amdgpu's VRAM reservation over the live boot framebuffer, or stops the stage | MIT |
-| `tests/` | self-tests, run on the host (by hand: `build.py --host-test`; CI does not run them) and in the kext (`radeon=selftest`) | MIT |
+| `tests/` | self-tests and rule tests; `tests/run.sh` runs all that run on a Linux host (by hand; CI does not run them). The self-tests also run in the kext (`radeon=selftest`) | MIT |
 | `probe/` | AnathemaRadeonP0, a read-only probe (IP discovery table, VBIOS, firmware names) | MIT |
 
 Rules `build.py` enforces:
@@ -141,10 +141,15 @@ Rules `build.py` enforces:
 
 Sources (not in the repo): a drm-kmod checkout (master), freebsd-src `sys/` (sparse is enough: `sys/sys`, `amd64`,
 `x86`, `compat/linuxkpi`, `kern`, `libkern`, `vm`, `dev/{pci,acpica,fb,iicbus,backlight,agp,vt}`, `contrib/{ck,dev/acpica/include}`,
-`net*`, `tools`, `conf`), an xnu source tree and IOKit headers.
+`net*`, `tools`, `conf`, `bsm`, `security`, `fs/pseudofs`, `teken`), an xnu source tree and IOKit headers.
 
     DRMKMOD=... FBSD_SYS=.../sys python3 -I build.py --host-test OUT     # layer + self-tests on the host
     DRMKMOD=... FBSD_SYS=.../sys XNU=... IOKIT_HEADERS=... python3 -I build.py OUT   # OUT/AnathemaRadeon.kext
+
+All host tests (the first line fetches the sources at the pinned commits):
+
+    tests/fetch_sources.sh SRC
+    tests/run.sh SRC OUT
 
 The link uses `anathema-kextld` (`cargo build --release -p anathema-kc`, or `KEXTLD=`).
 
