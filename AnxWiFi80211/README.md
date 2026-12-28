@@ -168,7 +168,9 @@ Known limits:
   for it). The QCA2066 (also 17cb:1103) is recognised and refused. OpenBSD has the QCA6390 switched off, so that chip is
   the less proven one.
 - Legacy rates only (11a/b/g, at most 54 Mb/s): the association carries no HT/VHT/HE capabilities.
-- WPA2-PSK (CCMP) and open only: no WPA3/SAE, 802.1X, TKIP or PMF. No power save, no background scanning, roaming
+- WPA2-PSK, WPA3-Personal (SAE) and protected management frames, all with CCMP, and open networks. No 802.1X, TKIP or GCMP. Atheros ath9k
+  and ath10k cards: WPA2 and open only, a WPA3-only network can't be joined with them. A network that offers WPA2 AND WPA3 is joined with
+  WPA2 for ten minutes after WPA3 failed twice; one that offers WPA3 only never is. No power save, no background scanning, roaming
   only after link loss. An access point that moves to another channel of the same band is followed; to the other band,
   the link is dropped and joined again.
 - The country comes from `anxwifi_country=XX`, `sysctl net.anxwifi.country` (AnathemaWiFi) or macOS (AnxWiFi80211), or from
@@ -288,7 +290,12 @@ The RTL8723BE is one step older than the others. Linux has its chip in rtw88 sin
 different on PCI Express, rings with owner bits instead of indexes above all, is ours (`rtw88_linked.h`), with registers and layouts from
 FreeBSD's rtwn(4) (BSD-2-Clause). Bluetooth on the same card shares its antenna; that has been tried nowhere. **Simulated only: no real card.**
 
-**State: it compiles, links, and passes its host test on a made-up card (`test/rtw88/run.sh`). It has not run in macOS, in QEMU or on a real card.**
+**WPA3.** All five chips encrypt data in the card and nothing else: management frames are sealed, opened and checked by the driver, for groups
+too (BIP). GCMP and 256-bit ciphers are not offered. `test/rtw88/wpa3.sh` runs WPA3, the way back to WPA2, new keys, forged and repeated
+frames and a card pulled out on each chip; `test/rtw88/mutants_wpa3.sh` checks that these tests notice mistakes.
+
+**State: simulated only, nobody has run it on a real card.** In macOS on simulated cards: RTL8822CE and RTL8821CE with WPA2, WPA3 and protected
+WPA2, RTL8723BE with WPA2 (its simulated network has no WPA3). RTL8822BE and RTL8723DE only in the host tests (`test/rtw88/run.sh`).
 
 ## Qualcomm QCA6174, QCA6164 and QCA9377
 
