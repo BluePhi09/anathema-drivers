@@ -13,7 +13,7 @@ F="-w -g -O1 -fsanitize=address,undefined"
 for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/iwl/{fw,iwl_devices,bss_params,amrr}.c src/iwl/gen3/pnvm.c; do clang $F -Isrc/crypto -Isrc/iwl -c $f -o "$d/o/$(basename $f).o" || exit 1; done
 for f in src/mt76/mt76_fw.c src/mt76/mt76_air.c; do clang $F -c $f -o "$d/o/m-$(basename $f).o" || exit 1; done
 # what Rtw89Backend asks the chip's part besides the join: nothing here calls it with an answer that matters
-for f in rtw_os_firmware rtw_os_lock rtw_os_unlock rtw_sta_{channel_rule,get,info,poll,probe,radio_off,remove,scan,scan_abort,set_key,start,start_anew,stop,tx}; do echo "long $f(void) { return 0; }"; done > "$d/rest.c"
+for f in rtw_os_firmware rtw_os_lock rtw_os_unlock rtw_sta_{channel_rule,get,info,poll,probe,protect,radio_off,remove,scan,scan_abort,set_key,set_mgmt_key,start,start_anew,stop,tx}; do echo "long $f(void) { return 0; }"; done > "$d/rest.c"
 clang -w -c "$d/rest.c" -o "$d/o/rest.o" || exit 1
 one() {         # DRIVER -> the program's own result; 9: does not build
 	local o="$d/o/*.c.o" i=iwl; case $1 in MEDIATEK) i=mt76;; QUALCOMM) i=qwx;; REALTEK) i=rtw89;; esac
