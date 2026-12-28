@@ -18,7 +18,7 @@
 // ---------------------------------------------------------------- IOKit, as much as the driver uses
 typedef int IOReturn; typedef uint32_t IOOptionBits, IOItemCount, UInt32; typedef uint8_t UInt8; typedef int IOHIDReportType;
 enum { kIOReturnSuccess = 0, kIOReturnNoMemory = 1, kIOReturnIOError, kIOReturnBadArgument, kIOReturnUnsupported };
-enum { kIODirectionIn = 1, kIODirectionOut, kIODirectionInOut, kIOMapInhibitCache, kIOHIDReportTypeInput = 0, kIOHIDReportTypeFeature = 2 };
+enum { kIODirectionIn = 1, kIODirectionOut, kIODirectionInOut, kIOMapInhibitCache, kIOHIDReportTypeInput = 0, kIOHIDReportTypeOutput = 1, kIOHIDReportTypeFeature = 2 };
 enum { IOPMAckImplied = 0, kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, kIOServiceRegisteredState = 2 };
 enum { kHIDPage_GenericDesktop = 1, kHIDUsage_GD_Mouse = 2, kIOPCICapabilityIDPowerManagement = 1, kPCIPMCSPowerStateD0 = 0,
        kIOPCIConfigBaseAddress0 = 0x10, kIORegistryIterateRecursively = 1 };
@@ -323,6 +323,13 @@ struct Machine {
         track()->setReport(m, kIOHIDReportTypeFeature, 2);
         m->release();
     }
+    IOReturn setTrackpad(uint8_t id, IOHIDReportType type, size_t n) {
+        const uint8_t b[2] = {id, 1};
+        auto *m = IOBufferMemoryDescriptor::withBytes(b, n, kIODirectionOut);
+        const IOReturn r = track()->setReport(m, type, id);
+        m->release();
+        return r;
+    }
     // what IOKit does when the driver is taken away: tells everybody, stops from the top down, lets go
     void unload() {
         AnathemaI2CDevice *h = dev(); AnathemaTrackpad *t = track();
@@ -492,6 +499,19 @@ int main(int argc, char **) {
         h->release(); t->release(); timer->release(); irq->release();
         check(objects == m.before && locks == m.locked, "nothing is left over");
         if (objects != m.before || locks != m.locked) printf("    %d objects, %d locks\n", objects - m.before, locks - m.locked);
+    }
+    puts("Apple's driver sets things on the trackpad");
+    {
+        Machine m; m.wire(); m.multitouch(true);
+        const unsigned had = pad.commands;
+        check(m.setTrackpad(1, kIOHIDReportTypeFeature, 2) == kIOReturnSuccess, "a question about a report is taken");
+        check(m.setTrackpad(2, kIOHIDReportTypeFeature, 2) == kIOReturnSuccess, "multitouch on is taken");
+        check(m.setTrackpad(2, kIOHIDReportTypeFeature, 1) == kIOReturnBadArgument, "one byte too short is refused");
+        check(m.setTrackpad(2, kIOHIDReportTypeOutput, 2) == kIOReturnUnsupported, "the same number as an output report is no switch");
+        bool no = true;
+        for (unsigned id = 3; id < 256; id++) no &= m.setTrackpad(id, kIOHIDReportTypeFeature, 2) == kIOReturnUnsupported;
+        check(no, "a setting the pad has not got is refused, not nodded through");
+        check(m.track()->on && pad.commands == had, "and none of it reaches the pad");
     }
     puts("a mouse goes silent, or away, with its button down");
     {
