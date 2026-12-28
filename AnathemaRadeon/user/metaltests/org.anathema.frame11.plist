@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+	<key>Label</key><string>org.anathema.frame11</string>
+	<key>ProgramArguments</key><array><string>/bin/sh</string><string>-c</string><string>cd /tmp/metaltests &amp;&amp; exec ./reader</string></array>
+	<key>MachServices</key><dict><key>org.anathema.frame11</key><true/></dict>
+	<key>RunAtLoad</key><true/>
+	<key>StandardOutPath</key><string>/tmp/metaltests/frame.out</string>
+	<key>StandardErrorPath</key><string>/tmp/metaltests/frame.err</string>
+</dict></plist>

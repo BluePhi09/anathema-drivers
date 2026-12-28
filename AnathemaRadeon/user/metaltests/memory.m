@@ -2,7 +2,7 @@
 #include <sys/sysctl.h>
 int main(void) {
     @autoreleasepool {
-        id<MTLDevice> dev=zenDevice();
+        id<MTLDevice> dev=testDevice();
         if (!dev) return 1;
         uint64_t ram=0;
         size_t bytes=sizeof ram;
