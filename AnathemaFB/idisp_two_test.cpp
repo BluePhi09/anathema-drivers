@@ -532,6 +532,108 @@ static void interrupts()
 	CHECK(p.mode(0) && p.mode(1) && p.alive(0) && p.alive(1), "modes go on");
 }
 
+// a wrong answer at every read of the start of both, or none from there on. Whatever that start came to: no rule is broken, and what
+// did come up shows; with a chip that answers again, the outputs that were let in both come up
+static void starting()
+{
+	u32 count = 0, runs = 0, refused = 0, alone = 0;
+	for (int kind = -1; kind < 5; kind++)
+		for (u32 k = 1; kind < 0 ? k < 2 : k <= count; k += kStep) {
+			Chip c;
+			IDisp o[2];
+			const Edid e[2] = {serial(1), serial(2)};
+			c.boot(false);
+			c.plug(1, e[0].b);
+			c.plug(2, e[1].b, true);
+			o[0] = o[1] = IDisp{};
+			o[0].io = {&c, ioRd, ioWr, ioDelay, ioLog};
+			o[0].gen = kIDGen9;
+			o[0].ddi = -1;
+			const u32 r0 = c.reads;
+			if (kind == 4) c.goneAt = r0 + k;
+			else if (kind >= 0) { c.oddRead = r0 + k; c.oddKind = (u32)kind; }
+			auto show = [&](int n) {
+				IDisp now = o[n];
+				if (!o[n].sink.edidLen) {
+					if (!idFindMonitor(&now, idPlugged(&o[n]))) return false;
+					idTake(&o[n], &now);
+				}
+				FBMode l[64];
+				IDState s;
+				const u32 m = idEdidModes(o[n].sink.edid, o[n].sink.edidLen, l, 64);
+				for (u32 j = 0; j < m; j++)
+					if (idModeOK(&o[n], l[j])) return idCompute(&o[n], l[j], IDSurface{(u32)(n + 1) << 24, (u32)l[j].srcW * 4}, &s) && idSetMode(&o[n], &s);
+				return false;
+			};
+			const bool lead = !idProbe(&o[0]) && idColdStart(&o[0]), second = lead && idJoin(&o[1], &o[0]);
+			bool up[2] = {lead && show(0), false};
+			up[1] = second && show(1);
+			runs++;
+			if (kind < 0) { CHECK(up[0] && up[1], "start without faults\n%s", c.log.c_str()); count = c.reads - r0; }
+			c.oddRead = c.goneAt = 0;
+			CHECK(c.bad.empty(), "start, kind %d at %u: %s\n%s", kind, k, c.bad[0].c_str(), c.log.c_str());
+			if (!lead) { refused++; continue; }        // macOS keeps the boot picture's framebuffer, nothing of ours runs
+			CHECK(second, "start, kind %d at %u: no second output\n%s", kind, k, c.log.c_str());
+			if (up[0] != up[1]) alone++;
+			c.tick(100000);
+			for (int n = 0; n < 2 && kind != 4; n++) CHECK(!up[n] || c.shows(n), "start, kind %d at %u: output %d is said to show\n%s", kind, k, n, c.log.c_str());
+			// as after display off and on: that is what a chip given up on is looked at again for
+			for (int n = 0; n < 2; n++) if (o[n].dead) (void)idSetPower(&o[n], true);
+			for (int n = 0; n < 2; n++) if (!up[n] || !c.shows(n)) CHECK(show(n) || show(n), "start, kind %d at %u: output %d never comes\n%s", kind, k, n, c.log.c_str());
+			c.tick(100000);
+			CHECK(c.shows(0) && c.shows(1), "start, kind %d at %u: both in the end (%d %d)\n%s", kind, k, c.shows(0), c.shows(1), c.log.c_str());
+			CHECK(c.bad.empty(), "after the start, kind %d at %u: %s\n%s", kind, k, c.bad[0].c_str(), c.log.c_str());
+		}
+	printf("  %u starts of both with wrong or no answers: %u refused, %u with one output first\n", runs, refused, alone);
+}
+
+// waking: a wrong answer at every read; a chip that is away for a while; another monitor or none in either socket
+static void waking()
+{
+	u32 count = 0, runs = 0, failed = 0;
+	for (int first = 0; first < 2; first++)
+		for (int kind = -1; kind < 6; kind++)
+			for (u32 k = 1; kind < 0 ? k < 2 : k <= count; k += kStep) {
+				Pair p;
+				p.both(first);
+				CHECK(p.power(0, false) && p.power(1, false), "off");
+				p.c.boot(false);
+				const u32 r0 = p.c.reads;
+				if (kind >= 4) { p.c.goneAt = r0 + k; if (kind == 5) p.c.backAt = r0 + k + 40; }
+				else if (kind >= 0) { p.c.oddRead = r0 + k; p.c.oddKind = (u32)kind; }
+				bool ok = true;
+				for (int i = 0; i < 2; i++) {
+					const int n = i ? 1 - first : first;
+					ok = idResume(&p.o[n]) && p.power(n, true) && ok;
+				}
+				runs++;
+				if (kind < 0) { CHECK(ok, "waking without faults"); count = p.c.reads - r0; continue; }
+				p.c.oddRead = p.c.goneAt = 0;
+				p.c.backAt = ~0u;
+				p.rules("waking");
+				if (!ok) failed++;
+				for (int n = 0; n < 2; n++) CHECK((p.power(n, true) && p.alive(n)) || (p.mode(n) && p.alive(n)), "first %d, kind %d at %u: output %d doesn't come back\n%s", first, kind, k, n, p.c.log.c_str());
+				CHECK(p.alive(0) && p.alive(1), "first %d, kind %d at %u: both\n%s", first, kind, k, p.c.log.c_str());
+				p.rules("after waking");
+			}
+	printf("  %u times waking both with wrong, late or no answers, %u needed another try\n", runs, failed);
+
+	const Edid other = serial(7);
+	for (int n = 0; n < 2; n++)
+		for (int none = 0; none < 2; none++) {
+			Pair p;
+			p.both();
+			CHECK(p.power(0, false) && p.power(1, false), "off");
+			p.c.boot(false);
+			p.c.plug(n + 1, none ? nullptr : other.b);
+			CHECK(idResume(&p.o[0]) && idResume(&p.o[1]) && p.power(1 - n, true) && p.alive(1 - n), "the one that stayed\n%s", p.c.log.c_str());
+			if (none) { CHECK(!p.find(n) && (p.power(n, false), p.alive(1 - n)), "gone in the sleep"); idDrop(&p.o[n]); p.c.plug(3, other.b); }
+			else idDrop(&p.o[n]);
+			CHECK(p.find(n) && p.mode(n) && p.alive(0) && p.alive(1), "another one after the sleep\n%s", p.c.log.c_str());
+			p.rules("another monitor");
+		}
+}
+
 int main()
 {
 	joining();
@@ -540,6 +642,8 @@ int main()
 	failing();
 	interrupts();
 	systemSleep();
+	starting();
+	waking();
 	odd();
 	printf("idisp_two: ok (simulated chip)\n");
 }

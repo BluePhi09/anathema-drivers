@@ -219,14 +219,17 @@ bool idSetPower(IDisp *d, bool on)
 	if (on == d->on || (d->gen == kIDGen9 && !d->g9.armed && !d->cold)) return true;
 	if (d->g9.armed) return !powerFails && ((d->on = on), true);
 	if (!on) { d->on = false; return true; }
+	if (d->asleep && !idResume(d)) return false;
 	return lightsUp(d);
 }
 bool idGen9Arm(IDisp *d) { armed++; return d->g9.armed = true; }
-bool idResume(IDisp *) { return true; }
+static int resumeFails;
+bool idResume(IDisp *d) { return !(d->asleep = resumeFails && resumeFails--); }
 bool idSetMode(IDisp *d, IDState *s)
 {
 	for (int i = 3; i; i--) setSizes[i] = setSizes[i - 1];
 	setSizes[0] = s->pipesrc;
+	if (d->asleep && !idResume(d)) return false;
 	if (!lightsUp(d)) return false;
 	d->cur = *s;
 	return true;
@@ -1106,6 +1109,23 @@ static void testTwo()
 	CHECK(intelPower(&a, false) && !I(&a)->d.on && I(&b)->d.on && intelPower(&a, true) && intelSetMode(&b, 1) && b.modes[b.curMode].srcW == 1920 &&
 	      a.modes[a.curMode].srcW == 2560 && intelPower(&b, false) && I(&a)->d.on && intelWake(&b) && I(&b)->d.on);
 	off(&a, &b);
+
+	// the chip answers only some seconds after waking: the looks that come anyway bring both back, and end if it never does
+	for (int fails : {1, 9, 1000}) {
+		socketsAre(0b1010, 1, 0, 5);
+		CHECK(two(&a, &b) && intelPower(&a, false) && intelPower(&b, false));
+		resumeFails = fails;
+		(void)intelWake(&a);
+		(void)intelWake(&b);
+		CHECK(fails == 1 ? I(&a)->d.on && I(&b)->d.on : !I(&a)->d.on && !I(&b)->d.on);
+		for (int i = 0; i < 8; i++) for (FBHW *h : {&a, &b}) if (intelSocketsChanged(h)) (void)intelReplug(h);
+		CHECK((I(&a)->d.on && I(&b)->d.on) == (fails < 1000) && !intelSocketsChanged(&a) == (fails < 1000));
+		for (int i = 0; i < 40; i++) for (FBHW *h : {&a, &b}) if (intelSocketsChanged(h)) (void)intelReplug(h);
+		CHECK(!intelSocketsChanged(&a) && !intelSocketsChanged(&b));
+		resumeFails = 0;                                // display off and on: another chance
+		CHECK(intelPower(&a, false) && intelPower(&a, true) && I(&a)->d.on && intelPower(&b, false) && intelPower(&b, true) && I(&b)->d.on);
+		off(&a, &b);
+	}
 
 	// started with one monitor or none; the ones that come go to whoever has none, but a known one to its own output
 	socketsAre(0, 0, 0, 0);

@@ -118,6 +118,7 @@ struct IDisp : IDChip {
 	bool underrun;                    // the FIFO ran empty in the frames after the last mode set
 	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
 	bool cold;                        // nothing was running: no firmware mode to go back to
+	bool asleep;                      // Gen9: idResume() is still due, the chip didn't answer it or not rightly. Every mode tries it first
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t dry;                  // Gen9: frames in which the FIFO ran empty, counted while vblanks are told
 };

@@ -70,6 +70,7 @@ struct Intel {
 	uint32_t live;                         // sockets that have shown a monitor: only there does an empty one mean anything
 	uint32_t sockets;                      // with something in them at the last look without an interrupt
 	uint32_t looks;                        // at sockets with something in them that says nothing, in a row
+	uint32_t late;                         // looks at a chip that hasn't come up after a system sleep
 	uint64_t fwSurf, fwMax;                // its surface in the aperture
 	uint32_t fwStride;
 	bool ours;                             // our memory is on screen
@@ -875,6 +876,7 @@ bool intelPower(FBHW *h, bool on)
 	intelFlipHome(h, false);
 	h->curVisible = false;
 	in->asleep = !on;
+	in->late = 0;
 	if (on && (!in->awayAt || ++in->relit <= 3)) in->litAt = nowNS();     // a WindowServer that starts over and over would put off the answer for ever
 	if (on) flipBindAgain(h);
 	if (on && in->fb) ggttBind(h, in->fbGGTT, in->fb, (uint32_t)(in->fbBytes / 4096), SCREEN_GUARD);   // gone after a system sleep
@@ -888,7 +890,8 @@ bool intelWake(FBHW *h)
 {
 	Intel *in = I(h);
 	ChipLock c(h);
-	if (in && in->setsModes && !idResume(&in->d)) { FB_LOG("intel: the display engine doesn't start after the sleep"); return false; }
+	// go on all the same: turning it on tries once more, and so does every later look at the sockets
+	if (in && in->setsModes && !idResume(&in->d)) FB_LOG("intel: the display engine doesn't start after the sleep");
 	return intelPower(h, true);
 }
 
@@ -963,6 +966,8 @@ uint32_t intelLookAgain(FBHW *h)
 }
 
 // for the looks nobody asked for (no interrupt here, or it was turned off): is there anything to do for intelReplug?
+static bool lateWake(const Intel *in) { return in->d.asleep && !in->asleep && in->late < 30; }
+
 bool intelSocketsChanged(FBHW *h)
 {
 	Intel *in = I(h);
@@ -971,7 +976,7 @@ bool intelSocketsChanged(FBHW *h)
 	in->sockets = socketsFor(&in->d);
 	const uint32_t was = known & ~idTaken(&in->d);
 	in->live |= in->sockets & ownSocket(in);
-	return in->none || in->looks || in->awayAt || in->sockets != was || (in->live & ownSocket(in) & ~in->sockets);
+	return in->none || in->looks || in->awayAt || in->sockets != was || (in->live & ownSocket(in) & ~in->sockets) || lateWake(in);
 }
 
 // The mode for a monitor that has just come: as large as what macOS shows now if it can, else its own
@@ -1003,6 +1008,7 @@ int intelReplug(FBHW *h)
 	IDisp *d = &in->d;
 	ChipLock c(h);
 	Intel *other = otherHead(in);
+	if (lateWake(in)) { in->late++; if (idResume(d)) FB_LOG("intel: the display engine is up after all"); }
 	const uint32_t plugged = socketsFor(d), here = in->none || d->ddi < 0 ? 0 : plugged & 1u << d->ddi;
 	uint32_t seen;
 	{

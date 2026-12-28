@@ -751,8 +751,11 @@ static bool hswCold(IDisp *d)
 // Skylake PRM vol. 12, display initialization sequence: after S3 all of it is due again, also well 2 and the data buffer
 bool idResume(IDisp *d)
 {
-	if (d->gen != kIDGen9 || !d->cold || d->on) return true;
-	if (!gen9Cold(d)) return false;
+	if (d->gen != kIDGen9 || !d->cold || d->on) { d->asleep = false; return true; }
+	const bool dead = d->dead;
+	d->dead = false;
+	d->asleep = !gen9Cold(d);
+	if (d->asleep) { d->dead = dead; return false; }
 	rmw(d, SHOTPLUG, 0, 0x101010);
 	return true;
 }
@@ -1054,6 +1057,7 @@ static bool gen9On(IDisp *d, IDState *s)
 bool idSetMode(IDisp *d, IDState *s)
 {
 	if (!idCanSetModes(d)) return false;
+	if (d->asleep && !idResume(d)) return false;
 	uint32_t irq = idChip(d)->irqBits, hpd = idChip(d)->irqHpd;
 	if (irq && shared(d)) {                        // the other output's vblanks and the sockets' events go on
 		irq = irq & 1u << d->pipe ? 1 : 0;
@@ -1090,6 +1094,7 @@ bool idRestoreFirmware(IDisp *d)
 
 bool idSetPower(IDisp *d, bool on)
 {
+	if (on && d->asleep && !idResume(d)) return false;
 	if (d->dead && !(on && d->gen == kIDGen9 && gen9Back(d))) return false;
 	if (d->gen != kIDHaswell && !idCanSetModes(d)) return !d->g9.armed || gen9Power(d, on);
 	if (!idCanSetModes(d) || on == d->on) return true;
