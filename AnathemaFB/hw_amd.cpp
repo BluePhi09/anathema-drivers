@@ -191,7 +191,7 @@ static bool put(FBHW *h, const FlipSource *from, uint32_t stride, uint32_t w, ui
 	// a card that is gone takes frames and shows none: nothing waits for it
 	for (int i = 0; i < 2 && (apTarget(&a->p, &to) || apSpare(&a->p, &to)); i++) {
 		bool busy;
-		engine = f && format == 1 && engineCopy(h, f, to);
+		engine = f && format == 1 && !a->p.d.dead && engineCopy(h, f, to);   // no order to a card that gives no sense
 		if (!engine && !flipCopy(at(h, to), h->stride, h->modes[0].srcW, h->modes[0].srcH, from, stride, w, rows, format, a->line)) return false;
 		__asm__ volatile("sfence" ::: "memory");
 		*seq = apShow(&a->p, to, nowNS(), &busy);
