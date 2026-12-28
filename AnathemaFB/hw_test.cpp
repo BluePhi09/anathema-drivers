@@ -1382,6 +1382,6 @@ int main(int argc, char **argv)
 	if (!only || only == 19) testManyModes();
 	if (!only || only == 21) testSharp();
 	if (!only || only == 20) testFlipRoom();
-	if (!only || only == 22) testColour();
+	if (!only || only == 24) testColour();
 	printf("hw: ok\n");
 }
