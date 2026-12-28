@@ -1,0 +1,10 @@
+{
+  "id": "org.anathema.arcprobe",
+  "name": "Intel Arc console probe",
+  "version": "0.1.0",
+  "maker": "Jason-V-hub",
+  "about": "Checks whether the boot console fits the GPU aperture and logs a diagnostic. No display takeover, mode changes or acceleration.",
+  "licence": "MIT",
+  "macos": "26C62",
+  "hardware": ["pci:8086:56a5", "pci:8086:7d55"]
+}
