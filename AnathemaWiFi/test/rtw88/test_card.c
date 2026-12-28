@@ -443,7 +443,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
 	if (!host_locked())
 		FAULT("read of %x without the lock", a);
-	if (a >= BAR || a % (u32)size) {
+	if (a >= (C->linked ? 0x4000 : BAR) || a % (u32)size) {	/* the 8723BE has 16 KB */
 		FAULT("read of %d bytes at %x", size, a);
 		return ~0u;
 	}
@@ -475,7 +475,7 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	u32 a = (u32)((volatile char *)p - host_bar), old;
 	if (!host_locked())
 		FAULT("write of %x without the lock", a);
-	if (a >= BAR || a % (u32)size) {
+	if (a >= (C->linked ? 0x4000 : BAR) || a % (u32)size) {	/* the 8723BE has 16 KB */
 		FAULT("write of %d bytes at %x", size, a);
 		return;
 	}
