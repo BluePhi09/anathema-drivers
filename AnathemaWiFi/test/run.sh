@@ -97,7 +97,7 @@ clang++ -std=gnu++17 $CF test/host/test_fake_wpa2.cpp -o "$t/test_fake_wpa2"
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_8265.cpp $O -o "$t/test_8265"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_8265"
-# the 7260, 3160 and 7265 on the same card's 7000 side
+# the 7260, 3160, 7265 and 7265D on the same card's 7000 side
 clang++ -std=gnu++17 $CF -Wno-format -Wno-mismatched-tags -Wno-unused-function -Wno-inconsistent-missing-override \
 	-fno-access-control -I"$t/mgmt" -Isrc/crypto -Isrc/iwl test/host/test_7260.cpp $O -o "$t/test_7260"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_7260"

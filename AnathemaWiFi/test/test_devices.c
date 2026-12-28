@@ -18,7 +18,7 @@ static void fw(uint16_t dev, uint32_t rev, uint32_t rf, const char *want)
 
 static void name(uint16_t dev, uint16_t sub, uint32_t rf, const char *want)
 {
-	const char *got = iwl_dev_name(dev, sub, rf);
+	const char *got = iwl_dev_name(dev, sub, 0, rf);
 	if (strcmp(got, want)) {
 		printf("FAIL name %04x/%04x rf 0x%x: %s, want %s\n", dev, sub, rf, got, want);
 		fails++;
@@ -168,6 +168,16 @@ int main(void)
 		fw(g7[i].id, 0x201, 0xffffffff, g7[i].file);
 		name(g7[i].id, 0x0010, 0, g7[i].name);
 		name(g7[i].id, 0x1550, 0, g7[i].name);
+	}
+	/* the 7265D: the 7265's ids, its own revision in whatever step; no other card has a name or file by that revision */
+	for (unsigned i = 0; i < 6; i++) {
+		const int d = g7[i].id >= 0x095a;
+		fw(g7[i].id, 0x210, 0, d ? "iwlwifi-7265D-29.ucode" : g7[i].file);
+		fw(g7[i].id, 0x21f, 0xffffffff, d ? "iwlwifi-7265D-29.ucode" : g7[i].file);
+		if (strcmp(iwl_dev_name(g7[i].id, 0x1550, 0x210, 0), d ? "Intel Wireless-AC 7265D" : g7[i].name)) {
+			printf("FAIL name %04x revision 0x210\n", g7[i].id);
+			fails++;
+		}
 	}
 	name(0x2526, 0x0014, 0x105110, "Intel Wireless-AC 9260");
 	name(0x02f0, 0x0034, 0x105110, "Intel Wireless-AC 9560");
