@@ -453,12 +453,31 @@ gfx_reset(struct amdgpu_ring *ring, unsigned int vmid)
 	return (r);
 }
 
+/* A chip that was given up has no translations worth emptying, and may not answer: each try is 10 s of waiting, and a program that is closed
+ * makes nine. Whatever the chip still reaches by old ones is kept (xkpi_keep_pages) */
+static const struct amdgpu_gmc_funcs *gmc_funcs;
+
+static void
+flush_tlb(struct amdgpu_device *adev, uint32_t vmid, uint32_t vmhub, uint32_t type)
+{
+	if (!READ_ONCE(lost))
+		gmc_funcs->flush_gpu_tlb(adev, vmid, vmhub, type);
+}
+
+static void
+flush_tlb_pasid(struct amdgpu_device *adev, uint16_t pasid, uint32_t type, bool all_hub, uint32_t inst)
+{
+	if (!READ_ONCE(lost))
+		gmc_funcs->flush_gpu_tlb_pasid(adev, pasid, type, all_hub, inst);
+}
+
 /* at the stage gate, too */
 void xkpi_ring_setup(struct amdgpu_device *adev);
 void
 xkpi_ring_setup(struct amdgpu_device *adev)
 {
 	static struct amdgpu_ring_funcs f;
+	static struct amdgpu_gmc_funcs g;
 	struct amdgpu_ring *ring = &adev->gfx.gfx_ring[0];
 
 	if (xkpi_chip->gc != XKPI_GC9 || ring->funcs == NULL || ring->funcs == &f || ring->funcs->reset == NULL)
@@ -467,6 +486,11 @@ xkpi_ring_setup(struct amdgpu_device *adev)
 	f = *gfx_funcs;
 	f.reset = gfx_reset;
 	ring->funcs = &f;
+	gmc_funcs = adev->gmc.gmc_funcs;
+	g = *gmc_funcs;
+	g.flush_gpu_tlb = flush_tlb;
+	g.flush_gpu_tlb_pasid = flush_tlb_pasid;
+	adev->gmc.gmc_funcs = &g;
 }
 
 /* amdgpu_device.c takes this table for its schedulers */
@@ -493,6 +517,7 @@ xkpi_end(struct amdgpu_device *adev, const char *why)
 	if (xchg(&lost, 1) != 0)
 		return;
 	xkpi_keep_pages = 1;
+	adev->gfx.kiq[0].ring.sched.ready = false;	/* else the flushes go to its ring without asking flush_tlb */
 	xkpi_gate_shut();
 	xb_pci_lost(xkpi_xb, why);	/* before a job ends with an error */
 	printf("AnathemaRadeon: THE GPU IS GIVEN UP: %s. The whole GPU is not reset on this chip. Programs can't use it until the PC restarts\n", why);
