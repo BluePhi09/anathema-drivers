@@ -95,6 +95,7 @@ struct Fake8265 {
 
 	/* ---- knobs ---- */
 	int failChunk = 0;                      /* the n-th firmware chunk (from 1) never finishes */
+	uint32_t goneReads = 0xffffffff;        /* 0: a window nobody answers for, on some hosts */
 	bool noAlive = false, cardGone = false, badRxLen = false, needPrepare = false, requireInit = true;
 	int muteCmd = -1;                       /* group << 8 | opcode that gets no answer */
 	bool packPackets = true;                /* several packets in one receive buffer */
@@ -216,7 +217,7 @@ struct Fake8265 {
 	{
 		using namespace f8265reg;
 		step();
-		if (cardGone) return 0xffffffff;
+		if (cardGone) return goneReads;
 		if (r >= 0x400 && !accessOk(r, false)) return 0x5a5a5a5a;
 		switch (r) {
 		case HW_IF_CONFIG: return (csr[r] & ~NIC_READY) | (nicReady ? (uint32_t)NIC_READY : 0);

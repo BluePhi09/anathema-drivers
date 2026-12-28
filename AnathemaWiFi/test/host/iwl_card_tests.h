@@ -272,6 +272,20 @@ static void broadcasts(const char *name, bool card, bool soft, const char *line,
 	kitBootArgs = args;
 }
 /* the card refuses the group keys: the driver reads the broadcasts itself, and those after a new key too */
+/* gone at the start: tried again later (an error), never "switched off", which ends the tries; a real switch is still told */
+static void goneAtStart()
+{
+	what = "the card is gone at the start";
+	for (uint32_t reads : { 0u, 0xffffffffu }) {
+		Card c CARD; if (!c.b) { T(false, "no card"); return; }
+		c.hw.cardGone = true; c.hw.goneReads = reads;
+		int r = c.b->powerOn(); T(r && r != kWiFiErrRadioOff && !c.b->blocked, "reads 0x%x: %d, blocked %d", reads, r, c.b->blocked);
+		c.hw.cardGone = false; r = c.b->powerOn(); T(!r, "back again: %d", r);
+		c.b->powerOff();
+	}
+	Card c CARD; if (!c.b) { T(false, "no card"); return; }
+	c.hw.setRfKill(true); int r = c.b->powerOn(); T(r == kWiFiErrRadioOff && c.b->blocked == kRadioSwitchedOff, "the switch: %d", r);
+}
 static void groupRefused()
 {
 	what = "the card refuses the group keys";

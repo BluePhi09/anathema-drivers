@@ -604,7 +604,9 @@ public:
 	void confMsix(uint32_t fhOn, uint32_t hwOn);
 	void watchErrors();
 	uint32_t hwErrOn = 0;                 /* the hardware causes that count as a firmware error now */
-	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW); }
+	/* only a card that answers can say so: without its addresses (power lost while asleep) every register may read 0, and
+	 * "switched off" ends the new starts, the only place that writes the addresses back (card_back.h) */
+	bool radioOff() const { return !(rd(CSR_GP_CNTRL) & CSR_GP_CNTRL_REG_FLAG_HW_RF_KILL_SW) && rd(CSR_HW_REV); }
 	void fwFailed(const char *what);
 	void dropDevice(int reason);
 	void blockRadio(int why);
