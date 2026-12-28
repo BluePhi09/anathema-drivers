@@ -38,6 +38,16 @@ xkpi_guard_same_bar(const void *owner, uint64_t base, uint64_t bytes,
 	return (owner && owner == candidate && base && base == start && bytes && bytes == length);
 }
 
+/* An accessible register BAR does not guarantee an accessible DCN.
+ * On a passed-through Navi 31 both controls read all ones even with a
+ * valid IP table. Decoding those bits would silently skip a "blank" pipe.
+ * Real blank/disabled controls are valid. Do not apply this to addresses. */
+static inline int
+xkpi_guard_pipe_controls(uint32_t cntl, uint32_t otg)
+{
+	return (cntl != 0xffffffffu && otg != 0xffffffffu);
+}
+
 static inline int
 xkpi_guard_mmhub(uint64_t bytes, uint32_t segment, const uint32_t offsets[8],
     int (*read_dw)(uint32_t, uint32_t *), uint32_t out[8])
