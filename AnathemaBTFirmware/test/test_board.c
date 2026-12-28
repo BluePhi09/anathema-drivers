@@ -16,8 +16,15 @@ int main(void)
 		IS(btboard_tell(true, others[i]), false);
 		IS(btboard_tell(false, others[i]), false);
 	}
-	for (int i = 0; i < 4; i++)
-		IS(btboard_free(i & 1, i & 2), i == 0);
+	IS(btboard_way(false, 0, false), BTBOARD_ADD);
+	IS(btboard_way(false, 0, true), BTBOARD_LEAVE);
+	for (int in = 0; in < 2; in++) {
+		IS(btboard_way(true, sizeof "Mac-CFF7D910A743CAAF", in), BTBOARD_OVER);  /* the installer's tick */
+		IS(btboard_way(true, 0, in), BTBOARD_LEAVE);                             /* not data */
+		IS(btboard_way(true, sizeof BTBOARD_NAME - 1, in), BTBOARD_LEAVE);
+		IS(btboard_way(true, sizeof BTBOARD_NAME + 1, in), BTBOARD_LEAVE);
+		IS(btboard_way(true, sizeof "Mac-F2268DC8", in), BTBOARD_LEAVE);
+	}
 	IS(strncmp(BTBOARD_NAME, "Mac-", 4), 0);        /* the launcher of the service (btpick.h) wants one like that */
 	printf("board: %u checks, %u failed\n", n, bad);
 	return bad != 0;
