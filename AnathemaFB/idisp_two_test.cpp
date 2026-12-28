@@ -39,7 +39,8 @@ struct Chip {
 	std::map<u32, u32> r;
 	double us = 0, frames[3] = {}, mailAt = -99, idleAt[4] = {};
 	bool runs[3] = {}, neverStops[3] = {}, noLock[4] = {}, noSagv = false, sagv = true;
-	int guard = -1, stops[3] = {};             // the output nobody may touch now, by its pipe
+	u32 guard = 0;                             // the outputs nobody may touch now: a bit each, by their pipes
+	int stops[3] = {};
 	int port[3] = {-1, -1, -1};
 	uint8_t edid[4][128] = {}, dpcd[4][0x700] = {};      // by socket; edid[n][1] = 0: none there
 	bool dp[4] = {};
@@ -77,7 +78,7 @@ struct Chip {
 	bool clock(int s) { return s > 0 && !(r[0x6C05C] & 1u << (15 + s)) && r[0x6C060] >> (8 * pllOf(s)) & 1; }
 	bool uses(int p, int pll) { return runs[p] && port[p] > 0 && pllOf(port[p]) == pll; }
 	bool shows(int p) { const u32 o = (u32)p * 0x1000; return runs[p] && clock(port[p]) && r[0x60400 + o] & kOn && r[0x70180 + o] & kOn && r[0x64000 + 0x100 * (u32)port[p]] & kOn; }
-	bool two() { return runs[0] && runs[1]; }
+	bool two() { return runs[0] + runs[1] + runs[2] > 1; }
 	void tick(double d)
 	{
 		us += d;
@@ -91,8 +92,13 @@ struct Chip {
 	// the bits of a register that belong to the guarded output
 	u32 guarded(u32 a)
 	{
-		if (guard < 0) return 0;
-		const u32 p = (u32)guard, s = (u32)port[guard], n = (u32)pllOf((int)s), o = p * 0x1000;
+		u32 m = 0;
+		for (u32 p = 0; p < 3; p++) if (guard & 1u << p) m |= ofPipe(p, a);
+		return m;
+	}
+	u32 ofPipe(u32 p, u32 a)
+	{
+		const u32 s = (u32)port[p], n = (u32)pllOf((int)s), o = p * 0x1000;
 		static const u32 on[4] = {0x46010, 0x46014, 0x46040, 0x46060};
 		if ((a >= 0x60000 + o && a < 0x60450 + o) || (a >= 0x70000 + o && a < 0x70400 + o) || (a >= 0x68100 + 0x800 * p && a < 0x68300 + 0x800 * p) ||
 		    a == 0x45270 + 4 * p || a == 0x46140 + 4 * p || (a >= 0x64000 + 0x100 * s && a < 0x64100 + 0x100 * s) ||
@@ -203,7 +209,7 @@ struct Chip {
 			if (a == 0x7019C + o && r[0x70180 + o] & kOn)
 				for (u32 q = 0; q < 3; q++) {
 					const u32 x = r[0x7027C + o], y = r[0x7027C + q * 0x1000];
-					if ((x >> 16) - (x & 0xffff) < 160 || x >> 16 > 895) say("pipe %u: buffer %08x", p, x);
+					if ((x >> 16) - (x & 0xffff) < 160 || x >> 16 > 891) say("pipe %u: buffer %08x", p, x);
 					if (q != p && r[0x70180 + q * 0x1000] & kOn && (x & 0xffff) <= y >> 16 && (y & 0xffff) <= x >> 16) say("pipes %u and %u share a part of the buffer", p, q);
 				}
 		}
@@ -236,9 +242,10 @@ static Edid serial(u32 n)
 }
 struct Pair {
 	Chip c;
-	IDisp o[2];
+	IDisp o[3];
+	int outs;
 	Pair(const Pair &) = delete;
-	explicit Pair(bool clocks = true, bool second = true)
+	explicit Pair(bool clocks = true, int outputs = 2) : outs(outputs)
 	{
 		c.boot(clocks);
 		memset(&o, 0x5a, sizeof o);
@@ -247,16 +254,17 @@ struct Pair {
 		o[0].gen = kIDGen9;
 		o[0].ddi = -1;
 		CHECK(!idProbe(&o[0]) && idColdStart(&o[0]), "cold start\n%s", c.log.c_str());
-		if (second) {
-			CHECK(idJoin(&o[1], &o[0]), "join");
-			// what the second one has of the chip's own part is never used: nonsense there would show
+		for (int i = 1; i < outs; i++) {
+			CHECK(idJoin(&o[i], &o[0]), "join");
+			// what a further one has of the chip's own part is never used: nonsense there would show
 			IDChip junk;
 			memset(&junk, 0xa5, sizeof junk);
 			junk.io = o[0].io; junk.gen = o[0].gen; junk.ultULX = false;
-			(IDChip &)o[1] = junk;
+			(IDChip &)o[i] = junk;
 		}
 	}
 	void rules(const char *what) { CHECK(c.bad.empty(), "%s: %s (%zu)\n%s", what, c.bad[0].c_str(), c.bad.size(), c.log.c_str()); }
+	u32 others(int n) { u32 m = 0; for (int i = 0; i < outs; i++) if (i != n && o[i].on) m |= 1u << i; return m; }
 	bool find(int n, u32 sockets = ~0u)
 	{
 		IDisp now = o[n];                      // as the kext does it, on a copy
@@ -272,18 +280,18 @@ struct Pair {
 			if (!idModeOK(&o[n], l[j]) || i--) continue;
 			IDState s;
 			CHECK(idCompute(&o[n], l[j], IDSurface{(u32)(n + 1) << 24, (u32)l[j].srcW * 4}, &s), "compute");
-			c.guard = o[1 - n].on ? 1 - n : -1;
+			c.guard = others(n);
 			const bool r = idSetMode(&o[n], &s);
-			c.guard = -1;
+			c.guard = 0;
 			return r;
 		}
 		CHECK(false, "no such mode");
 	}
 	bool power(int n, bool on)
 	{
-		c.guard = o[1 - n].on ? 1 - n : -1;
+		c.guard = others(n);
 		const bool r = idSetPower(&o[n], on);
-		c.guard = -1;
+		c.guard = 0;
 		return r;
 	}
 	bool alive(int n) { const double f = c.frames[n]; c.tick(100000); return c.shows(n) && c.frames[n] > f + 4; }
@@ -299,12 +307,15 @@ struct Pair {
 	}
 };
 
+#ifndef THREE                             // idisp_three_test.cpp takes the chip and the outputs from here
 static void joining()
 {
 	Pair p;
 	IDisp x;
-	CHECK(!idJoin(&x, &p.o[0]) && !idJoin(&x, &p.o[1]), "a third one");
-	Pair q(true, false);
+	CHECK(!idJoin(&x, &p.o[1]), "to one that isn't the first");
+	Pair t(true, 3);
+	CHECK(!idJoin(&x, &t.o[0]) && t.o[2].num == 2 && t.o[2].pipe == 2, "a fourth one");
+	Pair q(true, 1);
 	const Edid e = serial(1);
 	q.c.plug(1, e.b);
 	CHECK(q.find(0), "find");
@@ -477,9 +488,9 @@ static void systemSleep()
 			p.c.boot(false);
 			for (int i = 0; i < 2; i++) {
 				const int n = i ? 1 - first : first;
-				p.c.guard = i && !stale ? first : -1;
+				p.c.guard = i && !stale ? 1u << first : 0;
 				CHECK(idResume(&p.o[n]), "resume\n%s", p.c.log.c_str());
-				p.c.guard = -1;
+				p.c.guard = 0;
 				if (!stale) CHECK(p.power(n, true) && p.alive(n), "on after the sleep\n%s", p.c.log.c_str());
 			}
 			for (int i = 0; stale && i < 2; i++) CHECK((p.power(i, true) && p.alive(i)) || (p.mode(i) && p.alive(i)), "output %d after a sleep it didn't go off for\n%s", i, p.c.log.c_str());
@@ -712,3 +723,4 @@ int main()
 	odd();
 	printf("idisp_two: ok (simulated chip)\n");
 }
+#endif

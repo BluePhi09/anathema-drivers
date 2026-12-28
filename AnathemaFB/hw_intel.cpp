@@ -50,9 +50,9 @@ static const uint32_t FLIP_LINE = 8192 * 4;     // the plane's widest
 // ---- idisp's way to the hardware
 struct Intel {
 	IDisp d;
-	// Two outputs of one chip: the first one's state has the locks, and owns the second one's (made before its first mode, idJoin)
-	Intel *lead, *second;
-	IOLock *chipLock;                      // around everything idisp does for either, but for the interrupt
+	// Several outputs of one chip: the first one's state has the locks, and owns the others' (made before its first mode, idJoin)
+	Intel *lead, *more[kIDOuts - 1];
+	IOLock *chipLock;                      // around everything idisp does for any of them, but for the interrupt
 	thread_t chipOwner;
 	uint32_t plugSeen;                     // sockets with an event this output hasn't looked at
 	bool setsModes;                        // idisp programs this output; else the firmware's timing stays
@@ -85,6 +85,7 @@ struct Intel {
 	uint64_t flipBytes, flipSaid;
 	uint32_t *flipLine;                    // a row on its way when its colours change
 	bool flipAsked;
+	uint64_t copied;                       // frames the accelerator copied into software's screen: outputs after the first have no other
 	uint32_t flipLost;                     // the tick's alone
 	bool stopped;                          // under flipLock: intelStop has taken the screens away, no new ones
 	IOLock *markLock;
@@ -94,15 +95,15 @@ struct Intel {
 	uint32_t changing;                     // under RegLock: an output is being set up or turned off, its colour table is not to be touched
 };
 Intel *I(FBHW *h) { return (Intel *)h->intel; }
-Intel *otherHead(Intel *in) { return in->lead != in ? in->lead : in->second; }
-uint32_t socketsFor(IDisp *d) { return idPlugged(d) & ~idTaken(d); }          // with something in them that isn't the other output's
+Intel *nthHead(Intel *in, uint32_t i) { return i ? in->lead->more[i - 1] : in->lead; }         // nullptr: there is none
+uint32_t socketsFor(IDisp *d) { return idPlugged(d) & ~idTaken(d); }          // with something in them that isn't another output's
 
 // Clocks, wells and the monitors' data lines are the chip's: one output at a time. Nothing to take where there is one output
 struct ChipLock {
 	Intel *c;
 	explicit ChipLock(FBHW *h) : c(I(h) ? I(h)->lead : nullptr)
 	{
-		if (c && (!c->second || c->chipOwner == current_thread())) c = nullptr;
+		if (c && (!c->more[0] || c->chipOwner == current_thread())) c = nullptr;
 		if (!c) return;
 		IOLockLock(c->chipLock);
 		c->chipOwner = current_thread();
@@ -168,7 +169,7 @@ const int CUR_PAGES = (FB_CURSOR_DIM * FB_CURSOR_DIM * 4) / 4096;
 // other entries are valid too: measured on an HD 4600 (harness, "cursor"), the cursor's read-ahead goes 128 KB from its
 // base, 28 pages behind its own 4. With 60 it has all of the last 256 KB of the aperture.
 const uint32_t SCREEN_GUARD = 128, CUR_GUARD = 60;
-uint64_t gSavedPTE[CUR_PAGES + 2 * CUR_GUARD];
+uint64_t gSavedPTE[kIDOuts][CUR_PAGES + 2 * CUR_GUARD];
 
 void ggttWrite(FBHW *h, uint32_t page, uint64_t pte)
 {
@@ -213,15 +214,16 @@ uint32_t curGuard(FBHW *h) { return I(h)->setsModes ? CUR_GUARD : 0; }
 bool ggttBindCursor(FBHW *h)
 {
 	uint32_t g = curGuard(h);
-	h->curGGTT = (uint32_t)(h->apertureLen - (g ? 64 : 32) * 4096);
-	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) gSavedPTE[i] = ggttRead(h, h->curGGTT / 4096 - g + i);
+	// one after the other down from the end, 124 pages each with what is read ahead: the pipe's screens (flipMake) end 4 MiB below it
+	h->curGGTT = (uint32_t)(h->apertureLen - (g ? 64 : 32) * 4096 - 512 * 1024 * I(h)->d.num);
+	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) gSavedPTE[I(h)->d.num][i] = ggttRead(h, h->curGGTT / 4096 - g + i);
 	return ggttBind(h, h->curGGTT, h->curBuf, CUR_PAGES, g);
 }
 
 void ggttUnbindCursor(FBHW *h)
 {
 	uint32_t g = curGuard(h);
-	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) ggttWrite(h, h->curGGTT / 4096 - g + i, gSavedPTE[i]);
+	for (uint32_t i = 0; i < CUR_PAGES + 2 * g; i++) ggttWrite(h, h->curGGTT / 4096 - g + i, gSavedPTE[I(h)->d.num][i]);
 	iWr(h, GFX_FLSH_CNTL, 1);
 }
 
@@ -428,7 +430,12 @@ static void listModes(FBHW *h)
 }
 
 // what a monitor plugged in later may need at least: the screen memory can't grow under a running WindowServer
+static const uint8_t QUARTER[kIDOuts] = {2, 3, 1};      // of the aperture, for each output's screen. The first quarter has the firmware's picture
 static const uint64_t LATER = 4096 * 2304 * 4;
+// Haswell: the first one's screen is in the middle and the display pipe's are above it, so the others go below it
+static const uint64_t BELOW = 40ull << 20;
+static uint64_t screenAt(const FBHW *h, uint32_t i) { return h->kind == kFBIntelHSW ? h->apertureLen / 2 - BELOW * i : h->apertureLen / 4 * QUARTER[i]; }
+static uint64_t screenRoom(const FBHW *h) { return h->kind == kFBIntelHSW ? BELOW : h->apertureLen / 4; }
 
 static bool startModeSets(FBHW *h)
 {
@@ -450,8 +457,8 @@ static bool startModeSets(FBHW *h)
 		if (b > in->fbBytes) in->fbBytes = b;
 	}
 	in->fbBytes = round_page(in->fbBytes);
-	in->fbGGTT = (uint32_t)(h->apertureLen / 4 * (in->lead == in ? 2 : 3));
-	if (in->lead->second && in->fbBytes + 2 * SCREEN_GUARD * 4096 > h->apertureLen / 4) { FB_LOG("intel: no room for a screen of %llu bytes", in->fbBytes); return false; }
+	in->fbGGTT = (uint32_t)screenAt(h, in->d.num);
+	if (in->lead->more[0] && in->fbBytes + 2 * SCREEN_GUARD * 4096 > screenRoom(h)) { FB_LOG("intel: no room for a screen of %llu bytes", in->fbBytes); return false; }
 	if (h->surfOffset + h->surfMax > in->fbGGTT - SCREEN_GUARD * 4096) return false;
 	in->fb = IOBufferMemoryDescriptor::inTaskWithPhysicalMask(kernel_task, kIOMapInhibitCache, in->fbBytes, 0x7FFFFFF000ULL);
 	if (!in->fb) { FB_LOG("intel: no memory for the screen (%llu bytes)", in->fbBytes); return false; }
@@ -489,7 +496,7 @@ static uint32_t ownSocket(const Intel *in) { return in->d.ddi < 1 || in->none ? 
 static void freeState(Intel *in)
 {
 	if (!in) return;
-	freeState(in->second);
+	for (Intel *m : in->more) freeState(m);
 	if (in->lock) IOSimpleLockFree(in->lock);
 	if (in->flipLine) IOFree(in->flipLine, FLIP_LINE);
 	if (in->flipLock) IOLockFree(in->flipLock);
@@ -498,31 +505,41 @@ static void freeState(Intel *in)
 	IODelete(in, Intel, 1);
 }
 
-// The second output, with a monitor or without: the two share the data buffer from the first mode on, so it can't come later.
+// The further outputs, with monitors or without: all share the data buffer from the first mode on, so none can come later.
 // Only where this driver started the chip: beside a picture of the firmware's there is one output, as before
-static void makeSecond(FBHW *h)
+static void makeMore(FBHW *h)
 {
 	Intel *in = I(h);
-	if (h->kind != kFBIntelGen9 || h->apertureLen < (256ull << 20)) return;
-	Intel *two = IONew(Intel, 1);
-	if (!two) return;
-	bzero(two, sizeof(*two));
-	two->lead = in;
-	two->colour.init();
-	if (!(in->chipLock = IOLockAlloc()) || !(two->flipLock = IOLockAlloc()) || !(two->markLock = IOLockAlloc()) || !idJoin(&two->d, &in->d)) {
-		FB_LOG("intel: one output only");
-		freeState(two);
-		return;
+	if (h->apertureLen < (256ull << 20)) return;
+	if (!(in->chipLock = IOLockAlloc())) return;
+	for (uint32_t i = 1; i < kIDOuts; i++) {
+		// its screen would lie on the firmware's picture, which may have to come back
+		if (h->surfOffset + h->surfMax + SCREEN_GUARD * 4096 > screenAt(h, i) - (h->kind == kFBIntelHSW ? SCREEN_GUARD * 4096 : 0)) { FB_LOG("intel: no room for output %u", i); return; }
+		Intel *m = IONew(Intel, 1);
+		if (!m) return;
+		bzero(m, sizeof(*m));
+		m->lead = in;
+		m->colour.init();
+		if (!(m->flipLock = IOLockAlloc()) || !(m->markLock = IOLockAlloc()) || !idJoin(&m->d, &in->d)) {
+			FB_LOG("intel: %u output%s only", i, i > 1 ? "s" : "");
+			freeState(m);
+			return;
+		}
+		in->more[i - 1] = m;
 	}
-	in->second = two;
 }
 
-uint32_t intelHeads(FBHW *h) { return I(h) && I(h)->lead->second ? 2 : 1; }
+uint32_t intelHeads(FBHW *h)
+{
+	uint32_t n = 1;
+	while (I(h) && n < kIDOuts && nthHead(I(h), n)) n++;
+	return n;
+}
 
 bool intelAttachHead(FBHW *h, FBHW *primary, uint32_t index)
 {
 	Intel *lead = I(primary);
-	if (index != 1 || !lead || !lead->second) return false;
+	if (!index || index >= kIDOuts || !lead || !nthHead(lead, index)) return false;
 	h->kind = primary->kind;
 	h->pci = primary->pci;
 	h->deviceID = primary->deviceID;
@@ -532,7 +549,7 @@ bool intelAttachHead(FBHW *h, FBHW *primary, uint32_t index)
 	h->apertureBase = primary->apertureBase;
 	h->apertureLen = primary->apertureLen;
 	h->head = index;
-	h->intel = lead->second;
+	h->intel = nthHead(lead, index);
 	return true;
 }
 
@@ -594,8 +611,7 @@ static Firmware *firmwareGivesWay(FBHW *h)
 static bool firmwareBack(FBHW *h, const Firmware *was)
 {
 	Intel *in = I(h);
-	freeState(in->second);
-	in->second = nullptr;
+	for (Intel *&m : in->more) { freeState(m); m = nullptr; }
 	const bool up = idFwBack(&in->d, &was->d);
 	in->none = in->ours = in->setsModes = false;
 	h->native = was->native;
@@ -624,15 +640,27 @@ bool intelStart(FBHW *h)
 	return ok;
 }
 
+// Haswell starts beside the firmware's picture. Has the firmware lit several monitors, the others go off and start anew
+static void firmwareOnly(FBHW *h)
+{
+	Intel *in = I(h);
+	if (in->d.pipes < 2) return;
+	IDisp *work = IONew(IDisp, 1);
+	if (!work) return;
+	(void)idFwOnly(&in->d, work);
+	IODelete(work, IDisp, 1);
+}
+
 // taken: the firmware's picture gives way
 static bool startOutput(FBHW *h, bool taken)
 {
 	Intel *in = I(h);
+	const bool beside = h->kind == kFBIntelHSW && in->lead == in && !in->d.cold && h->flags & kANFBModes && h->apertureLen >= 256ull << 20;
 	if (in->d.cold || taken) {
 		if (in->lead != in) firstLook(&in->d);
 		else {
 			if (!idColdStart(&in->d)) { FB_LOG("intel: the output can't be started"); return false; }
-			makeSecond(h);
+			makeMore(h);
 		}
 		// no monitor: start all the same, or macOS has nothing it can open and stays black until a restart
 		in->none = !in->d.sink.edidLen;
@@ -645,12 +673,14 @@ static bool startOutput(FBHW *h, bool taken)
 		h->ddiMode = in->d.link;
 	} else {
 		idReadSink(&in->d);
+		if (beside) firmwareOnly(h);
 	}
 	h->edidLen = in->d.sink.edidLen;
 	memcpy(h->edid, in->d.sink.edid, sizeof(h->edid));
 	if (in->none) FB_LOG("intel: no monitor: waiting for one in any socket");
 	else if (!h->edidLen) FB_LOG("intel: no EDID");
 	in->setsModes = startModeSets(h);
+	if (beside && in->setsModes) makeMore(h);
 	if (in->setsModes) in->live = idPlugged(&in->d) & ownSocket(in);
 	if (in->d.cold) {
 		// the screen must be there before IOFramebuffer starts: the monitor's own mode, or the first that comes up
@@ -660,7 +690,7 @@ static bool startOutput(FBHW *h, bool taken)
 		if (taken && up) { IOSleep(3000); up = false; idSetPower(&in->d, false); }
 #endif
 		if (!up && in->setsModes && in->lead != in) {       // later looks try again; the first output goes on
-			FB_LOG("intel: no mode comes up on the second output");
+			FB_LOG("intel: no mode comes up on output %u", in->d.num);
 			withoutMonitor(h);
 			up = setReal(h, 0);
 		}
@@ -749,12 +779,21 @@ static bool readSurface(void *c, uint64_t at, void *to, uint32_t n)     // by th
 	return s->md->readBytes(s->base + at, to, n) == n;
 }
 
+// is the plane's picture moved inside its memory? A screen that is off has no clock to ask with: then what it comes back with
+static uint32_t planeMoved(FBHW *h, uint32_t r)
+{
+	const IDState &s = I(h)->d.cur;
+	if (I(h)->none) return 0;
+	RegLock l(h);
+	return planeRuns(h) ? iRd(h, r + pipeOff(h->pipe)) : r == PLANE_LINOFF ? s.planeLinOff : s.planeOff;
+}
+
 static bool flipMake(FBHW *h)          // flipLock held
 {
 	Intel *in = I(h);
 	if (in->stopped) return false;
 	if (in->flip.n) return true;
-	if (h->kind != kFBIntelHSW || in->flipBytes) return false;            // tried before
+	if (h->kind != kFBIntelHSW || in->flipBytes || in->d.num) return false;            // tried before; there is room for the first output's only
 	if (!in->flipLine && !(in->flipLine = (uint32_t *)IOMalloc(FLIP_LINE))) return false;
 	// as large as this monitor's largest mode (4K fits twice, anything up to 3840x1600 three times); one plugged in later that needs
 	// more gets its frames through software's screen
@@ -768,12 +807,12 @@ static bool flipMake(FBHW *h)          // flipLock held
 	const int n = bytes + 2 * SCREEN_GUARD * 4096 <= 28ull << 20 ? 3 : 2;        // 87 MiB are free there
 	const uint64_t room = (n == 3 ? 28ull : 40ull) << 20;
 	// behind idisp's own screen, below the cursor
-	const uint32_t at = (uint32_t)(h->apertureLen / 2 + (40ull << 20)), po = pipeOff(h->pipe);
+	const uint32_t at = (uint32_t)(h->apertureLen / 2 + (40ull << 20));
 	if (bytes + 2 * SCREEN_GUARD * 4096 > room || at + n * room > h->apertureLen - (1u << 20) || h->surfOffset + h->surfMax > at - SCREEN_GUARD * 4096 ||
-	    (!in->none && (iRd(h, PLANE_LINOFF + po) || iRd(h, PLANE_OFFSET + po)))) {      // none: the pipe has no clock yet
+	    planeMoved(h, PLANE_LINOFF) || planeMoved(h, PLANE_OFFSET)) {
 		if (in->none) FB_LOG("intel: no room for the display pipe's screens (%llu bytes)", bytes);
 		else FB_LOG("intel: no room for the display pipe's screens (%llu bytes, aperture %llu, plane offset 0x%x 0x%x)", bytes, h->apertureLen,
-		       iRd(h, PLANE_LINOFF + po), iRd(h, PLANE_OFFSET + po));
+		       planeMoved(h, PLANE_LINOFF), planeMoved(h, PLANE_OFFSET));
 		return false;
 	}
 	for (int i = 0; i < n; i++) {
@@ -824,18 +863,21 @@ void intelFlipCheck(FBHW *h)
 	if (again && in->flipLost++ % 60 == 0) FB_LOG("intel: the plane doesn't show %s: asked again", home ? "software's screen" : "the last frame");
 }
 
+// The family needs memory of every output: a pipe without it never becomes active and its screen stays black under Metal. An output
+// without screens of its own to flip (all but the first) gives software's, where the accelerator copies what show() declines.
 IOMemoryDescriptor *intelFlipMemory(FBHW *h)
 {
 	Intel *in = I(h);
 	if (!in) return nullptr;
 	IOLockLock(in->flipLock);
 	in->flipAsked = true;
-	IOMemoryDescriptor *md = flipMake(h) ? in->flipMem[0] : nullptr;
+	IOMemoryDescriptor *md = flipMake(h) ? in->flipMem[0] : !in->stopped && in->fb && h->surfOffset == in->fbGGTT ? in->fb : nullptr;
 	IOLockUnlock(in->flipLock);
 	return md;
 }
 
-uint64_t intelFlipFrames(FBHW *h) { return I(h) ? I(h)->flip.seq : 0; }
+uint64_t intelFlipFrames(FBHW *h) { return I(h) ? I(h)->flip.seq + I(h)->copied : 0; }
+void intelCopied(FBHW *h) { if (I(h) && I(h)->d.num) I(h)->copied++; }
 bool intelFlipAsked(FBHW *h, bool forget)
 {
 	const bool was = I(h) && I(h)->flipAsked;
@@ -1093,7 +1135,6 @@ int intelReplug(FBHW *h, bool probe)
 	IDisp *d = &in->d;
 	ChipLock c(h);
 	Changing ch(h);
-	Intel *other = otherHead(in);
 	if (lateWake(in)) { in->late++; if (idResume(d)) FB_LOG("intel: the display engine is up after all"); }
 	const uint32_t plugged = socketsFor(d), here = in->none || d->ddi < 0 ? 0 : plugged & 1u << d->ddi;
 	uint32_t seen;
@@ -1101,7 +1142,7 @@ int intelReplug(FBHW *h, bool probe)
 		RegLock l(h);
 		seen = idChip(d)->plugSeen;
 		idChip(d)->plugSeen = 0;
-		if (other) other->plugSeen |= seen;    // each output looks for itself
+		for (uint32_t i = 0; i < kIDOuts; i++) if (Intel *o = nthHead(in, i)) if (o != in) o->plugSeen |= seen;    // each output looks for itself
 		seen |= in->plugSeen;
 		in->plugSeen = 0;
 	}
@@ -1112,9 +1153,12 @@ int intelReplug(FBHW *h, bool probe)
 	if (!now) return in->none || in->gone || !here ? 4 : 2;
 	*now = *d;
 	bool found = idFindMonitor(now, here ? here : plugged);
-	// the other output's monitor in another socket: macOS knows it there, with its place and its windows
-	if (found && !here && other && other->gone && !memcmp(now->sink.edid, other->d.sink.edid, sizeof(d->sink.edid)) &&
-	    memcmp(now->sink.edid, d->sink.edid, sizeof(d->sink.edid))) found = false;
+	// another output's monitor in another socket: macOS knows it there, with its place and its windows
+	for (uint32_t i = 0; found && !here && i < kIDOuts; i++) {
+		const Intel *o = nthHead(in, i);
+		if (o && o != in && o->gone && !memcmp(now->sink.edid, o->d.sink.edid, sizeof(d->sink.edid)) &&
+		    memcmp(now->sink.edid, d->sink.edid, sizeof(d->sink.edid))) found = false;
+	}
 	if (!found && !here) {
 		in->looks++;
 		IODelete(now, IDisp, 1);

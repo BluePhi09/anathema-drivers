@@ -182,6 +182,8 @@ public:
 	void free() override;
 
 	IOReturn enableController() override;
+	IOService *accelerator();
+	void showToAccelerator();
 	// Only passes it on, but it has to lie in this kext: a change of power that takes longer than 45 s is a panic when the
 	// function belongs to Apple's IOGraphicsFamily, and a line in the log when it belongs to anyone else (IOServicePM.cpp).
 	IOReturn setPowerState(unsigned long state, IOService *who) override { return IOFramebuffer::setPowerState(state, who); }
@@ -806,8 +808,35 @@ void AnathemaFB::free()
 	IOFramebuffer::free();
 }
 
+// This GPU's accelerator, retained, found as IOFramebuffer::probeAccelerator finds it
+IOService *AnathemaFB::accelerator()
+{
+	OSIterator *it = hw.pci ? IORegistryIterator::iterateOver(hw.pci, gIOServicePlane, kIORegistryIterateRecursively) : nullptr;
+	if (!it) return nullptr;
+	IOService *found = nullptr;
+	while (IORegistryEntry *e = OSDynamicCast(IORegistryEntry, it->getNextObject()))
+		if (e->metaCast("IOAccelerator") && (found = OSDynamicCast(IOService, e))) { found->retain(); break; }
+	it->release();
+	return found;
+}
+
+// IOGraphics shows an accelerator the GPU's framebuffers (requestProbe) once for each controller. On a real HD 4600 with 3 grouped outputs
+// (IOFBDependentID) the accelerator was never shown any: no display pipe on any output, no flips, black shadows. Asked again from the first
+// open, it got all three in every start so far (6). Why macOS's own attempt misses it there isn't known: an accelerator that comes late is not enough,
+// in a VM with virtio's 3 outputs and an accelerator 4 s late the pipes came without this. A framebuffer alone gets its controller in the
+// first open and is asked for there. This runs in open, where IOGraphics asks too and with the same locks held.
+void AnathemaFB::showToAccelerator()
+{
+	if (hw.head || !getProperty("IOFBDependentID")) return;
+	IOService *accel = accelerator();
+	IOReturn rc = accel ? accel->requestProbe(kIOFBUserRequestProbe) : kIOReturnNotFound;
+	FB_LOG("%u outputs shown to the accelerator -> 0x%x", outputs(), rc);
+	OSSafeReleaseNULL(accel);
+}
+
 IOReturn AnathemaFB::enableController()
 {
+	showToAccelerator();
 	// IOFramebuffer leaves power management to the subclass (IONDRVFramebuffer::initForPM does this): without a
 	// registered power driver the framebuffer and the AppleDisplay under it stay at power state 0, so no display
 	// comes online. It runs from enableController, as in IONDRVFramebuffer: the family's shared state does not exist before the first open. The three states are IONDRVSupport's table for a boot display: off, doze, usable and on.
@@ -1459,8 +1488,8 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
-// Haswell: show() takes every linear 32-bit frame. Its scanoutMemory is one of the pipe's two screens, real pages the
-// family can wire; the accelerator never copies into it, because what show() declines has no 32-bit pixels to copy
+// Haswell: the first output's show() takes every linear 32-bit frame, and its scanoutMemory is one of the pipe's screens, real
+// pages the family can wire. The others' show() declines, and the accelerator copies into their scanoutMemory, software's screen
 const AnaScanoutOps AnathemaFB::intelOps = {
 	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies | kAnaScanoutDeviceMemory,
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
@@ -1478,6 +1507,7 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 {
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && fb->hw.kind == kFBAmd && fb->metalOn()) amdFlipPush(&fb->hw);
+	if (fb && fb->hw.kind == kFBIntelHSW) intelCopied(&fb->hw);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }

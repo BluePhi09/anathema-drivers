@@ -45,13 +45,14 @@ static void *kitNew(size_t n)
 static void kitDelete(void *p) { CHECK(!spinLock); free(p); }
 #define IODelete(p, T, n) kitDelete(p)
 #define bzero(p, n) memset(p, 0, n)
+enum { kIOFBUserRequestProbe = 1, kIOReturnNotFound = (int)0xe00002f0 };
 #define OSSafeReleaseNULL(x) ((x) = nullptr)
 static void IODelay(unsigned us) { usleep(us); }
 static void IOSleep(unsigned) {}
 static uint64_t mach_absolute_time() { return 1; }
 
 struct OSObject {};
-struct IOService : OSObject {};
+struct IOService : OSObject { virtual IOReturn requestProbe(IOOptionBits) { return kIOReturnUnsupported; } };
 typedef void (*IOFBInterruptProc)(OSObject *, void *);
 struct IOInterruptEventSource {};
 struct IOFilterInterruptEventSource : IOInterruptEventSource {};
@@ -209,6 +210,11 @@ struct AnathemaFB : IOFramebuffer {
 	struct CursorLog { uint32_t frame, w, h, hx, hy; bool ok; } curLog[8], curLogLast;      // virtio's
 	uint32_t curLogN = 0, curLogDone = 0;
 	struct Priv { struct { int width, height; } cursorSize[2]; struct { int x, y; } hotSpot[2]; } *priv = nullptr;
+	bool grouped = true;
+	bool getProperty(const char *key) { return !strcmp(key, "IOFBDependentID") && grouped; }
+	IOFramebuffer *accel = nullptr;              // stands for the accelerator, which has requestProbe as well
+	IOService *accelerator() { return accel; }
+	void showToAccelerator();
 	AnathemaFB() { memset((void *)irqClient, 0, sizeof irqClient); }
 };
 #include "fb_parts.inc"
@@ -658,8 +664,26 @@ static void testTurn()
 	CHECK(fb.requestProbe(0x30u << 16) == kIOReturnSuccess && fb.probes == 3);        // no wish for a rotation without the bit
 }
 
+// an accelerator that came after IOGraphics' only attempt is shown the group in the first open, by its first output
+static void testShown()
+{
+	AnathemaFB fb;
+	fb.hw.head = 0;
+	fb.showToAccelerator();                                 // none yet
+	IOFramebuffer accel;
+	fb.accel = &accel;
+	fb.showToAccelerator();
+	CHECK(accel.probes == 1 && accel.probeOptions == kIOFBUserRequestProbe);
+	fb.hw.head = 1;
+	fb.showToAccelerator();                                 // once for the group
+	fb.hw.head = 0; fb.grouped = false;
+	fb.showToAccelerator();                                 // alone: IOGraphics asks in open
+	CHECK(accel.probes == 1);
+}
+
 int main()
 {
+	testShown();
 	testTurn();
 	testClose();
 	testCursor();
