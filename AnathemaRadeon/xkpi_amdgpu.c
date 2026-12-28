@@ -58,8 +58,9 @@ struct stage {
 };
 
 static const struct stage stages[] = {
-	{ "discovery", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU, 1,
-	  "IP discovery, VBIOS (VFCT), ATOM, early_init; stops before the first hardware init (only MM_INDEX is written)" },
+	{ "discovery", B_COMMON | B_GMC | B_IH | B_PSP | B_SMU | B_GFX | B_MES | B_SDMA, 1,
+	  "IP discovery, VBIOS (VFCT), ATOM, early_init of every block up to sdma with its firmware files; stops before the first "
+	  "hardware init (only MM_INDEX is written)" },
 	{ "gmc", B_COMMON | B_GMC | B_IH, 0,
 	  "+ hw_init of COMMON (NBIO), IH (interrupt ring, MSI) and GMC (GART, MMHUB/GFXHUB); no firmware" },
 	{ "psp", B_COMMON | B_GMC | B_IH | B_PSP, 0, "+ PSP: TOC and TA through the PSP ring" },
@@ -94,6 +95,7 @@ xkpi_desk_state(uint64_t *off, uint64_t *room)
 }
 int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
 void xkpi_trace_end(void);
+void xkpi_irq_state(struct amdgpu_device *adev);
 int xkpi_gate_enable(struct amdgpu_device *adev);
 /* xkpi_present.c */
 int xkpi_present_enable(struct amdgpu_device *adev);
@@ -219,6 +221,7 @@ summary(void)
 	for (i = 0; i < adev->num_rings; i++)
 		if (adev->rings[i] != NULL)
 			printf("AnathemaRadeon:   ring %s: ready %d\n", adev->rings[i]->name, adev->rings[i]->sched.ready);
+	xkpi_irq_state(adev);
 	if (active->ip_block_mask & B_VCN) {
 		unsigned int live = 0, ready = 0;
 		for (i = 0; i < adev->vcn.num_vcn_inst; ++i) {

@@ -15,6 +15,7 @@
 #include "soc15_common.h"
 #include "gc/gc_11_5_0_offset.h"
 #include "gc/gc_9_0_offset.h"	/* mm... names, the 11.5 one has reg... */
+#include "mp/mp_13_0_2_offset.h"	/* MP0, as psp_v13_0.c reads it on 14.0.x too; these three are the same on 10 and 12 */
 #include "mp/mp_14_0_0_offset.h"
 #include "vcn/vcn_4_0_5_offset.h"
 #include "amdgpu_smu.h"
@@ -150,15 +151,42 @@ int xkpi_s_##fn(struct amdgpu_device *adev)		\
 	r = fn(adev);					\
 	if (r != 0 && xkpi_steps_on())			\
 		printf("AnathemaRadeon: step %s returned %d\n", step, r); \
+	if (r != 0)					\
+		xkpi_step_failed(step);			\
 	return (r);					\
 }
 
 STEP_INT(amdgpu_bo_init, "bo-init")
 STEP_INT(amdgpu_vram_mgr_init, "vram-mgr")
 STEP_INT(amdgpu_doorbell_create_kernel_doorbells, "doorbells")
-STEP_INT(amdgpu_gart_table_vram_alloc, "gart-table")
 STEP_INT(amdgpu_ib_pool_init, "ib-pool")
 STEP_INT(amdgpu_ucode_create_bo, "fw-buffer")
+
+/* The table comes out of VRAM as the last owner of that memory left it, and amdgpu enters pages one by one: until then an old
+ * entry that looks valid sends the GPU to any page of the machine (no IOMMU here). Later Linux clears it here too (e6c2e6c2e1fa). */
+int xkpi_s_amdgpu_gart_table_vram_alloc(struct amdgpu_device *adev);
+int
+xkpi_s_amdgpu_gart_table_vram_alloc(struct amdgpu_device *adev)
+{
+	uint64_t *pte;
+	unsigned int i, old = 0;
+	int r;
+
+	xkpi_step("gart-table");
+	r = amdgpu_gart_table_vram_alloc(adev);
+	if (r != 0) {
+		printf("AnathemaRadeon: step gart-table returned %d\n", r);
+		xkpi_step_failed("gart-table");
+		return (r);
+	}
+	pte = adev->gart.ptr;
+	for (i = 0; i < adev->gart.table_size / sizeof(*pte); i++)
+		old += (pte[i] & AMDGPU_PTE_VALID) != 0;
+	memset(pte, 0, adev->gart.table_size);
+	mb();
+	printf("AnathemaRadeon: GART table cleared, %u of %u old entries looked valid\n", old, i);
+	return (0);
+}
 
 int xkpi_s_amdgpu_gtt_mgr_init(struct amdgpu_device *adev, uint64_t gtt_size);
 int
@@ -201,16 +229,37 @@ short_name(enum amd_ip_block_type t)
 
 /* ---- what the chip says when something goes wrong ---- */
 
-/* RLC's boot loader status, not in gc_11_5_0_offset.h (gc_11_0_0_offset.h has it, as gfx_v11_0 reads it) */
-#define regRLC_RLCS_BOOTLOAD_STATUS		0x4e82
+/* RLC's boot loader status, not in gc_11_5_0_offset.h: gfx_v11_0 reads GC 11.5 at 11.0.1's offset, not at 11.0.0's 0x4e82 */
+#define regRLC_RLCS_BOOTLOAD_STATUS		0x4e7e
 #define regRLC_RLCS_BOOTLOAD_STATUS_BASE_IDX	1
 
 static int gc_up;	/* SMU's hw_init succeeded with GFX in the stage: only then are GC's registers read */
+
+/* Do the GPU's interrupts arrive? The chip counts what it raised in IH's write pointer; lx_pci.c counts what XNU delivered. */
+extern unsigned int xkpi_irq_count;
+void xkpi_irq_state(struct amdgpu_device *adev);
+void
+xkpi_irq_state(struct amdgpu_device *adev)
+{
+	uint32_t w;
+
+	if (!adev->irq.ih.enabled) {
+		printf("AnathemaRadeon: interrupts: %u delivered, IH is off\n", xkpi_irq_count);
+		return;
+	}
+	w = RREG32(adev->irq.ih.ih_regs.ih_rb_wptr);
+	printf("AnathemaRadeon: interrupts: %u delivered, IH ring written to %#x, handled to %#x%s\n", xkpi_irq_count, w,
+	    adev->irq.ih.rptr, w == 0 && xkpi_irq_count == 0 ? " (the chip has raised none)" :
+	    xkpi_irq_count == 0 ? ": RAISED BUT NOT DELIVERED" : "");
+}
 
 /* reads only. The SMU mailbox and the hubs' fault status are reachable whatever is powered */
 static void
 dump_state(struct amdgpu_device *adev)
 {
+	xkpi_irq_state(adev);
+	printf("AnathemaRadeon: state: PSP alive %#x, ring %#x written to %#x\n", RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_81),
+	    RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_64), RREG32_SOC15(MP0, 0, regMP0_SMN_C2PMSG_67));
 	printf("AnathemaRadeon: state: SMU message %#x argument %#x response %#x\n", RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_66),
 	    RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_82), RREG32_SOC15(MP1, 0, regMP1_SMN_C2PMSG_90));
 	if (adev->vmhub[AMDGPU_MMHUB0(0)].vm_l2_pro_fault_status)
@@ -257,10 +306,10 @@ enter(struct amdgpu_ip_block *b, const char *what)
 	char name[24];
 
 	snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
+	if (strcmp(name, "psp-hw") == 0 && xkpi_steps_on())
+		list_firmware(b->adev);		/* before the step: radeonstop=psp-hw shows it too */
 	xkpi_step(name);
 	lines = cut = 0;
-	if (strcmp(name, "psp-hw") == 0 && xkpi_steps_on())
-		list_firmware(b->adev);
 	return (real[b - b->adev->ip_blocks]);
 }
 
@@ -269,6 +318,8 @@ extern int xkpi_keep_pages;	/* lkpi/lx_page.c */
 static int
 leave(struct amdgpu_ip_block *b, const char *what, int r)
 {
+	char name[24];
+
 	if (xkpi_steps_on())
 		printf("AnathemaRadeon: %s-%s done: %d\n", short_name(b->version->type), what, r);
 	/* a failed init unwinds with buffers still mapped: Linux frees their pages anyway, XNU panics on that */
@@ -276,6 +327,8 @@ leave(struct amdgpu_ip_block *b, const char *what, int r)
 		xkpi_keep_pages = 1;
 		printf("AnathemaRadeon: a step failed; page allocations are not freed from here on\n");
 		dump_state(b->adev);	/* the first failure only: the unwinding would repeat it */
+		snprintf(name, sizeof(name), "%s-%s", short_name(b->version->type), what);
+		xkpi_step_failed(name);
 	}
 	if (r == 0 && !refuse_gc && b->version->type == AMD_IP_BLOCK_TYPE_SMC && strcmp(what, "hw") == 0)
 		gc_up = 1;
@@ -360,6 +413,30 @@ w_pg(struct amdgpu_ip_block *b, enum amd_powergating_state s)
 	return (leave(b, "pg", enter(b, "pg")->set_powergating_state(b, s)));
 }
 
+static void
+no_hdp_flush(struct amdgpu_device *adev, struct amdgpu_ring *ring)
+{
+}
+
+/* Linux 6.14 puts the HDP flush registers at 0x7f000 of the register BAR. On NBIO 7.11 that address is VPE's, which may be power
+ * gated, says AMD's fix (79af0604eb80), which moves them to 0x44000; on the 860M every gmc boot read ones from it. Linux also no
+ * longer flushes on an APU, where the CPU reaches VRAM without HDP (1d9bff4cf8c5). Same here. */
+static void
+fix_hdp(struct amdgpu_device *adev)
+{
+	static struct amdgpu_hdp_funcs hdp;
+
+	if (IP_VERSION_MAJ(amdgpu_ip_version(adev, NBIO_HWIP, 0)) != 7 || IP_VERSION_MIN(amdgpu_ip_version(adev, NBIO_HWIP, 0)) != 11 ||
+	    !(adev->flags & AMD_IS_APU) || adev->hdp.funcs == NULL || adev->rmmio_remap.reg_offset != 0x7f000)
+		return;
+	adev->rmmio_remap.reg_offset = 0x44000;
+	adev->rmmio_remap.bus_addr = adev->rmmio_base + 0x44000;
+	hdp = *adev->hdp.funcs;
+	hdp.flush_hdp = no_hdp_flush;
+	adev->hdp.funcs = &hdp;
+	printf("AnathemaRadeon: HDP flush registers moved from 0x7f000 to 0x44000, no flushes on an APU\n");
+}
+
 /* at the stage gate: after discovery and every early_init, before the first sw_init. has_gfx, has_sdma: in the stage's mask */
 int xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma);
 int
@@ -369,6 +446,7 @@ xkpi_trace_setup(struct amdgpu_device *adev, int has_gfx, int has_sdma)
 	char arg[4];
 	int i;
 
+	fix_hdp(adev);
 	if (!has_gfx && adev->firmware.fw_size == 0) {
 		adev->firmware.fw_size = PAGE_SIZE;
 		printf("AnathemaRadeon: no firmware in this stage: a one-page firmware buffer instead of none\n");

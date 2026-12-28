@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: MIT */
 /* struct page (FreeBSD's struct vm_page, as linuxkpi defines it), kernel page allocations, vmap and DMA.
  * Pages come from XNU (xb_pages_alloc); each allocation gets an array of vm_page with phys_addr filled in, so
- * page + i is the next page of a higher-order allocation, as TTM expects. A hash by page frame number finds the
+ * page + i is the next page of a higher-order allocation, as TTM expects. A radix tree by page frame number finds the
  * vm_page of a physical address (PHYS_TO_VM_PAGE); a page nobody allocated here gets a vm_page made on demand.
  * page_address() is FreeBSD's direct map, which is XNU's physmap (lx_misc.c). All pages stay write-back:
  * attribute changes are accepted and ignored (KCONFIG has no X86_PAT, so amdgpu asks for none).
@@ -26,18 +26,20 @@ struct palloc {			/* one xb_pages_alloc */
 	size_t size;
 	void *handle;
 	struct vm_page *pages;	/* size / PAGE_SIZE of them, or NULL (kmem, dma) */
+	struct vm_page **made;	/* the vm_pages made on demand that these frames had before, or NULL when none had one (nearly always) */
 };
 
-struct pnode {			/* pfn -> vm_page */
-	struct pnode *next;
-	vm_paddr_t pfn;
+struct pslot {			/* pfn -> vm_page */
 	struct vm_page *m;
 	struct palloc *owner;	/* NULL for a vm_page made on demand */
 };
 
 #define HASH 4096
 static struct palloc *by_va[HASH];
-static struct pnode *by_pfn[HASH];
+/* four levels of 9 bits, as in a page table: a GPU can own millions of pages, and a lookup must not get slower with them.
+ * The nodes are never freed (at most 16 bytes for a page that was used once) */
+#define NODE 512
+static void *by_pfn[NODE];
 static void *spin;
 static volatile u_long pages_live;
 int xkpi_keep_pages;		/* set after a failed GPU init: XNU keeps the pages (xkpi_trace.c) */
@@ -48,12 +50,6 @@ vhash(const void *va)
 	return ((unsigned)(((uintptr_t)va >> PAGE_SHIFT) % HASH));
 }
 
-static unsigned
-phash(vm_paddr_t pfn)
-{
-	return ((unsigned)((pfn ^ (pfn >> 12)) % HASH));
-}
-
 static void
 page_init(void *arg)
 {
@@ -61,50 +57,66 @@ page_init(void *arg)
 }
 SYSINIT(xkpi_page, SI_SUB_VM, SI_ORDER_ANY, page_init, NULL);
 
-static void
-pfn_add(vm_paddr_t pfn, struct vm_page *m, struct palloc *owner)
+static struct pslot *
+pfn_slot(vm_paddr_t pfn, int make)
 {
-	struct pnode *n = malloc(sizeof(*n), M_XKPI_PAGE, M_WAITOK);
+	void *volatile *t = by_pfn;
 	unsigned long s;
+	void *n, *fresh;
+	int shift;
 
-	n->pfn = pfn;
-	n->m = m;
-	n->owner = owner;
-	s = xb_spin_lock(spin);
-	n->next = by_pfn[phash(pfn)];
-	by_pfn[phash(pfn)] = n;
-	xb_spin_unlock(spin, s);
+	if (pfn >> 36)
+		panic("xkpi: page frame %#jx is out of range", (uintmax_t)pfn);
+	for (shift = 27; shift > 0; shift -= 9) {
+		t += pfn >> shift & (NODE - 1);
+		n = *t;
+		if (n == NULL) {
+			if (!make)
+				return (NULL);
+			fresh = malloc(NODE * (shift == 9 ? sizeof(struct pslot) : sizeof(void *)), M_XKPI_PAGE,
+			    M_WAITOK | M_ZERO);
+			s = xb_spin_lock(spin);
+			n = *t;
+			if (n == NULL) {
+				*t = n = fresh;
+				fresh = NULL;
+			}
+			xb_spin_unlock(spin, s);
+			free(fresh, M_XKPI_PAGE);
+		}
+		t = n;
+	}
+	return ((struct pslot *)t + (pfn & (NODE - 1)));
 }
 
-static void
-pfn_remove(vm_paddr_t pfn)
+/* returns the vm_page made on demand that was there: someone may still hold it, so it is put back when the pages go */
+static struct vm_page *
+pfn_set(vm_paddr_t pfn, struct vm_page *m, struct palloc *owner)
 {
-	struct pnode **p, *n = NULL;
+	struct pslot *p = pfn_slot(pfn, 1);
 	unsigned long s = xb_spin_lock(spin);
+	struct vm_page *made = p->owner == NULL ? p->m : NULL;
 
-	for (p = &by_pfn[phash(pfn)]; *p != NULL; p = &(*p)->next)
-		if ((*p)->pfn == pfn) {
-			n = *p;
-			*p = n->next;
-			break;
-		}
+	p->m = m;
+	p->owner = owner;
 	xb_spin_unlock(spin, s);
-	free(n, M_XKPI_PAGE);
+	return (made);
 }
 
 static struct vm_page *
 pfn_find(vm_paddr_t pfn, struct palloc **owner)
 {
-	struct pnode *n;
-	unsigned long s = xb_spin_lock(spin);
+	struct pslot *p = pfn_slot(pfn, 0), v = { NULL, NULL };
+	unsigned long s;
 
-	for (n = by_pfn[phash(pfn)]; n != NULL; n = n->next)
-		if (n->pfn == pfn)
-			break;
-	xb_spin_unlock(spin, s);
+	if (p != NULL) {
+		s = xb_spin_lock(spin);
+		v = *p;
+		xb_spin_unlock(spin, s);
+	}
 	if (owner != NULL)
-		*owner = n != NULL ? n->owner : NULL;
-	return (n != NULL ? n->m : NULL);
+		*owner = v.owner;
+	return (v.m);
 }
 
 /* allocates size bytes of pages; with pages != 0 also their vm_page array */
@@ -112,12 +124,13 @@ static struct palloc *
 palloc_new(size_t size, int contig, vm_paddr_t max, int zero, int pages)
 {
 	struct palloc *a;
+	struct vm_page *made;
 	unsigned long s;
 	size_t i, n = size / PAGE_SIZE;
 
 	a = malloc(sizeof(*a), M_XKPI_PAGE, M_WAITOK | M_ZERO);
 	a->size = size;
-	/* first the list: a program chooses the size of a buffer, and malloc has a largest block (about 2.9 GB of pages) */
+	/* first the list: a program chooses the size of a buffer, and malloc has a largest block (about 2.5 GB of pages) */
 	if (pages && (a->pages = malloc(n * sizeof(struct vm_page), M_XKPI_PAGE, M_NOWAIT | M_ZERO)) == NULL) {
 		free(a, M_XKPI_PAGE);
 		return (NULL);
@@ -134,12 +147,19 @@ palloc_new(size_t size, int contig, vm_paddr_t max, int zero, int pages)
 		for (i = 0; i < n; i++) {
 			a->pages[i].phys_addr = xb_vtophys((char *)a->va + i * PAGE_SIZE);
 			a->pages[i].order = i == 0 ? ilog2(n) : VM_NFREEORDER;
-			pfn_add(atop(a->pages[i].phys_addr), &a->pages[i], a);
+			made = pfn_set(atop(a->pages[i].phys_addr), &a->pages[i], a);
+			if (made == NULL)
+				continue;
+			if (a->made == NULL)
+				a->made = malloc(n * sizeof(*a->made), M_XKPI_PAGE, M_WAITOK | M_ZERO);
+			a->made[i] = made;
 		}
 	}
 	s = xb_spin_lock(spin);
-	a->next = by_va[vhash(a->va)];
-	by_va[vhash(a->va)] = a;
+	if (!pages) {		/* the others are found by their page */
+		a->next = by_va[vhash(a->va)];
+		by_va[vhash(a->va)] = a;
+	}
 	pages_live += n;
 	xb_spin_unlock(spin, s);
 	return (a);
@@ -155,7 +175,6 @@ palloc_take(const void *va)
 		if ((*p)->va == va) {
 			a = *p;
 			*p = a->next;
-			pages_live -= a->size / PAGE_SIZE;
 			break;
 		}
 	xb_spin_unlock(spin, s);
@@ -165,11 +184,16 @@ palloc_take(const void *va)
 static void
 palloc_free(struct palloc *a)
 {
+	unsigned long s = xb_spin_lock(spin);
 	size_t i;
+
+	pages_live -= a->size / PAGE_SIZE;
+	xb_spin_unlock(spin, s);
 
 	if (a->pages != NULL) {
 		for (i = 0; i < a->size / PAGE_SIZE; i++)
-			pfn_remove(atop(a->pages[i].phys_addr));
+			pfn_set(atop(a->pages[i].phys_addr), a->made != NULL ? a->made[i] : NULL, NULL);
+		free(a->made, M_XKPI_PAGE);
 		free(a->pages, M_XKPI_PAGE);
 	}
 	if (!xkpi_keep_pages)
@@ -199,7 +223,7 @@ linux_free_pages(struct page *page, unsigned int order)
 	if (page == NULL)
 		return;
 	if (pfn_find(atop(page->phys_addr), &a) == NULL || a == NULL || a->pages != page ||
-	    a->size != (PAGE_SIZE << order) || palloc_take(a->va) != a)
+	    a->size != (PAGE_SIZE << order))
 		panic("xkpi: free_pages(%p, %u): not an allocation of that order", page, order);
 	palloc_free(a);
 }
@@ -248,7 +272,7 @@ PHYS_TO_VM_PAGE(vm_paddr_t pa)
 		m = malloc(sizeof(*m), M_XKPI_PAGE, M_WAITOK | M_ZERO);
 		m->phys_addr = trunc_page(pa);
 		m->flags = PG_FICTITIOUS;
-		pfn_add(atop(pa), m, NULL);
+		pfn_set(atop(pa), m, NULL);
 	}
 	return (m);
 }
@@ -505,7 +529,7 @@ xkpi_buffer_free(struct vm_page *first)
 
 	if (pfn_find(atop(first->phys_addr), &a) != first || a == NULL || first != &a->pages[0])
 		panic("xkpi_buffer_free: page %p is not the first of a buffer", first);
-	palloc_free(palloc_take(a->va));
+	palloc_free(a);
 }
 
 void *

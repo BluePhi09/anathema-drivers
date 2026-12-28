@@ -304,6 +304,7 @@ struct xkpi_irq {
 };
 
 static struct xkpi_irq the_irq;
+unsigned int xkpi_irq_count;	/* deliveries since boot, for the stage's summary (xkpi_trace.c) */
 
 int
 pci_alloc_irq_vectors(struct pci_dev *pdev, int minv, int maxv, unsigned int flags)
@@ -326,6 +327,8 @@ irq_thread(void *arg)
 	struct xkpi_irq *i = arg;
 	irqreturn_t r;
 
+	if (xkpi_irq_count++ == 0)
+		printf("xkpi: the first interrupt arrived\n");
 	r = i->handler(XKPI_IRQ, i->arg);
 	if (r == IRQ_WAKE_THREAD && i->thread_handler != NULL)
 		i->thread_handler(XKPI_IRQ, i->arg);
@@ -335,7 +338,7 @@ int
 lkpi_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler, irq_handler_t thread_handler,
     unsigned long flags, const char *name, void *arg)
 {
-	int msi = 0;
+	int msi = 0, cap;
 
 	if (irq != XKPI_IRQ || the_dev == NULL || the_irq.xb != NULL)
 		return (-EINVAL);
@@ -350,6 +353,12 @@ lkpi_request_irq(struct device *dev, unsigned int irq, irq_handler_t handler, ir
 	xkpi_step("irq-enable");
 	xb_irq_enable(the_irq.xb);
 	the_irq.enabled = 1;
+	/* what XNU made of it in the function itself: without one of the enable bits no message ever leaves the device */
+	if (pci_find_cap(the_dev, PCIY_MSI, &cap) == 0)
+		printf("xkpi: MSI %s, address %#x\n", pci_read_config(the_dev, cap + PCIR_MSI_CTRL, 2) & PCIM_MSICTRL_MSI_ENABLE ?
+		    "on" : "off", pci_read_config(the_dev, cap + PCIR_MSI_ADDR, 4));
+	if (pci_find_cap(the_dev, PCIY_MSIX, &cap) == 0)
+		printf("xkpi: MSI-X %s\n", pci_read_config(the_dev, cap + PCIR_MSIX_CTRL, 2) & PCIM_MSIXCTRL_MSIX_ENABLE ? "on" : "off");
 	return (0);
 }
 

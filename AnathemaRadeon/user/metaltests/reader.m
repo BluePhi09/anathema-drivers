@@ -10,7 +10,7 @@ int main(void) {
     xpc_connection_t listener=xpc_connection_create_mach_service(SERVICE,NULL,XPC_CONNECTION_MACH_SERVICE_LISTENER);
     if(!listener) return 2;
     pid_t child;
-    char *args[]={"./writer","g1",NULL};
+    char *args[]={"./writer",NULL};
     int err=posix_spawn(&child,args[0],NULL,NULL,args,environ);
     if(err) {printf("spawn error %d\n",err);return 3;}
     xpc_connection_set_event_handler(listener,^(xpc_object_t peer){

@@ -185,6 +185,8 @@ int main(int argc, char **argv)
 	struct anradeon_info info = {0};
 	andrm_info(fd, &info);
 	printf("AnathemaRadeon ABI %u: PCI %04x:%04x\n", info.abi, info.vendor, info.device);
+	/* every register and packet below is VCN 4.0.5's on this one chip; another video engine would get wrong commands */
+	if (info.vendor != 0x1002 || info.device != 0x150e) { printf("only for 1002:150e (Radeon 880M), nothing sent\n"); return 2; }
 	struct drm_amdgpu_info_hw_ip hip = {0};
 	struct drm_amdgpu_info q = {0};
 	q.return_pointer = (uint64_t)(uintptr_t)&hip;

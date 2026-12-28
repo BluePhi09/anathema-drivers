@@ -3,7 +3,8 @@
  * amdgpu's memory set-up: a reset drops the CPU's dirty cache lines, so the last lines never reached RAM. Once a stage past
  * discovery starts, every log line is therefore written back (xb_log_durable), each step is logged before it runs, and
  * radeonstop=<step> parks the GPU thread in front of that step. Parked means exactly that: amdgpu does not return, so its error
- * path (which writes registers too) does not run. macOS goes on; the GPU needs a reboot. Off in discovery and selftest. */
+ * path (which writes registers too) does not run. macOS goes on; the GPU needs a reboot. With radeonstop= given, a step that
+ * fails parks in the same way; radeonstop=fail asks for only that. Off in discovery and selftest. */
 #include "xkpi.h"
 #include "xkpi_steps.h"
 
@@ -15,6 +16,7 @@ static const char *const names[] = {
 	"common-late", "gmc-late", "ih-late", "psp-late", "smu-late", "gfx-late", "sdma-late", "mes-late",
 	"common-cg", "gmc-cg", "ih-cg", "psp-cg", "smu-cg", "gfx-cg", "sdma-cg", "mes-cg",
 	"smu-pg", "gfx-pg", "sdma-pg", "apps",
+	"fail",		/* no step of its own: parks where one fails */
 };
 
 static char stop_at[24];
@@ -78,17 +80,29 @@ xkpi_step_stops(const char *name)
 	return (on && stop_at[0] != '\0' && strcmp(stop_at, name) == 0);
 }
 
+static void
+park(const char *where, const char *name)
+{
+	if (before_park != NULL)
+		before_park("at the stop point");
+	printf("AnathemaRadeon: PARKED %s %s on purpose (radeonstop); reboot before the GPU is used again\n", where, name);
+	for (;;)
+		xb_sleep_ns(1000000000ULL);
+}
+
 void
 xkpi_step(const char *name)
 {
 	if (!on)
 		return;
 	printf("AnathemaRadeon: step %d %s\n", ++count, name);
-	if (!xkpi_step_stops(name))
-		return;
-	if (before_park != NULL)
-		before_park("at the stop point");
-	printf("AnathemaRadeon: PARKED before %s on purpose (radeonstop); reboot before the GPU is used again\n", name);
-	for (;;)
-		xb_sleep_ns(1000000000ULL);
+	if (xkpi_step_stops(name))
+		park("before", name);
+}
+
+void
+xkpi_step_failed(const char *name)
+{
+	if (on && stop_at[0] != '\0')
+		park("after the failed step", name);
 }
