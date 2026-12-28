@@ -121,8 +121,8 @@ cp "$HERE/src/kext/Info.plist" "$B/Contents/"
 cp "$O/NVClean" "$B/Contents/MacOS/"
 
 # ---- checks ----------------------------------------------------------------------------------------------------------
-# no build paths, user or host names in the binary (the host only as user@host: a machine called "flow" is also a word in the messages)
-LEAK=$(strings -a "$O/NVClean" | grep -E "$HOME|$W|/home/|/Users/|/mnt/|\b$(id -un)\b|@$(uname -n)\b" | head -5 || true)
+# no build paths, user or host names in the binary
+LEAK=$(strings -a "$O/NVClean" | grep -E "$HOME|$W|/home/|/Users/|/mnt/|$(id -un)|$(uname -n)" | head -5 || true)
 [ -z "$LEAK" ] || { echo "build paths or names in the binary:" >&2; echo "$LEAK" >&2; exit 1; }
 if [ "${NVC_NO_FIRMWARE:-0}" = 1 ]; then
 	# nothing of NVIDIA's firmware may be in it: no embedded image (the names in the table are only the pins')
