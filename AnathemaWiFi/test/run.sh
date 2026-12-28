@@ -122,6 +122,7 @@ OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
 # WPA3 and protected management frames in it
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_wpa3_mt76.cpp $O -o "$t/test_wpa3_mt76"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_wpa3_mt76"
+OBJS=$O bash test/mutants_wpa3_mt76.sh
 # the machine stands still for seconds while the link is up: it stays, and an access point that is gone is still noticed
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_stall.cpp $O -o "$t/test_stall"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_stall"

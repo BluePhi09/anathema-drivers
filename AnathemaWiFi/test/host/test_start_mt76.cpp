@@ -153,7 +153,7 @@ int main()
 	{       /* WPA3 and protected management frames: macOS is told so, and not where a switch takes them away */
 		WiFiCapabilities c{}; auto *x = make(); x->getCapabilities(&c);
 		if (!(c.securities & kWiFiSecWPA3SAE) || !(c.flags & kCapProtectedMgmt)) { bad++; printf("FAIL: WPA3 not offered\n"); }
-		kitBootArg = "anxwifi_pmf"; kitBootVal = 0; x = make(); x->getCapabilities(&c = {}); kitBootArg = nullptr;
+		kitBootArg = "anxwifi_pmf"; kitBootVal = 0; x = make(); c = {}; x->getCapabilities(&c); kitBootArg = nullptr;
 		if ((c.securities & kWiFiSecWPA3SAE) || (c.flags & kCapProtectedMgmt)) { bad++; printf("FAIL: WPA3 offered though switched off\n"); }
 	}
 	if (bad) { printf("test_start_mt76: %u FAILED\n", bad); return 1; }
