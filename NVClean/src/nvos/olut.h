@@ -13,6 +13,7 @@
 #define OLUT_HEADER 4
 #define OLUT_PITCH (((OLUT_HEADER + OLUT_ENTRIES) * 8 + 255) & ~255)
 #define OLUT_PLACES 4
+#define OLUT_STEP ((OLUT_PITCH + 4095) & ~4095)          /* a surface has to start on 1 KB (nvkms-surface.c 216), else it is refused without a word */
 
 static struct {
     struct NvKmsKapiMemory *mem;
@@ -72,7 +73,7 @@ static int olut_room(void)
     mk_memset(&mp, 0, sizeof(mp));
     mp.layout = NvKmsSurfaceMemoryLayoutPitch;
     mp.type = NVKMS_KAPI_ALLOCATION_TYPE_SCANOUT;
-    mp.size = (OLUT_PLACES * OLUT_PITCH + 0xffff) & ~0xffffULL;
+    mp.size = (OLUT_PLACES * OLUT_STEP + 0xffff) & ~0xffffULL;
     mp.useVideoMemory = NV_TRUE;
     mp.noDisplayCaching = NV_TRUE;
     mp.compressible = &compressible;
@@ -85,12 +86,12 @@ static int olut_room(void)
     sp.height = 1;
     sp.format = NvKmsSurfaceMemoryFormatR16G16B16A16;
     for (i = 0; i < OLUT_PLACES; i++) {
-        sp.planes[0].offset = i * OLUT_PITCH;
+        sp.planes[0].offset = i * OLUT_STEP;
         if (!(olut.surf[i] = kapi.createSurface(kdev, &sp))) goto no;
     }
     return 1;
 no:
-    DLOG("display: colour table: no memory for it, the picture stays plain");
+    DLOG("display: colour table: no memory or no surface for it, the picture stays plain");
     olut_free();
     olut.can = 0;                                       /* until the next start of the display: not once per table */
     return 0;
@@ -107,7 +108,7 @@ static void olut_into(struct NvKmsKapiHeadModeSetConfig *c)
         NvU32 i;
         if (next + 1 == olut.shown) next = (next + 1) % OLUT_PLACES;    /* those after it were refused */
         for (i = 0; i < 400 && mk_now_ns() < olut.until[next]; i++) mk_sleep_ms(1);     /* three frames at most */
-        p = (volatile NvU16 *)((NvU8 *)olut.va + next * OLUT_PITCH);
+        p = (volatile NvU16 *)((NvU8 *)olut.va + next * OLUT_STEP);
         for (i = 0; i < OLUT_HEADER * 4; i++) *p++ = 0;
         for (i = 0; i < OLUT_ENTRIES; i++, p += 4) {
             const NvU32 k = i < NVC_COLOURS ? i : NVC_COLOURS - 1;

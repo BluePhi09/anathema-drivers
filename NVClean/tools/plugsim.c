@@ -169,8 +169,10 @@ static NvBool f_map(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemor
 static void f_unmap(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvKmsKapiMappingType t, const void *o) { (void)d; (void)m; (void)t; (void)o; }
 static struct NvKmsKapiSurface *f_surf(struct NvKmsKapiDevice *d, struct NvKmsKapiCreateSurfaceParams *p) 
 {
-    struct made *s = malloc(sizeof(*s));
+    struct made *s;
     (void)d;
+    if (p->planes[0].offset & 1023) return NULL;            /* nvkms-surface.c: "The offset must be 1KB-aligned", refused without a word */
+    s = malloc(sizeof(*s));
     s->w = p->width; s->h = p->height; s->pitch = p->planes[0].pitch; s->off = (NvU32)p->planes[0].offset; s->magic = 0x5afe;
     s->mem = (const void *)p->planes[0].memory;
     if (p->format == NvKmsSurfaceMemoryFormatR16G16B16A16) {
