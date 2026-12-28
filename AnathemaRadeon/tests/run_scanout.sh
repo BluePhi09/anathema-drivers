@@ -24,3 +24,5 @@ printf '%s\n' '// SPDX-License-Identifier: MIT' '#include <stdio.h>' '#include <
 "$tmp/test"
 "${CC:-cc}" -std=gnu11 "${flags[@]}" tests/guard_read.c -o "$tmp/test"
 "$tmp/test"
+"${CXX:-c++}" -std=gnu++17 -fno-rtti -fno-exceptions "${flags[@]}" tests/boot_surface_test.cpp "$tmp/probe.o" -o "$tmp/test"
+"$tmp/test"

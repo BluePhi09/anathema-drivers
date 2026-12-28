@@ -38,3 +38,25 @@ headers and MMHUB offset headers are used. The checks cover four candidate
 DCN revisions and two MMHUB layouts. These are layout comparisons only.
 They cannot select the correct revision or establish a safe live display
 route. No register headers are redistributed here.
+
+## XTX boot framebuffer handoff
+
+Use `planBootCopy` only after discovery and independent confirmation of the
+active linear surface. Record the GOP address and BAR0 together before PCI
+reconfiguration. Resolve the firmware display path to a unique adapter
+cookie and keep the cookie stable through relocation. An absent GOP,
+ambiguous path, modeset or reset invalidates the snapshot. Never substitute
+the virtual VGA framebuffer or infer the owner from an address alone.
+
+`BootSurface` uses byte counts, including pitch. `PinnedSurface.offset` is the
+start of an exclusive VRAM reservation relative to VRAM zero. Its GPU mapping
+must start at that same offset and stay pinned through completion. The planner
+checks the full framebuffer against both BAR windows and the reservation.
+It preserves the offset when PCI moves BAR0 and emits copies into the
+independently bound GPU virtual mapping. Return value is a dword count.
+Zero leaves the packet buffer untouched. No ring or doorbell is accessed.
+
+The test uses the two BAR0 addresses observed in a Q35 passthrough boot
+and a synthetic padded surface. It interprets the emitted copies in host
+memory to check pixel contents and untouched padding. It does not establish
+an active physical display or GPU fence completion.
