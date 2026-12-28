@@ -18,7 +18,7 @@ extern u32 rtw88_reports_waiting(struct ieee80211_hw *hw);
 
 static int bad, checks;
 #define OK(c) do { checks++; if (!(c)) { bad++; printf("FAIL %s:%d: %s\n", __func__, __LINE__, #c); } } while (0)
-static unsigned faults;
+static unsigned faults, lies;
 #define FAULT(f, ...) do { if (faults++ < 30) printf("card: " f "\n", ##__VA_ARGS__); } while (0)
 
 /* ---- the card ---- */
@@ -397,9 +397,9 @@ static void card_wrote(u32 a, u32 old)
 	case 0x80: if (running) R16(a) |= 0x8000; break;
 	case 0xb4: case 0xbc: case 0x10bc: R(a) = old & ~R(a); break;		/* write one to clear */
 	case 0x1cc: R(a) = old; break;
-	case 0x1d0: case 0x1d4: case 0x1d8: case 0x1dc:			/* a mailbox */
+	case 0x1d0: case 0x1d4: case 0x1d8: case 0x1dc:			/* a mailbox (while answers are wrong, this one may be: "empty") */
 		if (!running) FAULT("mailbox %u without firmware", (a - 0x1d0) / 4);
-		if (R(0x1cc) >> (a - 0x1d0) / 4 & 1) FAULT("mailbox %u written while it is full", (a - 0x1d0) / 4);
+		if (R(0x1cc) >> (a - 0x1d0) / 4 & 1 && !lies) FAULT("mailbox %u written while it is full", (a - 0x1d0) / 4);
 		n.boxes++;
 		if (C->linked && (R(a) & 0xff) == 0x6d) card[0x1e7] = R(a) >> 8 & 1;		/* a calibration begins: the firmware agrees */
 		R(0x1cc) |= 1u << (a - 0x1d0) / 4;
@@ -449,7 +449,7 @@ static void *slow_air(void *x)
 	return x;
 }
 
-static u32 polled_at, polls, lies, lie, ring_lies; static bool deaf_reg, two_radios;
+static u32 polled_at, polls, lie, ring_lies; static bool deaf_reg, two_radios;
 static bool switch_off; static int switch_lie;		/* the RTL8723BE's pin with the machine's radio switch; so many wrong answers about it */
 u32 host_mmio_read(const volatile void *p, int size)
 {
@@ -737,6 +737,15 @@ static void test_transmit(void)
  * sent before, and nothing but a new key ends that. rtw_sta_numbers_lost() has to say so, once, and not for a few old frames */
 static bool feed;
 static void *air(void *x);
+/* one frame comes in, and the driver's thread has looked at it (how long that takes on a busy PC is not the question here) */
+static u64 looked_at(void) { rtw_os_lock(); u64 k = rx_got + S.st.rx_replayed + S.st.rx_twice; rtw_os_unlock(); return k; }
+static void comes_in(u8 *f)
+{
+	u64 before = looked_at(); u32 ms = 0;
+	rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock();
+	while (looked_at() == before && ms++ < 20000) usleep(1000);
+	OK(looked_at() == before + 1);
+}
 static void numbers_go_wrong(u8 *f, u32 pn)
 {
 	static const u8 key[16] = { 7, 7, 1, 2, 3 };
@@ -746,7 +755,7 @@ static void numbers_go_wrong(u8 *f, u32 pn)
 		for (int k = 0; k < (bad == 9 ? 60 : 5); k++) {
 			bool wrong = bad < 9 && !k; u64 at = ++pn | (wrong ? 1ull << (30 + bad) : 0);
 			put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)at; f[27] = (u8)(at >> 8); f[29] = 0x20; put_unaligned_le32((u32)(at >> 16), f + 30);
-			rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(1000);
+			comes_in(f);
 			if (bad == 9 && k == 7) { for (int s = 0; s < 8; s++) rtw_sta_poll(); OK(!rtw_sta_numbers_lost()); }	/* twelve refused: too few */
 		}
 	usleep(5000); got = rx_got - got;
@@ -754,8 +763,7 @@ static void numbers_go_wrong(u8 *f, u32 pn)
 	OK(!rtw_sta_numbers_lost());
 	while (seconds < 20 && !rtw_sta_numbers_lost()) {	/* the genuine frames go on, one a second */
 		pn++; put_unaligned_le16((u16)(pn << 4), f + 22); f[26] = (u8)pn; f[27] = (u8)(pn >> 8); put_unaligned_le32(pn >> 16, f + 30);
-		rtw_os_lock(); OK(card_rx(4u << 20, 0, 0, 4, f, 42 + 50 + 8 + 4)); rtw_os_unlock(); usleep(2000);
-		rtw_sta_poll(); seconds++;
+		comes_in(f); rtw_sta_poll(); seconds++;
 	}
 	printf("  wrong bits in packet numbers: %u of 105 frames taken, said to be lost after %u s\n", got, seconds);
 	OK(got < 60); OK(seconds == 4 || seconds == 5);	/* (the frames before count as one second, if they were enough) */ OK(!rtw_sta_numbers_lost());
