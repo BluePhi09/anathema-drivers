@@ -64,5 +64,5 @@ static inline int rbl_probe(const AuxIo *io, EdpPanel *p, RblLog log) {
 static inline int rbl_set(const AuxIo *io, EdpPanel *p, uint32_t position) {
     const uint16_t floor = (uint16_t)(p->caps.max / 256 ? p->caps.max / 256 : 1);
     if (!position) position = 1;
-    return edp_set_level(io, p, position > RBL_RANGE ? RBL_RANGE : position, RBL_RANGE, floor);
+    return edp_set_level(io, p, position > RBL_RANGE ? (uint32_t)RBL_RANGE : position, RBL_RANGE, floor);
 }

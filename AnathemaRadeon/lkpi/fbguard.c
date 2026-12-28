@@ -51,11 +51,28 @@ xkpi_fbguard_bpp(uint32_t format)
 	}
 }
 
+/* A range wholly outside the window belongs elsewhere. A partial overlap
+ * cannot be translated safely. Return the exclusive offset for a full fit. */
+static int
+window_end(uint64_t base, uint64_t size, uint64_t addr, uint64_t bytes, uint64_t *end)
+{
+	if (!bytes || !size)
+		return (0);
+	if (base > ~(uint64_t)0 - size || addr > ~(uint64_t)0 - bytes)
+		return (-1);
+	if (addr >= base + size || addr + bytes <= base)
+		return (0);
+	if (addr < base || addr + bytes > base + size)
+		return (-1);
+	*end = addr - base + bytes;
+	return (1);
+}
+
 int
 xkpi_fbguard_plan(const struct xkpi_fbguard_in *in, struct xkpi_fbguard_out *out)
 {
-	uint64_t end = 0, e, bpp;
-	int i;
+	uint64_t end = 0, e, bpp, row, bar_end = 0, carve_end = 0;
+	int i, fit;
 
 	memset(out, 0, sizeof(*out));
 	if (in->vram_size == 0) {
@@ -71,28 +88,42 @@ xkpi_fbguard_plan(const struct xkpi_fbguard_in *in, struct xkpi_fbguard_out *out
 		bpp = xkpi_fbguard_bpp(p->format);
 		if (bpp == 0)
 			bpp = 8;	/* unknown format: assume the widest */
-		if (p->pitch < p->width || p->height == 0) {
+		if (!p->width || p->pitch < p->width || p->height == 0) {
 			snprintf(out->why, sizeof(out->why), "pipe %d scans out with pitch %u height %u", i, p->pitch,
 			    p->height);
 			return (0);
 		}
-		if (p->addr < in->fb_base_mc || p->addr >= in->fb_base_mc + in->vram_size)
+		row = (uint64_t)p->pitch * bpp;
+		if (row > ~(uint64_t)0 / p->height) {
+			snprintf(out->why, sizeof(out->why), "pipe %d size overflow", i);
+			return (0);
+		}
+		fit = window_end(in->fb_base_mc, in->vram_size, p->addr, row * p->height, &e);
+		if (fit < 0) {
+			snprintf(out->why, sizeof(out->why), "pipe %d crosses the VRAM boundary", i);
+			return (0);
+		}
+		if (!fit)
 			continue;	/* not in VRAM (system memory): amdgpu's VRAM allocations cannot hit it */
-		e = p->addr - in->fb_base_mc + (uint64_t)p->pitch * p->height * bpp;
 		if (e > end)
 			end = e;
 	}
 	/* the boot framebuffer, seen by the CPU in the carve-out or through BAR0 (both map VRAM from offset 0) */
-	e = 0;
-	if (in->gop_size != 0 && in->gop_addr >= in->aper_base && in->gop_addr < in->aper_base + in->vram_size)
-		e = in->gop_addr - in->aper_base + in->gop_size;
-	else if (in->gop_size != 0 && in->bar0_size != 0 && in->gop_addr >= in->bar0_base &&
-	    in->gop_addr < in->bar0_base + in->bar0_size)
-		e = in->gop_addr - in->bar0_base + in->gop_size;
+	if (window_end(in->aper_base, in->vram_size, in->gop_addr, in->gop_size, &carve_end) < 0 ||
+	    window_end(in->bar0_base, in->bar0_size, in->gop_addr, in->gop_size, &bar_end) < 0 ||
+	    (bar_end && carve_end && bar_end != carve_end)) {
+		snprintf(out->why, sizeof(out->why), "boot framebuffer window partial or ambiguous");
+		return (0);
+	}
+	e = bar_end ? bar_end : carve_end;
 	if (e != 0) {
 		out->gop_counted = 1;
 		if (e > end)
 			end = e;
+	}
+	if (end > ~(uint64_t)0 - (PAGE_SIZE - 1)) {
+		snprintf(out->why, sizeof(out->why), "page rounding overflow");
+		return (0);
 	}
 	end = roundup2(end, PAGE_SIZE);
 	out->reserve_end = end;
