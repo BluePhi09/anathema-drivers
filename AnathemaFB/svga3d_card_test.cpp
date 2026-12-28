@@ -197,6 +197,7 @@ struct Fake {
 		if (refuse && refuse(cmd)) { expected |= cmd == SVGA_3D_CMD_DESTROY_GB_SURFACE || cmd == SVGA_3D_CMD_DX_DESTROY_CONTEXT; return false; }      // then what it held can't go either
 		switch (cmd) {
 		case SVGA_3D_CMD_SET_OTABLE_BASE64: { IS(SVGA3dCmdSetOTableBase64);
+			CHECK(c.type != SVGA_OTABLE_SCREENTARGET, "a table of screen targets takes the plain picture off the screen");
 			if (c.type > 5) return no(cmd, "type");
 			if (!c.sizeInBytes) { table[c.type] = {}; if (c.type == SVGA_OTABLE_MOB) mob.clear(); if (c.type == SVGA_OTABLE_SURFACE) surface.clear(); return true; }
 			return walk(c.baseAddress, c.ptDepth, c.sizeInBytes, &table[c.type]) || no(cmd, "pages"); }
