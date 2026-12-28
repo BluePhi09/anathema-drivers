@@ -384,7 +384,7 @@ static void ioLog(void *c, const char *f, ...)
 	((Chip *)c)->lines++;
 }
 
-enum Kind { kHDMI = 0, kDVI = 1, kDP = 2 };
+enum Kind : int { kHDMI = 0, kDVI = 1, kDP = 2 };
 
 static Chip chip(int p, int port, Kind k, bool scaled = false)
 {
