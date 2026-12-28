@@ -96,8 +96,73 @@ static int aper(void *c, uint64_t pos, uint8_t *b, size_t len)
 	return 0;
 }
 
+struct mp_fixture {
+	unsigned reads;
+	uint32_t values[4];
+};
+
+static uint32_t mp_read(void *ctx, uint32_t reg)
+{
+	struct mp_fixture *f = ctx;
+	static const unsigned regs[] = { 0x16061, 0x16063, 0x16091, 0x16061 };
+	assert(f->reads < 4 && regs[f->reads] == reg);
+	return f->values[f->reads++];
+}
+
+static void test_mp0(void)
+{
+	struct mp_fixture f = { 0, { 0x80000000, 0x80000000, 17, 0x80000000 } };
+	struct rp_mmio io = { .rd = mp_read, .ctx = &f };
+	struct rp_result r = { .ip_version = 3, .num_dies = 1, .count = 1 };
+	struct rp_block *b = &r.block[0];
+	*b = (struct rp_block){ .hw_id = 255, .major = 13, .num_base = 1, .base0 = 0x16000 };
+	struct rp_mp0 sample = { 8, 9 };
+	const unsigned size = 0x16092;
+	assert(rp_xtx_mp0(&io, size, 0x1002, 0x13c0, &r, &sample) < 0);
+	assert(!sample.boot && !sample.counter);
+	assert(rp_xtx_mp0(&io, size, 0x8086, 0x744c, &r, &sample) < 0);
+	assert(rp_xtx_mp0(&io, size - 1, 0x1002, 0x744c, &r, &sample) < 0);
+#define SAMPLE() rp_xtx_mp0(&io, size, 0x1002, 0x744c, &r, &sample)
+	r.block[1] = *b;
+	r.count = 2;
+	assert(SAMPLE() < 0);
+	r.count = RP_MAX_BLOCKS;
+	assert(SAMPLE() < 0);
+	r.count = 1;
+	b->base0++;
+	assert(SAMPLE() < 0);
+	b->base0--;
+	b->revision++;
+	assert(SAMPLE() < 0);
+	b->revision--;
+	io.allow_index = 1;
+	assert(SAMPLE() < 0);
+	io.allow_index = 0;
+	assert(!f.reads);
+	assert(!SAMPLE() && f.reads == 4 && sample.boot == 0x80000000 && sample.counter == 17);
+	for (unsigned i = 0; i < 4; ++i) {
+		uint32_t saved = f.values[i];
+		f.values[i] = ~0u;
+		f.reads = 0;
+		assert(SAMPLE() == -5 && f.reads == i + 1 && !sample.boot && !sample.counter);
+		f.values[i] = saved;
+	}
+	f.reads = 0;
+	f.values[3]++;
+	assert(SAMPLE() == -5 && f.reads == 4 && !sample.boot && !sample.counter);
+	f.reads = 0;
+	f.values[3]--;
+	f.values[2] = 0;
+	assert(!SAMPLE() && !sample.counter);
+	f.reads = 0;
+	f.values[0] = 0;
+	assert(SAMPLE() == -5 && f.reads == 1);
+#undef SAMPLE
+}
+
 int main(void)
 {
+	test_mp0();
 	struct rp_result r; char err[128];
 	int n = (int)(sizeof(krackan) / sizeof(krackan[0]));
 

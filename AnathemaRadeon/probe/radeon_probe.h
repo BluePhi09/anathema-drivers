@@ -55,6 +55,11 @@ struct rp_mmio {
 	void (*sleep_ms)(void *ctx, unsigned ms);
 	int allow_index;                                           // MM_INDEX/MM_DATA window, as amdgpu reads VRAM
 };
+// Optional, read-only 1002:744c snapshot after successful BAR0 discovery.
+// These are observations only. A nonzero counter does not establish progress.
+struct rp_mp0 { uint32_t boot, counter; };
+int rp_xtx_mp0(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
+               const struct rp_result *r, struct rp_mp0 *out);
 enum { RP_SRC_NONE, RP_SRC_APERTURE, RP_SRC_MM_INDEX };
 // amdgpu_discovery_read_binary_from_mem: waits for C2PMSG_33 bit 31, VRAM size from RCC_CONFIG_MEMSIZE, table 64 KiB below
 // its end. Returns RP_SRC_* (>0) or a negative code; *vram_mb gets the size.
