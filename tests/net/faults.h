@@ -203,8 +203,8 @@ static void twice() {
 	for (int i = 0; i < 5; i++) { fresh(); check(startIt(), "start %d", i); if (!drv) return; upDown(true); check(works(), "start %d works", i); if (i & 1) upDown(false); stopIt("stop()", i == 2); }
 	fresh(); startIt(); check(drv && !drv->getWorkLoop()->src[8], "started"); stopIt("never enabled"); fresh(); startIt(); upDown(true); alarm(0);
 }
-// ---- the card writes nonsense, writes twice or late, or its registers read 0 for a while: by QEMU itself (property x-fault of
-// ~/anthem-work/driver-faults/HARNESS.md; without it this can't run), so index and descriptor go wrong as they do in macOS.
+// ---- the card writes nonsense, writes twice or late, or its registers read 0 for a while: by a QEMU whose device has the property
+// x-fault (a change of our own, not in QEMU's releases; without it this can't run), so index and descriptor go wrong as they do in macOS.
 static void xfault(const std::string &spec) { qmpDo(("\"qom-set\",\"arguments\":{\"path\":\"/machine/peripheral/dut\",\"property\":\"x-fault\",\"value\":\"" + spec + "\"}").c_str()); }
 static unsigned heardIn(unsigned ms) { up.clear(); uint32_t a = serial; serial += ms / 100; for (uint32_t i = a; i < serial; i++) { inject(i); go(100); usleep(500); } return countGood(up, false, a, serial); }
 static void badDma() {

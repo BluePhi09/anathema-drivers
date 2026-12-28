@@ -10,6 +10,8 @@ From FreeBSD src (revision cf678cafceed), in `tools/m27/kext/AnathemaWiFi/src/at
     longer answers come to an end.
   - `ar9300_xmit.c`: no copy to a status ring that isn't there yet.
   - `osprey_reg_map_macro.h`: only the 21 macros in use.
+  `ar9300phy.h` is unchanged. Below its ISC permission it says "Qualcomm Atheros Confidential and Proprietary"; FreeBSD's own copy has the same
+  two texts, byte for byte.
 - `ah.c`, `ah.h`, `ah_*.h`, `ah_regdomain.c`, `ah_regdomain/`, `ar5416/`, `dev/ath/ath_hal/ar5212/` from `sys/dev/ath/ath_hal/`, and `ath_hal/ah_btcoex.h`:
   ISC, Copyright (c) 2002-2009 Sam Leffler, Errno Consulting; (c) 2002-2011 Atheros Communications, Inc.; (c) 2014 Qualcomm Atheros, Inc. Changed: `ah_desc.h`
   (a transmit report's number has 16 bits).
