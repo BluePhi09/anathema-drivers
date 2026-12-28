@@ -123,8 +123,8 @@ int main()
     make(&a); make(&b);
     b.twin[0].sid = 0;
     CHECK(card_twin_known(&a, 7) && !card_twin_known(&a, 8) && !card_twin_known(&a, 0) && !card_twin_known(&b, 7));
+    a.twin[0].size = 0x3000;                                // as a real one: without a size every share is refused, whatever was asked for
     CHECK(card_twin_share(&b, &a, 8) == AGPU_EINVAL && card_twin_share(&b, &a, 0) == AGPU_EINVAL && !bosAt);
-    a.twin[0].size = 0x3000;
     CHECK(card_twin_share(&b, &a, 7) && bosAt == 1 && boVa == kSlotVA && !card_twin_known(&b, 7) && card_twin_known(&a, 7));
     a.dead = true;
     CHECK(card_twin_share(&b, &a, 7) == AGPU_EINVAL && bosAt == 1);

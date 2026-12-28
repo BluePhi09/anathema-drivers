@@ -150,24 +150,28 @@ static void *asks(void *task)
 static uint32_t eight[4][2][64 * 16];
 static const uint32_t kPic = sizeof eight[0][0];
 static uint8_t onIt(int head) { return ((uint8_t *)eight[head][screens[head].second])[500]; }
-static ScanPipe *screenPipe(int head)
+static void screenPipe0(int head, void *to)
 {
     Screen &s = screens[head];
-    s.to = (uint8_t *)eight[head];
+    s.to = (uint8_t *)to;
     s.flips = s.second = s.sets = s.clears = s.shares = 0;
     s.dead = s.refuse = s.refuseShare = false;
     s.twin = 0;
+}
+static ScanPipe *screenPipe(int head)
+{
+    screenPipe0(head, eight[head]);
     memset(eight[head], 0x11 * (head + 1), sizeof eight[head]);
     return scan_create(head, eight[head], 64, 16, 256);
 }
-static void give(ScanPipe *p, uint32_t sid, uint8_t colour)
+static void give(ScanPipe *p, uint32_t sid, uint8_t colour, uint32_t bytes = kPic)
 {
     IOMemoryDescriptor *md = OSTypeAlloc(IOMemoryDescriptor);
-    md->length = kPic;
-    md->bytes = (uint8_t *)malloc(kPic);
-    memset(md->bytes, colour, kPic);
+    md->length = bytes;
+    md->bytes = (uint8_t *)malloc(bytes);
+    memset(md->bytes, colour, bytes);
     AnaScanoutFrame f = {};
-    f.sid = sid; f.w = 64; f.h = 16; f.stride = 256; f.format = 0x42475241; f.md = md; f.surface = md;
+    f.sid = sid; f.w = 64; f.h = bytes / 256; f.stride = 256; f.format = 0x42475241; f.md = md; f.surface = md;
     CHECK(scan_show(p, &f) == kIOReturnSuccess);
     const uint64_t t0 = mk_now_ns();
     while (!scan_done(p, f.seq) && mk_now_ns() - t0 < 1000000000ull) usleep(20);
@@ -213,6 +217,8 @@ static void severalScreens(const void *server)
     CHECK(onIt(2) == 0x62 && screens[2].shares == 1);
     CHECK(twin(AGPU_TWIN_QUERY) == kIOReturnSuccess && !state);
     CHECK(twin(AGPU_TWIN_QUERY, 31) == kIOReturnSuccess && state == AGPU_TWIN_SHOWN);           // another surface: as ever
+    give(p[2], 32, 0x62);                           // also one that this very screen shows: its twin is not refused for surface 7's sake
+    CHECK(twin(AGPU_TWIN_QUERY, 32) == kIOReturnSuccess && state == AGPU_TWIN_SHOWN);
     scan_server(server);                            // a new server's surface 7 is another one
     CHECK(twin(AGPU_TWIN_QUERY) == kIOReturnSuccess && state == (AGPU_TWIN_SHOWN | AGPU_TWIN_IS_SET));
     give(p[2], 7, 0x34);
@@ -221,6 +227,14 @@ static void severalScreens(const void *server)
     for (int i = 0; i < 4; i++) CHECK(!screens[i].twin);
     give(p[2], 7, 0x35);
     CHECK(onIt(2) == 0x35 && twin(AGPU_TWIN_QUERY) == kIOReturnSuccess && state == AGPU_TWIN_SHOWN);
+    /* given back: also on a screen that has not shown it for a while. The number may be another surface's next, whose picture isn't in there */
+    CHECK(twin(AGPU_TWIN_SET) == kIOReturnSuccess && screens[0].twin == 7 && screens[2].twin == 7);
+    IOLockLock(p[0]->lock);
+    for (auto &s : p[0]->shown) if (s.sid == 7) s.at -= 11000000000ULL;
+    IOLockUnlock(p[0]->lock);
+    CHECK(twin(AGPU_TWIN_CLEAR) == kIOReturnSuccess && !screens[0].twin && !screens[2].twin);
+    give(p[0], 7, 0x37);
+    CHECK(onIt(0) == 0x37);
     /* one refuses it: none has it */
     screens[2].refuse = true;
     CHECK(twin(AGPU_TWIN_SET) == kIOReturnNoResources && !state);
@@ -273,7 +287,20 @@ static void severalScreens(const void *server)
     CHECK(!screens[1].second && onIt(1) == 0x23 && ((uint8_t *)eight[1][1])[500] == 0x22);
     give(p[1], 7, 0x24);
     CHECK(!screens[1].second && onIt(1) == 0x24 && ((uint8_t *)eight[1][1])[500] == 0x22);
+    screens[1].dead = false;                        // by the card again: into the one that is not shown, so the second, and that is shown
+    give(p[1], 8, 0x25);
+    CHECK(screens[1].second == 1 && onIt(1) == 0x25 && ((uint8_t *)eight[1][0])[500] == 0x24);
     scan_destroy(p[1]);
+    /* the first picture is black (64 rows: smaller ones are never told black): it is not looked for in the second surface, where the processor has no
+       mapping and would stop the kernel; it is shown as it is */
+    static uint32_t dark[2][64 * 64];
+    screenPipe0(1, dark);
+    cardSecond = sizeof dark[0];
+    p[1] = scan_create(1, dark, 64, 64, 256);
+    give(p[1], 7, 0, sizeof dark[0]);
+    CHECK(screens[1].flips == 1 && screens[1].second == 1 && !p[1]->held && !scan_begun(p[1]));
+    scan_destroy(p[1]);
+    cardSecond = kPic;
     far = false;
 
     /* the same surface on two screens while twins come and go: no lock is taken the wrong way round, nothing is used after its end */

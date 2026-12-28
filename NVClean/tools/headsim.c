@@ -236,6 +236,12 @@ int main(int argc, char **argv)
     refusals = 0; IS(up(), 0); SHOWS(0, 1, 2, -1); IS(refusals, 1); IS(has_memory(), 3); IS(live, 6); IS(mapped <= window, 1); n = sets; rounds(6000); IS(sets, n);
     down(); sock[0].there = 0; IS(up(), 0); IS(lit(), 3); IS(on_card(), 3); down(); the_dev.desc.bar[1].size = 256ull << 20;
 
+    /* one screen (the default) whose monitor can do 2560x1440 too, and no room for two such surfaces, only for one: both of the size that is shown, both in the processor's
+     * reach, as before there were several screens; never one large one and the second out of reach */
+    clean(); arg_heads = 0; window = 20ull << 20; sock[0].there = 1; sock[0].more[0] = 3;
+    IS(up(), 0); SHOWS(0, -1, -1, -1); IS(live, 2); IS(nvc_head_second(0) != 0, 1); IS(nvc_head_second_near(0), 1); IS(mapped, 2 * nvc_head_second(0)); IS(nvc_head_second(0) < 2560 * 1440 * 4, 1);
+    rounds(3000); down();
+
     /* a card with fewer heads than asked for, or more asked for than there can be */
     clean(); arg_heads = 99; IS(nvc_heads(), 4); arg_heads = 2;
     for (i = 0; i < 4; i++) sock[i].there = 1;
