@@ -16,8 +16,8 @@ for o in -O0 -O2 -O3 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=
 		"$T/t"
 	done
 	# the checker of VMware's 3D commands (svga3d_mutants.py takes its checks out one by one)
-	echo "== ${CXX:-c++} $o svga3d_check_test.cpp svga3d_objects_test.cpp"
-	for t in svga3d_check_test.cpp svga3d_objects_test.cpp; do
+	echo "== ${CXX:-c++} $o svga3d_check_test.cpp svga3d_objects_test.cpp svga3d_card_test.cpp"
+	for t in svga3d_check_test.cpp svga3d_objects_test.cpp svga3d_card_test.cpp; do
 		# shellcheck disable=SC2086
 		${CXX:-c++} -std=gnu++17 -Wall -Wextra -Werror -Wno-address-of-packed-member -Wno-missing-field-initializers $o $t -o "$T/t"
 		"$T/t"

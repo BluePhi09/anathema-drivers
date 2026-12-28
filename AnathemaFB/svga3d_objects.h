@@ -16,23 +16,28 @@ struct S3Pages { void *p; uint64_t bytes; };
 //   void nap()                                                      about a millisecond, no lock held
 //   void strand(uint64_t bytes)                                     the card may still use it: never given back
 enum S3What : uint32_t { S3_DEFINE_MOB, S3_DEFINE_SURFACE, S3_BIND_SURFACE, S3_DESTROY_SURFACE, S3_DESTROY_MOB };
-enum { S3_WAIT_NAPS = 2000 };
+enum { S3_WAIT_NAPS = 2000 };                        // without any news from the card: a long queue that moves is no silent card
 
 // Counted in naps, not by a clock: a clock that stands still can't make it endless.
 template <class Host> static inline S3Result s3Wait(Host &h, uint64_t number, uint32_t naps = S3_WAIT_NAPS)
 {
+	uint64_t was = 0;
 	for (uint32_t i = 0;; i++) {
 		if (h.gone()) return S3_LOST;
 		if (h.refused(number)) return S3_REFUSED;
-		if (h.done() >= number) return S3_OK;
+		const uint64_t now = h.done();
+		if (now >= number) return S3_OK;
+		if (now != was) { was = now; i = 0; }
 		if (i >= naps) return S3_LOST;
 		h.nap();
 	}
 }
 template <class Host> static inline S3Result s3Send(Host &h, uint32_t what, S3Obj *o, const ansvga_surface_create *c, S3Pages *p)
 {
-	uint64_t number = 0;
+	uint64_t number = 0, was = 0;
 	for (uint32_t i = 0; !h.put(what, o, c, p, &number); i++) {
+		const uint64_t now = h.done();
+		if (now != was) { was = now; i = 0; }
 		if (h.gone() || i >= S3_WAIT_NAPS) return S3_LOST;
 		h.nap();
 	}

@@ -100,6 +100,12 @@ int main()
 		CHECK(s3MakeSurface(k, l, buf(0), &bo, &s) == S3_BAD, "empty"); CHECK(s3MakeSurface(k, l, buf(4), nullptr, &s) == S3_BAD, "no memory object");
 		k.noIds = 1; CHECK(s3MakeSurface(k, l, buf(4), &bo, &s) == S3_NO_ROOM && k.ids.size() == 1, "numbers");
 	}
+	{	// a long queue that moves is waited for however long it takes; one that stops in the middle isn't
+		struct Slow { uint64_t at = 0, stop; long naps = 0; bool gone() { return false; } bool refused(uint64_t) { return false; } uint64_t done() { return at; } void nap() { if (++naps % 1500 == 0 && at < stop) at++; } };
+		Slow a{0, 32}, b{0, 5};
+		CHECK(s3Wait(a, 32) == S3_OK && a.naps == 32 * 1500, "%ld naps", a.naps);
+		CHECK(s3Wait(b, 32) == S3_LOST && b.naps == 5 * 1500 + S3_WAIT_NAPS, "%ld naps", b.naps);
+	}
 	printf(fails ? "%d FAILED\n" : "svga3d_objects: all good\n", fails);
 	return fails != 0;
 }
