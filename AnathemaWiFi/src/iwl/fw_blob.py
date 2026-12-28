@@ -50,6 +50,15 @@ WIFI7 = [
 ]
 
 
+# 7000 family (7260, 3160, 7265): off without the boot argument anxwifi_7000=1, so not in a normal build either
+F7000 = [
+    "iwlwifi-7260-17.ucode",
+    "iwlwifi-3160-17.ucode",
+    "iwlwifi-7265-17.ucode",
+    "iwlwifi-7265D-29.ucode",
+]
+
+
 def read(path):
     if path.endswith(".zst"):
         return subprocess.run(["zstd", "-dcf", path], check=True, stdout=subprocess.PIPE).stdout
@@ -60,6 +69,9 @@ def read(path):
 def main():
     if sys.argv[1:] == ["--names-wifi7"]:
         print("\n".join(WIFI7))
+        return
+    if sys.argv[1:] == ["--names-7000"]:
+        print("\n".join(F7000))
         return
     if sys.argv[1:] == ["--names"]:
         print("\n".join(NAMES))

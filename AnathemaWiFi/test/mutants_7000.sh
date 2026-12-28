@@ -1,6 +1,6 @@
 #!/bin/bash
 # mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265) taken away at a time; test/host/test_7260 must notice each,
-# or test_pmf_drv with its 7260 (tryPmf). From run.sh: OBJS
+# or test_pmf_drv with its 7260. From run.sh: OBJS
 cd "$(dirname "$0")/.." || exit 1
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
