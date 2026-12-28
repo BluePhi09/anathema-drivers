@@ -46,6 +46,24 @@ int main()
 		NEED(b.start(&pci, [] { return 0; }) == 0, "a start");
 		cfgEmpty(&pci);
 		NEED(b.restore(&pci) && whole(was), "not the new address");
+		/* the driver is unloaded; the next one has only what hangs on the device */
+		NEED(!CardBack::found(&pci) && !memcmp(was, pci.cfg, 256), "found: written to a card that has its configuration");
+		cfgEmpty(&pci); memcpy(empty, pci.cfg, 256);
+		NEED(CardBack::found(&pci) && whole(was), "unloaded while the power was gone: the next driver finds no configuration");
+		memcpy(pci.cfg, empty, 256); pci.place.at = 0xf0000000;
+		NEED(!CardBack::found(&pci) && !memcmp(empty, pci.cfg, 256), "found: the old address, and macOS has moved the card");
+		pci.place.at = 0xf1000000; pci.configWrite32(0, 0x816810ec);
+		NEED(!CardBack::found(&pci), "found: written to another card");
+		pci.configWrite32(0, io ? 0x885210ec : 0x272514c3);
+		{
+			CardBack b; b.keep(&pci);
+			memcpy(pci.cfg, empty, 256);
+			NEED(!CardBack::found(&pci), "a start without addresses left the old copy on the device");
+		}
+		uint8_t old[8] = { 1 }; pci.setProperty("AnathemaWiFi-configuration", old, sizeof old);
+		NEED(!CardBack::found(&pci) && !memcmp(empty, pci.cfg, 256), "found: another version's copy was taken");
+		pci.removeProperty("AnathemaWiFi-configuration");
+		NEED(!CardBack::found(&pci), "found: nothing was kept");
 		pci.place.at = 0xf0000000;
 	}
 	puts("test_card_back: ok");

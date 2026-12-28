@@ -225,7 +225,7 @@ struct IODMACommand : OSObject {
 struct IOMemoryMap : OSObject {
 	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; } uint64_t getPhysicalAddress() { return 0xf0000000; }
 };
-struct OSData : OSObject { const void *getBytesNoCopy() { return nullptr; } unsigned getLength() { return 0; } };
+struct OSData : OSObject { uint8_t *bytes = nullptr; unsigned n = 0; ~OSData() override { ::free(bytes); } const void *getBytesNoCopy() { return bytes; } unsigned getLength() { return n; } };
 struct IORegistryEntry : OSObject { static IORegistryEntry *fromPath(const char *, const void *) { return nullptr; } OSObject *getProperty(const char *) { return nullptr; } OSObject *copyProperty(const char *) { return nullptr; } };
 inline const void *gIODTPlane; static inline void thread_wakeup(event_t) {}
 struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing there */
@@ -251,6 +251,7 @@ struct IOPCIDevice : IOService {
 	void configWrite16(int o, UInt16 v) { if (!inactive) write16(o, v); }
 	UInt16 read16(int o) { UInt16 v = (uint16_t)(cfg[o] | cfg[o + 1] << 8); return kitCfg ? kitCfg(o, v) : v; }
 	bool setProperty(const char *, const char *) { return true; }
+	bool setProperty(const char *k, void *v, unsigned n) { auto *d = new OSData; d->bytes = (uint8_t *)malloc(n); memcpy(d->bytes, v, d->n = n); IOService::setProperty(k, d); d->release(); return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
 	void write16(int o, UInt16 v) { if (kitCfgDeaf) return; if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
@@ -262,7 +263,7 @@ struct IOPCIDevice : IOService {
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; }
 	uint8_t findPCICapability(uint8_t id, uint8_t *at) { if (kitCfg && kitCfg(0, 0x10ec) != 0x10ec) return 0; for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
 	IODeviceMemory place;                   /* where macOS put it, whatever the card says */
-	IODeviceMemory *getDeviceMemoryWithRegister(int) { return &place; }
+	IODeviceMemory *getDeviceMemoryWithRegister(int r) { return r >= kIOPCIConfigBaseAddress0 ? &place : nullptr; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
 	IOReturn configureInterrupts(int, int, int) { return 0; }
 	IOReturn getInterruptType(int i, int *t) { if (i) return kIOReturnNoResources; *t = kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX; return 0; }

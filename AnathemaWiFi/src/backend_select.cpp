@@ -7,12 +7,15 @@
 #include <IOKit/IOLib.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include "../include/wifi_backend.h"
+#include "mlme/card_back.h"
 #include "rtw89/rtw89_cards.h"
 
 anxwifi::WiFiBackend *anxwifi_backend_create(IOService *owner, void *pciv, anxwifi::WiFiBackendClient *client)
 {
 	IOPCIDevice *pci = OSDynamicCast(IOPCIDevice, (OSObject *)pciv);
 	uint16_t vendor = pci ? pci->configRead16(kIOPCIConfigVendorID) : 0;
+	if (pci)
+		CardBack::found(pci);
 	switch (vendor) {
 	case 0x8086:
 		return anxwifi_intel_create(owner, pciv, client);
