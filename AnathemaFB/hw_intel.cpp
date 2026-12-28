@@ -14,6 +14,7 @@
 // Register definitions here follow Intel's public PRMs (Haswell and Skylake display volumes); idisp is ported from i915's
 // MIT-licensed files (see idisp.cpp). No GPL code.
 #include "hw.h"
+#include "panel_pwm.h"
 #include "flip.h"
 #include "AnaBusyMarks.h"
 #include "AnaScanout.h"
@@ -1030,6 +1031,8 @@ void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible)
 	iWr(h, CUR_BASE + po, h->curGGTT);              // arms the update
 	h->curVisible = visible;
 }
+
+PanelIO intelPanelIO(FBHW *h) { return PanelIO{h, ioRd, ioWr}; }
 
 void intelStop(FBHW *h)
 {

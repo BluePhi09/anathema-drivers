@@ -77,6 +77,13 @@ static uint32_t scanouts = 1;
 static uint32_t virtioScanouts(FBHW *) { return scanouts; }
 static void virtioCursorHide(FBHW *) {}
 static const uint8_t *virtioEdidBlock(FBHW *, uint32_t) { return nullptr; }
+// a laptop panel's light (panel_light.h): let go of before the chip is
+struct PanelIO {};
+struct AnathemaPanelPWM {} aLight;
+static int lights, lightsLate;
+static PanelIO intelPanelIO(FBHW *) { return {}; }
+static AnathemaPanelPWM *panelLightStart(void *, FBHW *, const PanelIO &) { lights++; return &aLight; }
+static void panelLightStop(AnathemaPanelPWM *&l) { if (l) { lights--; if (stops) lightsLate++; } l = nullptr; }
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
@@ -126,6 +133,7 @@ struct AnathemaFB : IOFramebuffer {
 	uint32_t gtStorms = 0;
 	IOWorkLoop loop;
 	uint64_t vblanks = 0, vblankAt = 0;
+	AnathemaPanelPWM *light = nullptr;
 	bool poweredOff = false, monitorIn = false, seen = false;
 	void monitorSeen(bool there) { seen = there; }
 	uint64_t goneAt = 0, ms = 5000;
@@ -224,14 +232,15 @@ static void testStartRefused()
 	fb.startsUp = false;
 	fb.hw.kind = kFBIntelHSW;
 	fb.hw.intel = &chip;
-	stops = 0;
+	stops = lights = lightsLate = 0;
 	CHECK(!fb.start(&pci) && stops == 1);
+	CHECK(!lights && !lightsLate && !fb.light);
 	free(fb.cursorPlane);
 	AnathemaFB vm;
 	vm.startsUp = false;
 	vm.hw.kind = kFBSvga;
 	stops = 0;
-	CHECK(!vm.start(&pci) && stops == 100);
+	CHECK(!vm.start(&pci) && stops == 100 && !lights);
 }
 
 // Two outputs on one card: each says its number, else macOS takes both monitors for the same one (unit 0) and forgets how they were arranged.

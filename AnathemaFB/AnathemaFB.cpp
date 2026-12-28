@@ -33,6 +33,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "probe_policy.h"
 #include "../AnathemaPlatform/laptop_glue.h"      // edid_external
 #include "irq_client.h"
+#include "panel_light.h"
 #include "idisp.h"
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include "AnaScanout.h"   // a copy of AnathemaAccel/AnaScanout.h: the stick builds this folder alone
@@ -120,6 +121,7 @@ class AnathemaFB : public IOFramebuffer {
 	IOWorkLoop *irqLoop;           // its own: IOFramebuffer has none before the first open
 	IOFilterInterruptEventSource *irqSource;
 	IOTimerEventSource *plugTimer;
+	AnathemaPanelPWM *light;       // Intel: a laptop panel's PWM, where ACPI has none
 	IOTimerEventSource *darkTimer; // Gen9: the output is to be on and isn't, the next try
 	static void stillDark(OSObject *owner, IOTimerEventSource *t);
 	volatile uint32_t gtStorms;    // counted in the interrupt, said by the timer
@@ -343,8 +345,10 @@ bool AnathemaFB::start(IOService *provider)
 		snprintf(place, sizeof place, "%x", (unsigned)hw.head);
 		setLocation(place);
 	}
+	if (hw.intel) light = panelLightStart(this, &hw, intelPanelIO(&hw));       // before the family asks for "backlight"
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
+		panelLightStop(light);
 		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
 		if (hw.intel) intelStop(&hw);
 		if (hw.kind == kFBSvga) svgaStop(&hw);
@@ -444,6 +448,7 @@ void AnathemaFB::stop(IOService *provider)
 {
 	if (sleepWake) { sleepWake->remove(); sleepWake = nullptr; }
 	if (colours) colours->stop();        // before the chip lets go of the memory it shows
+	panelLightStop(light);
 	stopInterrupts();
 	if (darkTimer) {
 		darkTimer->cancelTimeout();
@@ -1076,6 +1081,7 @@ void AnathemaFB::hardwareWake()
 	          (intelSetsModes(&hw) || intelSwitches(&hw)) && intelWake(&hw);     // Gen9: if its clocks are still there
 	if (hw.intel && (ok || intelSetsModes(&hw))) intelIrqEnable(&hw, true);       // the firmware's output: only with its power there
 	poweredOff = false;
+	panelLightAgain(light);
 	if (plugTimer) plugTimer->setTimeoutMS(2000);              // pulled during the sleep: no interrupt told
 	if (colours) colours->setAwake(true);
 	FB_LOG("wake: output %u, %ux%u %s", hw.head, hw.modes[hw.curMode].srcW, hw.modes[hw.curMode].srcH, ok ? "set again" : "NOT restored");
@@ -1170,6 +1176,7 @@ IOReturn AnathemaFB::setAttribute(IOSelect attribute, uintptr_t value)
 			}
 		}
 	}
+	if (attribute == kIOPowerAttribute && value >= 2 && darkAt && !poweredOff) panelLightAgain(light);
 	if (attribute == kIOPowerAttribute) darkAt = value >= 2 ? 0 : darkAt ? darkAt : uptimeMS();
 	if (attribute == kIOPowerAttribute && value && !poweredOff && colours) colours->setLit(value >= 2);
 	bool off = value == 0;
