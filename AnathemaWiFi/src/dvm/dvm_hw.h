@@ -171,6 +171,18 @@ static inline uint32_t bus_space_read_4(struct iwn_softc *sc, uint32_t reg)
 	return v;
 }
 
+/* A register that is read, changed and written back: one odd answer would stay in the card for good, and it never started again.
+ * So the value has to come twice in a row, and all ones is no value; else nothing is written. */
+static inline void dvm_change(struct iwn_softc *sc, uint32_t reg, uint32_t clear, uint32_t set)
+{
+	uint32_t last = 0xffffffff, v;
+	for (int i = 0; i < 20; i++, last = v)
+		if ((v = bus_space_read_4(sc, reg)) != 0xffffffff && v == last) {
+			writel((v & ~clear) | set, sc->regs + reg);
+			return;
+		}
+}
+
 /* ---- dvm_hw.c. All return 0 or an error number (positive, as in BSD) ---- */
 int dvm_hw_probe(struct iwn_softc *sc);			/* once: what card is it, its ROM; the memory */
 void dvm_hw_free(struct iwn_softc *sc);			/* the card must be quiet */

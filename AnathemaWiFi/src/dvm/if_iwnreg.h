@@ -2103,10 +2103,10 @@ static const char * const iwn_fw_errmsg[] = {
 	writeb((val), (sc)->regs + (reg))
 
 #define IWN_SETBITS(sc, reg, mask)					\
-	IWN_WRITE(sc, reg, IWN_READ(sc, reg) | (mask))
+	dvm_change((sc), (reg), 0, (mask))
 
 #define IWN_CLRBITS(sc, reg, mask)					\
-	IWN_WRITE(sc, reg, IWN_READ(sc, reg) & ~(mask))
+	dvm_change((sc), (reg), (mask), 0)
 
 #define IWN_BARRIER_WRITE(sc)						\
 	mb()

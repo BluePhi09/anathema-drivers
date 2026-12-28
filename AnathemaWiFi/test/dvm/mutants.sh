@@ -28,6 +28,7 @@ rm -f "$M/0.out"
 one 0 'nothing taken out' '/* ---- the cards ---- */' '' > "$M/0.out"; grep -q 'NOT caught' "$M/0.out" || { echo "the driver as it is doesn't pass, no mutant says anything: $(cat "$M/0.out")"; exit 1; }
 S=src/dvm/dvm_hw.c
 try 'handled receive buffers keep their contents' 'dvm_rx_empty(sc, i);	/* all of it is done */' ''
+try 'an odd answer of the inner bus is written back' '!= 0xffffffff && v == last' '!= 1'
 try 'only the first packet of a receive buffer is read' 'at += (4 + len + DVM_RX_ALIGN - 1) & ~(DVM_RX_ALIGN - 1);' 'break;'
 try 'only the first head of a receive buffer is cleared' 'at < IWN_RBUF_SIZE; at += DVM_RX_ALIGN' 'at < 4; at += DVM_RX_ALIGN'
 wait

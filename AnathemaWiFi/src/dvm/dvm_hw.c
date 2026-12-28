@@ -169,15 +169,27 @@ iwn_prph_write(struct iwn_softc *sc, uint32_t addr, uint32_t data)
 }
 
 static void
+iwn_prph_change(struct iwn_softc *sc, uint32_t addr, uint32_t clear, uint32_t set)	/* as dvm_change() */
+{
+	uint32_t last = 0xffffffff, v;
+
+	for (int i = 0; i < 20; i++, last = v)
+		if ((v = iwn_prph_read(sc, addr)) != 0xffffffff && v == last) {
+			iwn_prph_write(sc, addr, (v & ~clear) | set);
+			return;
+		}
+}
+
+static void
 iwn_prph_setbits(struct iwn_softc *sc, uint32_t addr, uint32_t mask)
 {
-	iwn_prph_write(sc, addr, iwn_prph_read(sc, addr) | mask);
+	iwn_prph_change(sc, addr, 0, mask);
 }
 
 static void
 iwn_prph_clrbits(struct iwn_softc *sc, uint32_t addr, uint32_t mask)
 {
-	iwn_prph_write(sc, addr, iwn_prph_read(sc, addr) & ~mask);
+	iwn_prph_change(sc, addr, mask, 0);
 }
 
 static uint32_t

@@ -162,7 +162,7 @@ static void card_aggregate(int q)
 		if (aggr_of[q].tries[i] > 12 && n == 1) break;			/* the last tries it makes alone, as a whole */
 	}
 	if (!n) { S_(0x68 + 4 * q) = wptr[q]; return; }
-	if (n == 1 && !taken && aggr_of[q].tries[at[0]] > 16) aggr_of[q].done[at[0]] = gave_up = true;
+	if (n == 1 && !taken && aggr_of[q].tries[at[0]] > 16) aggr_of[q].done[at[0]] = gave_up = true, t->skipped++;
 	u8 i = from; for (; i != wptr[q] && aggr_of[q].done[i]; i++) aggr_of[q].done[i] = aggr_of[q].tries[i] = 0;
 	S_(0x68 + 4 * q) = i; ssn = (u16)(first + (u8)(i - from)) & 0xfff;
 	if (n > 1) { net.aggrs++; net.in_aggrs += n; if (n > net.most) net.most = n; tx_report(q, at[0], n, status, ssn, 0, 7, IWN_RFLAG_MCS | 1 << 6); }
@@ -291,7 +291,7 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 	struct iwn_rx_stat s = { .cfg_phy_len = 20, .phy_len = 32 }; u8 m[2400]; const u32 hl = (f[0] & 0x8c) == 0x88 ? 26 : 24, pad = hl & 3; u32 end = state ? 2 : 3;
 	(void)high;
 	if (running != 2 || !rxon_chan) return;
-	if (room() < 2) { no_room++; return; }
+	if (room() < 3) { no_room++; return; }		/* the report alone can close two buffers: the one that is full and its own */
 	s.flags = rxon_five ? 0 : 1; s.chan = scan.on && !scan.home ? (u16)scan.active : rxon_chan; s.phybuf[8] = 60; s.phybuf[10] = 60;
 	s.rate = rate & 0x80 ? rate & 7 : 0xd; s.rflags = rate & 0x80 ? 1 | 1 << 6 : 1 << 6;
 	if (f[1] & 0x40 && (f[0] & 0x0c) == 8) end |= IWN_RX_CIPHER_CCMP | (!(f[4] & 1) && nodes[0].on && nodes[0].has_key && !memcmp(f + 10, nodes[0].mac, 6) ? get_unaligned_le32(nodes[0].key) == word ? IWN_RX_DECRYPT_OK | IWN_RX_MPDU_MIC_OK : IWN_RX_MPDU_DEC : 0);
@@ -398,12 +398,15 @@ static u32 *mem(u32 r)								/* and on to the next word */
 	FAULT("%x is no word of the card's memory", a);
 	return &none;
 }
+#define ODD_WORD 0x5a5a5a5au
+static u32 odd_each, odd_turn, odd_kept;		/* every so manieth read is that word; it was written into a control register */
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 off = (u32)((const char *)p - host_bar);
 	if (size != 4 || off & 3 || off >= sizeof host_bar) { outside++; return ~0u; }
 	if (dies_at && ++nread >= dies_at) dead = true;
 	if (dead) return ~0u;
+	if (odd_each && ++odd_turn % odd_each == 0) return ODD_WORD;
 	if (odd && rnd(odd) == 0) return rnd(4) ? (u32)rnd(0x8000) << 17 ^ (u32)rnd(0x8000) << 8 ^ rnd(0x8000) : rnd(2) ? 0 : ~0u;
 	switch (off) {
 	case 0x000: return R(0) & ~(1u << 25);
@@ -433,6 +436,7 @@ void host_mmio_write(volatile void *p, int size, u32 v)
 	if (size == 1 && off == 5) return;						/* the periodic interrupt, a byte of its own */
 	if (size != 4 || off & 3 || off >= sizeof host_bar) { outside++; return; }
 	if (dead) return;
+	if (odd_each && off != 0x008 && off != 0x010 && (off < 0x400 || off == 0x44c) && __builtin_popcount(v & ODD_WORD) > 13 && __builtin_popcount(v & ~ODD_WORD) < 5) { odd_kept++; printf("  an odd answer written to %x\n", off == 0x44c ? R(0x444) : off); }
 	switch (off) {
 	case 0x008: isr &= ~v; return;
 	case 0x010: R(0x10) &= ~v; return;

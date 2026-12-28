@@ -31,7 +31,7 @@ static u32 rnd(u32 n) { seed = seed * 1103515245 + 12345; return (seed >> 16 & 0
 /* ---- the access point ---- */
 static const u8 ap[6] = { 2, 0, 0, 0, 0, 9 }, me[6] = { 0, 3, 0x7f, 0x11, 0x22, 0x33 };
 static u32 key_word(const u8 *key) { return get_unaligned_le32(key); }
-struct session { bool on; u16 start, sb_start; u64 have, sb_map; struct { u32 index, key; u64 pn; } slot[64]; u16 last; bool any; u32 next, key; u64 pn; };
+struct session { bool on; u16 start, sb_start; u64 have, sb_map; struct { u32 index, key; u64 pn; } slot[64]; u16 last; bool any; u16 skipped; u32 next, key; u64 pn; };
 static struct {
 	struct session t[8];
 	bool secure, refuses, silent; u32 lose, never;				/* LOSE: one frame in so many; NEVER: the number of one that never arrives (tid 0) */
@@ -70,7 +70,7 @@ static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 		struct session *t = &net.t[d[17] >> 4 & 7];
 		if (len != 20 || !(d[16] & 4) || memcmp(d + 10, me, 6)) FAULT("a block ack request that makes no sense");
 		if (!t->on) return false;
-		net.bars++; ap_window(t, get_unaligned_le16(d + 18) >> 4);
+		net.bars++; t->skipped = 0; ap_window(t, get_unaligned_le16(d + 18) >> 4);
 		t->sb_start = t->start; t->sb_map = 0;
 		return !ack_lost;
 	}
@@ -84,7 +84,7 @@ static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 		put_unaligned_le16((u16)(2 | (v & 0x3c) | 64 << 6), a + 29);
 		if (!net.refuses) {
 			struct session *t = &net.t[v >> 2 & 7];
-			t->on = true; t->start = t->sb_start = get_unaligned_le16(d + 31) >> 4; t->have = t->sb_map = 0;
+			t->on = true; t->start = t->sb_start = get_unaligned_le16(d + 31) >> 4; t->have = t->sb_map = t->skipped = 0;
 		}
 		ap_answer(a, sizeof a);
 		return !ack_lost;
@@ -112,8 +112,8 @@ static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 	else if (at < 2048) { at -= 63; t->sb_map = at < 64 ? t->sb_map >> at : 0; t->sb_start = (t->sb_start + at) & 0xfff; t->sb_map |= 1ull << 63; }
 	at = (sn - t->start) & 0xfff;
 	if (at >= 2048 || (at < 64 && t->have >> at & 1)) { net.dups++; return !ack_lost; }
-	/* sent singly, on its way since before the agreement: it moves the window, as the standard has it. In an aggregate it must not happen */
-	if (at >= 64) { if (in_aggregate) FAULT("tid %u: number %u is beyond the window from %u on", hl == 26 ? d[24] & 7 : 0, sn, t->start); ap_window(t, (sn - 63) & 0xfff); }
+	/* sent singly, on its way since before the agreement: it moves the window, as the standard has it. In an aggregate only past frames the card gave up, until the request about them comes */
+	if (at >= 64) { if (in_aggregate && at >= 64 + t->skipped) FAULT("tid %u: number %u is beyond the window from %u on", hl == 26 ? d[24] & 7 : 0, sn, t->start); ap_window(t, (sn - 63) & 0xfff); }
 	t->have |= 1ull << ((sn - t->start) & 0xfff);
 	t->slot[sn & 63].index = index; t->slot[sn & 63].key = key; t->slot[sn & 63].pn = pn;
 	ap_forward(t);
@@ -150,7 +150,7 @@ static void *irq_thread(void *x)
 		if (nap && work) { nap = false; rtw_os_unlock(); usleep(200000); rtw_os_lock(); }	/* its thread gets no processor, with chains in hand */
 		if (!dead) {
 			card_turn();
-			if (net.nowed && round % 4 == 0 && host_master && room() > 1 && !(scan.on && !scan.home)) { card_rx(net.owed[0].d, net.owed[0].len, 0x0b); memmove(net.owed, net.owed + 1, --net.nowed * sizeof net.owed[0]); }
+			if (net.nowed && round % 4 == 0 && host_master && room() > 2 && !(scan.on && !scan.home)) { card_rx(net.owed[0].d, net.owed[0].len, 0x0b); memmove(net.owed, net.owed + 1, --net.nowed * sizeof net.owed[0]); }
 			if (feed && round % 16 == 0 && host_master) { if (ht) card_rx(beacon_ht, sizeof beacon_ht, 0x0b); else card_rx(beacon, sizeof beacon, 0x0b); }
 		}
 		if (line() || host_kicked || again) {
@@ -385,13 +385,13 @@ static void test_receive(u32 frames)
 			u32 len = data_in(f, i, in_sn, in_pn + 1, false);
 			if (rnd(20) == 0) { f[44 + rnd(len - 44)] ^= 0x40; card_rx_as(f, len, 0x87, key_word(ptk), rnd(2) ? 1 | 4 : 1 | 0x10, false); bad_ones++; continue; }	/* checksum wrong, noise */
 			if (rnd(40) == 0) { u8 g[24 + 8 + 48 + 8] = { 8, 0x42, 0, 0, 255, 255, 255, 255, 255, 255 }; memcpy(g + 10, ap, 6); memcpy(g + 16, ap, 6);
-				if (room() < 2) break;
+				if (room() < 3) break;
 				in_group++; put_unaligned_le16((u16)((in_group & 0xfff) << 4), g + 22); g[24] = (u8)in_group; g[25] = (u8)(in_group >> 8); g[27] = 0x60;
 				memcpy(g + 32, "\xaa\xaa\x03\0\0\0\x08\0", 8); g[79] = 0x77; seal(gtk, g, 48); if (rnd(4) == 0) { g[32 + rnd(56)] ^= 4; in_group--; bad_ones++; } card_rx_as(g, sizeof g, 0x0b, key_word(gtk), 0, false); }
-			if (room() < 2) { no_room++; break; }
+			if (room() < 3) { no_room++; break; }
 			card_rx_as(f, len, 0x80 | rnd(8), key_word(ptk), 0, false);
 			in_pn++; in_sn = (in_sn + 1) & 0xfff; i++;
-			if (rnd(30) == 0 && room() > 1) { len = data_in(f, i - 1, (in_sn - 1) & 0xfff, in_pn, true); card_rx_as(f, len, 0x80, key_word(ptk), 0, false); }	/* our ack got lost */
+			if (rnd(30) == 0 && room() > 2) { len = data_in(f, i - 1, (in_sn - 1) & 0xfff, in_pn, true); card_rx_as(f, len, 0x80, key_word(ptk), 0, false); }	/* our ack got lost */
 		}
 		rtw_os_unlock();
 		card_time(100);
@@ -429,7 +429,7 @@ static void test_index_wrong(void)						/* the card's index is read wrong once, 
 	for (int round = 0; round < 6; round++) {
 		for (int k = 0; k < 60; k++) {
 			rtw_os_lock();
-			if (room() > 1) { card_rx_as(f, data_in(f, got, in_sn, in_pn + 1, false), 0x80, key_word(ptk), 0, false); in_pn++; in_sn = (in_sn + 1) & 0xfff; got++; }
+			if (room() > 2) { card_rx_as(f, data_in(f, got, in_sn, in_pn + 1, false), 0x80, key_word(ptk), 0, false); in_pn++; in_sn = (in_sn + 1) & 0xfff; got++; }
 			rtw_os_unlock();
 			card_time(200);
 		}
@@ -454,7 +454,7 @@ static void test_status_lost(void)						/* a receive buffer whose report never c
 	lost = lost_reports; got = 0; rx_next = rx_got = rx_wrong = 0;
 	for (u32 i = 0; i < 600; i++) {
 		rtw_os_lock();
-		if (room() < 2) { rtw_os_unlock(); second(); continue; }
+		if (room() < 3) { rtw_os_unlock(); second(); continue; }
 		u32 was = lost_reports; lose_status = i < 590 ? 10 : 0;
 		card_rx_as(f, data_in(f, got, in_sn, in_pn + 1, false), 0x80, key_word(ptk), 0, false);
 		lose_status = 0;
@@ -693,6 +693,22 @@ static void test_odd(unsigned c, u32 rounds)	/* registers and reports full of no
 	ht = false; host_quiet = 0;
 	printf("  nonsense for %u rounds: refused %u times, given up %u times\n", rounds, refused, given);
 }
+static void test_odd_kept(unsigned c)		/* an odd answer must not be written back: it would stay in the card */
+{
+	u32 started = 0; const u32 was = seed, wrong = faults;
+	host_quiet = 1; odd_kept = 0;
+	for (u32 k = 2; k < 40; k++) {
+		alarm(60); odd_each = k;
+		if (plug(c) == 0) {
+			if (rtw_sta_start(NULL) == 0) { started++; card_time(1000); }
+			rtw_sta_stop(); rtw_sta_remove();
+		}
+		odd_each = 0; gone(__LINE__);
+	}
+	host_quiet = 0; seed = was; faults = wrong;		/* what the card thought of a driver that hears nonsense */
+	printf("  one odd answer in 2 to 39: started %u times, written back %u times\n", started, odd_kept);
+	OK(!odd_kept);
+}
 static void test_odd_joined(void)		/* the same with frames going both ways; keys and sessions are there */
 {
 	static u8 f[1700];
@@ -806,10 +822,12 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 	{ u8 *e = beacon_ht + sizeof beacon; e[0] = 45; e[1] = 26; e[2] = 0x2c; e[4] = 0x13; e[5] = e[6] = 0xff; e[28] = 61; e[29] = 22; e[30] = 1; }
 	host_on_master = on_master; host_clock = card_clock; host_sleeps = card_time;
 	rtw_lnx_start(); host_threads();
+	for (const char *s = getenv("SEED"); s && *s; s++) seed = seed * 10 + (u32)(*s - 48);	/* another course of chance */
 	pthread_create(&t, NULL, irq_thread, NULL);
 	for (unsigned c = 0; c < (few ? (unsigned)(*few - '0') : ARRAY_SIZE(cards_known)); c++) {
 		signal(14, late); alarm(300);
 		if (!getenv("QUICK")) { test_rom(c); test_no_card(c); test_file(c); test_dies(c); test_odd(c, 40); }
+		test_odd_kept(c);
 		alarm(300); fflush(NULL);
 		packs = !getenv("PACKS") || *getenv("PACKS") != 48;		/* PACKS=0: one packet in each buffer, as asked for */
 		if (!found(c)) continue;
@@ -821,7 +839,7 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 		if (begin()) {
 			test_join(true);
 			if (joined) {
-				TRY(test_aggregates(3000, 0, 0)); if (all) test_hole(); TRY(test_aggregates(3000, 8, 0)); TRY(test_aggregates(3000, 0, 12)); TRY(test_aggregates(2000, 10, 20));
+				TRY(test_aggregates(3000, 0, 0)); TRY(test_hole()); TRY(test_aggregates(3000, 8, 0)); TRY(test_aggregates(3000, 0, 12)); TRY(test_aggregates(2000, 10, 20));
 				TRY(test_receive(5000)); TRY(test_status_lost()); TRY(test_rekey(12)); TRY(test_scan_joined());
 				TRY(test_interrupts_lost()); TRY(test_all_reports_lost()); TRY(test_commands_late()); TRY(test_hot()); TRY(test_stuck(false)); TRY(test_mute());
 				for (int i = 0; i < 300; i++) send_one(0);		/* stopped with all of them under way */
