@@ -50,3 +50,20 @@ dependency tree (uefi-raw, uguid and bitflags). Keep the lockfile and
 review licenses before changing dependencies. Handle enumeration uses a
 fixed buffer of 128 handles per protocol. A larger set returns a lookup
 error rather than a partial count.
+
+## Interpreting a bound card with no picture
+
+For each PCI display function the probe counts BY_DRIVER and
+BY_CHILD_CONTROLLER entries from OpenProtocolInformation. These are
+open records, not necessarily distinct display connectors. When the
+managing agent implements [UEFI Driver Health](https://uefi.org/specs/UEFI/2.10/11_Protocols_UEFI_Driver_Model.html#efi-driver-health-protocol),
+the application queries that controller only. Status zero means the driver
+reports healthy. It does not guarantee a detected monitor or a usable mode.
+No repair, disconnect or reconnect is requested.
+
+EDID protocol counts are system-wide. A handle can have an empty EDID.
+The probe does not read or print monitor identification bytes. With one
+passed-through GPU and no virtual adapter, a driver entry, zero child
+entries and no EDID or GOP handles narrow the failure to a stage before
+the guest OS can inherit a display. They cannot distinguish a cable issue
+from a firmware or hardware initialization problem.
