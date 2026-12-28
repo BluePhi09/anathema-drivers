@@ -122,8 +122,13 @@ Without it macOS refuses to sleep with this GPU, as before. `radeonsleep=1` lets
 (`AnathemaIdleSleep`, laptops without S3); `radeonsleep=2` also in S3, for a VM that keeps the chip's power. Going down (`xkpi_sleep.c`):
 programs' calls wait, the jobs on the chip end (a hung one is ended as ever), the interrupts stop, AnathemaFB darkens the panel. No SMU
 message, clock or reset. On waking the page tables, the interrupts and every ring are tried before a program gets on; if the chip isn't
-what it was, its programs are told, the driver ends and macOS draws without it. A chip that lost its power is such a case today: loading
-its firmware anew isn't built.
+what it was, its programs are told, the driver ends and macOS draws without it: also a chip that lost its power.
+
+`radeonsleep=3` is for S3 with the chip's power off: amdgpu's own suspend before it, and on waking its resume, which loads the firmware
+through the PSP again and sends the SMU the same messages as a start (0x1a 0x1b 0x1c 0x0e 0x2c 0x2d). Memory set aside for the chip is
+ordinary RAM and stays. A chip that doesn't come back, or whose PSP or SMU is silent, ends the driver as above. Two limits: the panel comes
+back only if the firmware lights it with the same picture settings (this driver sets no mode), and an S3 that is called off after the chip
+was stopped ends in software drawing. Tried on the pretend chip only, so not for anybody's PC yet.
 
 ## Layout
 

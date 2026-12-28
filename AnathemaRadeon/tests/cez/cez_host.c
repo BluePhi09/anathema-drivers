@@ -182,6 +182,7 @@ xb_pages_free(void *handle)
 	free(h);
 }
 
+uint64_t cez_host_vram(void) { return (VRAM); }
 unsigned long cez_host_pages(void) { return (live); }
 
 static struct vm_area { uintptr_t va; unsigned n; uint64_t *pa; } areas[NVMAP];

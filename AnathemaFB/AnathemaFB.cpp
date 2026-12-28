@@ -104,9 +104,9 @@ class AnathemaFB : public IOFramebuffer {
 	// device: it decides (AnathemaAccel/metal_policy.h: by default with a 3D side, anametal=0 off) and marks the PCI
 	// device "AnathemaMetal"; it starts after this driver, so the mark is read when needed, not at start
 	// does the picture come back after a system sleep
-	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep) || hw.powerStays; }
-	// a Radeon that keeps its power keeps its mode too, and AnathemaRadeon brings the 3D side to rest
-	bool radeonStays() { return hw.kind == kFBAmd && hw.pci && radeonSleepsHere(hw.pci->configRead16(kIOPCIConfigVendorID), hw.pci->configRead16(kIOPCIConfigDeviceID)); }
+	bool restoresPicture() const { return hw.kind == kFBBochs || hw.kind == kFBVirtio || hw.kind == kFBSvga || (hw.flags & kANFBSleep) || hw.powerStays || hw.powerGoes; }
+	// a Radeon that may sleep: AnathemaRadeon brings the 3D side to rest. One that keeps its power keeps its mode too
+	bool radeonMaySleep() { return hw.kind == kFBAmd && hw.pci && radeonSleepsHere(hw.pci->configRead16(kIOPCIConfigVendorID), hw.pci->configRead16(kIOPCIConfigDeviceID)); }
 	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW || hw.kind == kFBAmd) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
@@ -359,7 +359,8 @@ bool AnathemaFB::start(IOService *provider)
 		snprintf(place, sizeof place, "%x", (unsigned)hw.head);
 		setLocation(place);
 	}
-	hw.powerStays = radeonStays();
+	hw.powerGoes = radeonMaySleep() && radeonSleepsOff();
+	hw.powerStays = radeonMaySleep() && !hw.powerGoes;
 	if (!IOFramebuffer::start(provider)) {
 		FB_LOG("IOFramebuffer::start failed");
 		// the chip must let go of our memory before it is freed (nobody calls stop() after this)
@@ -1088,7 +1089,7 @@ void AnathemaFB::hardwareSleep()
 	if (hw.kind == kFBBochs) bochsSleep(&hw);
 	bool dark = true;
 	if (hw.powerStays) dark = amdRest(&hw);
-	else if (hw.kind == kFBAmd) amdSleep(&hw);
+	else if (hw.kind == kFBAmd) dark = amdSleep(&hw, hw.powerGoes) || !hw.powerGoes;
 	if (hw.intel) intelIrqEnable(&hw, false);
 	if (hw.intel && intelSetsModes(&hw)) intelPower(&hw, false);
 	poweredOff = true;

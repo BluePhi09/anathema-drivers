@@ -13,13 +13,13 @@ static const uint64_t VRAM = 0xf400000000ULL;
 static uint32_t regs[1];
 static struct { uint8_t *p; uint8_t *data() { return p; } } mem;
 static uint64_t ns = 1000000000;
-static uint32_t tick = 1, writes, stallAt, stallMS;        // the stallAt. register write from now takes stallMS: a virtual machine's host is busy
+static uint32_t tick = 1, writes, lampWrites, stallAt, stallMS;        // the stallAt. register write from now takes stallMS: a virtual machine's host is busy
 static struct cez *chip;
 static void pass(uint64_t us) { ns += us * 1000; }
 struct Reg {
 	uint32_t o;
 	operator uint32_t() const { return cez_mmio_read(chip, o * 4); }
-	void operator=(uint32_t v) const { writes++; if (stallAt && !--stallAt) pass(stallMS * 1000); cez_mmio_write(chip, o * 4, v); }
+	void operator=(uint32_t v) const { writes++; lampWrites += o == 0x2883 + 0x34c0; if (stallAt && !--stallAt) pass(stallMS * 1000); cez_mmio_write(chip, o * 4, v); }
 };
 #define AMD_REG(h, r) (Reg{r})
 #include "amd_kit.h"
@@ -357,6 +357,28 @@ int main()
 		if (!k) { OK(ok); amdFlipServer(&h, true); for (int i = 2; i < 9; i++) { OK(show(i)); OK(seen(i)); } }
 		down();
 	}
+
+	// the PC's sleep with the chip's power off (dark at once, home for the firmware), and one that is called off: k & 1: the display slept
+	// before; k & 2: called off; k & 4: the chip takes no flip, so the picture can't go home
+	for (int k = 0; k < 8; k++) {
+		static char name[32]; snprintf(name, sizeof name, "power goes %d", k);
+		OK(up(name)); const int l0 = panel().lamp;
+		for (int n = 0; n < 2; n++) {
+			OK(show(1 + n)); live(300);
+			if (k & 1) { OK(amdPower(&h, false)); live(300); }
+			if (k & 4) sw("noflip=-1");
+			lampWrites = 0; OK(amdSleep(&h, true)); OK(!panel().lamp); OK(lampWrites == !(k & 1));      // it never flashes
+			const uint32_t w = writes; live(3000); OK(writes == w);
+			if (k & 4) sw("noflip=0");
+			if (!(k & 2)) { pass(100000); cez_reset(chip, 1); }
+			const bool ok = amdWake(&h);
+			OK(panel().lamp == l0); OK(ok || (k & 4));
+			if (!ok) break;
+			amdFlipServer(&h, true); live(300); OK(show(50 + n)); live(700); OK(seen(50 + n)); OK(panel().lamp == l0);
+		}
+		amdStop(&h); OK(panel().lamp == l0); down();
+	}
+	{ OK(up("power goes, a silent chip")); OK(show(1)); sw("gone=1"); OK(!amdSleep(&h, true)); OK(!amdWake(&h)); sw("gone=0"); down(); }
 
 	// WindowServer went over to software while the panel slept, and the way home comes late: the picture in between must not come back over software's
 	OK(up("software since the sleep")); OK(show(1)); sw("noflip=-1"); OK(show(2, false)); amdSleep(&h); amdFlipServer(&h, false);

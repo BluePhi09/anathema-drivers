@@ -2,9 +2,11 @@
 /* The PC's sleep (radeonsleep=, AnathemaRadeon.cpp). Two kinds. In one the chip keeps its power: a PC without S3, whose devices stay on, or a
  * virtual machine with the real chip. There the driver only comes to rest, and on waking looks whether the chip is still as it was. amdgpu's
  * own way through S3 is wrong for it: a chip that has kept its power would need a reset of the whole GPU afterwards, which isn't done here
- * (xkpi_amdgpu.c). Whatever isn't as expected on waking ends in software drawing (xkpi_end), never in a wait without end. */
+ * (xkpi_amdgpu.c). In the other, S3 on a laptop, the chip is off meanwhile: there amdgpu puts it to sleep and starts it again, firmware
+ * included; the memory it uses is the PC's and stays. Whatever isn't as expected on waking ends in software drawing (xkpi_end), never in a wait without end. */
 #include "amdgpu.h"
 #include "amdgpu_gmc.h"
+#include "amdgpu_atombios.h"
 #include "amdgpu_ih.h"
 #include "amdgpu_ring.h"
 #include "soc15.h"
@@ -24,6 +26,7 @@ static DEFINE_SPINLOCK(door_lock);
 static DECLARE_WAIT_QUEUE_HEAD(door);
 static int shut, inside;
 static struct amdgpu_device *sleeping;		/* its schedulers stand still */
+static int off;					/* and the chip was taken down for S3 */
 
 /* ---- the way in: every call of a program's, and the desktop's frames ---- */
 
@@ -165,6 +168,38 @@ changed(struct amdgpu_device *adev)
 	return (NULL);
 }
 
+/* after S3: may the driver start the chip? Only one that has lost everything, and that the PC's firmware has set up again. asic_init (the video
+ * BIOS' tables, which set clocks) and a reset of the whole GPU would be amdgpu's answers to the other two; neither is done here */
+static const char *
+not_fresh(struct amdgpu_device *adev)
+{
+	u32 v = RREG32(marks[0].reg);
+
+	printf("AnathemaRadeon: sleep: %s is %#x, it was %#x\n", marks[0].name, v, marks[0].was);
+	if (v == ~0u)
+		return ("the Radeon does not answer after the PC's sleep");
+	if (v == marks[0].was)
+		return ("the Radeon kept its power in a sleep that should have switched it off");
+	if (amdgpu_device_need_post(adev))
+		return ("the PC's firmware did not start the Radeon after the sleep");
+	return (NULL);
+}
+
+static const char *
+start_again(struct amdgpu_device *adev)
+{
+	const char *why = not_fresh(adev);
+	int r;
+
+	if (why != NULL)
+		return (why);
+	r = amdgpu_device_resume(adev_to_drm(adev), false);
+	if (r == 0)
+		return (NULL);
+	printf("AnathemaRadeon: sleep: amdgpu_device_resume: %d\n", r);
+	return ("the Radeon did not start again after the PC's sleep");
+}
+
 /* every ring takes work and says so by its interrupt, before a program's work is on it. The schedulers stand still */
 static const char *
 try_rings(struct amdgpu_device *adev)
@@ -191,12 +226,12 @@ try_rings(struct amdgpu_device *adev)
 
 /* ---- the two calls of the power driver, never at the same time ---- */
 
-/* 0: at rest. Everybody who comes from now on waits for xkpi_wake, whatever this returns. */
+/* 0: at rest. Everybody who comes from now on waits for xkpi_wake, whatever this returns. power_off: the chip will lose its power (S3) */
 int
-xkpi_sleep(struct amdgpu_device *adev)
+xkpi_sleep(struct amdgpu_device *adev, int power_off)
 {
 	uint64_t t0 = xb_uptime_ns(), t1;
-	int left;
+	int left, r;
 
 	set_door(1);
 	if (xkpi_gpu_is_lost())
@@ -219,7 +254,18 @@ xkpi_sleep(struct amdgpu_device *adev)
 		return (0);
 	}
 	remember(adev);
-	printf("AnathemaRadeon: sleep: at rest after %llu ms, %llu of them for calls (%d still wait)\n",
+	off = power_off;
+	if (off) {
+		/* adev->in_s3 stays unset: FreeBSD's pm_resume_via_firmware() is always false, and with it amdgpu takes every waking for an
+		 * S3 that was called off and resets the whole GPU. not_fresh() asks the chip instead */
+		if ((r = amdgpu_device_suspend(adev_to_drm(adev), false)) != 0) {
+			printf("AnathemaRadeon: sleep: amdgpu_device_suspend: %d\n", r);
+			xkpi_end(adev, "the Radeon could not be stopped for the PC's sleep");
+			sleeping = NULL;
+			return (r);
+		}
+	}
+	printf("AnathemaRadeon: sleep: at rest%s after %llu ms, %llu of them for calls (%d still wait)\n", off ? " and switched off" : "",
 	    (unsigned long long)((xb_uptime_ns() - t0) / 1000000), (unsigned long long)((t1 - t0) / 1000000), left);
 	return (0);
 }
@@ -234,7 +280,7 @@ xkpi_wake(void)
 	int i;
 
 	sleeping = NULL;
-	if (adev != NULL && (why = changed(adev)) == NULL && (why = try_rings(adev)) == NULL) {
+	if (adev != NULL && (why = off ? start_again(adev) : changed(adev)) == NULL && (why = try_rings(adev)) == NULL) {
 		for (i = 0; i < adev->num_rings; i++)
 			if (has_jobs(adev->rings[i]))
 				drm_sched_wqueue_start(&adev->rings[i]->sched);

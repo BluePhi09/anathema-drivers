@@ -17,7 +17,7 @@ KEEP_BLOCKS = {'soc21_common_ip_block', 'gmc_v11_0_ip_block', 'ih_v6_1_ip_block'
 # entry tables only userland reaches (ioctls, file operations): no /dev node is published
 CUT_TABLES = {'amdgpu_ioctls_kms', 'drm_ioctls', 'amdgpu_driver_kms_fops', 'drm_stub_fops', 'linuxfileops',
               'linux_dev_fops', 'drm_fops', 'dma_buf_fops', 'sync_file_fops',
-              # suspend/resume: no power management in P1a (runpm=0, the kext never sleeps the device)
+              # Linux' own way into suspend/resume: here xkpi_sleep.c calls amdgpu_device_suspend/_resume itself (radeonsleep=3)
               'amdgpu_pm_ops'}
 
 
@@ -106,7 +106,7 @@ def main():
             graph[src].add(dst)
     # what the gate lets programs call (xkpi_gate.h); the ioctl tables themselves stay cut
     roots.update({'_amdgpu_drm_ioctl', '_drm_ioctl', '_drm_release', '_drm_version', '_drm_getclient', '_drm_getcap', '_drm_gem_close_ioctl', '_amdgpu_gem_create_ioctl', '_amdgpu_gem_mmap_ioctl', '_amdgpu_ctx_ioctl', '_amdgpu_bo_list_ioctl', '_amdgpu_cs_ioctl', '_amdgpu_info_ioctl', '_amdgpu_gem_metadata_ioctl', '_amdgpu_gem_wait_idle_ioctl', '_amdgpu_gem_va_ioctl', '_amdgpu_cs_wait_ioctl', '_amdgpu_cs_wait_fences_ioctl', '_amdgpu_gem_op_ioctl', '_amdgpu_vm_ioctl', '_amdgpu_cs_fence_to_handle_ioctl', '_drm_syncobj_create_ioctl', '_drm_syncobj_destroy_ioctl', '_drm_syncobj_wait_ioctl', '_drm_syncobj_reset_ioctl', '_drm_syncobj_signal_ioctl', '_drm_syncobj_timeline_wait_ioctl', '_drm_syncobj_query_ioctl', '_drm_syncobj_transfer_ioctl', '_drm_syncobj_timeline_signal_ioctl'})
-    roots.update({'_xkpi_gate_open', '_xkpi_gate_close', '_xkpi_gate_ioctl', '_xkpi_gate_mmap', '_xkpi_gate_munmap', '_xkpi_main', '_xkpi_init', '_xkpi_selftest_bsd', '_xkpi_selftest_linux', '_xkpi_selftest_drm'})
+    roots.update({'_xkpi_gate_open', '_xkpi_gate_close', '_xkpi_gate_ioctl', '_xkpi_gate_mmap', '_xkpi_gate_munmap', '_xkpi_pc_sleeps', '_xkpi_wake', '_xkpi_awake_call', '_xkpi_main', '_xkpi_init', '_xkpi_selftest_bsd', '_xkpi_selftest_linux', '_xkpi_selftest_drm'})
 
     def plain(n):
         n = n.split(':')[-1]

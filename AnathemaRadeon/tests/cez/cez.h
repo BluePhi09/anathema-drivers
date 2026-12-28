@@ -28,6 +28,9 @@ enum {
 	CEZ_BLOCK_FAILS = 8,	/* the graphics block's own reset (GRBM_SOFT_RESET) changes nothing */
 	CEZ_GONE = 16,		/* the chip answers nothing: every read is all ones */
 	CEZ_DEAF = 32,		/* no ring starts work any more */
+	CEZ_PSP_DEAD = 128,	/* the security processor answers nothing */
+	CEZ_PSP_STUCK = 256,	/* it sets up its ring, but takes no command from it: no firmware is loaded */
+	CEZ_NO_POST = 512,	/* the PC's firmware has not set the chip up: cez_power_lost with it */
 	CEZ_NO_IRQ = 64,	/* the interrupt doesn't arrive, though the chip notes it in memory */
 };
 

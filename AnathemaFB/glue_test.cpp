@@ -67,9 +67,10 @@ struct FBHW {
 	uint32_t head;
 	void *intel;
 	uint32_t flags, modeCount, edidLen;
-	bool hwCursor, powerStays;
+	bool hwCursor, powerStays, powerGoes;
 	uint8_t edid[256];
 };
+static bool radeonMay, radeonOff;
 static int stops, replugs, replugSays = 3, shown;
 static uint32_t plane[64 * 64];
 static bool intelStart(FBHW *h) { h->hwCursor = !(h->flags & kANFBNoCursor); return true; }
@@ -130,7 +131,8 @@ struct AnathemaFB : IOFramebuffer {
 	FBHW hw = {};
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
-	bool radeonStays() { return false; }
+	bool radeonMaySleep() { return radeonMay; }
+	bool radeonSleepsOff() { return radeonOff; }
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	IOTimerEventSource *plugTimer = nullptr;
 	bool plugAsked = true;
@@ -192,6 +194,12 @@ static void testCursor()
 	fb.hw.kind = kFBIntelHSW;
 	fb.hw.intel = &chip;
 	CHECK(fb.start(&pci) && fb.hw.hwCursor);
+	for (int may = 0; may < 2; may++) for (int off = 0; off < 2; off++) {	// radeonsleep=: the chip rests with its power, or is started again; never both
+		AnathemaFB r;
+		radeonMay = may, radeonOff = off;
+		CHECK(r.start(&pci) && r.hw.powerGoes == (may && off) && r.hw.powerStays == (may && !off));
+	}
+	radeonMay = radeonOff = false;
 	spinLock = true;
 	CHECK(fb.setCursorImage(nullptr) == kIOReturnSuccess);
 	spinLock = false;
@@ -522,7 +530,7 @@ static void testTurn()
 static void testRadeonSleep()
 {
 	for (uint32_t arg = 0; arg < 9; arg++) for (int idle = 0; idle < 2; idle++) {
-		CHECK(radeonSleeps(0x1002, 0x1638, arg, idle) == ((arg == 1 && idle) || arg == 2));
+		CHECK(radeonSleeps(0x1002, 0x1638, arg, idle) == ((arg == 1 && idle) || arg == 2 || (arg == 3 && !idle)));
 		CHECK(!radeonSleeps(0x1002, 0x1636, arg, idle) && !radeonSleeps(0x8086, 0x1638, arg, idle));
 	}
 }

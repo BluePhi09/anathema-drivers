@@ -365,11 +365,11 @@ xkpi_main(void *dev, const char *mode)
 
 /* AnathemaRadeon.cpp, when the PC goes to sleep. Only a driver that is up with all its rings can come to rest */
 int
-xkpi_pc_sleeps(void)
+xkpi_pc_sleeps(int power_off)
 {
 	struct pci_dev *pdev = xkpi_pci_attached();
 
-	return (pdev != NULL && gate_open ? xkpi_sleep(drm_to_adev((struct drm_device *)pci_get_drvdata(pdev))) : ENXIO);
+	return (pdev != NULL && gate_open ? xkpi_sleep(drm_to_adev((struct drm_device *)pci_get_drvdata(pdev)), power_off) : ENXIO);
 }
 
 /* drm_gem_ttm_helper.c is GPL-only and not built (build.py GPL_ONLY); amdgpu_gem.c only takes the address of these two
