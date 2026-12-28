@@ -1478,8 +1478,8 @@ const AnaScanoutOps AnathemaFB::scanoutOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
-// Haswell: show() takes every linear 32-bit frame. Its scanoutMemory is one of the pipe's two screens, real pages the
-// family can wire; the accelerator never copies into it, because what show() declines has no 32-bit pixels to copy
+// Haswell: the first output's show() takes every linear 32-bit frame, and its scanoutMemory is one of the pipe's screens, real
+// pages the family can wire. The others' show() declines, and the accelerator copies into their scanoutMemory, software's screen
 const AnaScanoutOps AnathemaFB::intelOps = {
 	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies | kAnaScanoutDeviceMemory,
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,

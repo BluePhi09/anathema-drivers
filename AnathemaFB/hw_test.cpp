@@ -1313,9 +1313,18 @@ static void testHaswellThree()
 	CHECK(intelProbe(&h[0]) && intelStart(&h[0]) && !sets && I(&h[0])->d.on && !I(&h[0])->ours);         // the picture still stands
 	for (uint32_t i = 1; i < 3; i++) { h[i] = FBHW{}; CHECK(intelAttachHead(&h[i], &h[0], i) && intelStart(&h[i]) && I(&h[i])->d.on && h[i].hwCursor && h[i].ddi == (int)i + 1); }
 	CHECK(!intelAttachHead(&x, &h[0], 3) && intelSetMode(&h[0], 1) && I(&h[0])->ours);
+	{	// Metal: every output has memory for its pipe, with a monitor or without. Only the first flips, the others' frames are copied into what they show
+		IOMemoryDescriptor surface;
+		surface.b.resize(1920 * 1080 * 4);
+		AnaScanoutFrame f = {};
+		f.md = &surface; f.w = 1920; f.h = 1080; f.stride = 1920 * 4;
+		for (FBHW &o : h) CHECK(intelFlipMemory(&o));
+		CHECK(I(&h[0])->flip.n);
+		for (int i = 1; i < 3; i++) CHECK(intelFlipMemory(&h[i]) == I(&h[i])->fb && h[i].surfOffset == I(&h[i])->fbGGTT && !I(&h[i])->flip.n && intelFlipShow(&h[i], &f) != kIOReturnSuccess);
+	}
 	CHECK(h[0].surfOffset == 128u << 20 && h[0].curGGTT == (256u << 20) - 64 * 4096);
 	// nobody's place reaches into another's, with what the display engine reads ahead
-	CHECK(intelFlipMemory(&h[0]) && !intelFlipMemory(&h[1]) && !intelFlipMemory(&h[2]));
+	CHECK(intelFlipMemory(&h[0]) == I(&h[0])->flipMem[0]);
 	struct { uint64_t from, to; } at[16];
 	int n = 0;
 	at[n++] = {I(&h[0])->fwSurf, I(&h[0])->fwSurf + I(&h[0])->fwMax};

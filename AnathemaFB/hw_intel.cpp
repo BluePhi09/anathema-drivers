@@ -862,13 +862,15 @@ void intelFlipCheck(FBHW *h)
 	if (again && in->flipLost++ % 60 == 0) FB_LOG("intel: the plane doesn't show %s: asked again", home ? "software's screen" : "the last frame");
 }
 
+// The family needs memory of every output: a pipe without it never becomes active and its screen stays black under Metal. An output
+// without screens of its own to flip (all but the first) gives software's, where the accelerator copies what show() declines.
 IOMemoryDescriptor *intelFlipMemory(FBHW *h)
 {
 	Intel *in = I(h);
 	if (!in) return nullptr;
 	IOLockLock(in->flipLock);
 	in->flipAsked = true;
-	IOMemoryDescriptor *md = flipMake(h) ? in->flipMem[0] : nullptr;
+	IOMemoryDescriptor *md = flipMake(h) ? in->flipMem[0] : !in->stopped && in->fb && h->surfOffset == in->fbGGTT ? in->fb : nullptr;
 	IOLockUnlock(in->flipLock);
 	return md;
 }
