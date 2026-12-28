@@ -375,7 +375,7 @@ static void allWpa3()
 		fails("a wrong password", h, 0, kWiFiErrAuth, "wrong horse"); fails("tokens without end", h, kTokens, 76);
 		nonsense(h);
 	}
-	mixed(); agreed(); frames(true);
+	mixed(); agreed(); if (WPA3_CARD_OPENS) frames(true);
 #ifndef CARD_OPENS_ALL
 	frames(false);
 #endif

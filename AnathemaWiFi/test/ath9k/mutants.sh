@@ -40,7 +40,7 @@ try 'frames stay in the driver when the card is gone' '		while (A->q[ac].n)
 			ppdu_done((u8)ac, NULL);
 		while ((b' '		while ((b'
 try 'a damaged frame is handed on' 'r->bad_crc || r->bad_other' 'false'
-try 'a frame under a wrong key is handed on' 'r->bad_mic || len < hl + 4' 'len < hl + 4'
+try 'a frame under a wrong key is handed on' '(r->bad_mic && !sealed) || len < hl + 4' 'len < hl + 4'
 try 'the filler stays in the frame' 'd += hl & 3;' ';'
 try 'frames wait through a change of keys' 'if (pair && A->keys[slot].on)
 		drop_all("key");' ''

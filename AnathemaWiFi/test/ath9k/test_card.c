@@ -67,8 +67,10 @@ static void ap_window(struct session *t, u16 sn)					/* what is before SN won't 
 }
 static void ap_answer(const u8 *f, u32 len) { if (net.nowed < 8) { memcpy(net.owed[net.nowed].d, f, len); net.owed[net.nowed++].len = len; } }
 static bool away;						/* it hears nothing of this chain */
+static bool other_ap;						/* wpa3_card.c has an access point of its own: this one acknowledges and says nothing */
 static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 {
+	if (other_ap) return true;
 	const u32 hl = d[0] & 0x80 ? 26 : 24;
 	bool lost = away || (net.lose && rnd(net.lose) == 0), ack_lost = lost && !away && rnd(3) == 0;
 	if (d[4] & 1) return true;
@@ -168,7 +170,8 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 			len += l;
 		}
 		sent[k].len = len; sent[k].key = slot; sent[k].air = d[11] & 0xfff; sent[k].aes = d[17] >> 26 & 7; sent[k].has_key = d[11] >> 30 & 1;
-		const u32 hl = (f[0] & 0x8c) == 0x88 ? 26 : f[0] == 0x84 ? 16 : 24, secret = f[1] & 0x40;
+		/* (a protected management frame comes sealed: for the card it's a frame like any other) */
+		const u32 hl = (f[0] & 0x8c) == 0x88 ? 26 : f[0] == 0x84 ? 16 : 24, secret = (f[0] & 0x0c) == 8 ? f[1] & 0x40 : 0;
 		if (sent[k].air != len - (hl == 26 ? 2 : 0) + (secret ? 8 : 0) + 4) FAULT("%u bytes on the air for a frame of %u", sent[k].air, len);
 		if (!secret != !sent[k].has_key) FAULT("the cipher and the frame's header don't agree");
 		if (secret) {							/* the cipher takes what the key table has now */
@@ -217,6 +220,8 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 		else end = R(0x8800 + 32 * slot) == word ? 3 | 0x100 | slot << 9 : 1 | 8 | 0x100 | slot << 9;	/* a wrong code: the key's number comes all the same */
 	}
 	memcpy(b + 12, f, len); memset((u8 *)(b + 12) + len, 0xfc, 4);
+	/* protected management frames: untouched only if the card was told so (0x8344, bit 2). Else it takes them for data: spoilt, and an error */
+	if (f[1] & 0x40 && !(f[0] & 0x0c) && len > 40 && !(R(0x8344) & 4)) { for (u32 k = 32; k < len; k++) ((u8 *)(b + 12))[k] ^= (u8)(k * 29 + 1); end = 1 | 8 | 0x100 | 4 << 9; }
 	memset(b, 0, 48);
 	b[1] = rate << 24 | 40; b[2] = len + 4; b[3] = received; b[5] = 40u << 24; b[0] = 0x168cu << 16 | 12;
 	/* a damaged one names its key as well; with a PHY error the error's code stands in the same bits instead */

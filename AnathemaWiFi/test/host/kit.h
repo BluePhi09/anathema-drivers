@@ -234,7 +234,7 @@ struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing ther
 	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
 	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
-struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
+struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } uint64_t getLength() { return 0x100000; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
 struct IOEventSource;
 inline void (*kitOnRemove)(IOEventSource *) = nullptr;      /* a source leaves its work loop */
