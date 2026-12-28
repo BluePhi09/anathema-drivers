@@ -1,4 +1,14 @@
+<!-- SPDX-License-Identifier: MIT -->
 # AnathemaRadeonP0
+
+Set `RADEON_P0_APERTURE_ONLY=1` when running `build.sh` for a first read-only
+trial. This builds without the MM_INDEX write path, BAR2 test mode and ACPI
+VFCT lookup. It still honors `radeonprobe=off`. Check the `ProbeMode` property
+for `aperture-only`. The probe reads status registers through BAR5. On a
+24 GiB GPU with a 256 MiB BAR0 the discovery table lies outside the aperture,
+so expect a diagnostic and no IP table. This mode never starts a render queue.
+
+## Default build
 
 P0 of the Radeon plan: reads what amdgpu reads before any initialisation and logs it. Matches every AMD function of PCI
 class display (`IOPCIClassMatch 0x03000000&0xff000000`, `IOPCIMatch 0x00001002&0x0000ffff`) with its own

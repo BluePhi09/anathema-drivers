@@ -1,4 +1,5 @@
 #!/bin/bash
+# SPDX-License-Identifier: MIT
 # builds AnathemaRadeonP0.kext into probe/build/ with clang and anathema-kextld, against an xnu source tree
 # (apple-oss-distributions/xnu) and the IOKit headers build.py uses
 # usage: XNU=/path/to/xnu IOKIT_HEADERS=/path/to/iokit/include tools/m27/kext/AnathemaRadeon/probe/build.sh
@@ -16,6 +17,11 @@ inc=(-I"$here" -I"$here/../include" -I"$XNU/EXTERNAL_HEADERS" -I"$XNU/bsd" -I"$X
 cflags=(-target x86_64-apple-macos12 -mkernel -nostdinc -fno-builtin -fno-common -fno-asynchronous-unwind-tables
         -DKERNEL -DAPPLE -DNeXT -O2 -Wall -Wno-gnu-empty-struct "${inc[@]}")
 cxxflags=(-fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -fno-use-cxa-atexit -mllvm -disable-atexit-based-global-dtor-lowering)
+case "${RADEON_P0_APERTURE_ONLY:-0}" in
+    0) ;;
+    1) cflags+=(-DRADEON_P0_APERTURE_ONLY=1) ;;
+    *) echo "RADEON_P0_APERTURE_ONLY must be 0 or 1" >&2; exit 2 ;;
+esac
 clang "${cflags[@]}" -c "$here/radeon_probe.c" -o "$out/radeon_probe.o"
 clang "${cflags[@]}" -c "$here/info.c" -o "$out/info.o"
 clang++ "${cflags[@]}" "${cxxflags[@]}" -c "$here/AnathemaRadeonP0.cpp" -o "$out/AnathemaRadeonP0.o"
