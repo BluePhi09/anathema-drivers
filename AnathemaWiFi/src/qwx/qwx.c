@@ -23424,6 +23424,7 @@ qwx_mac_vdev_start_restart(struct qwx_softc *sc, struct qwx_vif *arvif,
 
 	arg.pref_tx_streams = sc->num_tx_chains;
 	arg.pref_rx_streams = sc->num_rx_chains;
+	arg.pmf_enabled = (ic->ic_bss->ni_flags & IEEE80211_NODE_MFP) != 0;
 
 	arg.mbssid_flags = 0;
 	arg.mbssid_tx_vdev_id = 0;
