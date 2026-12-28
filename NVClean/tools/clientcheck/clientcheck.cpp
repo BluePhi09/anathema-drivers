@@ -959,12 +959,14 @@ static void *slowUnbind(void *)
     CHECK(!IOConnectCallMethod(twinA, AGPU_VM_BIND, nullptr, 0, &b, sizeof b, nullptr, nullptr, nullptr, nullptr));
     return nullptr;
 }
+static std::atomic<bool> asksTwin{false};       // as in waitForever: a call must be on the way before its connection is closed
 static void *askTwin(void *)
 {
     agpu_surface_twin t = {};
     t.surface_id = 1; t.op = AGPU_TWIN_SET; t.va = 0x70000000; t.size = 4096;
     uint64_t state = 0;
     uint32_t n = 1;
+    asksTwin = true;
     IOConnectCallMethod(twinB, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
     return nullptr;
 }
@@ -979,6 +981,7 @@ static void twinBlocks(int)
     CHECK(!pthread_create(&u, nullptr, slowUnbind, nullptr));
     usleep(50000);
     CHECK(!pthread_create(&t, nullptr, askTwin, nullptr));
+    while (!asksTwin) usleep(1000);
     usleep(50000);
     program = (task_t)3;
     unsigned c = 0;
