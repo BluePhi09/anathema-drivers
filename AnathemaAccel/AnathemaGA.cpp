@@ -236,6 +236,12 @@ static bool anyPipesOn()
 		if (pipesOn(ga)) return true;
 	return false;
 }
+bool anathemaVMwareWithout3D(IOPCIDevice *pci)       // for the AGDC service
+{
+	uint32_t v = 0;
+	const uint32_t id = pci->configRead32(kIOPCIConfigVendorID);
+	return id == kAnaVMwarePCI && !anaVMware3D(id, PE_parse_boot_argn(kAnaVMwareArg, &v, sizeof v), v);
+}
 bool anathemaDisplayPipesOn(IOService *pci)          // for the AGDC service (AnathemaAccel.cpp)
 {
 	return pipesOn(gaFor(pci));
