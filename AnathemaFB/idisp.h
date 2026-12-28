@@ -70,7 +70,8 @@ struct IDGen9Out {
 	uint32_t v[kIDGen9Regs];
 };
 
-const uint32_t kIDOuts = 3;        // outputs driven at once: Gen9 has three pipes, and a PLL for each beside the display clock's
+const uint32_t kIDOuts = 3;        // outputs driven at once: both have three pipes. Gen9 has a PLL for each beside the display clock's,
+                                   // Haswell two for HDMI and DVI and one for all of DisplayPort
 
 struct IDisp;
 // what the chip has once, however many outputs run. The first output (its lead) holds it for the others
@@ -87,7 +88,7 @@ struct IDChip {
 	bool sagvOff;                     // Gen9: the memory's clock is told not to change while more than one pipe runs
 	bool sagvNone;                    // the power controller doesn't know that request
 	uint32_t irqBits;                 // enabled interrupt bits: DEIMR
-	uint32_t hpdFor;                  // Gen9: the pipes whose output wants the sockets' interrupt
+	uint32_t hpdFor;                  // the pipes whose output wants the sockets' interrupt
 	uint32_t irqHpd;                  // the sockets whose hot plug interrupt is on, as a mask (IDPlug)
 	uint32_t plugSeen;                // sockets with an event nobody has looked at yet
 	uint32_t irqs, irqsLooked;     // interrupts taken, and how many at the last idIrqCheck()
@@ -105,9 +106,9 @@ struct IDChip {
 // the only true copy then, and its own IDChip part is worthless but for io, gen and ultULX, which never change
 struct IDisp : IDChip {
 	IDisp *lead;
-	uint32_t num;                     // its place in IDChip::out; pipe, transcoder, PLL and share of the data buffer follow from it
+	uint32_t num;                     // its place in IDChip::out; pipe, transcoder and Gen9's PLL and share of the data buffer follow from it
 	int pipe, trans, ddi, link;       // the output found: pipe 0..2, transcoder 0..2 or 3 (eDP), port 0..4 (A..E)
-	int wrpll;                        // the WRPLL this output uses, 0 or 1
+	int wrpll;                        // the WRPLL it would like to use, 0 or 1; IDState::clkSel says which it has (pickPll)
 	uint32_t lanesKeep;               // DDI_BUF_CTL bits of the board: lane reversal, DDI A's 4 lanes
 	FBMode fwMode;
 	IDState fw;                       // as the firmware left it
@@ -119,7 +120,7 @@ struct IDisp : IDChip {
 	bool dead;                        // the clock went away under a running pipe and doesn't come back: hands off
 	bool cold;                        // nothing was running: no firmware mode to go back to
 	bool asleep;                      // Gen9: idResume() is still due, the chip didn't answer it or not rightly. Every mode tries it first
-	bool tight;                       // the memory can't feed this output beside the others: said once
+	bool tight;                       // this output can't run beside the others, for want of memory speed or a PLL: said once
 	bool cursor;                      // watermarks cover a 64 pixel cursor
 	uint32_t dry;                  // Gen9: frames in which the FIFO ran empty, counted while vblanks are told
 };
@@ -167,9 +168,14 @@ bool idProbe(IDisp *d);                    // finds the running output, reads it
 bool idColdStart(IDisp *d);                // no usable output runs (after another driver, passthrough, or no monitor was on): turns
                                            // off what is half on, finds a port with a monitor and reads it; no mode is set yet.
                                            // true with sink.edidLen 0: no monitor now. false: the chip can't be used
-bool idJoin(IDisp *d, IDisp *lead);        // d becomes the chip's next output, without a monitor. Only after idColdStart(lead) and
-                                           // before its first mode. Gen9 only; false: this chip drives one. Calls for outputs of one
-                                           // chip must not overlap, idIrq() excepted
+bool idJoin(IDisp *d, IDisp *lead);        // d becomes the chip's next output, without a monitor. Gen9: only after idColdStart(lead)
+                                           // and before its first mode. Haswell: whenever idCanSetModes(lead), also beside the firmware's
+                                           // picture. false: this chip drives one. Calls for outputs of one chip must not overlap,
+                                           // idIrq() excepted
+bool idFwOnly(IDisp *d, IDisp *work);      // Haswell, the firmware lit several monitors, and d is one of them with its EDID read: the others
+                                           // go off if all could be ours, and idCanSetModes(d) can be true. false: nothing has changed on
+                                           // screen, or one of them didn't go off. work: room for one more
+void idDetect(IDisp *d);                   // Haswell beside the firmware's picture: idPlugged() right from here on; waits 0.1 s
 uint32_t idTaken(const IDisp *d);          // the sockets whose monitor another output has, as a mask
 void idDrop(IDisp *d);                     // its monitor is gone for good: the socket is free for any output
 bool idAnswers(IDisp *d);                      // the sockets' register can be read
