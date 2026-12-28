@@ -121,6 +121,11 @@ struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
 void svgaStats(FBHW *h, SvgaStats *st);
 struct AnaScanoutFrame;
 IOReturn svgaFlipShow(FBHW *h, AnaScanoutFrame *f);               // the display pipe's frame; on the way to the screen when it returns
+class IOService;
+void svgaMarksPublish(IOService *fb, FBHW *h);                     // with the 3D side: "AnathemaFBSurfaceBusy" (AnaBusyMarks.h)
+uint64_t svgaFrames(FBHW *h);                                      // frames of the display pipe that went to the screen
+void svgaServer(FBHW *h, const void *task);                        // another WindowServer
+bool svgaSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
 IOMemoryDescriptor *svgaFlipMemory(FBHW *h);                       // not retained
 void svgaFlipPush(FBHW *h);                                        // the pipe has copied a frame into svgaFlipMemory's
 void svgaStop(FBHW *h);

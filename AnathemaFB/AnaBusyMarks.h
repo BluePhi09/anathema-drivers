@@ -8,6 +8,15 @@
 #pragma once
 #include <stdint.h>
 
+// who takes the marks behind an AnathemaDisplayMarks service (virtgpu3d.cpp)
+class IOService;
+struct AnaMarksSide {
+	void *card;
+	bool (*isServer)(void *card, const void *task);
+	int (*busy)(void *card, uint32_t sid, uint64_t seq, bool start);      // an IOReturn
+};
+IOService *anaMarksPublish(IOService *fb, const AnaMarksSide &side);        // terminate and release it at the end; null: none
+
 // One mark per (surface, submission number) outstanding. Not locked: the provider holds its own lock around every
 // call. `now` and `stale` are mach_absolute_time units; a mark older than `stale` (a server that died or lost an IDLE)
 // counts as gone, so it cannot hold the display back for good.

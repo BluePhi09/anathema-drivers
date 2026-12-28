@@ -1506,7 +1506,7 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 // half-drawn or old picture on the screen. The transaction stays live meanwhile, so the family sends no other on this
 // pipe. The poll shows it as soon as it may go, and the family's isTransactionComplete if it asks first: an extra round
 // trip through the family before the flip cost time, and an interrupt signalled before any flip was sometimes lost
-// (300 ms completions, the family's watchdog). Only AnathemaFB on virtio-gpu answers the function; other framebuffers
+// (300 ms completions, the family's watchdog). AnathemaFB on virtio-gpu and on VMware's card answers; other framebuffers
 // are never busy (their Metal waits for the GPU before it says "scheduled").
 static const uint64_t kHoldMaxNs = 250000000ull;
 static const OSSymbol *gBusySym;
