@@ -37,5 +37,12 @@ if (v > kBrightnessRange) return kIOReturnBadArgument; =>
 if (chosen) return kIOReturnBusy; =>
 v < kBrightnessAtLogin ? (uint32_t)kBrightnessAtLogin : v => v
         messageClients(kIOMessageServicePropertyChange); =>
+        OSSafeReleaseNULL(light); =>
+if (firmware || => if (
+if (!ok) provider->release();\n        else ok = => ok =
+if (power == kIODisplayPowerStateOff) best = kPanelLightOff; =>
+if (light && power == kIODisplayPowerStateOn) read(); =>
+            if (ask(kPanelLightGet, 0, &l) != kIOReturnSuccess) return; =>
+i < 2 ? 100 : i - 2 => i
 M
 echo "every mistake noticed"

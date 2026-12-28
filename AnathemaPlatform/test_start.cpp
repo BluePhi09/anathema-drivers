@@ -166,16 +166,28 @@ static bool queries; static bool PE_parse_boot_argn(const char *n, void *v, int)
 #undef protected
 #undef private
 
+// a display driver with the panel's own PWM
+struct Light : IOACPIPlatformDevice {
+    bool taken = false, silent = false; int level = 80, sets = 0;
+    IOReturn callPlatformFunction(const char *n, bool, void *what, void *v, void *out, void *) override {
+        if (strcmp(n, kPanelLightCall)) return kIOReturnUnsupported;
+        if ((uintptr_t)what == kPanelLightTake) { if (refused("take")) return kIOReturnUnsupported; taken = true; return 0; }
+        if (!taken || silent) return kIOReturnNotResponding;
+        if ((uintptr_t)what == kPanelLightSet) { level = (unsigned)(uintptr_t)v == kPanelLightOff ? -2 : (int)(uintptr_t)v; sets++; return 0; }
+        *(uint32_t *)out = (uint32_t)level; return 0;
+    }
+};
 static int bad;
 static int holders() { int n = 0; for (auto *e : plane) n += e->refs; return n; }
 template <class T> static void every(const char *name, IOACPIPlatformDevice *on)
 {
     int n = 1;
     for (bool more = true; more; n++) {
-        const int had = objects, held = locks, ticking = armed, hold = holders();
+        const int had = objects, held = locks, ticking = armed, hold = holders(), own = on->refs;
         on->handler = nullptr; failed.clear(); failAt = n; T *d = new T; lines = 0;
         const bool up = d->start(on); more = !failAt; failAt = 0;
         auto wrong = [&](const char *what) { printf("  FAILED: %s, request %d (%s): %s\n", name, n, failed.c_str(), what); bad++; };
+        if (up && failed == "take") wrong("goes on though the driver refused its light");
         if (up) {           // it does without that one, or nothing was refused; it stays, like the real ones
             if (!more && powerTree.count(d) != (dynamic_cast<AnathemaPolled *>(d) != nullptr)) wrong("does not hear of a sleep");
             continue;
@@ -184,7 +196,7 @@ template <class T> static void every(const char *name, IOACPIPlatformDevice *on)
         if (on->handler) wrong("its handler stays with the firmware");
         d->release();
         if (objects != had) { printf("  %d objects left: ", objects - had); wrong("objects are left"); }
-        if (holders() != hold) wrong("a device is still held");
+        if (holders() != hold || on->refs != own) wrong("a device is still held");
         if (locks != held) wrong("a lock is left");
         if (armed != ticking) wrong("a timer still runs");
     }
@@ -205,6 +217,23 @@ int main()
     every<AnathemaBattery>("battery", battery);
     every<AnathemaLid>("lid", lid);
     every<AnathemaPanel>("panel", panel);
+    {   // the display driver's light: only without the firmware's own
+        auto *gpu = new Light;
+        if ((new AnathemaPanelDirect)->start(gpu) || gpu->taken) { puts("  FAILED: took the display driver's light beside the firmware's"); bad++; }
+        plane = {ec, lid, battery};
+        every<AnathemaPanelDirect>("the display driver's light", gpu);
+        gpu = new Light; gpu->taken = true; gpu->retain(); offered.clear();
+        auto *l = new AnathemaBacklight; auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); l->init(); l->startPanel(gpu, nullptr, gpu); l->setDisplay(d); l->doUpdate();
+        auto is = [&](const char *what, int want, int value) { if (gpu->level != want || (int)l->value != value) { printf("  FAILED: driver's light, %s: %d, value %u\n", what, gpu->level, l->value); bad++; } };
+        is("found as it was", 80, 819); if (gpu->sets) { puts("  FAILED: driver's light: set at the start"); bad++; }
+        auto slider = [&](int v) { l->doIntegerSet(nullptr, l->askKey, v); l->doUpdate(); l->doIntegerSet(nullptr, l->linearKey, offered["linear-brightness-probe"]); };
+        slider(1024); is("top", 100, 1024); slider(0); is("lowest step, still lit", 4, 0);
+        l->doIntegerSet(nullptr, l->powerKey, 0); is("off", -2, 0); l->doIntegerSet(nullptr, l->powerKey, 2); is("on again", 4, 0);
+        gpu->level = 50; l->macSets = false; l->step(kBrightnessStep, 0); is("a key after the firmware set it", 56, 576);
+        gpu->silent = true; slider(1024); is("no answer", 56, 1024); gpu->silent = false; slider(1024); is("answers again", 100, 1024);
+        const int had = gpu->refs; l->release(); if (gpu->refs != had - 1) { puts("  FAILED: driver's light: still held after the end"); bad++; }
+        plane = {ec, lid, battery, panel};
+    }
     auto *fadt = new OSData; fadt->b.resize(116); fadt->b[57] = 6; fadt->b[88] = 4;
     facp = fadt; acpiTables = new OSDictionary;
     every<AnathemaButtons>("buttons", panel);
