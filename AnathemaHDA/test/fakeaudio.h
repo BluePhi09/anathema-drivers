@@ -16,7 +16,7 @@ typedef int IOReturn; typedef uint32_t IOOptionBits; typedef uint64_t IOByteCoun
 #define PAGE_MASK 4095
 #define IOMin(a, b) ((a) < (b) ? (a) : (b))
 #define IOMax(a, b) ((a) > (b) ? (a) : (b))
-enum { kIOReturnSuccess = 0, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4, kIOReturnOffline = -5 };
+enum { kIOReturnSuccess = 0, kIOReturnNotResponding = (int)0xe00002ed, kIOReturnError = -1, kIOReturnBusy = -2, kIOReturnUnsupported = -3, kIOReturnTimeout = -4, kIOReturnOffline = -5 };
 enum { kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryMapperNone = 0x800, kIOInterruptTypePCIMessaged = 0x10000 };
 enum { kIOPCIConfigVendorID = 0, kIOPCIConfigDeviceID = 2, kIOPCIConfigSubSystemVendorID = 0x2c, kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigCommand = 4, kIOPCIMSICapability = 5, kIOPCIMSIXCapability = 0x11,
 	kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart = 2 };
@@ -64,9 +64,10 @@ static inline void IOLockFree(IOLock *l) { ::free(l); }
 static inline void IOLockLock(IOLock *l) { if (l->held++) { puts("lock taken twice"); abort(); } }
 static inline void IOLockUnlock(IOLock *l) { l->held--; }
 static int kernel_task;
+static UInt64 nextPhysical = 0x10000000;	// newMachine() starts again: hundreds of machines do not fit below 4 GB
 struct IOBufferMemoryDescriptor : OSObject {
 	void *p; UInt64 pa;
-	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, size_t n, UInt64) { static UInt64 next = 0x10000000; if (noMemory()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->p = calloc(1, n); m->pa = next; next += n + 65536; return m; }
+	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(int, int, size_t n, UInt64) { UInt64 &next = nextPhysical; if (noMemory()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->p = calloc(1, n); m->pa = next; next += n + 65536; return m; }
 	IOReturn prepare() { return 0; } void complete() {} void *getBytesNoCopy() { return p; }
 	UInt64 getPhysicalSegment(IOByteCount, IOByteCount *l, IOOptionBits) { *l = 0; return pa; }
 	void free() { ::free(p); OSObject::free(); }

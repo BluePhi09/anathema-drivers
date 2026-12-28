@@ -146,7 +146,8 @@ static void plug(int pin, bool in)
 	for (int i = 0; i < 4 && dev->jackDelay->armed; i++) { dev->jackDelay->armed = false; AnathemaHDADevice::jackTimer(dev, nullptr); }
 }
 static IOAudioControl *control(AnathemaHDAEngine *e, int kind) { if (e && e->controls) for (auto *c : *e->controls) if (c->kind == kind) return c; return nullptr; }
-static void turn(IOAudioControl *c, SInt32 v) { SInt32 o = c->v; c->v = v; c->h(c->t, c, o, v); }
+// as IOAudioControl does it: a value that is refused is not kept
+static bool turn(IOAudioControl *c, SInt32 v) { SInt32 o = c->v; bool took = c->h(c->t, c, o, v) == kIOReturnSuccess; if (took) c->v = v; return took; }
 
 // System Settings shows one line for each source on offer: there must be the one in use and no other
 static bool called(AnathemaHDAEngine *e, UInt32 code, const char *name)

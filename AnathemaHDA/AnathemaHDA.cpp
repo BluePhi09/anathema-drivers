@@ -776,21 +776,26 @@ void AnathemaHDADevice::eapdToVerb()
 	}
 }
 
-void AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
+// false: the codec did not answer
+bool AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
 {
 	uint32_t caps = output ? codec.w[nid].outamp_cap : codec.w[nid].inamp_cap;
 	static const uint32_t side[2][2] = { { CORB_GAGM_LEFT, CORB_AGM_LEFT }, { CORB_GAGM_RIGHT, CORB_AGM_RIGHT } };
+	bool ok = true;
 
 	if (!(codec.w[nid].widgetcap & (output ? COP_AWCAP_OUTAMP : COP_AWCAP_INAMP)) || !(caps & COP_AMPCAP_MUTE))
-		return;
+		return true;
 	for (int s = 0; s < WIDGET_CHANNELS(&codec.w[nid]); s++) {
 		uint32_t v = 0;
-		azalia_comresp(&codec, nid, CORB_GET_AMPLIFIER_GAIN_MUTE,
-			       (output ? CORB_GAGM_OUTPUT : CORB_GAGM_INPUT | index) | side[s][0], &v);
-		azalia_comresp(&codec, nid, CORB_SET_AMPLIFIER_GAIN_MUTE,
-			       (output ? CORB_AGM_OUTPUT : CORB_AGM_INPUT | (index << CORB_AGM_INDEX_SHIFT)) | side[s][1] |
-			       CORB_GAGM_GAIN(v) | (mute ? CORB_AGM_MUTE : 0), nullptr);
+		// its gain has to be known: written as 0 it would stay there
+		if (azalia_comresp(&codec, nid, CORB_GET_AMPLIFIER_GAIN_MUTE,
+				   (output ? CORB_GAGM_OUTPUT : CORB_GAGM_INPUT | index) | side[s][0], &v) ||
+		    azalia_comresp(&codec, nid, CORB_SET_AMPLIFIER_GAIN_MUTE,
+				   (output ? CORB_AGM_OUTPUT : CORB_AGM_INPUT | (index << CORB_AGM_INDEX_SHIFT)) | side[s][1] |
+				   CORB_GAGM_GAIN(v) | (mute ? CORB_AGM_MUTE : 0), nullptr))
+			ok = false;
 	}
+	return ok;
 }
 
 // sorts the jacks into what macOS is shown, and undoes what a mixer(1) user would have set up by hand
@@ -965,19 +970,33 @@ bool AnathemaHDADevice::canSplit()
 	return true;
 }
 
-void AnathemaHDADevice::setVolume(AnaHDAWay of, SInt32 v)
+// May macOS be told that a setting is done? Yes too if the codec sleeps or is being looked for: it gets what is kept here
+// when it comes back. No if it did not answer although it is there, or is given up.
+bool AnathemaHDADevice::settled(bool answered) const
 {
-	volumes[of] = v;
-	applyVolume();
+	return answered || (asleep && !over && (!lost || tries < kAgainTimes));
 }
 
-void AnathemaHDADevice::applyVolume()
+bool AnathemaHDADevice::setVolume(AnaHDAWay of, SInt32 v)
+{
+	SInt32 was = volumes[of];
+
+	volumes[of] = v;
+	if (settled(applyVolume()))
+		return true;
+	volumes[of] = was;	// what macOS goes on showing
+	applyVolume();
+	return false;
+}
+
+bool AnathemaHDADevice::applyVolume()
 {
 	SInt32 steps = COP_AMPCAP_NUMSTEPS(volCaps);
 	const convgroup_t *g = &codec.dacs.groups[0];
+	bool ok = true;
 
 	if (!steps)
-		return;
+		return true;
 	// azalia counts in 255ths, of which a whole number make one of the amplifier's steps
 	mixer_ctrl_t mc = {};
 	mc.type = AUDIO_MIXER_VALUE;
@@ -987,28 +1006,29 @@ void AnathemaHDADevice::applyVolume()
 	};
 	level(way);
 	if (!split)
-		azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
+		ok = !azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
 	// the DACs of the surround jacks are not in azalia's group
 	for (int i = split ? 0 : 1; i < g->nconv; i++) {
 		if (split)
 			level(lineOwn() && (lineDacs & (1u << i)) ? kAnaHDALineOut : way);
-		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps)
-			azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc);
+		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps &&
+		    azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc))
+			ok = false;
 	}
+	return ok;
 }
 
-void AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
+bool AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
 {
 	const widget_t *w = &codec.w[pin];
 
-	if ((w->widgetcap & COP_AWCAP_OUTAMP) && (w->outamp_cap & COP_AMPCAP_MUTE)) {
-		muteAmp(pin, true, 0, !on);
-		return;
-	}
+	if ((w->widgetcap & COP_AWCAP_OUTAMP) && (w->outamp_cap & COP_AMPCAP_MUTE))
+		return muteAmp(pin, true, 0, !on);
 	uint32_t v = 0;
-	azalia_comresp(&codec, pin, CORB_GET_PIN_WIDGET_CONTROL, 0, &v);
+	if (azalia_comresp(&codec, pin, CORB_GET_PIN_WIDGET_CONTROL, 0, &v))
+		return false;
 	v = on ? v | CORB_PWC_OUTPUT : v & ~CORB_PWC_OUTPUT;
-	azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
+	return !azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
 }
 
 // Does the line out play its own sound? A jack that has never said "empty" may have had speakers in it since the start:
@@ -1042,22 +1062,23 @@ bool AnathemaHDADevice::sounds(AnaHDAWay w) const
 	return (way == kAnaHDASpeakers && w == kAnaHDALineOut) || (way == kAnaHDALineOut && w == kAnaHDASpeakers && !lineEmpty);
 }
 
-void AnathemaHDADevice::applyOutput()
+bool AnathemaHDADevice::applyOutput()
 {
+	bool ok = true;
 	auto on = [&](int w) { return sounds((AnaHDAWay)w) && !(w == kAnaHDALineOut && lineOwn() ? lineMuted : muted); };
 
 	// the pins that go silent first
 	for (int pass = 0; pass < 2; pass++)
 		for (int w = 0; w < kAnaHDAWays; w++)
 			for (int i = 0; on(w) == !!pass && i < nOut[w]; i++)
-				setOutputPin(outPins[w][i], pass);
+				ok = setOutputPin(outPins[w][i], pass) && ok;
 	// a codec whose pins cannot mute does it at the DAC
 	bool changed = false;
 	if (split) {
 		const convgroup_t *g = &codec.dacs.groups[0];
 		for (int i = 0; i < g->nconv; i++)
 			if (codec.w[g->conv[i]].outamp_cap & COP_AMPCAP_MUTE) {
-				muteAmp(g->conv[i], true, 0, lineOwn() && (lineDacs & (1u << i)) ? lineMuted : muted);
+				ok = muteAmp(g->conv[i], true, 0, lineOwn() && (lineDacs & (1u << i)) ? lineMuted : muted) && ok;
 				changed = true;
 			}
 	} else {
@@ -1065,19 +1086,26 @@ void AnathemaHDADevice::applyOutput()
 			nid_t nid = codec.playvols.slaves[k];
 			if ((codec.playvols.cur & (1 << k)) && codec.w[nid].type != COP_AWTYPE_PIN_COMPLEX &&
 			    (codec.w[nid].outamp_cap & COP_AMPCAP_MUTE)) {
-				muteAmp(nid, true, 0, muted);
+				ok = muteAmp(nid, true, 0, muted) && ok;
 				changed = true;
 			}
 		}
 	}
 	if (changed && (!muted || (lineOwn() && !lineMuted)))
-		applyVolume();	// azalia does not move an amplifier that is muted
+		ok = applyVolume() && ok;	// azalia does not move an amplifier that is muted
+	return ok;
 }
 
-void AnathemaHDADevice::setMute(bool line, bool m)
+bool AnathemaHDADevice::setMute(bool line, bool m)
 {
-	(line ? lineMuted : muted) = m;
+	bool &now = line ? lineMuted : muted, was = now;
+
+	now = m;
+	if (settled(applyOutput()))
+		return true;
+	now = was;
 	applyOutput();
+	return false;
 }
 
 bool AnathemaHDADevice::connectOutputs()
@@ -1157,17 +1185,22 @@ void AnathemaHDADevice::closeInput(int i)
 	inputs[i].adc = 0;
 }
 
-void AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
+bool AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
 {
 	nid_t adc = inputs[i].adc;
+	const Input was = inputs[i];
 
 	inputs[i].gain = IOMin(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
 	inputs[i].muted = mute;
-	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))
-		return;
-	azalia_comresp(&codec, adc, CORB_SET_AMPLIFIER_GAIN_MUTE, CORB_AGM_INPUT | CORB_AGM_LEFT | CORB_AGM_RIGHT |
+	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))	// openInput() gives it to the ADC
+		return true;
+	if (settled(!azalia_comresp(&codec, adc, CORB_SET_AMPLIFIER_GAIN_MUTE, CORB_AGM_INPUT | CORB_AGM_LEFT | CORB_AGM_RIGHT |
 		       (inputs[i].gain & CORB_AGM_GAIN_MASK) |
-		       (mute && (adcCaps & COP_AMPCAP_MUTE) ? CORB_AGM_MUTE : 0), nullptr);
+		       (mute && (adcCaps & COP_AMPCAP_MUTE) ? CORB_AGM_MUTE : 0), nullptr)))
+		return true;
+	inputs[i].gain = was.gain;
+	inputs[i].muted = was.muted;
+	return false;
 }
 
 // --- jacks ----------------------------------------------------------------------
@@ -2194,24 +2227,19 @@ IOReturn AnathemaHDAEngine::volumeChanged(OSObject *target, IOAudioControl *, SI
 {
 	AnathemaHDAEngine *e = (AnathemaHDAEngine *)target;
 
-	if (e->input())
-		e->hda->setInput(e->jack, v, e->hda->inputs[e->jack].muted);
-	else
-		e->hda->setVolume(e->way(), v);
-	LOG("%s: volume %d", e->sourceName(), (int)v);
-	return kIOReturnSuccess;
+	bool ok = e->input() ? e->hda->setInput(e->jack, v, e->hda->inputs[e->jack].muted) : e->hda->setVolume(e->way(), v);
+	LOG("%s: volume %d%s", e->sourceName(), (int)v, ok ? "" : " refused, the codec does not answer");
+	return ok ? kIOReturnSuccess : kIOReturnNotResponding;	// then macOS keeps the old value
 }
 
 IOReturn AnathemaHDAEngine::muteChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v)
 {
 	AnathemaHDAEngine *e = (AnathemaHDAEngine *)target;
 
-	if (e->input())
-		e->hda->setInput(e->jack, e->hda->inputs[e->jack].gain, v != 0);
-	else
-		e->hda->setMute(e->kind == kAnaHDALine, v != 0);
-	LOG("%s: mute %d", e->sourceName(), (int)v);
-	return kIOReturnSuccess;
+	bool ok = e->input() ? e->hda->setInput(e->jack, e->hda->inputs[e->jack].gain, v != 0) :
+			       e->hda->setMute(e->kind == kAnaHDALine, v != 0);
+	LOG("%s: mute %d%s", e->sourceName(), (int)v, ok ? "" : " refused, the codec does not answer");
+	return ok ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 void AnathemaHDAEngine::free()

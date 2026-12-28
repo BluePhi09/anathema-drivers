@@ -64,10 +64,11 @@ public:
 	void w16(UInt32 o, UInt16 v) { *(volatile UInt16 *)(regs + o) = v; }
 	void w32(UInt32 o, UInt32 v) { *(volatile UInt32 *)(regs + o) = v; }
 
-	void setVolume(AnaHDAWay way, SInt32 steps);
-	void setMute(bool line, bool m);
+	// false: the codec did not take it, and the old value stands
+	bool setVolume(AnaHDAWay way, SInt32 steps);
+	bool setMute(bool line, bool m);
 	bool connectOutputs();		// where split: each converter to the stream of the engine it belongs to
-	void setInput(int index, SInt32 gain, bool mute);
+	bool setInput(int index, SInt32 gain, bool mute);
 	nid_t openInput(int index);	// an ADC that now listens to that jack, 0: none is free
 	void closeInput(int index);
 
@@ -126,10 +127,11 @@ private:
 	void quiet();
 	static void ringsTimer(OSObject *owner, IOTimerEventSource *src);
 	static void againTimer(OSObject *owner, IOTimerEventSource *src);
-	void muteAmp(nid_t nid, bool output, int index, bool mute);
-	void applyVolume();
-	void setOutputPin(nid_t pin, bool on);
-	void applyOutput();
+	bool muteAmp(nid_t nid, bool output, int index, bool mute);
+	bool settled(bool answered) const;
+	bool applyVolume();
+	bool setOutputPin(nid_t pin, bool on);
+	bool applyOutput();
 	bool routeInput(nid_t from, nid_t pin, int depth);
 	bool present(nid_t pin);
 	bool headphonesIn();
