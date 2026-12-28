@@ -30,10 +30,10 @@ whole() { build && run || { echo "mutants_7000: $PROG fails without a mutant: $(
 whole
 I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = M ]; then             # the bus and its messages, for all cards without MSI-X
-RUN="join noMessages beaconFirst groupRefused"
+RUN="join noMessages beaconFirst goneAtStart groupRefused"
 try $G 'if (r && f7000 && !pairwise && !fwDead) {' 'if (false) {'
 try $E 'f7000 && ms < 250 &&' 'f7000 && ms < 0 &&'
-try $E ' && rd(CSR_HW_REV); }' '; }'
+try $I ' && rd(CSR_HW_REV); }' '; }'
 try $G $'		busOn();                                /* (the others: in confMsix()) */\n' ''
 try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return IwlBackend::causesWait();'
 RUN="storm"
