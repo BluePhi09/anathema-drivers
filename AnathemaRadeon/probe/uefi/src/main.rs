@@ -2,118 +2,163 @@
 #![no_std]
 #![no_main]
 
-use uefi::{
-    boot::{self, OpenProtocolAttributes, OpenProtocolParams},
-    prelude::*,
-    println,
-    proto::{
-        console::gop::{GraphicsOutput, PixelFormat},
-        unsafe_protocol,
-    },
+use core::{
+    fmt::{self, Write},
+    ptr,
 };
-use uefi_raw::protocol::pci::io::{PciIoProtocol as Raw, PciIoProtocolWidth as Width};
+use uefi_raw::{
+    protocol::{
+        console::{
+            GraphicsOutputModeInformation, GraphicsOutputProtocol as Gop, GraphicsPixelFormat,
+        },
+        pci::io::{PciIoProtocol as Raw, PciIoProtocolWidth as Width},
+    },
+    table::{boot::BootServices, system::SystemTable},
+    Guid, Handle, Status,
+};
 
-#[repr(transparent)]
-#[unsafe_protocol(Raw::GUID)]
-struct Pci(Raw);
-
-fn params(handle: Handle) -> OpenProtocolParams {
-    OpenProtocolParams {
-        handle,
-        agent: boot::image_handle(),
-        controller: None,
+#[panic_handler]
+fn panic(_: &core::panic::PanicInfo) -> ! {
+    loop {
+        core::hint::spin_loop()
     }
 }
 
-#[entry]
-fn main() -> Status {
-    println!("radeon-gop: start");
-    if let Ok(handles) = boot::find_handles::<Pci>() {
-        for h in handles {
-            // SAFETY: query only while boot services and the protocol are live.
-            // No driver is disconnected or installed by this application.
-            let Ok(mut p) = (unsafe {
-                boot::open_protocol::<Pci>(params(h), OpenProtocolAttributes::GetProtocol)
-            }) else {
-                continue;
-            };
-            let io = &mut p.0;
-            let mut cfg = [0u32; 10];
-            // SAFETY: aligned storage for exactly ten PCI config dwords.
-            if unsafe { (io.pci.read)(io, Width::UINT32, 0, cfg.len(), cfg.as_mut_ptr().cast()) }
-                != Status::SUCCESS
-                || cfg[2] >> 24 != 3
-            {
-                continue;
+// Only ASCII diagnostic strings. Reserve the last unit for the terminator.
+struct Line([u16; 256], usize);
+impl Write for Line {
+    fn write_str(&mut self, s: &str) -> fmt::Result {
+        for b in s.bytes() {
+            if self.1 >= self.0.len() - 1 {
+                return Err(fmt::Error);
             }
-            println!(
-                "radeon-gop: display {:04x}:{:04x} command={:04x} cfg14:10={:08x}:{:08x} ROM bytes={}",
-                cfg[0] & 65535,
-                cfg[0] >> 16,
-                cfg[1] & 65535,
-                cfg[5],
-                cfg[4],
-                io.rom_size
-            );
-            if cfg[0] == 0x744c1002 {
-                println!(
-                    "radeon-gop: 744c BAR4={:08x} BAR5={:08x} io_decode={} mem_decode={}",
-                    cfg[8],
-                    cfg[9],
-                    cfg[1] & 1 != 0,
-                    cfg[1] & 2 != 0
-                );
-            }
-            if cfg[0] != 0x744c1002
-                || io.rom_image.is_null()
-                || !(1..=16 * 1024 * 1024).contains(&io.rom_size)
-            {
-                continue;
-            }
-            // SAFETY: EFI_PCI_IO_PROTOCOL provides a firmware-owned copy
-            // of RomSize bytes valid until the controller is disconnected.
-            let rom = unsafe {
-                core::slice::from_raw_parts(io.rom_image.cast::<u8>(), io.rom_size as usize)
-            };
-            println!(
-                "radeon-gop: 744c image headers {:?}",
-                radeon_gop::images(rom)
-            );
+            self.0[self.1] = u16::from(b);
+            self.1 += 1;
+        }
+        Ok(())
+    }
+}
+
+fn visit(
+    bs: &BootServices,
+    guid: &Guid,
+    mut f: impl FnMut(*mut core::ffi::c_void),
+) -> Result<usize, Status> {
+    let mut list: [Handle; 128] = [ptr::null_mut(); 128];
+    let mut size = size_of_val(&list);
+    // SAFETY: ByProtocol (2), fixed handle buffer and its exact byte capacity.
+    let st = unsafe { (bs.locate_handle)(2, guid, ptr::null(), &mut size, list.as_mut_ptr()) };
+    if st != Status::SUCCESS {
+        return Err(st);
+    }
+    let count = size / size_of::<Handle>();
+    for &h in list.iter().take(count) {
+        let mut p = ptr::null_mut();
+        // SAFETY: handles came from this protocol lookup. Query only during boot.
+        if unsafe { (bs.handle_protocol)(h, guid, &mut p) } == Status::SUCCESS && !p.is_null() {
+            f(p);
         }
     }
-    match boot::find_handles::<GraphicsOutput>() {
-        Ok(handles) => {
-            println!("radeon-gop: GOP handles={}", handles.len());
-            for h in handles {
-                // SAFETY: observe the active mode only. No modeset or pixel access.
-                let Ok(mut g) = (unsafe {
-                    boot::open_protocol::<GraphicsOutput>(
-                        params(h),
-                        OpenProtocolAttributes::GetProtocol,
-                    )
-                }) else {
-                    continue;
-                };
-                let mode = g.current_mode_info();
-                println!(
-                    "radeon-gop: {:?} stride={} {:?}",
-                    mode.resolution(),
-                    mode.stride(),
-                    mode.pixel_format()
-                );
-                if mode.pixel_format() != PixelFormat::BltOnly {
-                    let mut fb = g.frame_buffer();
-                    println!(
-                        "radeon-gop: framebuffer={:p} bytes={}",
-                        fb.as_mut_ptr(),
-                        fb.size()
-                    );
-                }
-            }
-        }
-        Err(e) => println!("radeon-gop: GOP lookup {:?}", e.status()),
+    Ok(count)
+}
+
+/// # Safety
+/// Called by UEFI with a live system table before ExitBootServices.
+#[no_mangle]
+pub unsafe extern "efiapi" fn efi_main(_: Handle, table: *mut SystemTable) -> Status {
+    let table = &*table;
+    let bs = &*table.boot_services;
+    let out = table.stdout;
+    if out.is_null() {
+        return Status::UNSUPPORTED;
     }
-    println!("radeon-gop: done");
-    boot::stall(core::time::Duration::from_secs(3));
+    macro_rules! line {
+        ($($args:tt)*) => {{
+            let mut text = Line([0; 256], 0);
+            let _ = write!(text, $($args)*);
+            let _ = text.write_str("\r\n");
+            let _ = ((*out).output_string)(out, text.0.as_ptr());
+        }}
+    }
+    line!("radeon-gop: start");
+    if let Err(st) = visit(bs, &Raw::GUID, |p| {
+        // SAFETY: handle_protocol returned the PCI I/O interface.
+        let io = p.cast::<Raw>();
+        let read = (*io).pci.read;
+        let mut cfg = [0u32; 10];
+        // SAFETY: aligned storage for exactly ten PCI config dwords.
+        if unsafe { read(io, Width::UINT32, 0, cfg.len(), cfg.as_mut_ptr().cast()) }
+            != Status::SUCCESS
+            || cfg[2] >> 24 != 3
+        {
+            return;
+        }
+        line!(
+            "radeon-gop: display {:04x}:{:04x} command={:04x} cfg14:10={:08x}:{:08x} ROM bytes={}",
+            cfg[0] & 65535,
+            cfg[0] >> 16,
+            cfg[1] & 65535,
+            cfg[5],
+            cfg[4],
+            (*io).rom_size
+        );
+        if cfg[0] == 0x744c1002 {
+            line!(
+                "radeon-gop: 744c BAR4={:08x} BAR5={:08x} io_decode={} mem_decode={}",
+                cfg[8],
+                cfg[9],
+                cfg[1] & 1 != 0,
+                cfg[1] & 2 != 0
+            );
+        }
+        if cfg[0] != 0x744c1002
+            || (*io).rom_image.is_null()
+            || !(1..=16 * 1024 * 1024).contains(&(*io).rom_size)
+        {
+            return;
+        }
+        // SAFETY: EFI_PCI_IO_PROTOCOL provides a firmware-owned copy
+        // of RomSize bytes valid until the controller is disconnected.
+        let rom = unsafe {
+            core::slice::from_raw_parts((*io).rom_image.cast::<u8>(), (*io).rom_size as usize)
+        };
+        line!(
+            "radeon-gop: 744c image headers {:?}",
+            radeon_gop::images(rom)
+        );
+    }) {
+        line!("radeon-gop: PCI lookup {st:?}");
+    }
+    match visit(bs, &Gop::GUID, |p| {
+        // SAFETY: the GOP owns both mode structures for the current mode.
+        let Some(mode) = (*p.cast::<Gop>()).mode.as_ref() else {
+            return;
+        };
+        if mode.size_of_info < size_of::<GraphicsOutputModeInformation>() {
+            return;
+        }
+        let Some(info) = mode.info.as_ref() else {
+            return;
+        };
+        line!(
+            "radeon-gop: ({}, {}) stride={} {:?}",
+            info.horizontal_resolution,
+            info.vertical_resolution,
+            info.pixels_per_scan_line,
+            info.pixel_format
+        );
+        if info.pixel_format != GraphicsPixelFormat::PIXEL_BLT_ONLY {
+            line!(
+                "radeon-gop: framebuffer={:#x} bytes={}",
+                mode.frame_buffer_base,
+                mode.frame_buffer_size
+            );
+        }
+    }) {
+        Ok(n) => line!("radeon-gop: GOP handles={n}"),
+        Err(st) => line!("radeon-gop: GOP lookup {st:?}"),
+    }
+    line!("radeon-gop: done");
+    let _ = (bs.stall)(3_000_000);
     Status::SUCCESS
 }

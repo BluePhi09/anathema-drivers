@@ -44,3 +44,9 @@ BAR4 = 0x6001 with command = 0x0006 describes an I/O base of 0x6000 with
 I/O decoding disabled. The hypervisor may report an unmapped range even
 though the register contains an address. This observation alone does
 not explain a missing GOP. The probe never enables either decoder.
+
+This MIT diagnostic uses the MIT option for all three crates in its
+dependency tree (uefi-raw, uguid and bitflags). Keep the lockfile and
+review licenses before changing dependencies. Handle enumeration uses a
+fixed buffer of 128 handles per protocol. A larger set returns a lookup
+error rather than a partial count.
