@@ -49,10 +49,18 @@ static void refused()
 	ok(checked[1] > 20 && checked[2] > 20 && kept > 40, "only %d volumes, %d mutes, %d sleeps", checked[1], checked[2], kept);
 	if (only) printf("refused: %d volumes, %d mutes on %d machines, %d sleeps\n", checked[1], checked[2], (int)everyChip.size(), kept);
 }
+static void switchedOff()	// anx_off=hda: the device stays as the firmware left it, one line says why
+{
+	who = "switched off"; offArg = "nvidia,hda"; chip = desktop; newMachine(); badPCI->cfgReads = 0;
+	static UInt8 regs[0x4000], cfg[256]; memcpy(regs, bad_regs, sizeof regs); memcpy(cfg, badPCI->cfg, sizeof cfg);
+	ok(!dev->initHardware(badPCI), "it starts"); ok(!badPCI->cfgReads && !badPCI->asked && !memcmp(cfg, badPCI->cfg, sizeof cfg) && !memcmp(regs, bad_regs, sizeof regs), "the device was touched");
+	ok(said == "Anathema: driver hda left out (anx_off)\n", "it says: %s", said.c_str());
+	offArg = "hda700,xhda,nvidia"; chip = desktop; newMachine(); ok(dev->initHardware(badPCI), "another driver's name leaves it out"); offArg = nullptr;
+}
 static void allFaults()
 {
 	const Codec good = desktop; uint64_t t;
-	quiet = !only;
+	quiet = !only; switchedOff();
 	refused(); chip = good;
 	// the interrupt line stays up: off after a few looks, on again after pauses that grow, one line in the log
 	who = "stuck interrupt"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start");

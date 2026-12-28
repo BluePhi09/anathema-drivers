@@ -1,4 +1,5 @@
 #include "AnathemaHDA.h"
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 #include "../shared/pci_again.h"
 #include <IOKit/IOLib.h>
@@ -1525,6 +1526,8 @@ void AnathemaHDADevice::setUpPCI()
 
 bool AnathemaHDADevice::initHardware(IOService *provider)
 {
+	if (anxOff("hda"))
+		return false;
 	// the class match (0x0403) also hits GPU HDMI/DP audio functions (NVIDIA 10de, AMD/ATI 1002). None has been tried
 	// on a real card yet, so they are left alone; anahda_gpu=1 takes NVIDIA's, whose codec answers the standard verbs
 	IOPCIDevice *cand = OSDynamicCast(IOPCIDevice, provider);

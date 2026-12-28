@@ -19,6 +19,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
 #include "../shared/pci_keep.h"
@@ -435,6 +436,7 @@ IOOutputQueue *AnathemaRGE::createOutputQueue() { return IOGatedOutputQueue::wit
 
 /* Decide by the revision in TxConfig, before start(): the PCI id alone does not tell the chips apart. */
 IOService *AnathemaRGE::probe(IOService *provider, SInt32 *score) {
+    if (anxOff("rge")) return NULL;   /* here: the look at the revision below already touches the card */
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!super::probe(provider, score) || !dev) return NULL;
     powerUp(dev);

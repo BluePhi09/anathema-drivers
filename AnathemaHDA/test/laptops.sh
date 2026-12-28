@@ -18,5 +18,5 @@ for h in kern/clock pexpert/pexpert sys/proc; do echo '#include "fakeaudio.h"' >
 F="-w -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=all -D_GNU_SOURCE -I$T -I$H -I$H/../azalia"
 for c in azalia_codec azalia_widget; do ${CC:-clang} $F -c "$H/../azalia/$c.c" -o "$T/$c.o"; done
 ${CXX:-clang++} -std=c++20 $F -c "$H/../hdmi.cpp" -o "$T/hdmi.o"
-${CXX:-clang++} -std=c++20 $F "$H/laptops.cpp" "$T/hdmi.o" "$T/azalia_codec.o" "$T/azalia_widget.o" -o "$T/t"
+${CXX:-clang++} -std=c++20 $F -DKERNEL "$H/laptops.cpp" "$T/hdmi.o" "$T/azalia_codec.o" "$T/azalia_widget.o" -o "$T/t"
 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" "$T/t" "$H/laptops.txt" "$@"

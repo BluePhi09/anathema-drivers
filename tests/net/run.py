@@ -38,7 +38,7 @@ def build(tree, drv, tmp, edits=()):
     if drv in SUB: src += sorted((k / SUB[drv]).glob("*.c")) + sorted((k).glob("ix_glue.c"))
     else: src += [k / s for s in SHARED.get(drv) or []]
     objs = []; san = ["-fsanitize=address,bounds,shift-exponent,integer-divide-by-zero", "-fno-sanitize-recover=all"] if os.getenv("SAN") else []
-    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
+    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f'-DDRIVER="{drv.lower()}"', f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
     for s in src + [HERE / "harness.cpp"]:
         o = tmp / (s.name + ".o"); c = s.suffix == ".c"
         r = subprocess.run([os.getenv("CC", "clang") if c else os.getenv("CXX", "clang++"), *([] if c else ["-std=gnu++17", "-fpermissive"]), *flags, "-c", s, "-o", o], capture_output=True, text=True)

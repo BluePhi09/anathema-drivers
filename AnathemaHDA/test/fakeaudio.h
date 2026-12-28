@@ -80,7 +80,8 @@ struct IOFilterInterruptEventSource : IOInterruptEventSource { int pending;
 	template <class A, class B, class C, class D> static IOFilterInterruptEventSource *filterInterruptEventSource(A, B, C, D, int) { return noMemory() ? nullptr : new IOFilterInterruptEventSource; }
 	void signalInterrupt() { pending = 1; } };
 extern int gpuArg;
-static inline bool PE_parse_boot_argn(const char *, void *v, int) { *(int *)v = gpuArg; return gpuArg; }
+extern const char *offArg;	// what anx_off= says at this start
+static inline bool PE_parse_boot_argn(const char *n, void *v, int len) { if (!strcmp(n, "anx_off")) { if (offArg) snprintf((char *)v, len, "%s", offArg); return offArg; } *(int *)v = gpuArg; return gpuArg; }
 struct IOTimerEventSource : IOEventSource { bool armed; int ms; template <class A, class B> static IOTimerEventSource *timerEventSource(A, B) { return noMemory() ? nullptr : new IOTimerEventSource; }
 	void setTimeoutMS(int t) { armed = true; ms = t; } void cancelTimeout() { armed = false; } };
 struct IOMemoryMap : OSObject { UInt64 getLength() { return 0x4000; } uintptr_t va; uintptr_t getVirtualAddress() { return va; } };
@@ -96,9 +97,7 @@ struct IOPCIDevice : IOService { UInt8 cfg[256]; void *bar;
 	IOReturn getResources() { asked++; if (power != 2) return -1; if (marked && !below) { marked = false; resets++; if (!flr && !dynamic_cast<IOPCIDevice *>(above->above)) return -1; } return 0; }
 	bool msi = false;	// a message interrupt at 0x60, 64-bit address, no mask: as Intel's sound chips have it
 	UInt8 findPCICapability(UInt8 id, UInt8 *o) { if (id == kIOPCIMSICapability && msi) { *o = 0x60; return id; } if (id != kIOPCIPCIExpressCapability || !flr) return 0; *o = 0x40; cfg[0x47] = 0x10; return id; }
-	UInt8 configRead8(int o) { return cfg[o]; } UInt16 configRead16(int o) { return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
-	struct {} space;	// with it the bridge is asked (shared/pci_quiet.h)
-	template <class S> UInt16 configRead16(S, int o) { return configRead16(o); } template <class S> void configWrite16(S, int o, UInt16 v) { configWrite16(o, v); }
+	int cfgReads; UInt8 configRead8(int o) { cfgReads++; return cfg[o]; } UInt16 configRead16(int o) { cfgReads++; return cfg[o] | cfg[o + 1] << 8; } UInt32 configRead32(int o) { return configRead16(o) | (UInt32)configRead16(o + 2) << 16; }
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; } void configWrite16(int o, UInt16 v) { cfg[o] = v; cfg[o + 1] = v >> 8; } void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
 	void configWrite32(int o, UInt32 v) { configWrite16(o, v); configWrite16(o + 2, v >> 16); if (o == 0x10 && v && addressed) addressed(); } void (*addressed)();
 	IOReturn getInterruptType(int i, int *t) { *t = kIOInterruptTypePCIMessaged; return i ? -1 : 0; }

@@ -405,9 +405,11 @@ int main(int argc, char **argv) {
 	nub = new IOPCIDevice; setupDevice(2);
 	auto T = [&](const char *m) { if (trace) fprintf(trace, "== %s\n", m); };
 
-	if (!trace && strstr(",alc,aq,bge,ix,msk,vmx,", (std::string(",") + chip->name + ",").c_str()) && on("switched-off")) {   // anx_off: the card stays as it is
-		bootArg = chip->name; touched = 0; nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0;
-		check(drv->probe(nub, &s) && !drv->start(nub), "anx_off=%s: start() refuses", chip->name); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", chip->name, touched);
+	if (!trace && on("switched-off")) {   // anx_off: the card stays as it is
+		bootArg = "nvidia," DRIVER; touched = 0; nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; auto lines = logged;
+		check(!drv->probe(nub, &s) || !drv->start(nub), "anx_off=%s: the driver refuses", bootArg); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", bootArg, touched);
+		check(logged - lines == 1, "anx_off=%s: one line in the log (%u)", bootArg, unsigned(logged - lines)); bootArg = "x" DRIVER "," DRIVER "x";   // the start below must not mind these
+		check(drv->probe(nub, &s), "anx_off=%s: another driver's name", bootArg);
 		drv->release(); drv = NULL; bootArg = NULL; }
 	phase = "start"; T("start"); if (!up1()) return 1;
 	T("enable"); enable(); T("run"); traffic("first traffic");

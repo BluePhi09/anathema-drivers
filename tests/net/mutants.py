@@ -35,6 +35,7 @@ def of(drv, tree):
     if off: out.append(("left on when the interface goes down", [(f"{d}/{port}.cpp", off, off.replace("if (!keepsMaster()) anaPCIQuiet(pci);", "").replace("anaPCIQuiet(pci);", "").replace("sc->sc_busmaster(sc->sc_ctx, 0)", "(void)0").replace("sc_if->sk_busmaster(sc_if->sk_ctx, 0)", "(void)0"))]))
     if "    interrupt(NULL, 0);" in main: out.append(("nobody looks after a lost interrupt", [(f"{d}/{d}.cpp", "    interrupt(NULL, 0);", "")]))
     if "if (anxOff(" in main: out.append(("anx_off is ignored", [(f"{d}/{d}.cpp", "if (anxOff(", "if (0 && anxOff(")]))
+    if drv == "RGE": out.append(("anx_off is asked after the look at the card", [(f"{d}/{d}.cpp", 'if (anxOff("rge")) return NULL;', ""), (f"{d}/{d}.cpp", "bool AnathemaRGE::start(IOService *provider) {\n", 'bool AnathemaRGE::start(IOService *provider) {\n    if (anxOff("rge")) return false;\n')]))
     if drv in ("RE", "RGE"): out.append(("the last owner's rings stay in", [(f"{d}/{drv.lower()}.cpp", f"\t{drv.lower()}_load_rings(sc);\n" + ("" if drv == "RE" else "\tRGE_CLRBIT_1"), "" if drv == "RE" else "\tRGE_CLRBIT_1")]))
     if drv == "VMX":
         f = f"{d}/{d}.cpp"; setup = '    if (!setupInterrupts(provider)) { LOG("cannot register the interrupt"); goto fail; }\n'

@@ -14,6 +14,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
 #include "../shared/pci_keep.h"
@@ -419,6 +420,7 @@ IOWorkLoop *AnathemaRE::getWorkLoop() const { return workLoop; }
 IOOutputQueue *AnathemaRE::createOutputQueue() { return IOGatedOutputQueue::withTarget(this, getWorkLoop(), 1024); }
 
 bool AnathemaRE::start(IOService *provider) {
+    if (anxOff("re")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */

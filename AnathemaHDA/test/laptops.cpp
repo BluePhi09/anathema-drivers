@@ -18,7 +18,7 @@ struct Node { uint32_t w = 0, pin = 0, ai = 0, ao = 0, pcm = 0, cfg = 0x411111f0
 	Node() { memset(in, 0x80, sizeof in); memset(out, 0x80, sizeof out); } };
 struct Codec { uint32_t vid; std::map<int, Node> n; };
 static Codec chip; static AnathemaHDADevice *dev; static UInt16 corbDone; static int unanswered;
-int gpuArg;
+int gpuArg; const char *offArg;
 static int displayAt; static uint32_t displayVerb(uint32_t v); static std::vector<uint32_t> *spoken;	// the display codec (screens.h); verbs that went to the analog one
 static bool noRings;	// the immediate commands work, the rings do not
 uint64_t waited, spun; int failAlloc; static int answers = -1, resets, thereAfter;	// verbs it still answers (-1: all), resets so far, those it takes to show up
