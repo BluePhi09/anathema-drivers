@@ -33,4 +33,5 @@ for o in -O2 "-O1 -g -fsanitize=address,undefined -fno-sanitize-recover=all"; do
 	"$T/t"
 done
 bash ./panel_pwm_test.sh
+bash ./panel_light_test.sh
 echo "all ok"

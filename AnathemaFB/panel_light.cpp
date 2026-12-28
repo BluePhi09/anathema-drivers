@@ -67,7 +67,7 @@ public:
 	void close()
 	{
 		IOLockLock(lock);
-		if (open && taken) pwm.giveBack();
+		if (open) pwm.giveBack();       // writes only if show() has
 		open = false;
 		IOLockUnlock(lock);
 	}
