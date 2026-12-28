@@ -63,6 +63,7 @@ struct FBHW {
 	bool curVisible;
 
 	uint32_t flags;                // anfb boot-arg bits
+	bool powerStays;               // Radeon: the chip keeps its power, mode and memory while macOS sleeps (shared/radeon_sleep.h)
 	void *intel;                   // Intel: the display unit's state (hw_intel.cpp)
 	void *virt;                    // virtio: device state, shared by every output (hw_virtio.cpp)
 	void *vhead;                   // virtio: this output's state
@@ -161,6 +162,8 @@ void amdFree(FBHW *h);
 void amdSleep(FBHW *h);
 bool amdWake(FBHW *h);
 bool amdPower(FBHW *h, bool on);          // display sleep and back
+bool amdRest(FBHW *h);                    // sleep with the chip's power on (powerStays)
+bool amdRise(FBHW *h, bool lit);          // and back; lit: the display is to be on, too
 IOMemoryDescriptor *amdFlipMemory(FBHW *h);                        // not retained; null: AnathemaRadeon gave no screens
 IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool amdFlipDone(FBHW *h, uint64_t seq);

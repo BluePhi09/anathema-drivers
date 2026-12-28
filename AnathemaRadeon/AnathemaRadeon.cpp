@@ -17,6 +17,8 @@
 #include "xb/aks.h"
 #include "user/AnathemaRadeonUser.h"
 #include "radeon_bl.h"
+#include "xkpi_sleep.h"
+#include "../shared/radeon_sleep.h"
 #include "present_pages.h"
 
 extern "C" {
@@ -41,6 +43,8 @@ int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint
 void xkpi_thread_release(void);	// lkpi/bsd_thread.c
 extern unsigned int xkpi_dcn_base;
 }
+
+static volatile bool pcAsleep;	// from setPowerState(0) to the end of setPowerState(1)
 
 // ---- the panel backlight (radeonbl=, radeon_bl.h) ----
 // Its own mapping of BAR5, not amdgpu's: the AUX registers are all within it, amdgpu (dc=0) never touches them, and
@@ -121,7 +125,7 @@ backlight(IOPCIDevice *pci)
 		uint32_t last = ~0u;
 		unsigned logged = 0;
 		for (;;) {		// the kext never unloads
-			if (bl_slider(&position) && position != last) {
+			if (!pcAsleep && bl_slider(&position) && position != last) {
 				int r = rbl_set(&io, &panel, position);
 				if (r >= 0)
 					last = position;
@@ -137,15 +141,19 @@ backlight(IOPCIDevice *pci)
 }
 
 static IOLock *presentLock;	// the desktop's frames, below
+static IOLock *sleepLock;	// mainDone
+static bool mainDone, mainFailed;
 
 class AnathemaRadeon : public IOService {
 	OSDeclareDefaultStructors(AnathemaRadeon)
 	aks_device device;
 	char mode[32];
+	bool managed;
 public:
 	IOService *probe(IOService *provider, SInt32 *score) override;
 	bool start(IOService *provider) override;
 	void stop(IOService *provider) override;
+	IOReturn setPowerState(unsigned long state, IOService *device) override;
 	void offerDesk();
 	static void run(void *self, wait_result_t);
 	static int main_trampoline(void *self);
@@ -215,6 +223,11 @@ AnathemaRadeon::start(IOService *provider)
 	}
 	device.pci->retain();
 	presentLock = IOLockAlloc();
+	sleepLock = IOLockAlloc();
+	if (presentLock == NULL || sleepLock == NULL) {
+		device.pci->setProperty(kRadeonDeskWait, false);
+		return false;
+	}
 	xb_xnu_init();
 	IOLog("AnathemaRadeon: radeon=%s, %02x:%02x.%x\n", mode, device.pci->getBusNumber(),
 	    device.pci->getDeviceNumber(), device.pci->getFunctionNumber());
@@ -226,6 +239,18 @@ AnathemaRadeon::start(IOService *provider)
 		return false;
 	}
 	thread_deallocate(t);
+	// Above the PCI device in the power tree: at rest before it goes down, looked at when it is back. Without radeonsleep=
+	// AnathemaFB keeps the PC awake, and nothing here is asked
+	if (radeonSleepsHere(device.pci->configRead16(kIOPCIConfigVendorID), device.pci->configRead16(kIOPCIConfigDeviceID))) {
+		static IOPMPowerState states[2] = {{kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0},
+		    {kIOPMPowerStateVersion1, kIOPMDeviceUsable, IOPMPowerOn, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0}};
+		PMinit();
+		provider->joinPMtree(this);
+		registerPowerDriver(this, states, 2);
+		makeUsable();
+		managed = true;
+		IOLog("AnathemaRadeon: sleep: the PC may sleep\n");
+	}
 	registerService();
 	return true;
 }
@@ -277,6 +302,11 @@ AnathemaRadeon::run(void *self, wait_result_t)
 		IOLog("AnathemaRadeon: radeon=%s stopped by a contained panic (see the xkpi: PANIC line); reboot before "
 		    "using the GPU\n", me->mode);
 	IOLog("AnathemaRadeon: radeon=%s finished: %d\n", me->mode, r);
+	IOLockLock(sleepLock);
+	mainFailed = r != 0 || aborted;
+	mainDone = true;
+	IOLockWakeup(sleepLock, &mainDone, false);
+	IOLockUnlock(sleepLock);
 	me->setProperty("Result", (unsigned long long)(long long)r, 32);
 	if (r == 0 && !aborted)
 		me->offerDesk();
@@ -291,6 +321,9 @@ AnathemaRadeon::run(void *self, wait_result_t)
 void
 AnathemaRadeon::stop(IOService *provider)
 {
+	if (managed)
+		PMstop();
+	managed = false;
 	IOService::stop(provider);
 }
 
@@ -367,6 +400,8 @@ gate_body(void *p)
 {
 	gate_call *c = (gate_call *)p;
 
+	if (gateDead)		// it may have happened while this call waited for the PC to wake
+		return EIO;
 	switch (c->what) {
 	case gate_call::OPEN: return xkpi_gate_open(c->pid, c->system, &c->cookie);
 	case gate_call::CLOSE: xkpi_gate_close(c->cookie); return 0;
@@ -380,6 +415,15 @@ gate_body(void *p)
 	return EINVAL;
 }
 
+// While the PC sleeps a program's call waits. The desktop's frames don't: AnathemaFB copies them itself then (ENXIO)
+static int
+gate_awake(void *p)
+{
+	const gate_call *c = (const gate_call *)p;
+
+	return xkpi_awake_call(gate_body, p, c->what != gate_call::BIND && c->what != gate_call::UNBIND && c->what != gate_call::COPY);
+}
+
 static int
 gate_enter(gate_call *c)
 {
@@ -387,7 +431,7 @@ gate_enter(gate_call *c)
 
 	if (gateDead)
 		return EIO;
-	r = xb_guarded_call(gate_body, c, &aborted);
+	r = xb_guarded_call(gate_awake, c, &aborted);
 	if (aborted) {
 		gateDead = true;
 		IOLog("AnathemaRadeon: a program's call %d (%#x) ended in a contained panic: no program gets in any more, "
@@ -396,6 +440,51 @@ gate_enter(gate_call *c)
 	}
 	xkpi_thread_release();
 	return r;
+}
+
+// ---- the PC's sleep (xkpi_sleep.c) ----
+
+static int
+sleep_body(void *up)
+{
+	return up != NULL ? xkpi_wake() : xkpi_pc_sleeps();
+}
+
+IOReturn
+AnathemaRadeon::setPowerState(unsigned long state, IOService *)
+{
+	const bool down = state == 0;
+	int aborted, r;
+
+	if (sleepLock == NULL || down == pcAsleep)
+		return kIOPMAckImplied;
+	if (down) {
+		uint64_t until;
+
+		// amdgpu's start takes some seconds and cannot stop halfway
+		clock_interval_to_deadline(25, kSecondScale, &until);
+		IOLockLock(sleepLock);
+		while (!mainDone && IOLockSleepDeadline(sleepLock, &mainDone, *(AbsoluteTime *)&until, THREAD_UNINT) != THREAD_TIMED_OUT)
+			;
+		const bool ready = mainDone && !mainFailed;
+		IOLockUnlock(sleepLock);
+		if (!ready || gateDead) {
+			IOLog("AnathemaRadeon: sleep: the driver %s, nothing to bring to rest\n", gateDead || mainFailed ? "has failed" : "still starts");
+			return kIOPMAckImplied;
+		}
+		pcAsleep = true;
+	}
+	r = gateDead ? EIO : xb_guarded_call(sleep_body, down ? NULL : this, &aborted);
+	if (!gateDead && aborted) {
+		gateDead = true;
+		IOLog("AnathemaRadeon: sleep: ended in a contained panic: no program gets in any more, reboot\n");
+		xkpi_awake_open();	// who waits is turned away now
+	} else if (!gateDead)
+		xkpi_thread_release();
+	if (!down)
+		pcAsleep = false;
+	IOLog("AnathemaRadeon: sleep: %s: %d\n", down ? "down" : "up", r);
+	return kIOPMAckImplied;
 }
 
 // ---- the desktop's frames (xkpi_present.c) ----

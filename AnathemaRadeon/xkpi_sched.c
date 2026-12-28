@@ -244,6 +244,8 @@ xkpi_fault_call(struct amdgpu_ring *ring)
 	schedule_delayed_work(&kill_work, msecs_to_jiffies(1));
 }
 
+void xkpi_settle(struct work_struct *w) { settle(w); }
+
 /* everything the ring was given has ended. The scheduler's list doesn't tell: the first job is off it while the time-out looks at it */
 static int
 at_its_end(struct amdgpu_ring *ring)
@@ -251,6 +253,8 @@ at_its_end(struct amdgpu_ring *ring)
 	amdgpu_fence_process(ring);
 	return ((uint32_t)atomic_read(&ring->fence_drv.last_seq) == READ_ONCE(ring->fence_drv.sync_seq));
 }
+
+int xkpi_ring_empty(struct amdgpu_ring *ring) { return (at_its_end(ring)); }
 
 /* the first job of each ring, when its program is out or closing: no need to wait for its time-out. Returns how many there are */
 static int
@@ -478,26 +482,20 @@ xkpi_sched_ops_setup(void)
 extern int xkpi_keep_pages;	/* lkpi/lx_page.c */
 extern void *xkpi_xb;		/* xkpi_amdgpu.c */
 
-/* amdgpu_job.c, when neither step helped: amdgpu would reset the whole GPU now. It isn't tried, so nobody may take it for done: the way in
- * for programs shuts, everything under way ends with an error, and since the shader may still run, no page goes back to macOS. The desktop
- * goes over to software drawing: WindowServer ends over the errors, and the next one must not find this card again. */
-int xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx);
-int
-xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx)
+/* The GPU is given up: the way in for programs shuts, everything under way ends with an error, and since the shader may still run, no page
+ * goes back to macOS. The desktop goes over to software drawing: WindowServer ends over the errors, and the next one must not find this
+ * card again. */
+void
+xkpi_end(struct amdgpu_device *adev, const char *why)
 {
-	int i, idx = to_amdgpu_ring(job->base.sched)->idx;
+	int i;
 
-	if (!READ_ONCE(lost) && xkpi_block_reset(adev, job, guilty) == 0) {
-		set_bit(idx, &stopped);		/* the scheduler runs again, and may have freed the job by now */
-		return (0);
-	}
 	if (xchg(&lost, 1) != 0)
-		return (-EIO);
+		return;
 	xkpi_keep_pages = 1;
 	xkpi_gate_shut();
-	xb_pci_lost(xkpi_xb, "the graphics part of the Radeon hung and could not be freed");	/* before a job ends with an error */
-	printf("AnathemaRadeon: THE GPU HANGS and could not be freed. The whole GPU is not reset on this chip. Programs can't use it until "
-	    "the PC restarts\n");
+	xb_pci_lost(xkpi_xb, why);	/* before a job ends with an error */
+	printf("AnathemaRadeon: THE GPU IS GIVEN UP: %s. The whole GPU is not reset on this chip. Programs can't use it until the PC restarts\n", why);
 	for (i = 0; i < adev->num_rings; i++) {
 		struct amdgpu_ring *ring = adev->rings[i];
 
@@ -508,6 +506,18 @@ xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_
 			drm_sched_wqueue_start(&ring->sched);
 		}
 	}
+}
+
+/* amdgpu_job.c, when neither step helped: amdgpu would reset the whole GPU now. It isn't tried, so nobody may take it for done */
+int xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx);
+int
+xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx)
+{
+	if (!READ_ONCE(lost) && xkpi_block_reset(adev, job, guilty) == 0) {
+		set_bit(to_amdgpu_ring(job->base.sched)->idx, &stopped);	/* the scheduler runs again, and may have freed the job by now */
+		return (0);
+	}
+	xkpi_end(adev, "the graphics part of the Radeon hung and could not be freed");
 	return (-EIO);
 }
 

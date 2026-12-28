@@ -12,6 +12,8 @@
 #include "irq_client.h"
 #endif
 
+#include "../shared/radeon_sleep.h"
+
 #pragma GCC diagnostic ignored "-Wunused-function"      // of the kit below
 
 #define CHECK(c) do { if (!(c)) { printf("FAIL line %d: %s\n", __LINE__, #c); exit(1); } } while (0)
@@ -65,7 +67,7 @@ struct FBHW {
 	uint32_t head;
 	void *intel;
 	uint32_t flags, modeCount, edidLen;
-	bool hwCursor;
+	bool hwCursor, powerStays;
 	uint8_t edid[256];
 };
 static int stops, replugs, replugSays = 3, shown;
@@ -128,6 +130,7 @@ struct AnathemaFB : IOFramebuffer {
 	FBHW hw = {};
 	uint32_t *cursorTmp = nullptr, *cursorPlane = nullptr;
 #include "fb_client.inc"
+	bool radeonStays() { return false; }
 	IOFilterInterruptEventSource *irqSource = nullptr;
 	IOTimerEventSource *plugTimer = nullptr;
 	bool plugAsked = true;
@@ -515,9 +518,19 @@ static void testTurn()
 	CHECK(fb.requestProbe(0x30u << 16) == kIOReturnSuccess && fb.probes == 3);        // no wish for a rotation without the bit
 }
 
+// radeonsleep=: only on the laptop chip, 1 only where the devices keep their power, anything unknown is no
+static void testRadeonSleep()
+{
+	for (uint32_t arg = 0; arg < 9; arg++) for (int idle = 0; idle < 2; idle++) {
+		CHECK(radeonSleeps(0x1002, 0x1638, arg, idle) == ((arg == 1 && idle) || arg == 2));
+		CHECK(!radeonSleeps(0x1002, 0x1636, arg, idle) && !radeonSleeps(0x8086, 0x1638, arg, idle));
+	}
+}
+
 int main()
 {
 	testTurn();
+	testRadeonSleep();
 	testClose();
 	testCursor();
 	testColours();

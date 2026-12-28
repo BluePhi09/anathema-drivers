@@ -116,6 +116,15 @@ Not reachable yet. Upstream's Metal layer (open PRs 320 to 323) sits on any Vulk
 those PRs built (LLVM 23 for macOS), and a change to `AnathemaGA`, which on purpose gives real hardware no accelerator
 when `anametal` is set, since a broken one can take the display with it. That waits until `vktest` passes.
 
+## Sleep (`radeonsleep=<n>`, off by default)
+
+Without it macOS refuses to sleep with this GPU, as before. `radeonsleep=1` lets it sleep where the platform keeps the devices' power
+(`AnathemaIdleSleep`, laptops without S3); `radeonsleep=2` also in S3, for a VM that keeps the chip's power. Going down (`xkpi_sleep.c`):
+programs' calls wait, the jobs on the chip end (a hung one is ended as ever), the interrupts stop, AnathemaFB darkens the panel. No SMU
+message, clock or reset. On waking the page tables, the interrupts and every ring are tried before a program gets on; if the chip isn't
+what it was, its programs are told, the driver ends and macOS draws without it. A chip that lost its power is such a case today: loading
+its firmware anew isn't built.
+
 ## Layout
 
 | Part | What | Licence |

@@ -275,6 +275,26 @@ int main()
 		if (k & 1) amdPower(&h, false);                                        // unloaded while it is off: the panel is left lit
 		amdStop(&h); OK(panel().lamp == l0); down();
 	}
+	// the PC's sleep with the chip's power on: dark all the time, not a register touched, then the same picture; or dark until the display is asked for
+	for (int k = 0; k < 8; k++) {
+		static char name[32]; snprintf(name, sizeof name, "power stays %d", k);
+		OK(up(name)); const uint32_t l0 = panel().lamp;
+		for (int i = 1; i < 4; i++) OK(show(i));
+		for (int n = 0; n < 3; n++) {
+			if (k & 1) OK(amdPower(&h, false));                            // the display slept before
+			if (k == 2) OK(show(40, false));
+			OK(amdRest(&h)); OK(black() && !panel().lamp);
+			const uint32_t w = writes; live(3000); OK(writes == w); OK(black() && !panel().lamp);
+			if (k >= 6) { sw("gone=1"); OK(!amdRise(&h, true)); live(2500); OK(writes == w); sw("gone=0"); live(2500); }   // the chip is late
+			else if (k >= 4) { OK(amdRise(&h, false)); live(1500); OK(black() && !panel().lamp); OK(amdPower(&h, true)); }
+			else OK(amdRise(&h, true));
+			OK(panel().lamp == l0 && panel().lit); live(300); OK(seen(k == 2 ? 40 : n ? 90 + n : 3));
+			OK(show(91 + n)); OK(seen(91 + n));
+		}
+		down();
+	}
+	{ OK(up("power stays, gone for good")); OK(show(1)); OK(amdRest(&h)); sw("gone=1"); OK(!amdRise(&h, true)); show(2); live(5000); OK(amdRest(&h) == false); OK(!amdRise(&h, true)); down(); }
+	{ OK(up("power stays, back without its mode")); OK(show(1)); OK(amdRest(&h)); sw("dark=1"); const uint32_t w = writes; OK(!amdRise(&h, true)); live(3000); OK(writes == w); down(); }
 	OK(up("asleep while the screen is off")); OK(show(1)); OK(amdPower(&h, false)); amdSleep(&h); OK(amdWake(&h)); OK(panel().lit && panel().lamp); OK(!amdPower(&h, true)); amdFlipServer(&h, true); OK(show(2) && seen(2)); down();
 	OK(up("gone while the screen is off")); OK(show(1)); OK(amdPower(&h, false)); sw("gone=1"); show(2); OK(!amdPower(&h, true)); show(3); live(200); down();
 	OK(up("counter stands still when it comes back")); OK(show(1)); OK(amdPower(&h, false)); sw("nocount=1"); amdPower(&h, true); OK(panel().lamp); down();

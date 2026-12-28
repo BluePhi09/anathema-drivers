@@ -42,6 +42,10 @@ struct xkpi_app_call { struct list_head link; uint64_t thread; struct xkpi_app *
 void xkpi_app_enter(struct xkpi_app_call *c, struct xkpi_app *a);
 void xkpi_app_leave(struct xkpi_app_call *c);
 int xkpi_gpu_is_lost(void);
+void xkpi_end(struct amdgpu_device *adev, const char *why);	/* gives the GPU up: software draws */
+struct work_struct;
+void xkpi_settle(struct work_struct *w);			/* until w neither runs nor is queued */
+int xkpi_ring_empty(struct amdgpu_ring *ring);
 /* xkpi_block.c */
 void xkpi_flush_vmid(struct amdgpu_device *adev, uint32_t vmid, uint32_t hub, uint32_t type);
 int xkpi_fault_of(struct amdgpu_ring *ring, u32 *pasid);	/* the ring stopped at something the chip refuses */

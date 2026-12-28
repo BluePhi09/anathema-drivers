@@ -420,6 +420,39 @@ bool amdWake(FBHW *h)
 	return ok;
 }
 
+// The PC sleeps, but the chip keeps its power and its mode, and nobody turns the picture off for us: dark as for display sleep, then
+// no register is touched until amdRise. false: the panel may still be lit
+bool amdRest(FBHW *h)
+{
+	Amd *a = A(h);
+	amdPower(h, false);
+	IOLockLock(a->lock);
+	const bool dark = a->p.off && !a->p.d.dead && !a->due;
+	a->stopped = true;
+	IOLockUnlock(a->lock);
+	return dark;
+}
+
+// The chip counts as gone until it shows the picture it was left with. One that is late, or away for good, is asked again by amdLook
+bool amdRise(FBHW *h, bool lit)
+{
+	Amd *a = A(h);
+	IOLockLock(a->lock);
+	a->stopped = false;
+	a->dark = !lit;
+	a->p.d.dead = a->away = true;
+	a->backNS = nowNS();
+	const bool there = apBack(&a->p, a->backNS);
+	a->away = !there;
+	if (!there) a->due = true;
+	IOLockUnlock(a->lock);
+	if (lit) amdPower(h, true);                     // also without the chip: apBack goes on from there
+	IOLockLock(a->lock);
+	const bool ok = there && !a->p.d.dead && !a->due;
+	IOLockUnlock(a->lock);
+	return ok;
+}
+
 void amdStop(FBHW *h) { if (h->amd) amdSleep(h); }
 
 void amdFree(FBHW *h)
