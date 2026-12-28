@@ -25,7 +25,7 @@ enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIORet
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
 enum { kIDEvVblank = 1, kIDEvHotplug = 2, kIDEvStorm = 8, kIDEvGTStorm = 16, kANFBNoCursor = 4 };
-enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
+enum FBKind { kFBNone, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga, kFBAmd };
 #define FB_LOG(...) do { char b[256]; snprintf(b, sizeof b, __VA_ARGS__); } while (0)
 
 static thread_local bool spinLock;       // IOFramebuffer holds one around the cursor calls
@@ -78,6 +78,8 @@ static void virtioCursorHide(FBHW *) {}
 static void intelStop(FBHW *) { stops++; }
 static void svgaStop(FBHW *) { stops += 100; }
 static void bochsStop(FBHW *) {}
+static bool amdStart(FBHW *) { return false; }
+static void amdStop(FBHW *) {}
 static uint32_t intelIrq(FBHW *) { return kIDEvVblank; }
 static int intelReplug(FBHW *) { replugs++; return replugSays; }
 static bool changed;

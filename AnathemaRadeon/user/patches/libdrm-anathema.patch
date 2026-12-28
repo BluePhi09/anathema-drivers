@@ -1,0 +1,236 @@
+libdrm 2.4.134 on macOS over AnathemaRadeon.kext (user/andrm.c stands for /dev/dri).
+
+--- a/meson.build
++++ b/meson.build
+@@ -34,7 +34,7 @@
+ 
+ patch_ver = meson.project_version().split('.')[2]
+ 
+-if ['windows', 'darwin'].contains(host_machine.system())
++if host_machine.system() == 'windows'
+   error('unsupported OS: @0@'.format(host_machine.system()))
+ endif
+ 
+@@ -271,11 +271,19 @@
+   libdrm_kw = { 'version' : '2.@0@.0'.format(patch_ver) }
+ endif
+ 
++# AnathemaRadeon: there is no /dev/dri on macOS; andrm.c carries the calls to the kext (the build script puts it here)
++dep_anathema = []
++if host_machine.system() == 'darwin'
++  libdrm_files += files('andrm.c', 'andrm_iokit.c')
++  install_headers('andrm.h', 'AnathemaRadeonUser.h')
++  dep_anathema = dependency('appleframeworks', modules : ['IOKit', 'CoreFoundation'])
++endif
++
+ libdrm = library(
+   'drm',
+   libdrm_files,
+   c_args : libdrm_c_args,
+-  dependencies : [dep_valgrind, dep_rt],
++  dependencies : [dep_valgrind, dep_rt, dep_anathema],
+   include_directories : inc_drm,
+   install : true,
+   kwargs : libdrm_kw,
+--- a/xf86drm.c
++++ b/xf86drm.c
+@@ -81,6 +81,10 @@
+ 
+ #include "util_math.h"
+ 
++#ifdef __APPLE__
++#include "andrm.h"
++#endif
++
+ #ifdef __DragonFly__
+ #define DRM_MAJOR 145
+ #endif
+@@ -693,7 +697,11 @@
+     int ret;
+ 
+     do {
++#ifdef __APPLE__
++        ret = andrm_is(fd) ? andrm_ioctl(fd, request, arg) : ioctl(fd, request, arg);
++#else
+         ret = ioctl(fd, request, arg);
++#endif
+     } while (ret == -1 && (errno == EINTR || errno == EAGAIN));
+     return ret;
+ }
+@@ -3347,6 +3355,10 @@
+ 
+ drm_public int drmGetNodeTypeFromFd(int fd)
+ {
++#ifdef __APPLE__
++    if (andrm_is(fd))
++        return DRM_NODE_RENDER;
++#endif
+     struct stat sbuf;
+     int maj, min, type;
+ 
+@@ -4093,6 +4105,43 @@
+     return device;
+ }
+ 
++#ifdef __APPLE__
++static int drmAnathemaDevice(drmDevicePtr *device)
++{
++    char node[PATH_MAX + 1] = ANDRM_RENDER_NODE;
++    struct anradeon_info info;
++    drmDevicePtr d;
++    char *ptr;
++    int fd, r;
++
++    fd = andrm_open();
++    if (fd < 0)
++        return -errno;
++    r = andrm_info(fd, &info) ? -errno : 0;
++    andrm_close(fd);
++    if (r)
++        return r;
++    d = drmDeviceAlloc(DRM_NODE_RENDER, node, sizeof(drmPciBusInfo), sizeof(drmPciDeviceInfo), &ptr);
++    if (!d)
++        return -ENOMEM;
++    d->bustype = DRM_BUS_PCI;
++    d->businfo.pci = (drmPciBusInfoPtr)ptr;
++    d->businfo.pci->domain = 0;
++    d->businfo.pci->bus = info.bus;
++    d->businfo.pci->dev = info.slot;
++    d->businfo.pci->func = info.func;
++    ptr += sizeof(drmPciBusInfo);
++    d->deviceinfo.pci = (drmPciDeviceInfoPtr)ptr;
++    d->deviceinfo.pci->vendor_id = info.vendor;
++    d->deviceinfo.pci->device_id = info.device;
++    d->deviceinfo.pci->subvendor_id = info.subvendor;
++    d->deviceinfo.pci->subdevice_id = info.subdevice;
++    d->deviceinfo.pci->revision_id = info.revision;
++    *device = d;
++    return 0;
++}
++#endif
++
+ static int drmProcessPciDevice(drmDevicePtr *device,
+                                const char *node, int node_type,
+                                int maj, int min, bool fetch_deviceinfo,
+@@ -4644,6 +4693,12 @@
+  */
+ drm_public int drmGetDeviceFromDevId(dev_t find_rdev, uint32_t flags, drmDevicePtr *device)
+ {
++#ifdef __APPLE__
++    (void)find_rdev;
++    if (device == NULL)
++        return -EINVAL;
++    return drmAnathemaDevice(device);
++#endif
+ #ifdef __OpenBSD__
+     /*
+      * DRI device nodes on OpenBSD are not in their own directory, they reside
+@@ -4798,6 +4853,12 @@
+ {
+     struct stat sbuf;
+ 
++#ifdef __APPLE__
++    if (!andrm_is(fd) || device == NULL)
++        return -EINVAL;
++    return drmAnathemaDevice(device);
++#endif
++
+     if (fd == -1)
+         return -EINVAL;
+ 
+@@ -4852,6 +4913,17 @@
+     if (drm_device_validate_flags(flags))
+         return -EINVAL;
+ 
++#ifdef __APPLE__
++    if (drmAnathemaDevice(&device))
++        return 0;    /* no kext, or its gate is shut: no devices */
++    if (devices == NULL || max_devices < 1) {
++        drmFreeDevice(&device);
++        return devices == NULL ? 1 : 0;
++    }
++    devices[0] = device;
++    return 1;
++#endif
++
+     sysdir = opendir(DRM_DIR_NAME);
+     if (!sysdir)
+         return -errno;
+--- a/libdrm_macros.h
++++ b/libdrm_macros.h
+@@ -45,6 +45,12 @@
+ 
+ #include <sys/mman.h>
+ 
++#ifdef __APPLE__
++#include "andrm.h"
++#  define drm_mmap(addr, length, prot, flags, fd, offset) andrm_mmap(addr, length, prot, flags, fd, offset)
++#  define drm_munmap(addr, length) andrm_munmap(addr, length)
++#else
++
+ #if defined(ANDROID) && !defined(__LP64__)
+ #include <errno.h> /* for EINVAL */
+ 
+@@ -84,4 +90,6 @@
+ }
+ #endif
+ 
++#endif /* !__APPLE__ */
++
+ #endif
+--- a/amdgpu/amdgpu_device.c
++++ b/amdgpu/amdgpu_device.c
+@@ -37,6 +37,14 @@
+ #include <fcntl.h>
+ 
+ #include "xf86drm.h"
++#ifdef __APPLE__
++#include "andrm.h"
++#define AMDGPU_DUP(fd) andrm_dup(fd)
++#define AMDGPU_CLOSE(fd) andrm_close(fd)
++#else
++#define AMDGPU_DUP(fd) fcntl(fd, F_DUPFD_CLOEXEC, 0)
++#define AMDGPU_CLOSE(fd) close(fd)
++#endif
+ #include "amdgpu_drm.h"
+ #include "amdgpu_internal.h"
+ #include "util_math.h"
+@@ -107,9 +115,9 @@
+ 		}
+ 	}
+ 
+-	close(dev->fd);
++	AMDGPU_CLOSE(dev->fd);
+ 	if ((dev->flink_fd >= 0) && (dev->fd != dev->flink_fd))
+-		close(dev->flink_fd);
++		AMDGPU_CLOSE(dev->flink_fd);
+ 
+ 	amdgpu_vamgr_deinit(&dev->va_mgr.vamgr_32);
+ 	amdgpu_vamgr_deinit(&dev->va_mgr.vamgr_low);
+@@ -218,7 +226,7 @@
+ 			return r;
+ 		}
+ 		if ((flag_auth) && (!flag_authexist)) {
+-			dev->flink_fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++			dev->flink_fd = AMDGPU_DUP(fd);
+ 		}
+ 		*major_version = dev->major_version;
+ 		*minor_version = dev->minor_version;
+@@ -252,7 +260,7 @@
+ 		goto cleanup;
+ 	}
+ 
+-	dev->fd = fcntl(fd, F_DUPFD_CLOEXEC, 0);
++	dev->fd = AMDGPU_DUP(fd);
+ 	dev->flink_fd = dev->fd;
+ 	dev->major_version = version->version_major;
+ 	dev->minor_version = version->version_minor;
+@@ -314,7 +322,7 @@
+ 
+ cleanup:
+ 	if (dev->fd >= 0)
+-		close(dev->fd);
++		AMDGPU_CLOSE(dev->fd);
+ 	free(dev);
+ 	pthread_mutex_unlock(&dev_mutex);
+ 	return r;

@@ -13,7 +13,7 @@
 
 #define FB_LOG(fmt, ...) IOLog("AnathemaFB: " fmt "\n", ##__VA_ARGS__)
 
-enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga };
+enum FBKind { kFBNone = 0, kFBBochs, kFBIntelHSW, kFBIntelGen9, kFBVirtio, kFBSvga, kFBAmd };
 
 #include "fbmode.h"
 
@@ -72,6 +72,7 @@ struct FBHW {
 	bool bochsDark;                // woke without the card: what its memory still shows is from before the screen was locked
 	struct AnaPCIBack *bochsBack;  // its config space as it was while the card ran (shared/pci_back.h), may be missing
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
+	void *amd;                     // AMD: the panel (hw_amd.cpp)
 	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
 	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
 };
@@ -145,6 +146,23 @@ void virtioSleep(FBHW *h);
 bool virtioWake(FBHW *h);
 void virtioFree(FBHW *h);
 
+struct AnaScanoutFrame;
+// hw_amd.cpp: the firmware's picture on an AMD laptop's panel, and the display pipe's frames there
+bool amdProbe(FBHW *h);
+bool amdStart(FBHW *h);
+void amdStop(FBHW *h);
+void amdFree(FBHW *h);
+void amdSleep(FBHW *h);
+bool amdWake(FBHW *h);
+bool amdPower(FBHW *h, bool on);          // display sleep and back
+IOMemoryDescriptor *amdFlipMemory(FBHW *h);                        // not retained; null: AnathemaRadeon gave no screens
+IOReturn amdFlipShow(FBHW *h, AnaScanoutFrame *f);
+bool amdFlipDone(FBHW *h, uint64_t seq);
+void amdFlipPush(FBHW *h);                                         // the pipe has copied a frame into amdFlipMemory's
+void amdFlipHome(FBHW *h);
+void amdFlipServer(FBHW *h, bool gpu);                             // WindowServer: the display pipe draws, or software
+uint32_t amdLook(FBHW *h);                                         // called again after so many ms
+
 // hw_intel.cpp
 FBKind intelKind(uint16_t did);
 bool intelProbe(FBHW *h);          // reads what the firmware left running; false = leave it to IONDRV
@@ -165,7 +183,6 @@ bool intelNoMonitor(FBHW *h);           // started without one: what macOS draws
 uint32_t intelLookAgain(FBHW *h);       // ms until the next look at the sockets, 0: the interrupt says when
 bool intelSocketsChanged(FBHW *h);
 // the display pipe's frames, copied into a screen that is not shown and flipped to at the vertical blank (flip.h)
-struct AnaScanoutFrame;
 IOMemoryDescriptor *intelFlipMemory(FBHW *h);                      // not retained; null: no pipe here
 IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool intelFlipDone(FBHW *h, uint64_t seq);
