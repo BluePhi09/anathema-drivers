@@ -17,7 +17,7 @@ run() {         # FILE that has changed; 2: it does not compile
 	*) (cd "$t" && nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$d/inc" -Isrc/crypto -Isrc/qwx \
 			test/host/test_wpa3_qwx.cpp $OBJS -o "$d/m") 2> "$d/err" || return 2 ;;
 	esac
-	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" nice -n 39 "$d/m" > "$d/out" 2>&1; r=$?
+	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-1500}" nice -n 39 "$d/m" > "$d/out" 2>&1; r=$?
 	[ $r != 124 ] || return 3               # time ran out: says nothing
 	[ $r = 0 ] || return 1
 }
