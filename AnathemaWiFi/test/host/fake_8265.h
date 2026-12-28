@@ -337,7 +337,7 @@ private:
 	bool pagingDone = false, scanCfg = false, scanning = false, bound = false;
 	bool phyUp[3] = {}, macUp[4] = {}, sta[16] = {};
 	uint8_t phyChan[3] = {};
-	int boundPhy = 0;
+	int boundPhy = 0; uint32_t quota = 0;   /* without a share of the air no data goes out */
 	size_t phyDbGot = 0;
 	uint32_t teUid = 0, scanUid = 0;
 	/* keys in the card, by key offset */
@@ -855,7 +855,12 @@ private:
 			break;
 		}
 		case TIME_QUOTA:
-			if (want("TIME_QUOTA (with low latency)", len, 64) && r32(d + 4) && !bound) violate("time quota with no binding");
+			if (want(fam7000 ? "TIME_QUOTA (without low latency)" : "TIME_QUOTA (with low latency)", len, fam7000 ? 48 : 64)) {
+				if (r32(d + 4) && !bound) violate("time quota with no binding");
+				if ((r32(d) & 0xff) != boundPhy) violate("time quota for binding %u, not %u", r32(d) & 0xff, boundPhy);
+				for (size_t e = len / 4; e < len; e += len / 4) if (r32(d + e) != 0xffffffff) violate("time quota for a binding 0x%x that does not exist", r32(d + e));
+				quota = r32(d + 4);
+			}
 			break;
 		case TIME_EVENT: {
 			if (!want("TIME_EVENT", len, 36)) break;
@@ -1289,6 +1294,7 @@ private:
 		if (!(bcDwords == 1 ? okD : bcDwords == 0 ? okB : okB || okD)) violate("byte count entry %u for a %u byte frame", got, len);
 		if ((bc >> 12) != s) violate("byte count entry names station %u, TX_CMD station %u", bc >> 12, s);
 		txFrames++;
+		if ((h[0] & 0x0c) == 0x08 && !quota) violate("data frame without a time quota");
 		bool drop = t[17] && !cardEncrypt(t, s, f, hl);    /* GUESS: such a frame does not get on the air */
 		if ((int)TX_CMD != muteCmd) {
 			Bytes r(44, 0);                             /* iwm_tx_resp and the SCD's next index */

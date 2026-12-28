@@ -267,3 +267,32 @@ int IwlGen1Backend::sendScanAbort(bool last)
 		waitEvents(EV_SCAN_DONE, 1000);
 	return kWiFiOK;
 }
+
+/* ---- association ---------------------------------------------------------------------------------------------- */
+
+/* iwm_update_quotas: this firmware is of before the low latency field and wants the shorter entries */
+int IwlGen1Backend::timeQuota7000(bool running)
+{
+	iwl_time_quota_cmd_v1 c;
+	bzero(&c, sizeof c);
+	for (auto &q : c.quotas)
+		q.id_and_color = FW_CTXT_INVALID;
+	c.quotas[0].id_and_color = kPhyId;              /* the binding's id is the PHY context's */
+	c.quotas[0].quota = running ? IWL_MAX_QUOTA : 0;
+	return sendCmd(TIME_QUOTA_CMD, 0, &c, sizeof c);
+}
+
+/* the key for broadcast management frames, in its first layout (struct iwm_mgmt_mcast_key_cmd) */
+int IwlGen1Backend::installMgmtKey7000(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6])
+{
+	iwl_mvm_mgmt_mcast_key_cmd_v1 k;
+	bzero(&k, sizeof k);
+	k.ctrl_flags = STA_KEY_FLG_CCM;
+	memcpy(k.igtk, key, sizeof k.igtk);
+	k.key_id = idx;
+	k.sta_id = kStaId;
+	k.receive_seq_cnt = anx_ccmp_pn_le(ipn);
+	int r = sendCmd(MGMT_MCAST_KEY, 0, &k, sizeof k);
+	anxWipe(&k, sizeof k);
+	return r;
+}

@@ -22,6 +22,15 @@ static const uint8_t kAll[6] = { 255, 255, 255, 255, 255, 255 };
 typedef std::string Bytes;
 static Bytes B(std::initializer_list<int> l) { Bytes s; for (int i : l) s += (char)i; return s; }
 enum Net { kPlain, kOptional, kRequired };
+/* the cards of fake_card.h and one of the 7000 family: frames in two parts, older commands, off without its boot argument */
+static const FakeCard k7260 = { "7260", 0x08b1, 0x144, 0 };
+static std::vector<FakeCard> cardList(const char *only)
+{
+	std::vector<FakeCard> l;
+	for (auto &c : kCards) if (!only || !strcmp(only, c.name)) l.push_back(c);
+	if (!only || !strcmp(only, k7260.name)) l.push_back(k7260);
+	return l;
+}
 enum { kGood = 3 | IWL_RX_MPDU_STATUS_MIC_OK | IWL_RX_MPDU_STATUS_DECRYPTED };
 struct Sent { uint8_t sub; bool marked, sealed; Bytes body; uint64_t at; };     /* marked: the header's bit; sealed: the card encrypts */
 struct Cmd { uint16_t id; Bytes b; };
@@ -32,7 +41,7 @@ struct Ap {
 	FakeClient cl;
 	IOPCIDevice *pci;
 	IwlBackend *b;
-	const bool gen1;
+	const bool old, gen1;                           /* old: the 7000 family */
 	Net net;
 	std::vector<Sent> sent;
 	std::vector<Cmd> cmds;
@@ -50,9 +59,10 @@ struct Ap {
 	Bytes xe, xe3;
 	std::function<bool(uint8_t, const uint8_t *, uint32_t)> first;          /* hears a frame before the access point; true: it was for him */
 
-	Ap(const FakeCard &c, Net n, int sw) : gen1(c.device == 0x2526), net(n)
+	Ap(const FakeCard &c, Net n, int sw) : old(c.device == k7260.device), gen1(old || c.device == 0x2526), net(n)
 	{
 		kitBootArg = sw >= 0 ? swName : nullptr; kitBootVal = (uint32_t)sw;
+		kitBootArgs = old ? "anxwifi_7000=1" : "";
 		srand(1);
 		pci = fakePci(c);
 		it = this;
@@ -62,15 +72,28 @@ struct Ap {
 		b->up = true;
 		b->transInit();
 		if (gen1) ((IwlGen1Backend *)b)->dataQueueOn = true;
-		b->fw.capa[68 / 32] |= 1u << 68 % 32;           /* as every firmware we load */
+		if (!old) b->fw.capa[68 / 32] |= 1u << 68 % 32; /* as every newer firmware we load */
 		memset(pmk, 0x11, 32); memset(igtk[0], 0x41, 16); memset(igtk[1], 0x51, 16);
 		kitOnSleep = [] { it->tick(); };
 	}
 	~Ap() { kitOnSleep = nullptr; b->ctlThread = nullptr; delete b; pci->release(); kitBootArg = nullptr; }
 
 	/* ---- what the card delivers ---- */
+	void rxOld(const Bytes &f, uint32_t status)
+	{       /* the radio's part, then the frame with the status word behind it */
+		uint8_t phy[4 + ANX_RX_PHY_LEN] = {}; phy[0] = REPLY_RX_PHY_CMD; phy[3] = 0x80;
+		phy[4 + 22] = 6; phy[4 + 28] = phy[4 + 29] = 50;
+		uint32_t n = 4 + 4 + (uint32_t)f.size() + 4;
+		std::vector<uint8_t> p(n);
+		p[0] = REPLY_RX_MPDU_CMD; p[3] = 0x80; p[4] = (uint8_t)f.size(); p[5] = (uint8_t)(f.size() >> 8);
+		memcpy(&p[8], f.data(), f.size());
+		if (status & IWL_RX_MPDU_STATUS_DECRYPTED) status |= ANX_RXL_SEC_CCM;
+		memcpy(&p[8 + f.size()], &status, 4);
+		b->wl->closeGate(); b->handlePacket(phy, 4 + ANX_RX_PHY_LEN); b->handlePacket(p.data(), n); b->wl->openGate();
+	}
 	void rx(const Bytes &f, uint32_t status = 3)
 	{
+		if (old) return rxOld(f, status);
 		uint32_t d = b->gen3 ? IWL_RX_DESC_SIZE_V3 : IWL_RX_DESC_SIZE_V1, n = 4 + d + (uint32_t)f.size();
 		uint8_t *p = (uint8_t *)calloc(1, n);
 		p[0] = REPLY_RX_MPDU_CMD; p[3] = 0x80;
@@ -172,14 +195,14 @@ struct Ap {
 		if (id != WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD)) all += body;                 /* (addresses of memory in it) */
 		uint8_t a[24] = { c[0], c[1], c[2], c[3] };
 		uint32_t n = 8;
-		if (id == ADD_STA || id == ADD_STA_KEY) a[4] = 1;
+		if (id == ADD_STA || id == ADD_STA_KEY || id == SCAN_OFFLOAD_ABORT_CMD) a[4] = 1;
 		if (id == WIDE_ID(DATA_PATH_GROUP, SCD_QUEUE_CONFIG_CMD)) { a[4] = 1; a[6] = 1; n = 12; from = 0; }
 		if (id == TIME_EVENT_CMD) n = 4 + sizeof(iwl_time_event_resp);
 		if (id == TXPATH_FLUSH) b->dataRead = b->dataWrite & (kDataQueueSize - 1);
 		if (refuseIgtk && igtkCmd(cmds.back())) a[4] = 7;
 		b->wl->closeGate(); b->handlePacket(a, n); b->wl->openGate();
 		if (id == WIDE_ID(MAC_CONF_GROUP, SESSION_PROTECTION_CMD) || id == TIME_EVENT_CMD) b->post(EV_SESSION_START);
-		if (id == SCAN_ABORT_UMAC) b->post(EV_SCAN_DONE);
+		if (id == SCAN_ABORT_UMAC || id == SCAN_OFFLOAD_ABORT_CMD) b->post(EV_SCAN_DONE);
 	}
 	void frames()
 	{
@@ -305,7 +328,10 @@ static void joins(const FakeCard &c)
 		for (auto &k : a.cmds) {
 			const iwl_sec_key_cmd *n = (const iwl_sec_key_cmd *)k.b.data();
 			const iwl_mvm_mgmt_mcast_key_cmd *o = (const iwl_mvm_mgmt_mcast_key_cmd *)k.b.data();
-			if (k.id == MGMT_MCAST_KEY) igtk += k.b.size() == 52 && o->key_id == 4 && !memcmp(o->igtk, a.igtk[0], 16) && o->receive_seq_cnt == 6 && o->ctrl_flags == STA_KEY_FLG_CCM;
+			const iwl_mvm_mgmt_mcast_key_cmd_v1 *old = (const iwl_mvm_mgmt_mcast_key_cmd_v1 *)k.b.data();
+			if (k.id == MGMT_MCAST_KEY && a.old) igtk += k.b.size() == 68 && old->key_id == 4 && !memcmp(old->igtk, a.igtk[0], 16) && old->receive_seq_cnt == 6 &&
+			    old->ctrl_flags == STA_KEY_FLG_CCM && old->sta_id == kStaId && Bytes((const char *)old->k1, 32) == Bytes(32, 0);
+			else if (k.id == MGMT_MCAST_KEY) igtk += k.b.size() == 52 && o->key_id == 4 && !memcmp(o->igtk, a.igtk[0], 16) && o->receive_seq_cnt == 6 && o->ctrl_flags == STA_KEY_FLG_CCM;
 			else if (Ap::igtkCmd(k)) igtk += n->u.add.key_id == 4 && !memcmp(n->u.add.key, a.igtk[0], 16) && n->u.add.key_flags == 0x62 && n->u.add.rx_seq == 6;
 			else if (k.id == WIDE_ID(DATA_PATH_GROUP, SEC_KEY_CMD)) pair += n->u.add.key_id == 0 && n->u.add.key_flags == 0x22;
 			else if (k.id == ADD_STA_KEY) { uint16_t f; memcpy(&f, k.b.data() + __builtin_offsetof(iwl_mvm_add_sta_key_cmd_v1, key_flags), 2); pair += (f & STA_KEY_MFP) && !(f & STA_KEY_MULTICAST); }
@@ -508,10 +534,10 @@ static void station(const FakeCard &c)
 }
 #endif
 
-int main()
+int main(int argc, char **argv)
 {
 	kitQuiet = !getenv("LOUD");
-	for (auto &c : kCards) {
+	for (auto &c : cardList(argc > 1 ? argv[1] : nullptr)) {
 		card = c.name;
 #ifdef PLAIN_ONLY                                       /* print it, to compare two versions of the driver */
 		for (Net n : { kPlain, kOptional }) { Bytes s = plain(c, n, -1); fwrite(s.data(), 1, s.size(), stderr); }

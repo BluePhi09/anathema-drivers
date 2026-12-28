@@ -90,8 +90,19 @@ struct Card {
 		b->wl->closeGate(); b->interrupt(b->irq, 1); b->wl->openGate();
 	}
 	void idle(int ms) { for (int i = 0; i < ms; i++) IOSleep(1); }
+	int scan() { WiFiScanRequest q; memset(&q, 0, sizeof q); cl.seen.clear(); return b->doScan(q); }
+	int join()
+	{
+		WiFiJoinParams p; memset(&p, 0, sizeof p);
+		memcpy(p.ssid, "anathema", 8); p.ssidLen = 8; p.security = kWiFiSecOpen;
+		return b->doJoin(p);
+	}
 	void rules() { T(hw.violations == 0, "%d rules of the card broken, first: %s", hw.violations, hw.complaints.empty() ? "" : hw.complaints[0].c_str()); }
 };
+
+static int kindNow;                                     /* the joins are done with each of the three */
+#define CARD (kindNow)
+#include "iwl_card_tests.h"
 
 /* off unless it is asked for, by its own boot argument, and it says so; every id is taken when it is on */
 static void optIn()
@@ -326,19 +337,28 @@ static void badNvm()
 	c.rules();
 }
 
-/* a name: that test only, with the driver's log; "list": the names */
+template <void (*F)()> static void each()
+{
+	for (kindNow = 0; kindNow < kKinds; kindNow++) { const int was = bad; F(); if (bad != was) printf("  (with the %s)\n", kinds[kindNow].name); }
+	kindNow = 0;
+}
+
+/* names: those tests only, with the driver's log unless there are several; "list": the names */
 int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "optIn", optIn }, { "dCard", dCard }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
+		{ "join", each<wholeWay> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
+		{ "groupCard", each<groupCard> }, { "groupLeft", each<groupLeft> }, { "groupSoft", each<groupSoft> },
+		{ "msg1Twice", each<msg1Twice> }, { "msg4Lost", each<msg4Lost> }, { "msg3Again", each<msg3Again> }, { "msg3Clear", each<msg3Clear> },
 	};
 	int ran = 0;
-	kitQuiet = argc < 2;
+	kitQuiet = argc != 2;
 	kitBootArgs = "anxwifi_7000=1";
 	for (int k = 0; k < kKinds; k++) makeFile(k);
 	for (auto &t : all) {
 		if (argc > 1 && !strcmp(argv[1], "list")) { puts(t.name); ran++; }
-		else if (argc < 2 || !strcmp(argv[1], t.name)) { t.fn(); ran++; }
+		else if (argc < 2 || std::find_if(argv + 1, argv + argc, [&](char *a) { return !strcmp(a, t.name); }) != argv + argc) { t.fn(); ran++; }
 	}
 	if (argc < 2) printf("test_7260: %s\n", bad ? "FAILED" : "ok");
 	return bad || !ran;

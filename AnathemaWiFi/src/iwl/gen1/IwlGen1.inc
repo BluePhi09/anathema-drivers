@@ -118,6 +118,8 @@ private:
 	unsigned scanChannels(const WiFiScanRequest &q, iwl_scan_channel_cfg_umac_v1 *c);
 	void scanProbe(iwl_scan_probe_req_v1 &preq);
 	int timeQuota(bool running);
+	int timeQuota7000(bool running);
+	int installMgmtKey7000(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6]);
 	bool useAntB() const { return (validTx & 2) && !(f8000 && (validTx & 1)); }  /* 8000: B is Bluetooth's too */
 
 	enum : uint32_t { EV_CHUNK = 1u << 24 };        /* a firmware chunk is in (next to IwlBackend.cpp's EV_*) */
@@ -1608,6 +1610,8 @@ int IwlGen1Backend::installKey(bool pairwise, uint8_t idx, const uint8_t *key, u
 /* iwl_mvm_send_sta_igtk */
 int IwlGen1Backend::installMgmtKey(uint8_t idx, const uint8_t key[16], const uint8_t ipn[6])
 {
+	if (f7000)
+		return installMgmtKey7000(idx, key, ipn);
 	if (!(fw.capa[IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT / 32] & 1u << IWL_UCODE_TLV_CAPA_MULTI_QUEUE_RX_SUPPORT % 32))
 		return kWiFiErrUnsupported;             /* another layout, of older firmware */
 	iwl_mvm_mgmt_mcast_key_cmd k;

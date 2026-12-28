@@ -346,6 +346,15 @@ struct iwl_mvm_mgmt_mcast_key_cmd {
 	uint64_t receive_seq_cnt;
 } IWL_PACKED;
 static_assert(sizeof(struct iwl_mvm_mgmt_mcast_key_cmd) == 52, "mgmt mcast key v2");
+/* version 1, for firmware without it (the 7000 family's): K1 and K2 are the firmware's own business and stay 0 */
+struct iwl_mvm_mgmt_mcast_key_cmd_v1 {
+	uint32_t ctrl_flags;
+	uint8_t igtk[16], k1[16], k2[16];
+	uint32_t key_id;
+	uint32_t sta_id;
+	uint64_t receive_seq_cnt;
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_mvm_mgmt_mcast_key_cmd_v1) == 68, "mgmt mcast key v1");
 
 /* fw/api/time-event.h, version 2 */
 enum { TE_BSS_STA_AGGRESSIVE_ASSOC = 0 };
@@ -607,6 +616,11 @@ struct iwl_time_quota_cmd {
 	struct { uint32_t id_and_color, quota, max_duration, low_latency; } quotas[IWL_MAX_BINDINGS];
 } IWL_PACKED;
 static_assert(sizeof(struct iwl_time_quota_cmd) == 64, "time quota");
+/* ... and without it: the 7000 family's -17 files */
+struct iwl_time_quota_cmd_v1 {
+	struct { uint32_t id_and_color, quota, max_duration; } quotas[IWL_MAX_BINDINGS];
+} IWL_PACKED;
+static_assert(sizeof(struct iwl_time_quota_cmd_v1) == 48, "time quota v1");
 
 /* ---- the 7000 family's scan (iwm_lmac_scan) ---- */
 #define SCAN_OFFLOAD_REQUEST_CMD        0x51

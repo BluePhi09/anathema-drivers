@@ -260,6 +260,8 @@ void IwlGen1Backend::finishMacCtx(iwl_mac_ctx_cmd &m)
 /* iwm_update_quotas: this firmware has no dynamic quota, so the binding's share of the air is told to it */
 int IwlGen1Backend::timeQuota(bool running)
 {
+	if (f7000)
+		return timeQuota7000(running);
 	iwl_time_quota_cmd c;
 	bzero(&c, sizeof c);
 	for (auto &q : c.quotas)

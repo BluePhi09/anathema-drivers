@@ -1,5 +1,6 @@
 #!/bin/bash
-# mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265) taken away at a time; test/host/test_7260 must notice each. From run.sh: OBJS
+# mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265) taken away at a time; test/host/test_7260 must notice each,
+# or test_pmf_drv with its 7260 (tryPmf). From run.sh: OBJS
 cd "$(dirname "$0")/.." || exit 1
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
@@ -7,10 +8,11 @@ sh "$t/test/host/forward.sh" "$d/inc"; INC=$d/inc      # the headers of the copy
 bad=0; n=0
 build() {
 	clang -fsanitize=address,undefined -w -O1 -I"$t/src/iwl" -c "$t/src/iwl/iwl_devices.c" -o "$t/dev.o" &&
-	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_7260.cpp" \
+	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/$PROG.cpp" \
 	    "$t/dev.o" $(tr ' ' '\n' <<< "$OBJS" | grep -v iwl_devices) -o "$t/m"
 }
-run() { ASAN_OPTIONS=detect_leaks=0 timeout 120 "$t/m" > "$t/out" 2>&1; }
+PROG=test_7260 RUN="optIn dCard images badImages held scans stuckScan badNvm"
+run() { ASAN_OPTIONS=detect_leaks=0 timeout 120 "$t/m" $RUN > "$t/out" 2>&1; }
 try() {         # FILE, the text, what it becomes, [which occurrence]
 	local k=${4:-1} rc
 	F=$2 T=$3 K=$k perl -0pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T}; $k = $ENV{K} } $i = -1; while ($k--) { $i = index($_, $f, $i + 1); last if $i < 0 } $i >= 0 or die "not there\n"; substr($_, $i, length $f) = $t' "$1" > "$t/$1" ||
@@ -24,7 +26,8 @@ try() {         # FILE, the text, what it becomes, [which occurrence]
 	fi
 	cp "$1" "$t/$1"
 }
-build && run || { echo "mutants_7000: test_7260 fails without a mutant"; exit 1; }
+whole() { build && run || { echo "mutants_7000: $PROG fails without a mutant: $(grep FAIL "$t/out" | head -1)"; exit 1; }; }
+whole
 I=src/iwl/IwlBackend.cpp G=src/iwl/gen1/IwlGen1.inc E=src/iwl/gen1/IwlGen8000.inc S=src/iwl/gen1/IwlGen7000.inc
 if [ -z "${ONLY:-}" ] || [ "$ONLY" = B ]; then
 try $G '(!PE_parse_boot_argn("anxwifi_7000", &on, sizeof on) || !on)' 'false'
@@ -77,6 +80,19 @@ try $S 'directed ? LMAC_SCAN_CHANNEL_SSID0 : 0' '0'
 try $S 's.max_out_time = s.suspend_time = 120;' ';'
 try $S 'if (last)' 'if (false)'
 try $S $'	if (!f7000)\n		return IwlBackend::sendScanAbort(last);' $'	if (true)\n		return IwlBackend::sendScanAbort(last);'
+fi
+if [ -z "${ONLY:-}" ] || [ "$ONLY" = E ]; then
+RUN="join groupCard"; whole
+try $E $'	if (f7000)\n		return timeQuota7000(running);\n' ''
+try $S 'running ? IWL_MAX_QUOTA : 0' '0'
+try $S $'	for (auto &q : c.quotas)\n		q.id_and_color = FW_CTXT_INVALID;\n' ''
+try $S 'c.quotas[0].id_and_color = kPhyId;' ';'
+PROG=test_pmf_drv RUN=7260; whole
+try $G $'	if (f7000)\n		return installMgmtKey7000(idx, key, ipn);\n' ''
+try $S 'k.ctrl_flags = STA_KEY_FLG_CCM;' ';'
+try $S 'memcpy(k.igtk, key, sizeof k.igtk);' ';'
+try $S 'k.key_id = idx;' ';'
+try $S 'k.receive_seq_cnt = anx_ccmp_pn_le(ipn);' ';'
 fi
 echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
 exit $bad
