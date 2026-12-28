@@ -332,6 +332,8 @@ has_job(struct amdgpu_ring *ring, u32 pasid)
 	return (r);
 }
 
+int xkpi_ended_left, xkpi_ended_hung;
+
 static enum drm_gpu_sched_stat
 job_timedout(struct drm_sched_job *s_job)
 {
@@ -408,6 +410,7 @@ job_timedout(struct drm_sched_job *s_job)
 		ran = ktime_to_ms(ktime_sub(ktime_get(), s_job->s_fence->scheduled.timestamp));
 	t1 = xb_uptime_ns();
 	r = amdgpu_sched_ops.timedout_job(s_job);
+	__sync_fetch_and_add(who == 2 ? &xkpi_ended_left : &xkpi_ended_hung, 1);
 	/* amdgpu says "timeout" to each of these. Most are none: a program was closed with work under way, and only its own work ends */
 	printf("AnathemaRadeon: %s: %s %d%s, begun %lld ms ago, ended by the driver in %llu ms\n", ring->name,
 	    who == 2 ? "work left behind by process" : who == 1 ? "a job that hung, of process" : "a job of nobody known, process", pid,

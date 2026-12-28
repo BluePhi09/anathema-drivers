@@ -35,6 +35,8 @@ int xkpi_struck(int pid, int add);	/* how often this program's jobs hung lately;
 struct xkpi_app *xkpi_app_new(struct amdgpu_fpriv *fpriv, int pid, int system);	/* NULL: refused */
 void xkpi_app_close(struct amdgpu_device *adev, struct xkpi_app *a);	/* ends its jobs; before drm_release */
 void xkpi_app_gone(struct xkpi_app *a);					/* after it */
+extern int xkpi_ended_left, xkpi_ended_hung;	/* xkpi_sched.c: jobs the driver ended, of closed programs and of others */
+extern int xkpi_block_resets;			/* xkpi_block.c */
 /* around every call of a program's: whose thread this is */
 struct xkpi_app_call { struct list_head link; uint64_t thread; struct xkpi_app *app; };
 void xkpi_app_enter(struct xkpi_app_call *c, struct xkpi_app *a);
@@ -49,6 +51,8 @@ int xkpi_is_out(u32 pasid);
 int xkpi_ring_restart(struct amdgpu_ring *ring, u32 pasid);
 int xkpi_block_reset(struct amdgpu_device *adev, struct amdgpu_job *bad, u32 pasid);
 void xkpi_standing(struct amdgpu_ring *ring);
+enum { XKPI_USE = 8 };
+int xkpi_apps_use(uint64_t *v);	/* connections of programs, their bytes, of the system, its bytes, closed ones with buffers left, jobs ended (left behind, hung), resets */
 void xkpi_gate_shut(void);		/* xkpi_gate.c: no new connection, no new work */
 
 #endif
