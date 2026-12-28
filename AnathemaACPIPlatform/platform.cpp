@@ -13,6 +13,7 @@
 extern "C" {
 #include "acpi.h"
 #include "accommon.h"
+#include "gpu_name.h"
 void kprintf(const char *, ...);
 }
 
@@ -309,10 +310,22 @@ static void markBuiltinNetwork(IOPCIDevice *device) {
     kprintf("AnathemaACPI: %s (class %06x) is a built-in network port\n", device->getName(), code);
 }
 
+// What System Information and About This Mac call a graphics card: "model" on its PCI device. No Apple driver matches
+// on it, and one that names its card (AMD's does) writes over it.
+static void nameGraphics(IOPCIDevice *device) {
+    uint32_t id = device->configRead32(kIOPCIConfigVendorID), rev = device->configRead32(kIOPCIConfigRevisionID);
+    if (rev >> 24 != 0x03 || device->getProperty("model")) return;      // display controllers only
+    char name[96];
+    anGPUName(id, id >> 16, rev, name, sizeof(name));
+    if (OSData *d = OSData::withBytes(name, strlen(name) + 1)) { device->setProperty("model", d); d->release(); }
+    kprintf("AnathemaACPI: %s is %s\n", device->getName(), name);
+}
+
 // the kernel asks for every service just before it looks for a driver
 bool AnathemaPlatform::platformAdjustService(IOService *service) {
     IOPCIDevice *device = OSDynamicCast(IOPCIDevice, service);
     if (device) markBuiltinNetwork(device);
+    if (device) nameGraphics(device);
     if (device && device->configRead32(kIOPCIConfigRevisionID) >> 8 == 0x010802 && isStartDrive(device)) {
         uint8_t one = 1;
         if (OSData *d = OSData::withBytes(&one, 1)) { device->setProperty("built-in", d); d->release(); }
