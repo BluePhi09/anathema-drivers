@@ -26,6 +26,11 @@ sub snapshot {
             while (/"(CurrentPowerState|MaxPowerState|ChildProxyPowerState)"=(\d+)/g) {
                 $node->{$1}=$2;
             }
+        } elsif (/"controller-statistics" = \{/) {
+            $node->{io}=$1 if /"kControllerStatIOCount"=(\d+)(?=[,}])/;
+            while (/"kPowerState(On|Off|Suspended)"="(\d+)ms \(\d+%\)"/g) {
+                $node->{lc $1}=$2;
+            }
         } elsif (/"anathema-usb-map-ports" = (\d+)/) {
             $node->{map}=$1;
         }
@@ -103,6 +108,10 @@ sub report {
                 my @linked=grep { exists $power->{$_->{id}} && $power->{$_->{id}}{parent} eq $did } @ports;
                 $line.=sprintf(' driver-power=%s power-parent=%s root-ports=%d linked-ports=%d',
                               state($driver),$edge,scalar @ports,scalar @linked);
+                $line.=' io-count='.($driver->{io}//'?');
+                for my $state (qw(on off suspended)) {
+                    $line.=" $state-ms=".($driver->{$state}//'?');
+                }
                 if ($boot && ($boot->{$bdf}//'') =~ /^max-ports=(\d+) protocols=(\d+)/) {
                     my ($max,$protocols)=($1,$2);
                     $line.=' observation=loader-ports-only' if $max && $max<255 && $protocols && !@ports;

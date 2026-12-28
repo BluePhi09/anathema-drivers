@@ -26,3 +26,7 @@ a transient mismatch.
   can also occur on functioning controllers. Compare the final BIOS and OS
   ownership bits and look for loader-ports-only before investigating why
   the driver has no port children. The log predates the final reset.
+- Compare two samples of the controller's cumulative on, off and suspended
+  times. A rising off counter with a flat on counter distinguishes time
+  spent off from time spent suspended. Missing counters appear as `?`.
+  These values do not measure USB-C voltage or identify a connected device.

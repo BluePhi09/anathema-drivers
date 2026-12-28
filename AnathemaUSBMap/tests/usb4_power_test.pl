@@ -20,7 +20,9 @@ my $s=<<'SERVICE';
   | "IOPowerManagement" = {"ChildProxyPowerState"=2,"CurrentPowerState"=0,"MaxPowerState"=3}
   +-o host <class AppleASMediaUSBXHCI, id 0xb, active>
     | "IOPowerManagement" = {"CurrentPowerState"=0,"MaxPowerState"=3}
+    | "controller-statistics" = {"kControllerStatIOCount"=0,"kControllerStatPowerStateTime"={"kPowerStateOff"="8000ms (80%)","kPowerStateOn"="2000ms (20%)","kPowerStateSuspended"="0ms (0%)"}}
 +-o other <class AppleUSBXHCIPCI, id 0xc, active>
+  | "controller-statistics" = {"kControllerStatIOCount"=123}
   +-o extra <class AppleUSB30XHCIPort, id 0xd, active>
     | "USB Serial Number" = "private"
 +-o pci@0 <class IOPCIDevice, id 0xe, active>
@@ -37,6 +39,10 @@ my $p=<<'POWER';
         +-o port <class AppleUSB30XHCIPort, id 0xf, active>
 POWER
 my $r=check($s,$p);
+die $r unless $r =~ /io-count=0 on-ms=2000 off-ms=8000 suspended-ms=0/;
+my $missing=$s;
+$missing =~ s/^.*"controller-statistics".*\n//mg;
+die unless check($missing,$p) =~ /io-count=\? on-ms=\? off-ms=\? suspended-ms=\?/;
 die $r unless $r =~ /73:00.0 1b21:2426 xHCI pci-power=0\/3 proxy=2 .*power-parent=matched root-ports=0 linked-ports=0/;
 die $r unless $r =~ /74:00.0 1b21:2425 USB4 pci-power=\?\/\? proxy=\? in-power-plane=no children=0/;
 die $r if $r =~ /private/;
