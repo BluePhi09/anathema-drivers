@@ -17,4 +17,4 @@ radeon_stop(kmod_info_t *ki, void *data)
 	return KERN_SUCCESS;
 }
 
-__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(net.summyt.anathema.radeon, "0.1.1", radeon_start, radeon_stop)
+__attribute__((visibility("default"))) KMOD_EXPLICIT_DECL(net.summyt.anathema.radeon, "0.1.2", radeon_start, radeon_stop)
