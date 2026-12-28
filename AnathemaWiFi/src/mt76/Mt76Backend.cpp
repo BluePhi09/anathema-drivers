@@ -352,6 +352,8 @@ public:
 	enum { kGtkAlone, kGtkSame, kGtkGoOn, kGtkBeside };     /* startGroupNumbers */
 	bool gtkBeside = false;                 /* older group keys may be in the chip too: a frame counts by its number only */
 	uint8_t gtkGiven = 0, gtkOpen = 0;      /* bit per number: a key was given since the join; its frames are taken */
+	uint8_t gtkNew = 0;                     /* the number of a key put in beside others until the chip has named it, else 0 */
+	uint64_t gtkFrom = 0;                   /* where that key's numbers start */
 	uint8_t gtk[16] = {};
 	bool gtkIn = false;                     /* the chip took it */
 	bool gtkSeen = false, gtkOdd = false;   /* what the chip calls this key was logged */
@@ -2465,16 +2467,22 @@ bool Mt76Backend::numbersLost(const struct anx_ccmp_replay *r, bool group, int c
 
 /* Is this group frame new? With one group key in the chip (startGroupKey) its counter is the right one also when the chip
  * does not say which key it used: 0 is never a group key's number. With an older one beside it, only the number tells them
- * apart, and a frame without one is dropped. A chip that names a key it was not given is not believed either. */
+ * apart, and a frame without one is dropped. A chip that names a key it was not given is not believed either.
+ * One that calls all keys alike is not known as such before the new key's own number comes. Until then a frame under an older
+ * number may be the new key's, so it has to lie above that key's start too. Nothing good is lost: a start above 0 means that
+ * the access point had changed over to the new key before it gave it to us, and what it sent under the old one came earlier. */
 bool Mt76Backend::groupFresh(int keyId, int ctr, uint64_t pn)
 {
 	keyId &= 3;
 	IOSimpleLockLock(pnLock);
 	int idx = gtkIdx;
 	bool known = gtkBeside ? keyId && (gtkOpen >> keyId & 1) : idx >= 0 && (keyId == idx || !keyId);
-	bool fresh = known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
-	bool lost = known && numbersLost(&rxGtk[gtkBeside ? keyId : idx], true, ctr, pn, fresh);
+	bool low = gtkNew && keyId != gtkNew && pn <= gtkFrom;
+	bool fresh = !low && known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn);
+	bool lost = !low && known && numbersLost(&rxGtk[gtkBeside ? keyId : idx], true, ctr, pn, fresh);
 	bool odd = !keyId || (gtkBeside ? !(gtkGiven >> keyId & 1) : keyId != idx);
+	if (fresh && keyId == gtkNew)
+		gtkNew = 0;
 	if (idx >= 0 && odd)
 		gtkSays = kGtkStrict;                   /* until the next join */
 	else if (fresh && keyId == idx && gtkSays == kGtkSilent)
@@ -3016,6 +3024,8 @@ IOReturn Mt76Backend::startGroupNumbers(OSObject *self, void *idx, void *key, vo
 	anx_ccmp_replay_reset(&b->rxGtk[i], from);
 	b->gtkIdx = i;
 	b->gtkBeside = beside;
+	if (!beside)
+		b->gtkNew = 0;
 	b->gtkGiven |= 1 << i;
 	b->gtkOpen = (beside ? b->gtkOpen : 0) | 1 << i;
 	memcpy(b->gtk, key, sizeof b->gtk);
@@ -3048,6 +3058,8 @@ bool Mt76Backend::startGroupKey(uint8_t idx, const uint8_t *key, const uint8_t *
 		gtkBeside = true;
 		gtkOpen &= ~(1 << idx);
 		gtkGiven |= 1 << idx;
+		gtkNew = idx;                   /* from now on: the chip may use it before it answers */
+		gtkFrom = start;
 	}
 	IOSimpleLockUnlock(pnLock);
 	if (*beside)
@@ -3365,7 +3377,7 @@ int Mt76Backend::joinOnce(const WiFiJoinParams &p)
 	gtkIdx = -1;
 	gtkSays = kGtkSilent;
 	gtkBeside = false;
-	gtkGiven = gtkOpen = 0;
+	gtkGiven = gtkOpen = gtkNew = 0;
 	bzero(gtk, sizeof gtk);
 	IOSimpleLockUnlock(pnLock);
 	if (own) {

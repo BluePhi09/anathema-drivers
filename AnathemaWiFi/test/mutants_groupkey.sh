@@ -47,7 +47,12 @@ try 'after a refused key the old one stays again' $'\t\tgtkSays = kGtkStrict;\n\
 try 'a new number goes on with the old numbers' $'if (!beside)\n\t\tfor (auto &g' $'if (false)\n\t\tfor (auto &g'
 try 'the last numbers of the old key are lost' $'if (!beside)\n\t\tfor (auto &g' $'if (true)\n\t\tfor (auto &g'
 try 'the new join remembers the chip'\''s words' $'\tgtkSays = kGtkSilent;\n\tgtkBeside = false;' $'\tgtkBeside = false;'
-try 'the last network'\''s keys count until the first of the new one' $'\tgtkBeside = false;\n\tgtkGiven = gtkOpen = 0;' 'gtkGiven = 0;'
-try 'the new join remembers the numbers' 'gtkGiven = gtkOpen = 0;' 'gtkOpen = 0;'
+try 'the last network'\''s keys count until the first of the new one' $'\tgtkBeside = false;\n\tgtkGiven = gtkOpen = gtkNew = 0;' 'gtkGiven = gtkNew = 0;'
+try 'the new join remembers the numbers' 'gtkGiven = gtkOpen = gtkNew = 0;' 'gtkOpen = gtkNew = 0;'
+low='bool low = gtkNew && keyId != gtkNew && pn <= gtkFrom;'
+try 'the new key'\''s start counts for its own number only' "$low" 'bool low = false;'
+try 'the start itself is above the start' "$low" "${low/<=/<}"
+try 'the old key'\''s frames wait for ever' $'\tif (fresh && keyId == gtkNew)\n\t\tgtkNew = 0;\n' ''
+try 'the start counts only once the chip has answered' $'\t\tgtkNew = idx; ' $'\t\tif (0) gtkNew = idx; '
 [ $bad = 0 ] && echo "mutants_groupkey: $n of $n caught"
 exit $bad

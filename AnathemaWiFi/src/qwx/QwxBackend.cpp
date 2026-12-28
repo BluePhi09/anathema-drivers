@@ -760,7 +760,8 @@ int qwx_os_firmware(const char *name, const uint8_t **data, size_t *len)
 }
 
 /* LEN bytes of physical memory; CALL gets them (mapped only for that time) */
-extern "C++" template <typename F> static bool withPhysical(uint64_t pa, uint32_t len, F call)
+extern "C++" {
+template <typename F> static bool withPhysical(uint64_t pa, uint32_t len, F call)
 {
 	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(pa, len, kIODirectionIn | kIOMemoryMapperNone, nullptr);
 	IOMemoryMap *mm = md ? md->map(kIOMapReadOnly) : nullptr;
@@ -770,6 +771,7 @@ extern "C++" template <typename F> static bool withPhysical(uint64_t pa, uint32_
 	OSSafeReleaseNULL(mm);
 	OSSafeReleaseNULL(md);
 	return ok;
+}
 }
 
 /* the firmware's SMBIOS tables, where the EFI configuration table (which the loader puts in the device tree) says */

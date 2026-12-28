@@ -88,7 +88,11 @@ static void uio_addiov(uio_t u, uint8_t *p, uint32_t n) { u->p = p; n = u->n >= 
 static uint32_t asked; static uint32_t uio_resid(uio_t u) { return asked - u->n; }
 static void uio_free(uio_t u) { delete u; }
 static int VNOP_READ(vnode_t, uio_t u, int, vfs_context_t) { asked = u->n ? u->n : 1; return 0; }
-extern "C" { const char anx_fw_dir[] = "/fw/"; const anx_fw_pin anx_fw_pins[] = {[0 ... 129] = {"x.bin", 1, {}}, [130] = {"a.bin", 9000, {}}, [131] = {nullptr, 0, {}}};  /* place 130: one word of bits is not enough */
+#define X13 X, X, X, X, X, X, X, X, X, X, X, X, X
+#define X {"x.bin", 1, {}}
+extern "C" { const char anx_fw_dir[] = "/fw/"; const anx_fw_pin anx_fw_pins[] = {X13, X13, X13, X13, X13, X13, X13, X13, X13, X13, {"a.bin", 9000, {}}, {nullptr, 0, {}}};  /* place 130: one word of bits is not enough */
+static_assert(sizeof anx_fw_pins / sizeof *anx_fw_pins == 132, "a.bin is not at place 130");
+#undef X
 int anx_fw_pin_index(const char *n) { return strcmp(n, "a.bin") ? -1 : 130; } int anx_fw_check(int, const uint8_t *, size_t) { return 0; } }
 #define KERNEL
 class IOService;
