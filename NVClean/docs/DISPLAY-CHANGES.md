@@ -110,6 +110,10 @@ training, the GSP's suspend and return, the saving of video memory, or S3 on thi
 
 ## Another monitor while macOS runs (written 28 December 2026)
 
+macOS learns of the new list only some seconds after the swap, longer when a second swap falls into the first one's fade. Until then it asks about the
+numbers of the monitor before, and WindowServer aborts over a refusal (CoreDisplay, MPRebuildDevice). So the driver keeps every number with its size
+and timing and goes on answering questions about it (`modes_past`); it is not in the list any more, and choosing it is refused.
+
 What `next_mode` in src/nvos/kms.c does; tested with tools/swapsim.c and, in macOS, on made-up monitors (`nvc_mock=1 nvc_mock_swap=1`), on no real card yet.
 
 - The memory for the picture is 4K large from the start (3840x2160, 32 MB), whatever is plugged in, and macOS is told all of it at once: it asks only once.
