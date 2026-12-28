@@ -132,10 +132,11 @@ RUN=storm; whole
 try $E 'if (count > 0 && irqOn &&' 'if (f7000 && count > 0 && irqOn &&'
 try $E 'return f8000 && anaStormTick(' 'return f7000 && anaStormTick('
 try $E '		anaStormOver(&b->storm, b->pci, nullptr);' ''
-RUN=ringFull; whole
-try $I '			rxHandle();
-			if (closed)' '			if (closed)'
-try $E 'return f8000 ? rd(CSR_INT) & intMask : IwlBackend::causesWait();' 'return false;'
+RUN=ringFull; whole         # (the timer looks at the causes and at the ring, either is enough here: only without both it is deaf)
+try $I '			interrupt(nullptr, 0);
+			irqCount = n;                   /* (it counts the card'"'"'s own) */
+		} else {
+			rxHandle();' '		} else {'
 fi
 echo "mutants_7000: $n, $([ $bad = 0 ] && echo all caught || echo NOT ALL CAUGHT)"
 exit $bad
