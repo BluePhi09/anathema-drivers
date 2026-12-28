@@ -175,6 +175,47 @@ int main(int argc, char **)
 		if (s == 40) continue;
 		hgtSleep(r.h.get()); r.s.wildIn = 1; const uint64_t t0 = r.s.t; r.s.wildUntil = ~0ull; const int e = hgtWake(r.h.get()); CHECK(e == HGT_ELOST && r.h->lost && r.s.t - t0 < 8000000000ull);
 	}
+	// The same whole-chip silence for the one who HAS the engine, on a desktop mostly WindowServer: what it hands over then never arrives, and that isn't its fault. It lives, its work comes afterwards, and so do the others'
+	for (uint32_t kind : {1u, 2u}) for (uint32_t ms : {30u, 700u, 3500u, 8000u, 15000u, 40000u}) for (int who = 0; who < 3; who++) {      // who: 0 its next job, 1 somebody else's, 2 both
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q; const bool over = ms > 20000;
+		Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+		cb.store(0x10800, 1); cb.go(&q); r.run(); ca.store(0x10800, 1); ca.go(&q); r.run();
+		r.s.wildKind = kind; r.s.wildAll = true; r.s.wildIn = 1; const uint64_t t0 = r.s.t; r.s.wildUntil = t0 + ms * 1000000ull;
+		if (who != 1) { ca.store(0x10800, 2); CHECK(!ca.go(&q)); }
+		if (who) { cb.store(0x10800, 2); CHECK(!cb.go(&q)); }
+		r.run(); const uint64_t took = (r.s.t - t0) / 1000000;
+		const bool fine = !a->dead && !b->dead && !r.h->st.hangs && (who == 1 || ca.p()[512] == 2) && (!who || cb.p()[512] == 2);
+		if (v || (!over && !fine)) printf("  silent for %u ms, kind %u, who %d: %s after %lu ms, dead %d %d, hangs %llu, says %u %u\n", ms, kind, who, r.h->lost ? "given up" : "goes on", took, a->dead, b->dead, (unsigned long long)r.h->st.hangs, ca.p()[512], cb.p()[512]);
+		CHECK(over ? r.h->lost && took < 23000 : !r.h->lost && fine && took <= ms + 1100);
+		CHECK(!r.s.violations);
+		if (over) continue;
+		ca.store(0x10800, 3); CHECK(!ca.go(&q)); r.run(); CHECK(ca.p()[512] == 3 && !a->dead);
+	}
+	for (uint32_t kind : {1u, 2u}) for (uint32_t ms : {0u, 2000u, 8000u}) {       // a job that never ends is stopped all the same, the silence doesn't count, and whoever waited goes on
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q; Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+		ca.put({MI(OP_BATCH_START, 0) | MI_BATCH_PPGTT, 0x10000}); ca.go(&q); const uint64_t t0 = r.s.t; hgtPump(r.h.get()); cb.store(0x10800, 2); cb.go(&q);
+		if (ms) { r.s.wildKind = kind; r.s.wildAll = true; r.s.wildIn = 1; r.s.wildFrom = t0 + 1000000000ull; r.s.wildUntil = r.s.wildFrom + ms * 1000000ull; }
+		r.run(); const uint64_t took = (r.s.t - t0) / 1000000;
+		if (v) printf("  endless, silent for %u ms: over after %lu ms, dead %d %d\n", ms, took, a->dead, b->dead);
+		CHECK(a->dead && !b->dead && cb.p()[512] == 2 && r.h->st.hangs == 1 && took >= 2900 + ms && took < 3500 + ms && !r.h->lost && !r.s.violations);
+	}
+	{   // silences of 0 to 4 s at any moment between two programs that take turns, one more program opened in the middle of some
+		Rig r(v); HgtSpace *a = open(r), *b = open(r); uint64_t q, seed = getenv("SEED") ? atoi(getenv("SEED")) : 26; uint32_t wrong = 0, dead = 0, gone = 0, i = 1;
+		auto rnd = [&](uint32_t n) { seed = seed * 6364136223846793005ull + 1442695040888963407ull; return (uint32_t)(seed >> 33) % n; };
+		Buf ca(r, a, 0x10000, 1), cb(r, b, 0x10000, 1);
+		r.s.wildAll = true;
+		for (; i <= 400 && !r.h->lost && !dead; i++) {
+			r.s.wildKind = 1 + rnd(2); r.s.wildIn = 0;
+			if (rnd(2)) { r.s.wildFrom = r.s.t + rnd(2) * rnd(400000); r.s.wildUntil = r.s.wildFrom + (rnd(3) ? rnd(3000000) : rnd(4000) * 1000000ull); r.s.wildIn = 1; gone++; }
+			if (rnd(3)) { ca.store(0x10800, i); if (ca.go(&q)) dead++; } else ca.p()[512] = i;
+			for (uint32_t k = rnd(4); k--;) { hgtPump(r.h.get()); r.s.t += rnd(200000); }
+			cb.store(0x10800, ~i); if (cb.go(&q)) dead++;
+			if (!rnd(8)) { HgtSpace *c = open(r); { Buf cc(r, c, 0x10000, 1); cc.store(0x10800, i); if (cc.go(&q)) dead++; r.run(); dead += c->dead; wrong += cc.p()[512] != i; } while (!hgtClose(r.h.get(), c)) { hgtPump(r.h.get()); r.s.t += 50000; } }
+			r.run(); dead += a->dead + b->dead; wrong += ca.p()[512] != i || cb.p()[512] != ~i;
+		}
+		if (v || dead || wrong) printf("  silences at any moment: %u in %u rounds, dead %u, wrong %u, hangs %llu, resets %llu\n", gone, i - 1, dead, wrong, (unsigned long long)r.h->st.hangs, (unsigned long long)r.h->st.resets);
+		CHECK(!r.h->lost && !dead && !wrong && !r.s.violations);
+	}
 	{   // a chip whose engine doesn't wake up, whose main clock is off, or that isn't there: given up without touching the engine
 		for (int k = 0; k < 4; k++) {
 			Sim s; HgtOps o = s.ops(); std::unique_ptr<Hgt> h{new Hgt()};

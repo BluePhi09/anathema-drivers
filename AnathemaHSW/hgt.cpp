@@ -60,7 +60,8 @@ uint32_t steady(Hgt *h, uint32_t r)
 }
 void rmw(Hgt *h, uint32_t r, uint32_t clr, uint32_t set) { wr(h, r, (steady(h, r) & ~clr) | set); }
 void ggtt(Hgt *h, uint32_t page, uint32_t e) { wr(h, GSM + page * 4, e); }
-void ggttFlush(Hgt *h) { rd(h, GSM + (HGT_GGTT_END - 1) * 4); wr(h, GFX_FLSH_CNTL, 1); rd(h, GFX_FLSH_CNTL); }  // the chip forgets the entries it has read
+// The last entry is always the same: if it isn't there, the chip is silent and hasn't got what was just written either
+void ggttFlush(Hgt *h) { if (rd(h, GSM + (HGT_GGTT_END - 1) * 4) != hswPTE(h->scratch.bus[0])) h->unbound = true; wr(h, GFX_FLSH_CNTL, 1); rd(h, GFX_FLSH_CNTL); }  // the chip forgets the entries it has read
 uint32_t ppDir(const HgtSpace *s) { return s->pdPage * 4 << 10; }
 void barrier() { __asm__ volatile("mfence" ::: "memory"); }
 
@@ -192,7 +193,7 @@ bool startEngine(Hgt *h, HgtSpace *s)
 	h->tail = h->ringDone = 0;
 	if (!until(h, RING_HEAD, ~0u, 0, 200) || !until(h, RING_TAIL, ~0u, 0, 200)) return false;
 	wr(h, RING_CTL, (RING_BYTES - 4096) | RING_VALID);
-	if (!until(h, RING_CTL, RING_VALID, RING_VALID, 5000)) return false;
+	if (!until(h, RING_CTL, RING_VALID, RING_VALID, 5000)) { h->silences++; return false; }       // no client can do that: it wasn't heard
 	wr(h, RING_MI_MODE, mDis(STOP_RING));
 	rd(h, RING_MI_MODE);
 	return true;
@@ -309,7 +310,7 @@ bool lose(Hgt *h, bool down = false)                    // down: it has been res
 
 // Everybody's work waits meanwhile and goes on afterwards, but for the client that had the engine. One that doesn't come back at once is asked again for HGT_BACK_MS: whoever gives it up
 // here takes WindowServer's device away, and what was a hiccup costs the user the session. While the PC starts, goes to sleep or wakes nobody can wait so long: HGT_BACK_POWER_MS. rested: with the engine stopped again, in nobody's space
-bool leave(Hgt *h);
+bool leave(Hgt *h, bool patient = true);
 bool reset(Hgt *h, bool rested = false)
 {
 	static const uint32_t pauseMs[] = {1, 5, 20, 100, 400, 900, 1000};
@@ -324,7 +325,7 @@ bool reset(Hgt *h, bool rested = false)
 			stopEngine(h);
 			answers = down = resetEngine(h);
 			if (answers) ((volatile uint32_t *)h->hws.cpu)[HGT_HWS_CRUMB] = h->crumb;
-			if (answers && forcewake(h, true) && !(down = false) && bringUp(h) && (!rested || leave(h))) {
+			if (answers && forcewake(h, true) && !(down = false) && bringUp(h) && (!rested || leave(h, false))) {
 				if (i) LOG(h, "reset: the engine is back at try %u, after %llu ms", i + 1, (unsigned long long)((h->ops.now(h->ops.ctx) - since) / 1000000));
 				if (rested) h->cur = nullptr;
 				return true;
@@ -337,6 +338,56 @@ bool reset(Hgt *h, bool rested = false)
 			return lose(h, down);
 		}
 		h->ops.delay(h->ops.ctx, pause * 1000);
+	}
+}
+
+// ---- a chip that doesn't answer for a while
+// Every register then reads zeros or ones, and what is written is gone. The engine itself goes on with what it has, but the next job handed over never reaches it. That isn't the fault of
+// whoever has the engine, on a desktop mostly WindowServer: stopped like a program whose job never ends, it took the session along (HD 4600, 8 s of silence during a drag, 2026-12-27)
+
+bool silent(Hgt *h) { for (int i = 0; i < 2; i++) { const uint32_t c = rd(h, LCPLL_CTL); if (c != ~0u && c & LCPLL_LOCK) return false; } return true; }     // its main clock's register answers whatever the engine does
+
+void rebind(Hgt *h);
+void answers(Hgt *h, uint64_t since)                    // again
+{
+	LOG(h, "the chip answers again after %llu ms", (unsigned long long)((h->ops.now(h->ops.ctx) - since) / 1000000));
+	forcewake(h, true);
+}
+
+bool tooLong(Hgt *h, uint64_t since)
+{
+	const uint64_t t = h->ops.now(h->ops.ctx) - since;
+	if (t <= (h->power ? HGT_BACK_POWER_MS : HGT_BACK_MS) * 1000000ull) return false;
+	LOG(h, "the chip hasn't answered for %llu ms: given up", (unsigned long long)(t / 1000000));
+	return h->lost = h->stuck = true;
+}
+
+bool hear(Hgt *h)                                       // waits until it answers. False: given up
+{
+	if (h->lost) return false;
+	if (!silent(h)) return true;
+	const uint64_t since = h->ops.now(h->ops.ctx);
+	h->silences++;
+	LOG(h, "the chip doesn't answer");
+	do { if (tooLong(h, since)) return false; h->ops.delay(h->ops.ctx, 1000); } while (silent(h));
+	answers(h, since);
+	return true;
+}
+
+void settle(Hgt *h) { if (h->unbound && hear(h)) { LOG(h, "entries of the address table got lost: written again"); rebind(h); } }        // entries that got lost are written again before anything uses them
+
+// Is what was last put on the ring unknown to the chip? No client can write these two registers
+bool unknown(Hgt *h) { return (steady(h, RING_TAIL) ^ h->tail) & HEAD_ADDR || steady(h, RING_MI_MODE) & STOP_RING; }
+void sendAgain(Hgt *h) { h->silences++; wr(h, RING_MI_MODE, mDis(STOP_RING)); wr(h, RING_TAIL, h->tail); }
+
+bool came(Hgt *h, uint32_t us, bool patient = true)     // the last crumb. patient: also over a silence
+{
+	for (int i = 0;; i++) {
+		if (waitCrumb(h, h->crumb, us)) return true;
+		if (!patient || i == 3) return false;
+		const uint32_t n = h->silences;
+		if (!hear(h) || (n == h->silences && !unknown(h))) return false;
+		if (unknown(h)) sendAgain(h);
 	}
 }
 
@@ -466,7 +517,7 @@ void part(Hgt *h, int i) { uint64_t t = h->ops.now(h->ops.ctx); h->st.partNs[i] 
 
 // Leaves the current client: its registers go into its image while its own directory is loaded (a register image can hold
 // the directory's address: saved later it would hold the next client's), then the engine stops with the ring disabled.
-bool leave(Hgt *h)
+bool leave(Hgt *h, bool patient)
 {
 	Out o = begin(h, JOB_DW);
 	flush(o);
@@ -475,9 +526,13 @@ bool leave(Hgt *h)
 	invalidate(o);
 	crumb(o, ++h->crumb);
 	end(h, o);
-	bool ended = waitCrumb(h, h->crumb, 50000) && ringEmpty(h);
+	bool ended = came(h, 50000, patient) && (ringEmpty(h) || (patient && hear(h) && ringEmpty(h)));
 	part(h, 0);
-	ended = stopEngine(h) && ended;
+	if (!stopEngine(h)) {                                   // not even told to: nobody heard it
+		const bool told = steady(h, RING_MI_MODE) & STOP_RING && !(steady(h, RING_CTL) & RING_VALID);
+		if (!told) h->silences++;
+		if (told || !patient || !hear(h) || !stopEngine(h)) ended = false;
+	}
 	// A shader may have asked for a thread that hasn't started: then no thread is there for the clearing to miss, and it would start in the next client's time. One bit tells: on the HD 4600
 	// it said "busy" in all of 1.28 million readings between and during the links of a relay, half of them with no thread at all, and "at rest" in all of a resting engine (relaybits, 2026-12-23)
 	if (!(rd(h, RING_INSTDONE) & INSTDONE_SPAWNER)) {
@@ -510,6 +565,7 @@ bool clearEU(Hgt *h, uint32_t tries)
 			h->euPde = h->euVa >> 22;
 			ggtt(h, k->pdPage + h->euPde, hswPDE(k->pt[h->euPde].bus[0]));
 			ggttFlush(h);
+			settle(h);
 		}
 		hgtMap(h, k, h->euVa, h->eu.bus, EU_PAGES);
 		__builtin_memset(h->eu.cpu, 0, EU_PAGES * 4096);
@@ -528,7 +584,7 @@ bool clearEU(Hgt *h, uint32_t tries)
 		invalidate(o);
 		crumb(o, ++h->crumb);
 		end(h, o);
-		bool ended = waitCrumb(h, h->crumb, 100000) && ringEmpty(h);
+		bool ended = came(h, 100000) && ringEmpty(h);
 		part(h, 3);
 		if (!ended || !stopEngine(h)) {
 			seen = hgtClearSeen((const volatile uint32_t *)h->eu.cpu, h->mark);
@@ -561,18 +617,28 @@ bool enter(Hgt *h, HgtSpace *s)
 {
 	uint64_t t = h->ops.now(h->ops.ctx);
 	HgtProgram *pays = s->idx || !h->cur ? s->prog : h->cur->prog;       // to the kernel's own space: for the one who had it, which wants to unmap something
+	settle(h);                                              // else its image and tables would be looked for in memory that may be somebody else's by now
+	if (h->lost) return false;
 	h->partAt = t;
 	h->waitNs = 0;                                          // others have waited for the one who had it until now
+	const uint32_t n = h->silences;
+	auto quiet = [h, n] { return n != h->silences || silent(h); };        // then nobody is to blame
 	if (h->cur && !leave(h)) {
+		if (h->lost) return false;
 		LOG(h, "client %u: the engine didn't come to rest (head %x tail %x ipehr %x)", h->cur->idx, rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
-		if (h->cur->idx) { h->cur->dead = true; h->cur->hangs++; blame(h, h->cur->prog ? h->cur->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
+		if (h->cur->idx && !quiet()) { h->cur->dead = true; h->cur->hangs++; blame(h, h->cur->prog ? h->cur->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
 		if (!reset(h, true)) return false;
 	}
 	h->cur = nullptr;
 	if (s->idx && h->residue && h->residue != s && !h->keepResidue && !clearEU(h, 1)) {  // once more after a reset, then nobody gets the engine
-		if (h->residue != HGT_NOBODY) { LOG(h, "client %u (program %u) left something running", h->residue->idx, h->residue->owner.pid); h->residue->dead = true; h->residue->hangs++; blame(h, h->residue->prog ? h->residue->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
+		if (h->lost) return false;
+		if (h->residue != HGT_NOBODY && !quiet()) { LOG(h, "client %u (program %u) left something running", h->residue->idx, h->residue->owner.pid); h->residue->dead = true; h->residue->hangs++; blame(h, h->residue->prog ? h->residue->prog->user : nullptr, h->ops.now(h->ops.ctx) - t); }
 		if (!reset(h, true)) return false;
-		if (!clearEU(h, 4)) return lose(h);
+		for (uint32_t m = h->silences, i = 0; !clearEU(h, 4); m = h->silences) {
+			if (h->lost) return false;
+			if ((m == h->silences && !silent(h)) || i++ == 3) return lose(h);
+			if (!reset(h, true)) return false;
+		}
 		h->cur = nullptr;
 	}
 	if (s->idx) h->residue = s;
@@ -595,14 +661,16 @@ bool enter(Hgt *h, HgtSpace *s)
 	end(h, o);
 	h->cur = s;
 	// Nothing of the client runs before the chip has said that it uses the client's own directory
-	if (!waitCrumb(h, h->crumb, 50000) || stored(h, HGT_HWS_DIR) != ppDir(s)) {
+	if (!came(h, 50000) || stored(h, HGT_HWS_DIR) != ppDir(s)) {
+		if (h->lost) return false;
 		// The ring itself has read it, after the restore of the client's registers, on an engine that was stopped when the directory was written
 		LOG(h, "client %u: directory %x instead of %x, head %x tail %x ipehr %x", s->idx, hws(h, HGT_HWS_DIR), ppDir(s), rd(h, RING_HEAD), h->tail, rd(h, RING_IPEHR));
 		wrongDir(h, s);
 		h->st.badDir++;
-		if (h->twice == s) s->dead = true;                  // its image is as it was, and it has done nothing wrong: once more, from a reset
-		h->twice = s;
-		if (reset(h) && !s->idx) lose(h);
+		const bool nobody = quiet();
+		if (h->twice == s && !nobody) s->dead = true;       // its image is as it was, and it has done nothing wrong: once more, from a reset
+		if (!nobody) h->twice = s;
+		if (reset(h) && !s->idx && !nobody) lose(h);
 		return false;
 	}
 	h->twice = nullptr;
@@ -742,6 +810,7 @@ void putOut(Hgt *h, HgtSpace *s)
 	for (uint32_t i = h->done; i != h->put; i++) if (at(h, i).s == s) finish(h, at(h, i));
 	h->done = h->issued;
 	h->partDone = h->partPut;
+	h->silentNs = 0; h->again = 0;
 	reset(h);
 }
 
@@ -804,6 +873,20 @@ void bindSpace(Hgt *h, HgtSpace *s)                         // its register imag
 {
 	bind(h, s->ctxGGTT, &s->ctx);
 	for (uint32_t k = 0; k < 512; k++) ggtt(h, s->pdPage + k, hswPDE(s->pt[k].cpu ? s->pt[k].bus[0] : s->scratchPT.bus[0]));
+}
+
+void rebind(Hgt *h)                                         // all that changes while the driver runs
+{
+	for (uint32_t i = 0; i < HGT_COPY_PAGES / 256; i++) if (h->chunk[i].cpu) bind(h, h->border + P_COPY + i * 256, &h->chunk[i]);
+	const uint32_t none = hswPTE(h->scratch.bus[0]);
+	for (uint32_t i = 0; i < HGT_SPACES; i++) {
+		HgtSpace &s = h->space[i];
+		if (s.ctx.cpu && s.scratchPT.cpu) { bindSpace(h, &s); continue; }       // also one that is just being opened
+		for (uint32_t k = 0; k < 512; k++) ggtt(h, h->border + P_PD + i * 512 + k, none);
+		for (uint32_t k = 0; k < HGT_CTX_PAGES; k++) ggtt(h, h->border + P_CTX + i * 32 + k, none);
+	}
+	h->unbound = false;
+	ggttFlush(h);
 }
 
 // The engine stopped and reset, without an address of ours and at its lowest clock
@@ -957,8 +1040,7 @@ int hgtWake(Hgt *h)
 	h->up = true;
 	if (!ok) { LOG(h, "after the sleep: no answer (clock %x)", clk); h->lost = true; hgtPump(h); return HGT_ELOST; }
 	for (uint32_t p = h->border + HGT_GUARD; p < HGT_GGTT_END; p++) ggtt(h, p, hswPTE(h->scratch.bus[0]));
-	for (uint32_t i = 0; i < HGT_COPY_PAGES / 256; i++) if (h->chunk[i].cpu) bind(h, h->border + P_COPY + i * 256, &h->chunk[i]);
-	for (HgtSpace &s : h->space) if (s.open) bindSpace(h, &s);
+	rebind(h);
 	swizzleOff(h);
 	if (!h->residue) h->residue = HGT_NOBODY;               // what the units hold after it is anybody's guess
 	if (!reset(h)) { hgtPump(h); return HGT_ELOST; }
@@ -993,6 +1075,36 @@ uint32_t hgtNextLook(const Hgt *h, uint64_t now, bool irqs)
 	return h->issued != h->put || now - h->issueNs < 1000000 ? 100 : 1000;
 }
 
+// Something has been on the ring for a while. True: it isn't the client's fault that nothing comes of it. The chip is silent, or it never got to know of it and has now been told again. A job that ran on
+// meanwhile doesn't pay for the silence
+static bool unheard(Hgt *h)
+{
+	const uint64_t t = h->ops.now(h->ops.ctx);
+	if (!h->silentNs && t - (h->startNs > h->issueNs ? h->startNs : h->issueNs) < HGT_ASK_NS) return false;
+	if (silent(h)) {
+		if (!h->silentNs) { h->silentNs = t; h->silences++; LOG(h, "client %u: the chip doesn't answer", h->cur ? h->cur->idx : 0); }
+		tooLong(h, h->silentNs);
+		return true;
+	}
+	if (h->silentNs) {
+		const uint64_t lasted = t - h->silentNs;
+		answers(h, h->silentNs);
+		h->startNs += lasted; h->issueNs += lasted;
+		if (h->waitNs) h->waitNs += lasted;
+		if (h->startNs > t) h->startNs = t;
+		if (h->issueNs > t) h->issueNs = t;
+		if (h->waitNs > t) h->waitNs = t;
+		h->silentNs = 0;
+	}
+	if (h->again == 3 || !unknown(h)) return false;
+	LOG(h, "client %u: the chip doesn't know of its job (tail %x, not %x): told again", h->cur ? h->cur->idx : 0, rd(h, RING_TAIL), h->tail);
+	h->again++;
+	sendAgain(h);
+	h->startNs = h->issueNs = t;
+	if (h->waitNs) h->waitNs = t;
+	return true;
+}
+
 static void retire(Hgt *h)
 {
 	while (onRing(h) && passed(h, partAt(h, h->partDone).crumb)) {
@@ -1001,6 +1113,7 @@ static void retire(Hgt *h)
 		HgtJob &j = *p.j;
 		h->ringDone = p.ringEnd;
 		h->partDone++;
+		h->silentNs = 0; h->again = 0;
 		const uint64_t t = h->ops.now(h->ops.ctx), took = t - h->startNs;
 		// longer than anybody could know, and others lost time to it
 		if (h->waitNs && j.s && j.s->prog && took > expected(h, j.s->prog, t)) { const uint64_t from = h->startNs > h->waitNs ? h->startNs : h->waitNs; if (t - from > HGT_USUAL_NS) blame(h, j.s->prog->user, t - from); }
@@ -1025,6 +1138,7 @@ static void retire(Hgt *h)
 		else h->issued--;                                   // waits again
 	}
 	if (h->done != h->issued) {
+		if (onRing(h) && unheard(h)) return;
 		const uint64_t t = h->ops.now(h->ops.ctx);
 		if (!othersWait(h)) h->waitNs = 0; else if (!h->waitNs) h->waitNs = t;
 		const bool gone = h->cur && h->cur->leaving;
@@ -1041,7 +1155,12 @@ void hgtPump(Hgt *h)
 {
 	if (!h->up || h->slept) return;
 	retire(h);
-	while (!h->lost) {
+	bool deaf = false;
+	if (h->unbound && h->put != h->issued) {
+		deaf = onRing(h) && silent(h);                      // `retire` waits for it
+		if (!deaf) settle(h);
+	}
+	while (!h->lost && !deaf) {
 		HgtJob *next = choose(h);
 		if (!next) break;
 		HgtJob &j = *next;

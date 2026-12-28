@@ -32,6 +32,8 @@ Every client has its own page directory, scratch page and register image. One cl
 ## Known gaps
 - An odd answer of a register decides nothing: it counts when it comes twice in a row, and none is written back. An engine that doesn't come back from a reset is asked again for 20 s while
   everybody's work waits (5 s while the PC starts, goes to sleep or wakes); only then it is given up. WindowServer must come back well before macOS's own watch ends it. Before (2026-12-26, real chip): 18 odd reads in 6 s, the engine given up, WindowServer without its device, the desktop stood still. `hgt_test`, "odd reads".
+- A chip that is silent for a while (every register reads zeros or ones, what is written is lost) costs nobody anything: the time doesn't count for the job on the ring, what never arrived is sent once more, and so are
+  lost entries of the address table. After 20 s it is given up. Not covered: a chip that has forgotten its state meanwhile; then the client that had the engine is stopped as before.
 - Once in 14 million changes of client the chip named the new directory with bit 0 set (2026-12-23, cause unknown). Nothing runs then: the engine is reset and the client tries once more.
 - The engine's clock stays at its fastest non-turbo step while the driver runs, also when idle.
 - Interrupts come only through AnathemaFB when it sets modes (`anfb=33`); else the worker looks every millisecond, and every 0.1 ms while jobs wait for the engine.
