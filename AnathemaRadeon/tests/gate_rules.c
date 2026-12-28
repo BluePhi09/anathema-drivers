@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: MIT */
-/* host test of xkpi_gate.h: clang -o gate_rules gate_rules.c && ./gate_rules */
+/* host test of xkpi_gate.h: clang -pthread -o gate_rules gate_rules.c && ./gate_rules */
+#include <pthread.h>
 #include <stdio.h>
 #include <string.h>
 #include "../xkpi_gate.h"
@@ -7,6 +8,50 @@
 #define CMD(nr) (0xc0000000u | 'd' << 8 | (nr))
 static int bad;
 #define T(c) do { if (!(c)) { printf("FAILED %s:%d %s\n", __FILE__, __LINE__, #c); bad++; } } while (0)
+
+/* four threads fail in ways of their own at the same moment, table after table: at most 32 are noted, each once */
+enum { TABLES = 20000, THREADS = 4 };
+static struct { struct xkg_seen t; unsigned int behind[16]; } seen[TABLES];
+static unsigned int firsts[TABLES], gate;
+
+static void *
+fail(void *arg)
+{
+	unsigned int me = (unsigned int)(size_t)arg, i, k;
+
+	for (i = 0; i < TABLES; i++) {
+		__atomic_add_fetch(&gate, 1, __ATOMIC_ACQ_REL);
+		while (__atomic_load_n(&gate, __ATOMIC_ACQUIRE) < (i + 1) * THREADS)
+			;
+		for (k = 0; k < 40; k++)
+			if (xkg_first(&seen[i].t, 1 + me * 100 + k, -22))
+				__atomic_add_fetch(&firsts[i], 1, __ATOMIC_RELAXED);
+	}
+	return (NULL);
+}
+
+static void
+first_test(void)
+{
+	pthread_t th[THREADS];
+	unsigned int i, k, over = 0;
+
+	for (i = 0; i < THREADS; i++)
+		pthread_create(&th[i], NULL, fail, (void *)(size_t)i);
+	for (i = 0; i < THREADS; i++)
+		pthread_join(th[i], NULL);
+	for (i = 0; i < TABLES; i++) {
+		for (k = 0; k < 16 && seen[i].behind[k] == 0; k++)
+			;
+		over += k < 16 || seen[i].t.n > 32 || firsts[i] != seen[i].t.n;
+	}
+	printf("gate rules: %u of %u tables of failures are wrong\n", over, TABLES);
+	T(over == 0);
+	memset(&seen[0], 0, sizeof(seen[0]));
+	T(xkg_first(&seen[0].t, 1, -22) && !xkg_first(&seen[0].t, 1, -22) && xkg_first(&seen[0].t, 1, -12) && xkg_first(&seen[0].t, 2, -22));
+	seen[0].t.n = 33;	/* a count that is wrong writes nothing either */
+	T(!xkg_first(&seen[0].t, 3, -22) && seen[0].behind[0] == 0 && seen[0].t.n == 33);
+}
 
 int
 main(void)
@@ -63,6 +108,7 @@ main(void)
 	d[3] = 1;
 	T(xkg_check(CMD(0x40), d, 32, now, slice) && d[3] == (1 | XKG_ALWAYS_VALID) && !xkg_check(CMD(0x40), d, 24, now, slice));
 	T(xkg_ib_ok(0x1000, 0xfffff * 4u) && !xkg_ib_ok(0x1000, 0x100000 * 4u) && !xkg_ib_ok(0x1002, 16) && !xkg_ib_ok(0x1000, 18));
+	first_test();
 	printf("gate rules: %s\n", bad ? "FAILED" : "ok");
 	return (bad != 0);
 }

@@ -18,7 +18,7 @@ SAN="-fsanitize=address,undefined -fno-sanitize-recover=all -g"
 echo "== rules of single files"
 cd "$T"
 for t in screens_test gate_rules smu_rules; do
-  $CC -Wall -Werror $SAN -I"$R" -o "$out/$t" $t.c
+  $CC -Wall -Werror $SAN -pthread -I"$R" -o "$out/$t" $t.c
   "$out/$t"
 done
 for t in test_edp_aux test_radeon_bl; do
