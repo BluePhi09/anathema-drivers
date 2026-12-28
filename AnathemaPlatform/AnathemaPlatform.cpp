@@ -737,8 +737,10 @@ OSDefineMetaClassAndStructors(AnathemaButtons, AnathemaPolled)
 // "brightness" parameter: here the panel's _BCL/_BCM/_BQC. It also makes the "dsyp" one (the display's power: off, dimmed,
 // on): without it IOGraphics takes brightness for that, on a scale of 255, and the panel wakes up at a quarter.
 //
-// 27's own brightness slider does not get here: its corebrightnessd keeps the value to itself on this machine, and
-// nothing in the registry changes. So a brightness key moves the panel here as well as the slider there.
+// The slider (and macOS's own answer to a brightness key) comes in two steps, seen in 26C62: corebrightnessd asks with
+// "brightness-probe" = the slider's place, reads "linear-brightness-probe" = the light that would be, and only then sets
+// "linear-brightness" to that. Without an answer it sets nothing and the panel stays. Our two scales are the same one: the
+// firmware's levels are steps for the eye already. A question must not move the panel.
 enum { kBrightnessRange = 1024, kBrightnessStep = kBrightnessRange / 16 };
 
 class AnathemaBacklight : public IODisplayParameterHandler {
@@ -749,6 +751,8 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     uint64_t levels[103];       // [0] and [1] are the defaults on AC and on battery
     size_t count;
     uint32_t value;             // 0..kBrightnessRange, as last set or read
+    uint32_t asked;             // the last "brightness-probe"
+    bool macSets;               // macOS sets the light itself: a key is only passed on
     uint32_t power;             // kIODisplayPowerState...
 
     void range(uint64_t *min, uint64_t *max) {
@@ -767,7 +771,12 @@ class AnathemaBacklight : public IODisplayParameterHandler {
         range(&min, &max);
         uint32_t shown = power == kIODisplayPowerStateOff ? 0 : power == kIODisplayPowerStateMinUsable ? value / 2 : value;
         uint64_t want = min + ((max - min) * shown + kBrightnessRange / 2) / kBrightnessRange;
+        // the lowest level is a dark panel on many laptops: while the display is on nothing under 4 % of the highest
+        uint64_t least = max;
+        for (size_t i = 2; i < count; i++) if (levels[i] * 25 >= max && levels[i] < least) least = levels[i];
+        if (power != kIODisplayPowerStateOff) best = max;
         for (size_t i = 2; i < count; i++) {
+            if (power != kIODisplayPowerStateOff && levels[i] < least) continue;
             uint64_t a = levels[i] > want ? levels[i] - want : want - levels[i];
             uint64_t b = best > want ? best - want : want - best;
             if (a < b) best = levels[i];
@@ -785,24 +794,30 @@ class AnathemaBacklight : public IODisplayParameterHandler {
         value = (uint32_t)(((now - min) * kBrightnessRange + (max - min) / 2) / (max - min));
         setProperty("AnathemaBrightness", now, 32);
     }
-    const OSSymbol *brightnessKey, *powerKey;
+    const OSSymbol *brightnessKey, *powerKey, *linearKey, *askKey, *answerKey;
     void publish() {
         if (!display) return;
         OSDictionary *old = OSDynamicCast(OSDictionary, display->getProperty(kIODisplayParametersKey));
         OSDictionary *all = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(2);
         if (!all) return;
-        all->removeObject(brightnessKey);       // a copy of the dictionary still shares what is in it
-        IODisplay::addParameter(all, brightnessKey, 0, kBrightnessRange);
-        IODisplay::setParameter(all, brightnessKey, value);
+        const struct { const OSSymbol *key; uint32_t now; } ours[] = {
+            {brightnessKey, value}, {linearKey, value}, {askKey, asked}, {answerKey, asked} };
+        for (auto &o : ours) {
+            all->removeObject(o.key);           // a copy of the dictionary still shares what is in it
+            IODisplay::addParameter(all, o.key, 0, kBrightnessRange);
+            IODisplay::setParameter(all, o.key, o.now);
+        }
         IODisplay::addParameter(all, powerKey, kIODisplayPowerStateOff, kIODisplayPowerStateOn);
         IODisplay::setParameter(all, powerKey, power);
         display->setProperty(kIODisplayParametersKey, all);
         all->release();
     }
     void step(int by, uint8_t pressed) {
-        int v = (int)value + by;
-        set(v < 0 ? 0 : (uint32_t)v);
-        publish();
+        if (!display || !macSets || !keys) {
+            int v = (int)value + by;
+            set(v < 0 ? 0 : (uint32_t)v);
+            publish();
+        }
         if (keys) keys->press(pressed);
     }
     static IOReturn notified(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t) {
@@ -818,9 +833,13 @@ class AnathemaBacklight : public IODisplayParameterHandler {
 
 public:
     bool startPanel(IOService *provider, IOACPIPlatformDevice *panel) {
+        output = panel;         // the caller's reference is ours now, also if this fails
         brightnessKey = OSSymbol::withCString(kIODisplayBrightnessKey);
         powerKey = OSSymbol::withCString(kIODisplayPowerStateKey);
-        output = panel;         // the caller's reference is ours now
+        linearKey = OSSymbol::withCString(kIODisplayLinearBrightnessKey);
+        askKey = OSSymbol::withCString(kIODisplayBrightnessProbeKey);
+        answerKey = OSSymbol::withCString(kIODisplayLinearBrightnessProbeKey);
+        if (!brightnessKey || !powerKey || !linearKey || !askKey || !answerKey) return false;
         count = numbers(output, "_BCL", levels, 103);
         if (count < 4 || !start(provider)) return false;
         value = kBrightnessRange;
@@ -835,6 +854,7 @@ public:
         }
         power = kIODisplayPowerStateOn;
         read();
+        asked = value;
         keys = AnathemaHotKeys::publish(this);
         output->registerInterest(gIOGeneralInterest, notified, this);
         IOLog("AnathemaBacklight: %zu levels, now %u/%u\n", count - 2, value, kBrightnessRange);
@@ -844,10 +864,13 @@ public:
     void free() override {
         OSSafeReleaseNULL(brightnessKey);
         OSSafeReleaseNULL(powerKey);
+        OSSafeReleaseNULL(linearKey);
+        OSSafeReleaseNULL(askKey);
+        OSSafeReleaseNULL(answerKey);
         OSSafeReleaseNULL(output);
         IODisplayParameterHandler::free();
     }
-    bool setDisplay(IODisplay *d) override { display = d; return true; }
+    bool setDisplay(IODisplay *d) override { display = d; if (!d) macSets = false; return true; }
     // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
@@ -859,8 +882,11 @@ public:
     }
     bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 v) override {
         if (name == powerKey) { power = v; apply(); return true; }
-        if (name != brightnessKey) return false;
+        if (name == askKey) { asked = v > kBrightnessRange ? kBrightnessRange : v; publish(); return true; }
+        if (name != brightnessKey && name != linearKey) return false;
+        if (name == linearKey) macSets = true;
         set(v);
+        publish();
         return true;
     }
     bool doDataSet(const OSSymbol *, OSData *) override { return false; }
