@@ -538,8 +538,10 @@ int xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amd
 int
 xkpi_gpu_lost(struct amdgpu_device *adev, struct amdgpu_job *job, struct amdgpu_reset_context *ctx)
 {
+	const u32 ring = to_amdgpu_ring(job->base.sched)->idx;	/* asked now: after the reset the scheduler runs again, and may free the job */
+
 	if (!READ_ONCE(lost) && xkpi_block_reset(adev, job, guilty) == 0) {
-		set_bit(to_amdgpu_ring(job->base.sched)->idx, &stopped);	/* the scheduler runs again, and may have freed the job by now */
+		set_bit(ring, &stopped);
 		return (0);
 	}
 	xkpi_end(adev, "the graphics part of the Radeon hung and could not be freed");
