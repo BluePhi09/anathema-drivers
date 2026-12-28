@@ -133,6 +133,24 @@ static void noMessages()
 	c.rules();
 }
 
+/* the 7000 family is told "associated" together with the time of a beacon; an access point without any is joined all the same */
+static void beaconFirst(bool any)
+{
+	what = any ? "the first beacon comes after the association" : "no beacon ever comes";
+	Locked c CARD; if (!c.on()) { T(false, "no start"); return; }
+	static void (*was)(); was = kitOnSleep; static bool beacons; beacons = any; c.bcnAt = 0;
+	kitOnSleep = [] {
+		auto *c = static_cast<Locked *>(Card::it());
+		if (beacons && c->hw.wpaAp) { if (!c->bcnAt) c->bcnAt = kitNs + 90000000; else if (kitNs >= c->bcnAt) { c->bcnAt = kitNs + 102400000; c->hw.beacon(*c->hw.wpaAp, false); } }
+		was(); };
+	int r = c.join2(); kitOnSleep = was;
+	T(r == kWiFiOK && c.b->linkState == kLinkUp, "join %d", r);
+	T(c.hw.macAssocs > 0, "the card never heard \"associated\"");
+	T(any ? c.hw.noClock == 0 : c.hw.noClock > 0, "%d of %d without a beacon's time", c.hw.noClock, c.hw.macAssocs);
+	c.rules();
+}
+static void beaconFirst() { beaconFirst(true); beaconFirst(false); }
+
 static void locked(const char *name, bool keepMic)
 {
 	what = name;

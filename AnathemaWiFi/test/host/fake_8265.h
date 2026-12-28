@@ -105,6 +105,7 @@ struct Fake8265 {
 	size_t aliveLen = 68;                   /* ALIVE notice, version 1: 44 bytes, 2: 64, 3: 68; else: a form nobody knows */
 	uint32_t aliveStatus = f8265reg::ALIVE_OK;
 	bool scdRegister = true;                /* the scheduler's memory is in its register as well as in ALIVE */
+	int macAssocs = 0, noClock = 0;         /* MAC contexts that say "associated", and those without the time of a beacon */
 	bool associated = false;                /* scans have to go back to the access point's channel in between */
 	bool noScanEnd = false, lateScanEnd = false, deafScan = false;  /* a stopped scan: no notice, or a late one; a scan that never ends */
 	uint32_t scanOut = 0; bool scanPassive = false; std::string scanSsid; std::vector<uint8_t> scanned; uint8_t scanChans = 0;     /* the last scan as asked for */
@@ -845,6 +846,7 @@ private:
 			if (i >= 4) { violate("MAC context %u", i); break; }
 			action("MAC context", r32(d + 4), macUp[i]);
 			if (r32(d + 4) != 3 && memcmp(d + 16, mac, 6)) violate("MAC context has not the card's address");
+			if (r32(d + 4) != 3 && r32(d + 100)) { macAssocs++; if (!r32(d + 104) || !r32(d + 140)) noClock++; }
 			break;
 		}
 		case BINDING: {

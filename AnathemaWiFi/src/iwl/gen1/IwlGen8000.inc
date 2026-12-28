@@ -287,6 +287,16 @@ int IwlGen1Backend::timeQuota(bool running)
 /* iwm_run: after the station and the MAC context know of the association */
 void IwlGen1Backend::setAssociated()
 {
+	/* "associated" goes to the firmware with the time of a beacon (iwm_mac_ctxt_cmd_fill_sta always has one). A join
+	 * can be over before the access point's first beacon: two intervals of patience, the session is still ours */
+	for (int ms = 0; f7000 && ms < 250 && !fwDead && !quitting; ms += 5) {
+		IOLockLock(evLock);
+		bool clock = (bcnSeen && bssNow.hasTim) || (events & (EV_DEAUTH | EV_FW_ERROR));
+		IOLockUnlock(evLock);
+		if (clock)
+			break;
+		IOSleep(5);
+	}
 	IwlBackend::setAssociated();
 	if (!f8000)
 		return;
