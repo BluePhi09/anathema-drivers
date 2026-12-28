@@ -303,10 +303,12 @@ static void frames(bool cardOpens)
 	{ unsigned n = AP.count(0xd0); AP.ours(0xd0, q); run(100); const Ap::Sent *s = AP.last(0xd0);
 	  T(AP.count(0xd0) == n + 1 && s->open && s->body == B({ 8, 1, 0x34, 0x12 }), "its question: %u answers", AP.count(0xd0) - n);
 	  n = AP.count(0xd0); AP.clear(0xd0, q); run(100); T(AP.count(0xd0) == n, "a question in clear is answered"); lives("a question in clear"); }
+#ifndef CARD_ANSWERS_BLOCK_ACK
 	/* block ack: asked for under the key it is agreed to under the key, in clear not at all */
 	{ const Bytes ba = B({ 3, 0, 9, 2, 0x10, 0, 0, 0x10, 0 }); unsigned n = AP.count(0xd0); AP.clear(0xd0, ba); run(100); T(AP.count(0xd0) == n, "block ack asked for in clear is answered");
 	  AP.ours(0xd0, ba); run(100); const Ap::Sent *s = AP.last(0xd0);
 	  T(AP.count(0xd0) > n && s->open && s->body.size() >= 9 && s->body[0] == 3 && s->body[1] == 1 && s->body[2] == 9, "block ack: %u answers", AP.count(0xd0) - n); }
+#endif
 	/* an old farewell again */
 	{ up(); Bytes f = AP.sealed(0xd0, B({ 8, 1, 9, 9 }), ++AP.pn, cardOpens); AP.to(f, cardOpens); f = AP.sealed(0xc0, kBye7, AP.pn, cardOpens); AP.to(f, cardOpens); run(100); lives("an old packet number"); }
 	AP.ours(0xa0, kBye7); run(100); T(!joined() && CL.downs == 1 && CL.reason == 7, "a real disassociation: reason %d", CL.reason); clean();
@@ -373,6 +375,10 @@ static void allWpa3()
 		fails("a wrong password", h, 0, kWiFiErrAuth, "wrong horse"); fails("tokens without end", h, kTokens, 76);
 		nonsense(h);
 	}
-	mixed(); agreed(); frames(true); frames(false); refused();
+	mixed(); agreed(); frames(true);
+#ifndef CARD_OPENS_ALL
+	frames(false);
+#endif
+	refused();
 	what = "";
 }

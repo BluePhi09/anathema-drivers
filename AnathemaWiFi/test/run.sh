@@ -114,11 +114,14 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_sae_drv"
 OBJS=$O INC=$t/rekey bash test/mutants_sae.sh
 # the MediaTek driver's own source on the same stand-in: frames whose report got lost, at a new key and on leaving
 O=
-for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,sae}.c src/mt76/{mt76_fw,mt76_air}.c; do
+for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c src/crypto/ccmp.c src/mt76/{mt76_fw,mt76_air}.c; do
 	clang $CF -Isrc/crypto -Isrc/mt76 -c $f -o "$t/rekey/mt-$(basename $f).o"; O="$O $t/rekey/mt-$(basename $f).o"; done
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_lost.cpp $O -o "$t/test_lost"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost"
 OBJS=$O INC=$t/rekey bash test/mutants_lost.sh
+# WPA3 and protected management frames in it
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_wpa3_mt76.cpp $O -o "$t/test_wpa3_mt76"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_wpa3_mt76"
 # the machine stands still for seconds while the link is up: it stays, and an access point that is gone is still noticed
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/mt76 test/host/test_stall.cpp $O -o "$t/test_stall"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_stall"
