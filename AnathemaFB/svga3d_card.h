@@ -1,6 +1,6 @@
 // VMware's 3D card as the kext drives it: start and end, the queue of command buffers, the tables of a context, what a program (a
 // connection) has, and giving memory back only when the card can't use it any more. No kernel code: svga3d_card_test.cpp plays the card.
-// One lock for all of it; nobody naps or waits for the card with it. Every wait counts naps without news from the card, so none is endless.
+// One lock for all of it; nobody naps or waits for the card with it. Every wait counts the ms without news from the card, so none is endless.
 // The words of the contract: INTERFACE.md of the job. Commands and structures: VMware's headers in svga_include.
 // SPDX-License-Identifier: MIT
 #pragma once
@@ -17,7 +17,7 @@ struct S3Mem { void *h, *va; uint64_t bytes; };
 //   void lock(), unlock(); bool tryLock(); void bigLock(), bigUnlock()
 //   void nap(round)                                                   short at first, a millisecond later
 //   bool reset()                                                      the card off and on again: true when it surely let go of all memory
-//   uint64_t seconds(); void barrier(); void say(format, ...)
+//   uint64_t ms(); uint64_t seconds(); void barrier(); void say(format, ...)
 enum { S3_BUFFERS = SVGA_CB_MAX_QUEUED_PER_CONTEXT, S3_CHUNK = 32768, S3_ROOM = S3_CHUNK - 8, S3_MOBS = 65536, S3_UNDER_WAY = 64, S3_CONTEXT = 4,
        S3_CONNECTIONS = 256, S3_CONNECTIONS_EACH = 32 };
 
@@ -258,14 +258,17 @@ template <class Os> struct S3Card {
 	}
 	void tick() { uint32_t i; if (start(&i)) finish(i, 0, SVGA3D_INVALID_ID, nullptr); }   // a fence alone
 	// without the lock
-	void nap(uint32_t round)
+	uint32_t nap(uint32_t round)                         // the ms it took
 	{
+		const uint64_t from = os.ms();
 		os.nap(round);
+		const uint32_t took = s3Spent(from, os.ms());
 		os.lock();
 		poll();
 		// all done, but the last fence never came (a ring set up anew at that moment): ask once more
-		if (!lost && done != sent && !queued && ++stalls % 500 == 0) tick();
+		if (!lost && done != sent && !queued && (stalls += took) >= 500) { stalls = 0; tick(); }
 		os.unlock();
+		return took;
 	}
 
 	// ---- giving back
@@ -322,10 +325,12 @@ template <class Os> struct S3Card {
 	// ---- start and end
 	bool waitDevice()
 	{
-		for (uint32_t i = 0; i < S3_END_NAPS; i++) {
+		for (uint32_t i = 0, still = 0; still < S3_END_MS; i++) {
 			const uint32_t st = (uint32_t)((SVGACBHeader *)device.va)->status;
 			if (st != SVGA_CB_STATUS_NONE) return st == SVGA_CB_STATUS_COMPLETED;
+			const uint64_t from = os.ms();
 			os.nap(i);
+			still += s3Spent(from, os.ms());
 		}
 		return false;
 	}
@@ -383,12 +388,12 @@ template <class Os> struct S3Card {
 		uint64_t done() { c.os.lock(); c.poll(); const uint64_t d = c.done; c.os.unlock(); return d; }
 		bool refused(uint64_t n) { c.os.lock(); const bool r = c.wasRefused(n); c.os.unlock(); return r; }
 		bool gone() { return __atomic_load_n(&c.lost, __ATOMIC_RELAXED); }
-		void nap() { c.nap(naps++); }
+		uint32_t nap() { return c.nap(naps++); }
 	};
-	S3Result settle(uint64_t number, uint32_t naps = S3_END_NAPS)
+	S3Result settle(uint64_t number, uint32_t ms = S3_END_MS)
 	{
 		Look l{*this};
-		const S3Result r = s3Wait(l, number, naps);
+		const S3Result r = s3Wait(l, number, ms);
 		if (r == S3_LOST) silent();
 		return r;
 	}
@@ -402,13 +407,15 @@ template <class Os> struct S3Card {
 		const bool was = headers.va != nullptr;
 		os.unlock();
 		if (!was) return;
-		for (uint32_t i = 0;; i++) {                     // calls end by themselves: each one's wait does
+		for (uint32_t i = 0, still = 0;; i++) {          // calls end by themselves: each one's wait does
 			os.lock();
 			const uint32_t n = calls;
-			if (n && i == S3_END_NAPS) isLost("calls still wait");
+			if (n && still >= S3_END_MS) isLost("calls still wait");
 			os.unlock();
 			if (!n) break;
+			const uint64_t from = os.ms();
 			os.nap(i);
+			still += s3Spent(from, os.ms());
 		}
 		// what closed programs left, then the tables, then the queue
 		const uint32_t bad = refusedAt;
@@ -527,7 +534,7 @@ template <class Os> struct S3Make {
 	uint64_t done() { typename S3Card<Os>::Look l{c}; return l.done(); }
 	bool refused(uint64_t n) { typename S3Card<Os>::Look l{c}; return l.refused(n); }
 	bool gone() { return __atomic_load_n(&c.lost, __ATOMIC_RELAXED); }
-	void nap() { c.nap(naps++); }
+	uint32_t nap() { return c.nap(naps++); }
 	void strand(uint64_t) {}                             // keep() below puts the thing where the reset finds it
 };
 
@@ -710,15 +717,15 @@ template <class Os> struct S3Conn {
 	{
 		uint64_t n = 0;
 		S3Make<Os> m{c, account, nullptr};
-		for (uint32_t i = 0;; i++) {
+		for (uint32_t still = 0;;) {
 			c.os.lock();
 			const bool ok = c.one(cmd, body, &n);
 			c.os.unlock();
 			if (ok) break;
-			if (m.gone() || i >= S3_WAIT_NAPS) { c.silent(); return S3_LOST; }
-			m.nap();
+			if (m.gone() || still >= S3_WAIT_MS) { c.silent(); return S3_LOST; }
+			still += m.nap();
 		}
-		return c.settle(n, S3_WAIT_NAPS);
+		return c.settle(n, S3_WAIT_MS);
 	}
 	void endContext(S3Context *x)                        // lock held. The context first, then what it used
 	{
@@ -845,13 +852,13 @@ template <class Os> struct S3Conn {
 			if (!parts) parts = 1;                           // empty, or a length the check will refuse
 			c.os.lock();
 			uint64_t was = c.done;
-			for (uint32_t i = 0; c.frees < parts || last - reached() >= S3_UNDER_WAY; i++) {
-				if (c.done != was) { was = c.done; i = 0; }
+			for (uint32_t still = 0; c.frees < parts || last - reached() >= S3_UNDER_WAY;) {
+				if (c.done != was) { was = c.done; still = 0; }
 				const bool gone = isLost();
 				c.os.unlock();
 				if (gone) { *why = S3_LOST; return OTHER; }
-				if (i >= S3_WAIT_NAPS) return BUSY;
-				m.nap();
+				if (still >= S3_WAIT_MS) return BUSY;
+				still += m.nap();
 				c.os.lock();
 			}
 			if (isLost()) { c.os.unlock(); *why = S3_LOST; return OTHER; }
@@ -893,9 +900,9 @@ template <class Os> struct S3Conn {
 			if (d >= n && !gone) return S3_OK;
 			if (gone) return S3_LOST;
 			if (d != was) { was = d; still = 0; }
-			if (++still > S3_WAIT_NAPS) { c.silent(); return S3_LOST; }
+			if (still >= S3_WAIT_MS) { c.silent(); return S3_LOST; }
 			if (!more()) return S3_NO_ROOM;              // the time is over
-			c.nap(i);
+			still += c.nap(i);
 		}
 	}
 	template <class More> S3Result boWait(uint32_t h, More more)

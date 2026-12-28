@@ -67,6 +67,7 @@ struct S3Kernel {
 	void bigLock() { IOLockLock(big); }
 	void bigUnlock() { IOLockUnlock(big); }
 	void nap(uint32_t round) { if (round < 16) IODelay(20); else IOSleep(1); }
+	uint64_t ms() { return nowNs() / 1000000ull; }
 	uint64_t seconds() { return nowNs() / 1000000000ull; }
 	void barrier() { __sync_synchronize(); }
 	void say(const char *f, ...) __attribute__((format(printf, 2, 3)))

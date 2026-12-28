@@ -192,11 +192,11 @@ int main(int argc, char **argv)
 		const uint32_t x = rand() % 200, y0 = rand() % 100, y1 = y0 + 40 + rand() % 60;       // a window that moved
 		for (uint32_t y = y0; y < y1; y++) for (uint32_t c = 0; c < 100; c++) { old[y * w + x + c] = 100 + c; next[y * w + x + 8 + c] = 100 + c; }
 		fb = card = shadow = old;
-		uint32_t left = y1;                                                            // drawn from below, so each pass has seen the old rows above; 8 rows or more at a time
-		auto draw = [&](uint32_t rows) { const uint32_t to = rows + 8 + y0 >= left ? y0 : left - rows; memcpy(&fb[to * w], &next[to * w], (left - to) * w * 4ull); left = to; };
-		draw(8 + rand() % 40);
+		uint32_t left = y1;                                                            // drawn from below, so each pass has seen the old rows above; 16 rows or more at a time
+		auto draw = [&](uint32_t rows) { const uint32_t to = rows + 16 + y0 >= left ? y0 : left - rows; memcpy(&fb[to * w], &next[to * w], (left - to) * w * 4ull); left = to; };
+		draw(16 + rand() % 40);
 		uint32_t passes = 0, stages = 1 + rand() % 3; SvgaRect r[16];
-		const uint32_t n = svgaLook((uint8_t *)fb.data(), w * 4, shadow.data(), w, h, r, 16, [&](uint32_t k) { CHECK(k == ++passes); if (k == stages) draw(h); else if (k < stages) draw(8); });
+		const uint32_t n = svgaLook((uint8_t *)fb.data(), w * 4, shadow.data(), w, h, r, 16, [&](uint32_t k) { CHECK(k == ++passes); if (k == stages) draw(h); else if (k < stages) draw(16); });
 		for (uint32_t j = 0; j < n; j++) { CHECK(r[j].x + r[j].w <= w && r[j].y + r[j].h <= h); for (uint32_t y = r[j].y; y < r[j].y + r[j].h; y++) memcpy(&card[y * w + r[j].x], &fb[y * w + r[j].x], r[j].w * 4ull); }
 		CHECK(left == y0 && shadow == fb && card == fb && passes <= 3);
 		quiet += passes == 1;

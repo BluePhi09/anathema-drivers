@@ -196,10 +196,10 @@ static inline uint32_t svgaAdd(SvgaRect *out, uint32_t n, uint32_t room, const S
 }
 
 // macOS draws straight into this memory and doesn't say when a picture is finished. A comparison that ran while it drew has the new
-// picture in some strips and the old one in others: about 1 of 25 pictures while a window was dragged. So after news every eighth row
+// picture in some strips and the old one in others: 1 of 25 to 1 of 9 pictures while a window was dragged. So after news every 16th row
 // is compared once more; if one has changed since, macOS is still drawing and everything is compared again before the card is told.
 // Four times at most: a program that never stops drawing is shown all the same. passed(k): after the k-th comparison, for the test.
-enum { kSvgaPasses = 4, kSvgaSampleRows = 8 };
+enum { kSvgaPasses = 4, kSvgaSampleRows = 16 };
 template <class Passed> static inline uint32_t svgaLook(const uint8_t *fb, uint32_t stride, uint32_t *shadow, uint32_t w, uint32_t h, SvgaRect *out, uint32_t room, Passed passed)
 {
 	uint32_t n = svgaChanged(fb, stride, shadow, w, h, out, room);
