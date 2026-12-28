@@ -15,7 +15,10 @@ card() {	# DIRECTORY, OPT, SAN
 	nice -n 39 clang -DRTW_HOST_MMIO -g $2 $3 -fno-strict-aliasing -fno-omit-frame-pointer -Wall -include src/dvm/dvm_names.h -Isrc -Isrc/crypto -c src/dvm/dvm_hw.c -o "$1/card/dvm_hw.o" &
 	nice -n 39 clang -g $2 $3 -fno-omit-frame-pointer -Wall -Isrc/crypto -c src/dvm/dvm_ccmp.c -o "$1/card/dvm_ccmp.o" &
 	nice -n 39 clang -g $2 $3 -fno-omit-frame-pointer -Wall -Isrc/crypto -c src/crypto/aes.c -o "$1/card/aes.o" &
-	for i in 1 2 3 4 5 6 7 8 9; do wait -n; done
+	for f in crypto/ccmp crypto/cmac crypto/sha2 wpa/pmf; do	# protected management frames, which rtw89_sta.c does for every family
+		nice -n 39 clang -g -w $2 $3 -Iinclude -Isrc/crypto -c src/$f.c -o "$1/card/wpa_${f#*/}.o" &
+	done
+	for i in 1 2 3 4 5 6 7 8 9 10 11 12 13; do wait -n; done
 	nice -n 39 clang ${3:+-fsanitize=address,undefined} "$1"/card/*.o -lpthread -o "$1/test_card"
 	[ -n "$BUILD" ] || MADE="$1" ASAN_OPTIONS=detect_leaks=0 GLIBC_TUNABLES=glibc.malloc.perturb=165 timeout 1200 $LOW "$1/test_card"
 }
