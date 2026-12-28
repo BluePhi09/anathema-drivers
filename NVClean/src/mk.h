@@ -101,6 +101,8 @@ void mk_mutex_unlock(mk_mutex *m);
 /* sleep on ev with m held (released while asleep); 1 if woken, 0 on timeout (timeout_us 0: none) */
 int mk_mutex_sleep(mk_mutex *m, void *ev, uint64_t timeout_us);
 void mk_wakeup(void *ev, int all);
+/* tests: `sysctl debug.NAME=N` in macOS changes *value and calls changed. One at a time; value NULL takes it away again */
+void mk_test_switch(const char *name, volatile uint32_t *value, void (*changed)(void));
 
 typedef struct mk_rwlock mk_rwlock;
 mk_rwlock *mk_rw_alloc(void);

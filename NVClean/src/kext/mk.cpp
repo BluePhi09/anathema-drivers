@@ -526,6 +526,33 @@ int mk_mutex_sleep(mk_mutex *m, void *ev, uint64_t timeout_us)
     return r == THREAD_AWAKENED ? 1 : 0;
 }
 
+SYSCTL_DECL(_debug);
+static struct sysctl_oid testOid;
+static void (*testChanged)(void);
+static int testSwitch(struct sysctl_oid *oid, void *arg, int, struct sysctl_req *req)
+{
+    int n = (int)*(volatile uint32_t *)arg, err = sysctl_handle_int(oid, &n, 0, req);
+    if (err || !req->newptr) return err;
+    *(volatile uint32_t *)arg = (uint32_t)n;
+    if (testChanged) testChanged();
+    return 0;
+}
+void mk_test_switch(const char *name, volatile uint32_t *value, void (*changed)(void))
+{
+    if (testOid.oid_arg1) { sysctl_unregister_oid(&testOid); testOid.oid_arg1 = nullptr; }
+    if (!value) return;
+    testChanged = changed;
+    testOid.oid_parent = &sysctl__debug_children;
+    testOid.oid_number = OID_AUTO;
+    testOid.oid_kind = CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED | CTLFLAG_OID2;
+    testOid.oid_name = name;
+    testOid.oid_handler = testSwitch;
+    testOid.oid_fmt = "I";
+    testOid.oid_descr = "tests: which made-up screens have a monitor";
+    testOid.oid_version = SYSCTL_OID_VERSION;
+    testOid.oid_arg1 = (void *)value;
+    sysctl_register_oid(&testOid);
+}
 void mk_wakeup(void *ev, int all) { thread_wakeup_prim((event_t)ev, all ? FALSE : TRUE, THREAD_AWAKENED); }
 
 mk_rwlock *mk_rw_alloc(void) { return (mk_rwlock *)lck_rw_alloc_init(grp, LCK_ATTR_NULL); }

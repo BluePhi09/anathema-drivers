@@ -171,6 +171,20 @@ int main(int argc, char **argv)
     IS(up(), 0); IS(heads_n, 2); IS(lit(), 2); rounds(3000); IS(on_card(), 2); IS(nvc_head_start(2, &screen[2]), -1); IS(nvc_head_start(4, &screen[0]), -1); down();
     arg_heads = 4; card_heads = 2; IS(up(), 0); IS(heads_n, 2); IS(lit(), 2); IS(nvc_head_start(2, &screen[2]), -1); down(); card_heads = 4;
 
+    /* the simulated card's made-up screens, that macOS is tried with (nvc_mock): plugged, pulled, refused, asleep; no call to NVKMS */
+    clean(); sim_mock = 1; arg_heads = 4; the_dev.desc.bar[1].phys = 0x90000000; the_dev.desc.bar[1].size = 256 << 20; n = sets;
+    IS(up(), 0); IS(heads_n, 4); IS(!!sim_switch, 1); IS(screen[0].mode.width, 1280); IS(nvc_head_seen(0), 1); IS(screen[1].dark, 1); IS(!screen[1].va, 1); IS(round_(), 0);
+#define MOCK(v) (*sim_switch = (v), sim_changed(), nvc_display_wait(3000000))
+    IS(MOCK(3), 1); IS(round_(), 1); IS(nvc_head_seen(1), 1); IS(screen[1].mode.width, 1920); IS(screen[1].edid_len, 128); IS(screen[1].edid[12], 2); IS(nvc_head_seen(2), 0);
+    for (i = h = 0; i < 128; i++) h += screen[1].edid[i];
+    IS(h & 255, 0); IS(memcmp(screen[1].edid + 77, "Mock screen 2", 13), 0);
+    IS(MOCK(0x40f), 1); IS(round_(), 1); IS(nvc_head_seen(2), 0); IS(nvc_head_seen(3), 1); IS(screen[3].mode.height, 1440); IS(round_(), 0);
+    { void *va = screen[1].va; uint32_t s = nvc_head_serial(1); IS(MOCK(0x40d), 1); IS(round_(), 1 - 1); IS(nvc_head_seen(1), 0); IS(nvc_head_seen(0), 1);
+      IS(MOCK(0xf), 1); IS(round_(), 2); IS(screen[1].va == va, 1); IS(nvc_head_serial(1) != s, 1); IS(nvc_head_seen(2), 1); IS(screen[2].mode.width, 1280); }
+    IS(MOCK(0xe), 1); round_(); IS(nvc_head_seen(0), 0); IS(MOCK(0xf), 1); IS(round_(), 1); IS(nvc_head_seen(0), 1);
+    down(); IS(!heads[1].mock_va && !heads[3].mock_va && !sim_switch, 1); IS(up(), 0); IS(nvc_head_seen(0) + nvc_head_seen(1) + nvc_head_seen(2) + nvc_head_seen(3), 4);
+    IS(sets, n); down(); sim_mock = 0;
+
     printf(bad ? "headsim: %d FAILED\n" : "headsim: ok (%d)\n", bad ? bad : sets);
     return bad != 0;
 }
