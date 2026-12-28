@@ -230,10 +230,11 @@ static void second(void)
 }
 static u32 waiting(void) { u32 n; rtw_os_lock(); n = S.queued + S.in_flight; rtw_os_unlock(); return n; }
 static bool drained(int ms) { while (waiting() && ms--) card_time(1000); return !waiting(); }
+static u8 join_on = 1;							/* the channel of the next access point */
 static u8 ptk[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 };
 static void test_join(bool with_ht)
 {
-	struct rtw_sta_bss b = { .channel = 1, .beacon_int = 100, .capability = 1 };
+	struct rtw_sta_bss b = { .channel = join_on, .beacon_int = 100, .capability = 1 };
 	static const u8 rsc[6] = { 0 };
 	const u8 *ies = with_ht ? beacon_ht + 36 : beacon + 36; const size_t n = (with_ht ? sizeof beacon_ht : sizeof beacon) - 36;
 	int r;
@@ -584,6 +585,29 @@ static void test_dead(bool at_once, bool idle)					/* pulled out in the middle o
 	if (!at_once) { for (; !died && seconds < 60; seconds++) { if (!idle) send_one(0); second(); } OK(died == 1 && seconds < 4); }			/* noticed at the next look, not when something else fails */
 	printf("  pulled out: given up after %u looks\n", seconds);
 }
+/* a weak link to an 802.11n network: no 802.11n frame ever arrives, on 2.4 GHz nothing but 1 to 11 Mbit/s does. The end of the card's list has to carry it all:
+ * the agreement on a session, key messages, single frames and those of a session. Without it the join works and then not even an address comes (seen with an AR9485) */
+static void test_weak(bool high)
+{
+	static const u8 low[8] = { 0x82, 0x84, 0x8b, 0x96, 0x0c, 0x12, 0x18, 0x24 }; u8 was[8]; u32 keys, air[3];
+	u8 *rates = beacon_ht + 44, *place = beacon_ht + sizeof beacon + 30;
+	rtw_os_lock();
+	memcpy(was, rates, 8); if (!high) memcpy(rates, low, 8);
+	join_on = *place = high ? 36 : 1; weak = high ? 2 : 1; memset(on_air, 0, sizeof on_air);
+	rtw_os_unlock();
+	if (high) { rtw_os_lock(); S.seen[0].freq = 5180; memcpy(S.seen[0].bssid, ap, 6); S.nseen = 1; rtw_os_unlock(); }	/* a scan has heard it: only then may we answer there */
+	test_join(true); fresh(); keys = net.eapol;
+	eapol(); OK(drained(3000)); OK(net.eapol > keys);		/* the first frames after joining: no session yet */
+	OK(send_many(3, 0)); OK(drained(3000)); OK(net.frames == 3);
+	for (int k = 0; k < 400 && !net.t[0].on; k++) { OK(send_many(2, 0)); card_time(20000); }
+	OK(net.t[0].on);
+	for (int k = 0; k < 10; k++) { if (!send_many(30, 0)) { OK(0); break; } eapol(); card_time(100000); }
+	OK(drained(20000)); for (int k = 0; k < 2000 && net.frames < tx_next[0]; k++) card_time(1000);
+	OK(net.frames == tx_next[0] && !net.holes && !net.wrong && !died); OK(net.eapol >= keys + 11);
+	rtw_os_lock(); memcpy(air, on_air, sizeof air); weak = 0; memcpy(rates, was, 8); join_on = *place = 1; rtw_os_unlock();
+	OK(air[0] && (high ? air[1] && !air[2] : air[2]));
+	printf("  a weak link on %s GHz: %u of %u frames arrived, %u given up; attempts: %u with 802.11n, %u with 6 to 54, %u with 1 to 11\n", high ? "5" : "2.4", net.frames, tx_next[0], net.holes, air[0], air[1], air[2]);
+}
 static void test_sessions_refused(void)					/* an access point that doesn't want them, or says nothing */
 {
 	net.refuses = true; fresh();
@@ -857,6 +881,8 @@ int main(void)			/* CARDS=n: only the first n cards. STARVED=1: its thread gets 
 		}
 		if (all && begin()) { test_join(true); if (joined) test_session_late(); end(); }
 		if (all && begin()) { test_join(true); if (joined) test_switch(); end(); }
+		if ((all || strstr("test_weak", getenv("ONLY"))) && begin()) { test_weak(false); end(); }
+		if ((all || strstr("test_weak", getenv("ONLY"))) && cards_known[c].five && begin()) { test_weak(true); end(); }
 		if (all && begin()) { test_join(true); if (joined) test_sessions_refused(); end(); }
 		OK(!all || master_on >= 4); OK(!died);
 		rtw_sta_remove(); gone(__LINE__);

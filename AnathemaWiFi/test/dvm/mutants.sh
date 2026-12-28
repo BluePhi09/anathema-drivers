@@ -53,6 +53,10 @@ try 'bus mastering stays on' '	if (A->mastered)
 		rtw_os_bus_master(A->pdev->os, false);
 	A->mastered = false;
 }' '}'
+try 'the list of rates ends with 802.11n, not with the network'"'"'s lowest rate' '		rate_code(&basic, &t->e[n].plcp, &t->e[n].rflags);
+		t->e[n].series = 0xff;' '		t->e[n] = t->e[n - 1];
+		t->e[n].series = 0xff;'
+try 'the lowest rate is 1 Mbit/s on 5 GHz too' 'return A->sta ? A->rates.basic : five(A->home.freq) ? six : one;' 'return one;'
 S=src/dvm/dvm_sta.c
 try 'the driver keeps the queues of a station that is gone' '#define rtw_given_up(hw, sta) dvm_given_up(hw)' '#define rtw_given_up(hw, sta) ((void)0)'
 wait
