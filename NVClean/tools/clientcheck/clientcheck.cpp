@@ -61,7 +61,8 @@ IOReturn IOUserClient::clientHasPrivilege(task_t, const char *) { return test_co
 extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
-#define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
+#define FAM4(gb20x, turing, ampere, ada) (model_turing == 3 ? ada : model_turing == 2 ? ampere : model_turing ? turing : gb20x)
+#define FAM(gb20x, turing, ampere) FAM4(gb20x, turing, ampere, ampere)
 extern int model_given_up, model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
 extern "C" void model_fall_off(void);
 extern "C" int model_channels(int level), model_bound(void);
@@ -583,7 +584,7 @@ static uint32_t chanNew(int32_t *ch)
 {
     agpu_channel_alloc a = {};
     a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR;
-    a.subchan[0] = { 0, FAM(0xce97u, 0xc597u, 0xc797u) }; a.subchan[1] = { 1, FAM(0xcec0u, 0xc5c0u, 0xc7c0u) };
+    a.subchan[0] = { 0, FAM4(0xce97u, 0xc597u, 0xc797u, 0xc997u) }; a.subchan[1] = { 1, FAM4(0xcec0u, 0xc5c0u, 0xc7c0u, 0xc9c0u) };
     a.subchan[2] = { 4, FAM(0xcab5u, 0xc5b5u, 0xc7b5u) };
     a.nr_subchan = 3;
     uint32_t rc = call(AGPU_CHANNEL_ALLOC, nullptr, 0, &a, sizeof a, nullptr, 0, &a, sizeof a);
@@ -1592,6 +1593,25 @@ static void longJob(int)
     CHECK(!IOServiceClose(bad.c) && glimit_used(GL_VIDEO) == before);
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
+// Without nvc_interrupt a job is interrupted only on the family where a card has shown it. Ada has Ampere's channel class and must not get it by that
+static void longJobAsIs(int)
+{
+    ruleArg();
+    Party ws = party(88, (task_t)8), bad = slowParty(150, 8);
+    if (model_turing == 2) CHECK(bound(1, 3000) && worstTurn(ws, 10) < 100);
+    else CHECK(!bound(1, 700) && worstTurn(ws, 5) < 1000);
+    CHECK(finished(bad, 10000));
+    CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c));
+}
+static void chipName(int)
+{
+    Party p = party(501, (task_t)1);
+    agpu_device_info di;
+    C = p.c;
+    CHECK(!call(AGPU_DEVICE_INFO, nullptr, 0, nullptr, 0, nullptr, 0, &di, sizeof di));
+    CHECK(!strcmp(di.chip, FAM4("GB206", "TU116", "GA107", "AD102")));
+    CHECK(!IOServiceClose(p.c));
+}
 // no video memory left: system memory. No memory at all: never the mode alone (the model refuses that), the program goes on as before
 static void longJobPoor(int none)
 {
@@ -2149,7 +2169,7 @@ int main(int argc, char **argv)
     sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr);
     verbose = argc > 1 && !strcmp(argv[1], "-v");
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
-    model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : 0;
+    model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : !strcmp(family, "ada") ? 3 : 0;
 
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 
@@ -2184,7 +2204,7 @@ int main(int argc, char **argv)
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
         { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
@@ -2225,7 +2245,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < 8; k++) if (result(pid[k])) { printf("clientcheck: failed with RM call %d refused\n", n + k); bad++; }
     }
     if (bad) return 1;
-    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM("GB20x", "Turing", "Ampere"), shared[1], shared[0],
+    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM4("GB20x", "Turing", "Ampere", "Ada"), shared[1], shared[0],
            shared[2] < shared[3] ? shared[2] : shared[3]);
     return 0;
 }

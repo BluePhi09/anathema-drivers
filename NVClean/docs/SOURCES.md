@@ -64,6 +64,8 @@ Methods of the tests (`tools/agpu-smoke.c`, `src/nvos/gputest.c`):
 | Freed video memory is cleared by default on TU116 | `src/nvidia/generated/g_mem_mgr_nvoc.c:343-353` (`bScrubOnFreeEnabled`); switched off only in the cases of `kernel/gpu/mem_mgr/arch/maxwell/mem_mgr_gm107.c:1395` |
 | The compute program and its launch descriptor (QMD 2.2 for 0xC5C0) | made by Mesa's compiler, `tools/agpu-shader-gen.c`; every set bit compared with Mesa's `src/nouveau/headers/nvidia/classes/clc5c0qmd.h` |
 | The same for 0xC7C0 (QMD 3.0) | Mesa 41b693e, `src/nouveau/headers/nvidia/classes/clc6c0qmd.h:693` (constant buffer), `:702` (program address) |
+| Ada: classes 0xC997, 0xC9C0, the rest Ampere's | `src/nvidia/generated/g_gpu_class_list.c:1465` (AD102) beside `:815` (GA102) |
+| The compute program for 0xC9C0 (QMD 3.0) | Mesa 11f1c13, made as the others; its words are 0xC7C0's |
 
 ## The macOS build of NVK (`tools/nvk`)
 

@@ -31,6 +31,7 @@
 #include "cardlost.h"
 #include "cardsleep.h"
 #include "../../../shared/pci_back.h"
+#include "colour.h"
 #include "../accel.h"
 #include "../uapi/AnathemaGPU.h"
 #include "../../../shared/screen_rights.h"
@@ -110,6 +111,7 @@ class NVCleanFB : public IOFramebuffer {
         CardSleep<struct SleepIo> sleep;
         AnaPCIBack back;                // the card's addresses, from before the sleep
         volatile bool looking;          // comeBack runs
+        CardColours colours;
         ScanPipe *pipe;                 // set once, before the accelerator can find this framebuffer
     } *s;
     static void fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys);
@@ -136,6 +138,7 @@ class NVCleanFB : public IOFramebuffer {
     uint32_t pipeOpens();
     void serverOpens();
     static void accelWatch(void *ctx);
+    static void crcWatch(void *ctx);
     static void plugWatch(void *ctx);
     static void comeBack(void *ctx);
     static const AnaScanoutOps scanoutOps;
@@ -172,12 +175,15 @@ public:
     IOReturn setDisplayMode(IODisplayModeID id, IOIndex depth) override;
     IOReturn setStartupDisplayMode(IODisplayModeID, IOIndex) override { return kIOReturnSuccess; }
     IOReturn getStartupDisplayMode(IODisplayModeID *id, IOIndex *depth) override { return getCurrentDisplayMode(id, depth); }
+    IOReturn requestProbe(IOOptionBits options) override;
     IOReturn getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info) override;
     IOItemCount getConnectionCount() override { return 1; }
     IOReturn getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value) override;
     IOReturn setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value) override;
     IOReturn setPowerState(unsigned long state, IOService *who) override;
     IOReturn setAttribute(IOSelect attribute, uintptr_t value) override;
+    IOReturn setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data) override;
+    bool drawsPlain() const { return !s->offerPipe || s->accelIsOff || s->drawnPlain; }
     bool hasDDCConnect(IOIndex) override { return s->edidLen >= 128; }
     IOReturn getDDCBlock(IOIndex index, UInt32 block, IOSelect type, IOOptionBits options, UInt8 *data,
                          IOByteCount *length) override;
@@ -281,6 +287,7 @@ bool NVCleanFB::start(IOService *provider)
     s->list = (nvc_modelist *)IOMallocZero(sizeof(nvc_modelist));
     if (!s->list) return false;
     s->pci = pci;
+    if (!s->colours.init(this)) return false;
     if (!nvc_check_device(pci, &s->desc)) return false;
     // The driver never moves a BAR: where macOS's PCI layer put them is where they stay. A BAR outside the host
     // bridge's windows or on PCI configuration space (MCFG) means the GPU is not started (the framebuffer still is).
@@ -403,6 +410,7 @@ void NVCleanFB::gpuUp(void *ctx, bool up)
         bool wasOpen = screen_is_open();
         fb->displayUp(d);
         fb->offerDisplay(d);
+        if (mk_boot_arg("nvc_crc", 0)) { fb->retain(); if (mk_thread_start(crcWatch, fb)) fb->release(); }
         mk_screen_release();
         if (!wasOpen) picture_again("with the display lit", false);     // before a waiting open goes on
         screen_start_pending(false);
@@ -827,6 +835,7 @@ void NVCleanFB::accelWatch(void *ctx)
         if (!firstOpen) firstOpen = at;
         if (at != seen) { seen = at; base = frames; waits = first = 0; unused = false; plain = 0; }
         if (frames != base) {
+            if (s->drawnPlain) { s->drawnPlain = false; s->colours.leave(); }
             if (!first) {
                 first = now;
                 mk_log("desktop on the card: first picture %llu ms after WindowServer's open", (now - at) / 1000000);
@@ -864,6 +873,32 @@ void NVCleanFB::accelWatch(void *ctx)
             mk_log("desktop on the card: WindowServer opened no display pipe and draws without the card (the shared cache and "
                    "com.apple.CoreDisplay.plist decide that)");
         }
+    }
+    fb->release();
+}
+
+// nvc_crc=1, for tests: what the head sends, a line whenever it changes. Only while macOS draws without Metal: each look holds flips up.
+void NVCleanFB::crcWatch(void *ctx)
+{
+    NVCleanFB *fb = (NVCleanFB *)ctx;
+    State *s = fb->s;
+    uint32_t was[6] = {}, v[6] = {};        // three checksums, then the table they were sent with: place, name, known
+    unsigned looks = 0;
+    for (unsigned said = 0; !s->stopped && said < 4000;) {
+        const bool plain = fb->drawsPlain() && !s->powerOff;
+        IOSleep(plain ? 30 : 500);
+        if (!plain) continue;
+        const int has = nvc_display_crc(v, v + 3);
+        looks++;
+        if (!has || (!memcmp(v, was, 12) && (!v[5] || !memcmp(v, was, sizeof(v))))) continue;
+        char with[48];
+        if (!v[5]) snprintf(with, sizeof(with), "tables changing");
+        else if (v[3]) snprintf(with, sizeof(with), "table %08x in place %u", v[4], v[3]);
+        else snprintf(with, sizeof(with), "no table");
+        mk_log("crc: %08x %08x %08x (%x) after %u looks, %s", v[0], v[1], v[2], has, looks, with);
+        memcpy(was, v, sizeof(v));
+        looks = 0;
+        said++;
     }
     fb->release();
 }
@@ -993,7 +1028,7 @@ void NVCleanFB::displayChanged()
 
 void NVCleanFB::stop(IOService *provider)
 {
-    if (s) s->stopped = true;
+    if (s) { s->stopped = true; s->colours.stop(); }
     if (s && s->cur != kBootMode) nvc_display_leave();    // plugWatch lets go of this object at once, or the kext could not be unloaded for a while
     if (s && s->gpu) { s->gpu->end(); s->gpu->detach(provider); OSSafeReleaseNULL(s->gpu); }
     IOFramebuffer::stop(provider);
@@ -1001,7 +1036,7 @@ void NVCleanFB::stop(IOService *provider)
 
 void NVCleanFB::free()
 {
-    if (s) { scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); if (s->list) IOFree(s->list, sizeof(nvc_modelist)); IOFree(s, sizeof(State)); s = nullptr; }
+    if (s) { s->colours.destroy(); scan_destroy(s->pipe); OSSafeReleaseNULL(s->gpu); OSSafeReleaseNULL(s->noScreen); if (s->list) IOFree(s->list, sizeof(nvc_modelist)); IOFree(s, sizeof(State)); s = nullptr; }
     IOFramebuffer::free();
 }
 
@@ -1020,6 +1055,10 @@ IOReturn NVCleanFB::newUserClient(task_t task, void *security, UInt32 type, IOUs
         const uint32_t ms = settled ? 0 : (uint32_t)mk_boot_arg("nvc_settle", 0);
         settled = true;
         if (ms && ms <= 10000) { IOSleep(ms); mk_log("framebuffer client: %u ms pause before the open (nvc_settle)", ms); }
+    }
+    if (s && type == kIOFBServerConnectType && drawsPlain()) {      // macOS asks before its first table
+        setProperty(kIOFBGammaWidthKey, 16, 32);
+        setProperty(kIOFBGammaCountKey, 256, 32);
     }
     if (s && s->offerPipe && type == kIOFBServerConnectType) serverOpens();
     const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
@@ -1169,6 +1208,20 @@ IOReturn NVCleanFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInfo
     return kIOReturnSuccess;
 }
 
+// IOServiceRequestProbe can also ask to turn the picture. The family would say yes and report a turned size, while our surface stays as it is.
+// We cannot turn it, so we say so; the picture as it is (0 degrees) stays allowed.
+static constexpr IOOptionBits kSetTransform = 0x400, kRotateFlags = 0xf;    // kIOFBSetTransform, kIOFBRotateFlags: not in the SDK's headers
+static constexpr bool asksToTurn(IOOptionBits o) { return (o & kSetTransform) && ((o >> 16) & (kRotateFlags | kIOScaleRotateFlags)); }
+static_assert(asksToTurn(0x300400) && asksToTurn(0x600400) && asksToTurn(0x500400), "90, 180 and 270 degrees are refused");
+static_assert(asksToTurn(0x100400) && asksToTurn(0x200400) && asksToTurn(0x400400), "so are a swap of the axes and mirrored pictures");
+static_assert(asksToTurn(0x30400) && asksToTurn(0x50400) && asksToTurn(0x60400), "and the same in the framebuffer family's own numbers");
+static_assert(!asksToTurn(kSetTransform) && !asksToTurn(0) && !asksToTurn(0x300000), "0 degrees and a mere probe go on");
+
+IOReturn NVCleanFB::requestProbe(IOOptionBits options)
+{
+    return asksToTurn(options) ? kIOReturnUnsupported : IOFramebuffer::requestProbe(options);
+}
+
 IOReturn NVCleanFB::getAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t *value)
 {
     switch (attribute) {
@@ -1188,7 +1241,10 @@ IOReturn NVCleanFB::getAttributeForConnection(IOIndex index, IOSelect attribute,
 
 IOReturn NVCleanFB::setAttributeForConnection(IOIndex index, IOSelect attribute, uintptr_t value)
 {
-    if (attribute == kConnectionProbe) return kIOReturnSuccess;
+    if (attribute == kConnectionProbe) {        // "Detect Displays", IOServiceRequestProbe. Only an awake card is asked: a start looks by itself
+        if (s && s->sleep.asks([] { return true; })) nvc_display_ask();
+        return kIOReturnSuccess;
+    }
     return IOFramebuffer::setAttributeForConnection(index, attribute, value);
 }
 
@@ -1275,6 +1331,7 @@ void NVCleanFB::tellFamily(IOIndex event, bool there)
 IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
     if (attribute == kIOPowerAttribute) {
+        if (s) s->colours.power(value);
         if (!s || !s->sleeps || (value == 0) == s->powerOff) return kIOReturnSuccess;
         s->powerOff = value == 0;
         SleepIo *io = (SleepIo *)IOMallocZero(sizeof(SleepIo));
@@ -1302,6 +1359,16 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
         return kIOReturnSuccess;
     }
     return IOFramebuffer::setAttribute(attribute, value);
+}
+
+IOReturn NVCleanFB::setGammaTable(UInt32 channels, UInt32 count, UInt32 width, void *data)
+{
+    if (!s || !drawsPlain()) {
+        static unsigned said;
+        if (said < 3) { said++; mk_log("colours: a table of %u x %u, %u bits while the desktop is drawn on the card: not used", channels, count, width); }
+        return IOFramebuffer::setGammaTable(channels, count, width, data);
+    }
+    return s->colours.table(channels, count, width, data) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
 IOReturn NVCleanFB::getDDCBlock(IOIndex, UInt32 block, IOSelect, IOOptionBits, UInt8 *data, IOByteCount *length)

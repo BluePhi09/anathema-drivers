@@ -540,6 +540,7 @@ int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
     NvU32 b0 = boot0(), chip = (b0 >> 20) & 0x1ff;
     static const struct { NvU32 chip; const char *name; } names[] = {
         { 0x162, "TU102" }, { 0x164, "TU104" }, { 0x166, "TU106" }, { 0x168, "TU116" }, { 0x167, "TU117" }, { 0x174, "GA104" }, { 0x177, "GA107" },
+        { 0x192, "AD102" }, { 0x193, "AD103" }, { 0x194, "AD104" }, { 0x196, "AD106" }, { 0x197, "AD107" },
         { 0x1b2, "GB202" }, { 0x1b3, "GB203" }, { 0x1b5, "GB205" }, { 0x1b6, "GB206" }, { 0x1b7, "GB207" },
     };
     unsigned i;
@@ -1184,7 +1185,7 @@ uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch)
     NvU64 at[NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END];
     NvU32 i;
     if (!evClient || !(ch->graphics || ch->compute)) return 0;
-    if (nvc_r->chan_class != 0xc56f /* Ampere */ && !mk_boot_arg("nvc_interrupt", 0)) return 0;
+    if (!nvc_r->interrupt && !mk_boot_arg("nvc_interrupt", 0)) return 0;
     if (!__atomic_load_n(&ctxKnown, __ATOMIC_ACQUIRE)) {        /* two at once ask the same and get the same */
         int known = 1;
         for (i = 0; i < CTX_PARTS; i++) {

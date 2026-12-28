@@ -31,7 +31,8 @@ choices the notes influenced are listed in [docs/NOTES-INFLUENCE.md](docs/NOTES-
 | Blackwell GB20x | RTX 50, RTX PRO Blackwell (GB202-GB207, told by `PMC_BOOT_42`) | `gsp_ga10x`, `ucodes_ga10x`, from the Data volume | in a VM on an RTX 5060 Ti (GB206): GSP and the GPU user client work; the display showed the test pattern in one start, no desktop yet |
 | Ampere GA107 | RTX 3050 Ti Laptop (`10de:25a0`) | as Blackwell | in a VM (22 December 2026), a card without outputs: GPU work, Vulkan and Metal run (below); no native boot |
 | Ampere GA104 | RTX 3070 (`10de:2484`) | as Blackwell | in a VM (23 December 2026), with its own display over DisplayPort at 1440x900: GPU work, Metal suites, and a desktop drawn by the card with the arguments under "A disk for the desktop on the card"; no native boot |
-| other Ampere GA10x, Ada | other RTX 30, RTX 40 | as Blackwell | refused unless `nvc_untested=1`; never run |
+| other Ampere GA10x | other RTX 30 | as Blackwell | refused unless `nvc_untested=1`; never run |
+| Ada AD10x | RTX 40 (AD102, 103, 104, 106, 107) | as Blackwell | refused unless `nvc_untested=1`; **never run on a card**: host tests on a model of one only (`FAMILY=ada`, `tools/adacheck`) |
 
 ### Cards without outputs (`NVCleanRender`)
 
@@ -222,7 +223,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `anxcardrestart=0` | the PC is not restarted when the card stops answering under the desktop: the picture stands still. 2: only the reset after 45 s, not the orderly way (tests) |
 | `nvc_accel_fault=1` | a test: no picture of the desktop ever reaches the screen. `anametalfault=1`: the card's small job counts as not done |
 | `nvc_force=1` | start the card although the last boots did not finish starting it |
-| `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA104 and GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried |
+| `nvc_untested=1` | also take Ampere (RTX 30) chips other than GA104 and GA107, and Ada (RTX 40). They run with Blackwell's firmware and Turing's registers, and have never been tried. On Ada a long job is not interrupted in the middle (`nvc_interrupt=1` would) |
 | `nvc_perflog=S` | card without outputs: performance level, power source and temperature to the log every S seconds, when they changed |
 | `nvc_mock=1` | test hook for a mock NVIDIA PCI device (QEMU): none of NVIDIA's code runs; NVClean's own BAR1 test (`nvc_mock_bar1_at=OFFSET` adds an offset) and a display start at the boot mode on a surface at `nvc_mock_surface=OFFSET` (default: after the boot screen), with the real hand-over. `nvc_mock_fail=STAGE` / `nvc_mock_hang=STAGE` (start, bar1test, surface, pattern, modeset) inject a failure or a hang, `nvc_mock_lines=N` writes N trace lines during the display start, `nvc_mock_modes=1` offers 59.94, 120 and 144 Hz beside 60, `nvc_mock_nomode=HZ` refuses that one, `nvc_mock_hangmode=HZ` answers for that one only after `nvc_mock_hangs=S` (20), `nvc_mock_edid=MM` gives the monitor data of its own, MM millimetres wide. Off by default |
 | `nvc_bar1mb=N` | with a BAR1 larger than 256 MB (resizable BAR), or one the CPU cannot reach whole: how much of BAR1 RM may use (default 256; `RMBar1ApertureSizeMB`, with static BAR1 off). 0: RM's own defaults, all of BAR1 and static BAR1 when it fits |
@@ -240,6 +241,7 @@ The mock card needs no firmware files, so a run on the mock does not notice when
 | `nvc_early=0` | offer the card to the accelerator only once the display is lit, not at the framebuffer's start (for comparison: WindowServer then draws on the processor) |
 | `nvc_pipecopy=0` | the processor copies the frames to the screen. By default the card's copy engine brings the frames to the screen instead of the processor; after one failure the processor does it again. With a Metal layer that knows surface twins the frames never leave video memory: on a GB206 at 2560x1440, 59.95 Hz, scrolling went from 28 to 59 frames a second |
 | `nvc_pipelog=1` | every 10 s while frames are shown: how many, how long the copy, the waits and the flips took. Off by default: on a PC with a serial log each line holds the display up |
+| `nvc_crc=1` | for tests: the head's own checksums (compositor, raster generator, output) go to the log whenever they change, while macOS draws without Metal; the output's dithering is off, or every frame would have another one |
 | `nvc_pipecopy_fail=N` | a test: the N-th copy by the card fails. Pictures the display shows from video memory are then older in their pages: the last one stays on the screen until the Metal layer has written the pages again |
 | `nvc_pipeflip=0` | frames are copied into the picture that is shown. By default, with the card's copies, the card makes each picture in a second surface and the display switches to it at the vertical blank, so no half-drawn picture is shown. Takes the video memory of one more picture. A switch that is more than 100 ms late (a very busy PC), or refused, ends that for a quarter of a second, longer while it keeps happening (30 s at most); until the switch is reported, both surfaces get each picture, so the screen never stands still |
 | `nvc_flip_late=N`, `nvc_flip_lost=N` | tests: every Nth switch is reported 300 ms late, or never |

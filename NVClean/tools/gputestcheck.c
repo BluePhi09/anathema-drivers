@@ -198,7 +198,7 @@ static void first(int t, int say)
     want(failedAt(5) && row(8, "wrong") && row(20, "first wrong word"), "wrong data from the copy engine");
     boot(t, 1, BADPROGRAM, 0); show("wrong data from the program", say);
     want(failedAt(8) && row(11, "wrong") && row(20, "first wrong word"), "wrong data from the program");
-    boot(t, 1, REFUSE, t ? 0x2bc : 0x2c0); show("RM kills the channel", say);
+    boot(t, 1, REFUSE, t == 1 ? 0x2bc : 0x2c0); show("RM kills the channel", say);
     want(failedAt(8) && row(11, "Xid 13") && row(17, "0xffff") && row(17, "Xid 13"), "a channel error in the program");
     boot(t, 1, REFUSE, 0x1b0); want(failedAt(7) && row(10, "Xid 13"), "a channel error in the compute engine");
     boot(t, 1, REFUSE, 0x5c); want(failedAt(4) && row(7, "Xid 13"), "a channel error at the semaphore");
@@ -221,7 +221,7 @@ static void first(int t, int say)
     __builtin_memset(sh->file, 0, sizeof(sh->file));
     boot(t, 1, FILEERR, 1); want(!sh->file[0] && !sh->ops, "nothing runs without a file");
     boot(t, 1, FILEERR, 2); want(row(1, "RESULT FAIL") && row(4, "cannot be written") && !sh->ops, "nor when it stops taking writes");
-    printf("gputestcheck: %s, first test: %d RM calls refused and hung one by one, %d power cuts\n", t ? "Turing" : "Blackwell", ops, cuts);
+    printf("gputestcheck: %s, first test: %d RM calls refused and hung one by one, %d power cuts\n", t == 3 ? "Ada" : t ? "Turing" : "Blackwell", ops, cuts);
 }
 
 /* the second one, with its fault step. In the calls that are refused or hang the first test is repeated 3 times, not 100 */
@@ -259,7 +259,7 @@ static void second(int t, int say)
     want(row(1, "RESULT PASS") && row(21, "memory 4194304, freed and taken again 4194304 of 4194304"), "old data is counted");
     boot(t, 3, OK, 0); want(row(21, "memory 0, freed and taken again 0 of 4194304"), "and none is none");
     boot(t, ARG, HANG, 0); want(failedAt(4) && row(7, "timeout"), "the card does nothing");
-    printf("gputestcheck: %s, second test: %d power cuts\n", t ? "Turing" : "Blackwell", cuts);
+    printf("gputestcheck: %s, second test: %d power cuts\n", t == 3 ? "Ada" : t ? "Turing" : "Blackwell", cuts);
 }
 
 /* every PARTS-th call into RM in the second test, refused and hung */
@@ -279,12 +279,12 @@ static void calls(int t, int part, int say)
         want(i && failedAt(i) && (row(3 + i, i < 10 ? "did not come back" : i == 10 ? "stuck in round " : "stuck in the ") || (i == 11 && row(14, "stuck in freeing the dead"))), "a call into RM never comes back in the second test");
         if (n > ops - 60 && n <= ops - 60 + PARTS) show("a call never comes back in the repeated test", say);
     }
-    if (!part) printf("gputestcheck: %s, second test: %d RM calls refused and hung one by one\n", t ? "Turing" : "Blackwell", ops);
+    if (!part) printf("gputestcheck: %s, second test: %d RM calls refused and hung one by one\n", t == 3 ? "Ada" : t ? "Turing" : "Blackwell", ops);
 }
 
 int main(int argc, char **argv)
 {
-    enum { JOBS = 4 + 2 * PARTS };
+    enum { ADA = 4 + 2 * PARTS, JOBS = ADA + 2 };
     int say = argc > 1, job, st, pid[JOBS], bad = 0;
     fflush(NULL);
     /* parts that do not depend on each other, each with a file of its own; the even ones as a Turing card */
@@ -292,7 +292,9 @@ int main(int argc, char **argv)
         sh = mmap(NULL, sizeof(*sh), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
         if (job < 2) first(!(job & 1), say && !(job & 1));
         else if (job < 4) second(!(job & 1), say && !(job & 1));
-        else calls(!(job & 1), (job - 4) / 2, say && !(job & 1));
+        else if (job < ADA) calls(!(job & 1), (job - 4) / 2, say && !(job & 1));
+        else if (job == ADA) first(3, 0);       /* an Ada card: its own classes and programs. RM's calls are the same, so not once more */
+        else second(3, 0);
         if (sh->fails) printf("gputestcheck: %d FAILED\n", sh->fails);
         fflush(NULL);
         _exit(sh->fails != 0);

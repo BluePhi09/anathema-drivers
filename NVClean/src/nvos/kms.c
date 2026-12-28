@@ -338,6 +338,8 @@ static plug_state plug;
 static volatile NvU32 plug_events;                  /* NVKMS says that something was plugged in or pulled */
 static volatile NvU32 plug_which;                   /* the displays it named, but for what our own mode set stirred up */
 static volatile NvU64 plug_own;                     /* until then (ns) a report is about our own mode set */
+static volatile int plug_asked;                     /* nvc_display_ask: the next look compares the EDID too */
+static NvU32 lit_sum, next_sum;                     /* the EDID of the monitor that is lit, of the one look found; 0: it gave none */
 static volatile int plug_over;                      /* the driver is leaving: nobody waits any more */
 static volatile NvU32 display_serial;               /* another one with every start and every monitor lit */
 static plug_bunch bunch;
@@ -555,6 +557,17 @@ static void take_surfaces(NvU32 w, NvU32 h, NvU32 pitch, struct NvKmsKapiSurface
     mk_picture_on(kmem_va, pitch, w, h, NULL);
 }
 
+static void *mock_va;                                   /* a picture without a card (nvc_mock) */
+static NvU64 mock_second, mock_flip_at;                  /* nvc_pipeflip on the mock card: a flip "happens" 16 ms after it was asked for */
+#include "olut.h"
+#include "mocklut.h"
+
+static struct NvKmsKapiRequestedModeSetConfig *olut_request(void)
+{
+    if (mock_va) return mock_request();
+    return kdev && flip_req && flip_req->headsMask ? flip_req : NULL;
+}
+
 /* Lights display on head with this mode and surface; without commit NVKMS only says whether it could. The request is left in req. */
 static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKapiModeSetReplyConfig *reply, NvU32 head, NvKmsKapiDisplay display,
                     const struct NvKmsKapiDisplayMode *best, struct NvKmsKapiSurface *surface, NvU32 sw, NvU32 sh, NvBool commit)
@@ -596,8 +609,19 @@ static int set_mode(struct NvKmsKapiRequestedModeSetConfig *req, struct NvKmsKap
     head_view.out = plug_fit(sw, sh, best->timings.hVisible, best->timings.vVisible);
     head_view.h = sh;
     head_view.w = sw != best->timings.hVisible || sh != best->timings.vVisible ? sw : 0;
+    olut_into(&h->modeSetConfig);
+    if (mk_boot_arg("nvc_crc", 0)) {                    /* the output's own noise would make every frame's checksum another one */
+        h->modeSetConfig.dithering.state = NV_KMS_DPY_ATTRIBUTE_REQUESTED_DITHERING_DISABLED;
+        h->flags.ditheringChanged = NV_TRUE;
+    }
     ok = kapi.applyModeSetConfig(kdev, req, reply, commit) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+    if (!ok && h->modeSetConfig.olut.enabled) {         /* never dark for the sake of its colours */
+        mk_memset(&h->modeSetConfig.olut, 0, sizeof(h->modeSetConfig.olut));
+        ok = kapi.applyModeSetConfig(kdev, req, reply, commit) && reply->flipResult == NV_KMS_FLIP_RESULT_SUCCESS;
+        if (ok) DLOG("display: the mode is only taken without the colour table");
+    }
     head_view.w = 0;
+    if (ok && commit) olut_taken(&h->modeSetConfig);
     return ok;
 }
 
@@ -652,6 +676,14 @@ static void say_edid(nvc_display *out, const struct NvKmsKapiDynamicDisplayParam
     mk_memcpy(out->edid, dyn->edid.buffer, out->edid_len);
 }
 
+static NvU32 edid_sum(const struct NvKmsKapiDynamicDisplayParams *dyn)
+{
+    NvU32 i, h = 2166136261u;
+    if (!dyn->edid.bufferSize || dyn->edid.bufferSize > sizeof(dyn->edid.buffer)) return 0;
+    for (i = 0; i < dyn->edid.bufferSize; i++) h = (h ^ ((const unsigned char *)dyn->edid.buffer)[i]) * 16777619u;
+    return h ? h : 1;
+}
+
 /* The simulated monitor's own data, `mm` wide: macOS picks its sizes (sharp or not) by the size in millimetres. */
 static void mock_edid(nvc_display *out, NvU32 mm)
 {
@@ -696,9 +728,8 @@ static void mock_edid(nvc_display *out, NvU32 mm)
  * tables), the boot mode, the test writes and the clear as below, then the caller's real hand-over. The mock device
  * has no display engine: the harness shows the surface from the line logged here. The numbering began in the GPU
  * start (mock_gpu_start), so nvc_stop=N counts across both. */
-static void *mock_va;
 static nvc_timing mock_lit;                        /* the simulated monitor's own mode */
-static NvU64 mock_second, mock_flip_at;            /* nvc_pipeflip on the mock card: a flip "happens" 16 ms after it was asked for */
+
 
 int nvc_mock_display_start(nvc_display *out)
 {
@@ -781,6 +812,7 @@ int nvc_mock_display_start(nvc_display *out)
     out->shown.v = h; out->shown.v_sync_start = h + 3; out->shown.v_sync_end = h + 8; out->shown.v_total = h + 45;
     out->shown.pclk_hz = out->shown.h_total * out->shown.v_total * 60;
     mock_lit = out->shown;
+    mock_head_on(w, h, pitch, 60000);
     modes_tell(&out->mode, w, h, &out->shown);
     if (mk_boot_arg("nvc_mock_edid", 0)) mock_edid(out, (NvU32)mk_boot_arg("nvc_mock_edid", 0));
     out->va = mock_va;
@@ -857,6 +889,7 @@ static int display_start(nvc_display *out)
     if (!kapi.getDeviceResourcesInfo(kdev, res)) { DFAIL("display: getDeviceResourcesInfo failed"); goto done; }
     DLOG("display: %u heads, %u connectors, pitch alignment %u, vidmem %u", res->numHeads, res->numConnectors,
            res->caps.pitchAlignment, res->caps.hasVideoMemory);
+    olut_caps(res);
 
     /* the first connected display, its EDID and its preferred mode */
     STEP("reading the monitor (EDID)");
@@ -877,6 +910,7 @@ static int display_start(nvc_display *out)
     plug_init(&plug, found ? (int)i - 1 : -1);
     if (found) {
         say_edid(out, dyn);
+        lit_sum = edid_sum(dyn);
         DLOG("display: monitor 0x%x on head %u, EDID %u bytes", kdisplay, khead, dyn->edid.bufferSize);
         found = choose_mode(kdisplay, align, ~0ULL, 0, 0, 0, &best);
         if (!found) { DFAIL("display: no valid mode"); goto done; }
@@ -991,7 +1025,8 @@ again:
         DLOG("display: no reports about monitors: looking now and then only");
     surf_cap = size; surf_w = sp.width; surf_h = sp.height; surf_pitch = pitch; surf_align = align;
     shown2 = 0; next_ok = 0;
-    if (ksurf2) flip_req = mk_alloc(sizeof(*flip_req));
+    flip_req = mk_alloc(sizeof(*flip_req));              /* also without a second surface: for the colour table */
+    if (flip_req) mk_memset(flip_req, 0, sizeof(*flip_req));
 
     /* light the head */
     STEP("mode set");
@@ -1071,7 +1106,7 @@ int nvc_display_flip(int second)
 {
     struct NvKmsKapiModeSetReplyConfig *reply;
     int ok;
-    if (mock_va) { flip_test(); mock_flip_at = mk_now_ns(); return 0; }
+    if (mock_va) { flip_test(); mock_head.second = second; mock_flip_at = mk_now_ns(); return 0; }
     if (!nvc_display_second() || !(reply = mk_alloc(sizeof(*reply)))) return -1;
     mk_memset(reply, 0, sizeof(*reply));
     if (!plug_take()) { mk_free(reply, sizeof(*reply)); return -1; }
@@ -1137,6 +1172,15 @@ int nvc_display_wait(uint64_t us)
     return told;
 }
 
+/* A look although NVKMS has reported nothing: a report can be lost, and while the picture moves nobody looks by himself. The look is the same
+ * one, on nvc_display_wait's thread, but it also sees that the monitor in the lit socket is another one; a monitor that is lit and still the same stays as it is. */
+void nvc_display_ask(void)
+{
+    __sync_lock_test_and_set(&plug_asked, 1);
+    __sync_fetch_and_add(&plug_events, 1);
+    mk_wakeup((void *)&plug_events, 1);
+}
+
 /* The driver is leaving: nvc_display_wait returns, and nothing is looked at or lit any more. */
 void nvc_display_leave(void)
 {
@@ -1158,7 +1202,7 @@ int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
     NvKmsKapiDisplay displays[PLUG_MAX];
     unsigned char there[PLUG_MAX];
     NvU32 n = PLUG_MAX, i, which;
-    int at, gone, rc = 0;
+    int at, gone, asked, rc = 0;
 
     if (!plug_lock || mock_va || !(dyn = mk_alloc(sizeof(*dyn)))) return 0;
     mk_memset(out, 0, sizeof(*out));
@@ -1166,7 +1210,11 @@ int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
     next_ok = 0;
     if (plug_over || !kdev || !ksurf || nvc_card_given_up() || !kapi.getDisplays(kdev, &n, displays)) goto out;
     which = __sync_lock_test_and_set(&plug_which, 0);           /* before the questions: what comes meanwhile is for the next look */
-    for (i = 0; i < n; i++) there[i] = (unsigned char)ask_display(displays[i], dyn);
+    asked = __sync_lock_test_and_set(&plug_asked, 0);
+    for (i = 0; i < n; i++) {
+        there[i] = (unsigned char)ask_display(displays[i], dyn);
+        if (asked && there[i] && (int)i == plug.lit && lit_sum && edid_sum(dyn) && edid_sum(dyn) != lit_sum) which |= displays[i];     /* another one, and its report was lost */
+    }
     for (i = 0; i < n; i++) if (which & displays[i]) plug_told(&plug, (int)i, now_ms());
     if (which) mk_log("display: reports about sockets 0x%x (%u in all)", which, plug_events);
     gone = plug.gone;
@@ -1188,6 +1236,7 @@ int nvc_display_look(nvc_display *out, int any_size, uint32_t keep_mhz)
     next_ok = rc = 1;
     say_mode(out, &next.mode, next.mode.timings.hVisible, next.mode.timings.vVisible);
     say_edid(out, dyn);
+    next_sum = edid_sum(dyn);
     DLOG("display: a monitor in socket %d (0x%x, EDID %u bytes): %ux%u, %u.%03u Hz", at, next.display, dyn->edid.bufferSize, out->mode.width,
          out->mode.height, out->mode.refresh_mhz / 1000, out->mode.refresh_mhz % 1000);
 out:
@@ -1254,6 +1303,7 @@ int nvc_display_light(nvc_display *out)
     DLOG("display: lit %ux%u on head %u for a monitor that came later (%llu ms)", w, h, khead, (unsigned long long)ms_since(t0));
 out:
     plug_tried(&plug, next.at, !rc, now_ms());
+    if (!rc) lit_sum = next_sum;
     plug_own = mk_now_ns() + PLUG_OWN_NS;
     if (b) kapi.destroySurface(kdev, b);
     if (a) kapi.destroySurface(kdev, a);
@@ -1418,6 +1468,7 @@ static void set_thread(void *arg)
         if (mk_boot_arg("nvc_mock_nomode", 0) == mhz / 1000) { DLOG("display: mock: no to %u mHz", mhz); goto tell; }
         d->shown = want->t;
         modes_tell(&d->mode, want->w, want->h, &d->shown);
+        mock_head_on(want->w, want->h, mock_head.pitch, mhz);
         DLOG("display: mock: %ux%u at %u mHz", want->w, want->h, mhz);
         rc = 0;
         goto tell;
@@ -1530,9 +1581,10 @@ static void display_stop(void)
 {
     panic_surf.va = NULL;
     mk_picture_off();
-    if (mock_va) { mk_unmap(mock_va); mock_va = NULL; }
+    if (mock_va) { olut_free(); mock_head.pitch = 0; mk_unmap(mock_va); mock_va = NULL; }
     if (!kdev) return;
     if (flip_req) { mk_free(flip_req, sizeof(*flip_req)); flip_req = NULL; }
+    olut_free();
     if (ksurf2) { kapi.destroySurface(kdev, ksurf2); ksurf2 = NULL; }
     if (ksurf) { kapi.destroySurface(kdev, ksurf); ksurf = NULL; }
     if (kmem) {

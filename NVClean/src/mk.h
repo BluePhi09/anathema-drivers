@@ -215,7 +215,8 @@ enum {
     NVC_FAMILY_NONE = 0,
     NVC_FAMILY_TURING,          /* TU10x/TU11x: gsp_tu10x, PBUS/VF BAR1 block at 0x1704/0xB80F40, MMU format 2 */
     NVC_FAMILY_GB20X,           /* Blackwell GB202..GB207: gsp_ga10x, VF FUNC BAR1 block at 0xB80F60, MMU format 3 */
-    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x and Ada: gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
+    NVC_FAMILY_GA10X_AD10X,     /* Ampere GA10x (Ada has its own since): gsp_ga10x, Turing's register layout; GA104 and GA107 ran, the rest opt-in */
+    NVC_FAMILY_AD10X,           /* Ada AD102..AD107: as Ampere, with its own start programs and classes; no card has run, opt-in */
 };
 
 /* The GPU as the kext sees it: filled by the kext before nvc_gpu_start. */
@@ -294,6 +295,7 @@ void nvc_display_stop(void);
 int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and the display is given up */
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
+void nvc_display_ask(void);                 /* somebody wants a look now (Detect Displays): as if something had been plugged in; doesn't wait */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
 uint32_t nvc_display_serial(void);
 int nvc_display_seen(void);                 /* a monitor is lit and still there */
@@ -308,6 +310,10 @@ int nvc_display_set(nvc_display *d, const nvc_modelist *l, const nvc_listed *wan
 int mk_desktop_offered(void);               /* fb.cpp: the desktop is to be drawn on the card in this start */
 uint64_t nvc_display_second(void);          /* kms.c, as the next two: a second surface to make pictures in (nvc_pipeflip) */
 int nvc_display_flip(int second);
+#define NVC_COLOURS 1024
+int nvc_display_crc(uint32_t v[3], uint32_t is[3]);    /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
+int nvc_display_colours(const uint16_t *rgb);   /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
+void nvc_display_table(uint32_t is[2]);        /* olut.h: the table the card was told last: its place (1 to 4; 0: none) and its checksum */
 int nvc_display_flip_pending(void);
 void nvc_display_flip_forget(void);
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
