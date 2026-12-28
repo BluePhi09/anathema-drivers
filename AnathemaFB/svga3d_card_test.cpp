@@ -69,6 +69,7 @@ struct Fake {
 	void barrier() {}
 	int lines = 0; bool loud = false;
 	void say(const char *f, ...) { lines++; if (loud) { va_list a; va_start(a, f); vprintf(f, a); puts(""); va_end(a); } }
+	void news(const char *f, ...) { lines++; if (loud) { va_list a; va_start(a, f); vprintf(f, a); puts(""); va_end(a); } }
 
 	// ---- the card
 	uint32_t vb = 16, caps = 0xfdffc3e2;

@@ -16,7 +16,9 @@ struct S3Pages { void *p; uint64_t bytes; };
 //   void nap()                                                      about a millisecond, no lock held
 //   void strand(uint64_t bytes)                                     the card may still use it: never given back
 enum S3What : uint32_t { S3_DEFINE_MOB, S3_DEFINE_SURFACE, S3_BIND_SURFACE, S3_DESTROY_SURFACE, S3_DESTROY_MOB };
-enum { S3_WAIT_NAPS = 2000 };                        // without any news from the card: a long queue that moves is no silent card
+// Without any news from the card: a long queue that moves is no silent card. Work may take long (the host builds shaders at the first draw, or is busy itself);
+// for a sleep, an unload and the card's own switches nobody waits that long.
+enum { S3_WAIT_NAPS = 10000, S3_END_NAPS = 2000 };
 
 // Counted in naps, not by a clock: a clock that stands still can't make it endless.
 template <class Host> static inline S3Result s3Wait(Host &h, uint64_t number, uint32_t naps = S3_WAIT_NAPS)

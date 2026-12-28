@@ -188,7 +188,12 @@ template <class Os> struct S3Card {
 		os.barrier();
 		os.command(os.pa(device, 0) | SVGA_CB_CONTEXT_DEVICE);
 	}
-	void isLost(const char *why) { if (!lost) os.say("svga3d: the card is lost for 3D: %s (sent %llu, done %llu)", why, (unsigned long long)sent, (unsigned long long)done); lost = true; }
+	void isLost(const char *why)
+	{
+		if (!lost) os.news("svga3d: the card is lost for 3D: %s (sent %llu, done %llu, %u waiting, state %u, first %u, card's number %u)", why, (unsigned long long)sent, (unsigned long long)done, queued, (unsigned)state,
+		                   queued ? (unsigned)header(queue[0])->status : 99u, os.fence());
+		lost = true;
+	}
 	bool wasRefused(uint64_t number) const { for (uint64_t r : refusals) if (r == number) return true; return false; }
 	void drop(uint32_t place)
 	{
@@ -310,7 +315,7 @@ template <class Os> struct S3Card {
 	// ---- start and end
 	bool waitDevice()
 	{
-		for (uint32_t i = 0; i < S3_WAIT_NAPS; i++) {
+		for (uint32_t i = 0; i < S3_END_NAPS; i++) {
 			const uint32_t st = (uint32_t)((SVGACBHeader *)device.va)->status;
 			if (st != SVGA_CB_STATUS_NONE) return st == SVGA_CB_STATUS_COMPLETED;
 			os.nap(i);
@@ -373,10 +378,10 @@ template <class Os> struct S3Card {
 		bool gone() { return __atomic_load_n(&c.lost, __ATOMIC_RELAXED); }
 		void nap() { c.nap(naps++); }
 	};
-	S3Result settle(uint64_t number)
+	S3Result settle(uint64_t number, uint32_t naps = S3_END_NAPS)
 	{
 		Look l{*this};
-		const S3Result r = s3Wait(l, number);
+		const S3Result r = s3Wait(l, number, naps);
 		if (r == S3_LOST) silent();
 		return r;
 	}
@@ -393,7 +398,7 @@ template <class Os> struct S3Card {
 		for (uint32_t i = 0;; i++) {                     // calls end by themselves: each one's wait does
 			os.lock();
 			const uint32_t n = calls;
-			if (n && i == S3_WAIT_NAPS) isLost("calls still wait");
+			if (n && i == S3_END_NAPS) isLost("calls still wait");
 			os.unlock();
 			if (!n) break;
 			os.nap(i);
@@ -706,7 +711,7 @@ template <class Os> struct S3Conn {
 			if (m.gone() || i >= S3_WAIT_NAPS) { c.silent(); return S3_LOST; }
 			m.nap();
 		}
-		return c.settle(n);
+		return c.settle(n, S3_WAIT_NAPS);
 	}
 	void endContext(S3Context *x)                        // lock held. The context first, then what it used
 	{

@@ -72,11 +72,23 @@ struct S3Kernel {
 	void say(const char *f, ...) __attribute__((format(printf, 2, 3)))
 	{
 		if (!mayLog()) return;
-		char s[160];
 		va_list a;
 		va_start(a, f);
-		vsnprintf(s, sizeof s, f, a);
+		put(f, a);
 		va_end(a);
+	}
+	// what must not be lost among the lines programs cause: at most one for each start of the card's 3D
+	void news(const char *f, ...) __attribute__((format(printf, 2, 3)))
+	{
+		va_list a;
+		va_start(a, f);
+		put(f, a);
+		va_end(a);
+	}
+	static void put(const char *f, va_list a) __attribute__((format(printf, 1, 0)))
+	{
+		char s[220];
+		vsnprintf(s, sizeof s, f, a);
 		FB_LOG("%s", s);
 	}
 };
