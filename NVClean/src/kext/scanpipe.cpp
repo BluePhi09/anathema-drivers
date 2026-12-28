@@ -41,6 +41,7 @@ struct ScanPipe {
     void *arg;
     uint32_t calling;                                   // event calls under way
     bool quit, ended;
+    bool log;                                           // nvc_pipelog=1
     // since the last summary in the log
     uint64_t saidAt, copied, dropped, waited, gaveUp, copyNs, copyMaxNs, waitNs;
     // mapNs: the part of the copy that maps the surface's pages. restNs: from a finished frame to the next one handed over,
@@ -51,7 +52,7 @@ struct ScanPipe {
     const char *doing;                  // what the copy thread is at, since when; for the log
     uint64_t doingAt;
     CardCopy *card;                                     // the copy thread's; nvc_pipecopy
-    uint64_t shownAll;
+    uint64_t shownAll;                                  // atomic: scan_shown takes no lock
     bool dark;                                          // nvc_accel_fault=1, a test: no picture ever comes
     bool cardAsked;
     uint64_t second;                    // offset of the second lit surface; 0: there is none
@@ -65,7 +66,7 @@ struct ScanPipe {
     uint64_t flips, blankNs, blankMaxNs;
     // WindowServer's first frames are black, for up to 10 s before its login screen (seen: RTX 3070): until one shows something
     // they are made, counted and answered as ever, but the surface with the picture from the start stays on the screen
-    bool begun;
+    bool begun;                         // the copy thread sets it once, scan_begun looks from others: atomic
     uint64_t heldSince, held;
     uint64_t byCard, byTwin, kept;      // kept: frames not shown because their pages were stale
     uint64_t borrowed;                  // twins taken over from another screen's pipe
@@ -230,8 +231,7 @@ static void say(ScanPipe *p, uint64_t now)              // under the lock
 {
     if (!p->copied || now - p->saidAt < kSayNs) return;
     // only when asked for: the copy thread waits while a line goes out, on a serial port 87 us a character
-    static int log = -1;
-    if (log < 0) log = mk_boot_arg("nvc_pipelog", 0) != 0;
+    const bool log = p->log;
     if (log) mk_log("%sdisplay pipe: %llu frames in %llu ms, copy %llu us (worst %llu), %llu waited for the GPU (%llu us each), "
            "%llu not waited for any longer, %llu replaced by a newer one; mapping %llu us of the copy, %llu us from a shown "
            "frame to the next (%llu); %llu by the card, %llu of them from video memory", p->who, p->copied, (now - p->saidAt) / 1000000,
@@ -322,7 +322,7 @@ static void worker(void *ctx)
             if (card && hidden && !p->begun && !unseen && picDark(made) && (!p->heldSince || t1 - p->heldSince < kHoldNs)) {
                 if (!p->held++) p->heldSince = t1;
             } else if (card && hidden) {
-                if (!unseen) p->begun = true;
+                if (!unseen) __atomic_store_n(&p->begun, true, __ATOMIC_RELAXED);
                 if (nvc_head_flip(p->head, !p->atSecond) == 0) {
                     p->atSecond = !p->atSecond;
                     p->flips++;
@@ -341,7 +341,7 @@ static void worker(void *ctx)
         char who[96] = "";
         const uint64_t longNs = p->card ? card_copy_long(p->card, &awayNs, who, sizeof(who)) : 0;
         doing(p, "between two frames");
-        if (ok && !hold && !p->begun) p->begun = true;
+        if (ok && !hold && !p->begun) __atomic_store_n(&p->begun, true, __ATOMIC_RELAXED);
         drop(&c);
         IOLockLock(p->lock);
         const uint64_t seq = p->q.finish(), cameAt = p->q.copyAt;
@@ -353,7 +353,7 @@ static void worker(void *ctx)
         if (ok) {
             p->saidFirst |= !hold;
             p->copied++;
-            p->shownAll++;
+            __atomic_add_fetch(&p->shownAll, 1, __ATOMIC_RELAXED);
             p->byCard += card;
             p->byTwin += card && twin;
             const uint64_t took = t2 - t1 - blanked;
@@ -403,6 +403,7 @@ ScanPipe *scan_create(int head, void *va, uint32_t width, uint32_t height, uint3
     p->h = height;
     p->pitch = pitch;
     p->dark = mk_boot_arg("nvc_accel_fault", 0) == 1;
+    p->log = mk_boot_arg("nvc_pipelog", 0) != 0;
     p->saidAt = mk_now_ns();
     p->lock = IOLockAlloc();
     if (p->lock && pipeLockMade() && mk_thread_start(worker, p) == 0) {
@@ -493,11 +494,7 @@ void scan_look(ScanPipe *p, uint32_t *points)
 
 bool scan_begun(ScanPipe *p)
 {
-    if (!p) return false;
-    IOLockLock(p->lock);
-    const bool begun = p->begun;
-    IOLockUnlock(p->lock);
-    return begun;
+    return p && __atomic_load_n(&p->begun, __ATOMIC_RELAXED);
 }
 
 static bool goHome(ScanPipe *p, bool over)

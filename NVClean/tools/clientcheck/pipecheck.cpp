@@ -18,7 +18,7 @@ static int fails;
 void *kern_alloc(size_t n) { return calloc(1, n); }
 void kern_free(void *p, size_t) { free(p); }
 struct IOLock { pthread_mutex_t m; pthread_cond_t c; };
-static uint64_t speed = 1;                // the driver's clock runs so many times faster than ours; never changed while a pipe lives
+static std::atomic<uint64_t> speed{1};    // the driver's clock runs so many times faster than ours
 IOLock *IOLockAlloc(void) { IOLock *l = (IOLock *)malloc(sizeof(IOLock)); pthread_mutex_init(&l->m, nullptr); pthread_cond_init(&l->c, nullptr); return l; }
 void IOLockFree(IOLock *l) { pthread_cond_destroy(&l->c); pthread_mutex_destroy(&l->m); free(l); }
 void IOLockLock(IOLock *l) { pthread_mutex_lock(&l->m); }
@@ -59,7 +59,7 @@ static uint32_t resized;
 void card_copy_resize(CardCopy *, uint32_t w, uint32_t h, uint32_t pitch) { resized = w * 1000 + h + pitch; }
 static uint8_t *cardTo;                 // set: it does copy, into this surface and the one behind it
 static uint64_t cardSecond;
-static int flips, pictureOver, shownSecond;
+static std::atomic<int> flips, pictureOver, shownSecond;
 /* the display: which surface is on the screen, and a flip that is on its way. It can be late, never happen, or happen without a report */
 static std::atomic<int> lateMs, dropFlips, dropReports, onScreen, flipTo = -1, unreported, torn;
 static std::atomic<uint64_t> flipAt;
@@ -290,8 +290,55 @@ static void severalScreens(const void *server)
     many = false; cardSecond = 0;
 }
 
-int main()
+/* four screens at work at once, a GPU connection that sets and takes back twins, and the watch that looks how far they are: for the thread checker,
+ * which finds what two of them touch without a lock ("pipecheck threads", run.sh) */
+static bool ended(ScanPipe *p) { IOLockLock(p->lock); const bool e = p->ended; IOLockUnlock(p->lock); return e; }
+static ScanPipe *atOnce[4];
+static void *giveMany(void *arg)
 {
+    const int i = (int)(intptr_t)arg;
+    for (int k = 0; k < 200; k++) give(atOnce[i], k % 5 ? 40 + i : 7, k % 5 ? (uint8_t)k : kTwinColour);    // surface 7 has one picture, twin or not
+    give(atOnce[i], 40 + i, 0xa0 + i);
+    return nullptr;
+}
+static std::atomic<uint64_t> looks;
+static void *watches(void *)
+{
+    while (!over) { for (ScanPipe *p : atOnce) { looks += scan_shown(p) != 0; looks += scan_begun(p); } usleep(20); }
+    return nullptr;
+}
+static void *twinsToo(void *server)
+{
+    uint64_t state;
+    while (!over) { scan_twin(server, 7, AGPU_TWIN_SET, nullptr, 0x1000, kPic, 256, &state); scan_twin(server, 7, AGPU_TWIN_QUERY, nullptr, 0, 0, 0, &state); scan_twin(server, 7, AGPU_TWIN_CLEAR, nullptr, 0, 0, 0, &state); usleep(10); }
+    return nullptr;
+}
+static void allAtOnce(void *server)
+{
+    many = true; cardSecond = kPic; over = false; looks = 0;
+    scan_server((task_t)server);
+    for (int i = 0; i < 4; i++) atOnce[i] = screenPipe(i);
+    pthread_t t[4], w, c;
+    pthread_create(&w, nullptr, watches, nullptr);
+    pthread_create(&c, nullptr, twinsToo, server);
+    for (int i = 0; i < 4; i++) pthread_create(&t[i], nullptr, giveMany, (void *)(intptr_t)i);
+    for (pthread_t &x : t) pthread_join(x, nullptr);
+    over = true;
+    pthread_join(w, nullptr); pthread_join(c, nullptr);
+    for (int i = 0; i < 4; i++) {
+        uint64_t mark;
+        CHECK(scan_shown(atOnce[i]) == 201 && scan_begun(atOnce[i]) && !scan_surface_busy(atOnce[i], 7, &mark));
+        CHECK(onIt(i) == 0xa0 + i);
+    }
+    CHECK(looks > 0);
+    for (ScanPipe *p : atOnce) scan_destroy(p);
+    scan_server(nullptr);
+    over = false; many = false; cardSecond = 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc > 1 && !strcmp(argv[1], "threads")) { allAtOnce((void *)0x1000); printf("pipecheck threads: %s\n", fails ? "FAILED" : "ok"); return fails != 0; }
     void *const server = (void *)0x1000, *const other = (void *)0x2000;
     static uint32_t lit[64 * 16];
     uint64_t state = 9;
@@ -512,10 +559,10 @@ int main()
         scan_destroy(p);
         const uint64_t took = realNs() - t0;
         if (took > 1500000000ull) { fails++; fprintf(stderr, "pipecheck: FAILED: the end waited %llu ms for a copy that hangs\n", (unsigned long long)took / 1000000); }
-        else for (int i = 0; i < 5000 && !p->ended; i++) usleep(1000);
+        else for (int i = 0; i < 5000 && !ended(p); i++) usleep(1000);
         copyMs = 0; speed = 1;
         if (took <= 1500000000ull) {
-            CHECK(p->ended && md->getRetainCount() == 1);
+            CHECK(ended(p) && md->getRetainCount() == 1);
             CHECK(saidLate >= 1 && p->late.shown == 1 && p->late.worstNs >= kScanGiveUpNs);      // and once it came, how late
             scan_destroy(p);                                // only here: what was left behind, or the leak check complains
         }

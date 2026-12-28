@@ -14,9 +14,13 @@ clang++ "${F[@]}" -std=gnu++17 -Wno-unused-private-field -Wno-keyword-macro -Wno
 	-c "$T/clientcheck.cpp" -o "$O/clientcheck.o"
 clang++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wno-format \
 	-Wno-unused-parameter -Wno-unused-function -I"$O/inc" -I"$T" -I"$T/../../../AnathemaAccel" "$T/pipecheck.cpp" -o "$O/pipecheck" -lpthread
+# four screens at work at once, under the thread checker: it ends with 66 when two threads touch something without a lock
+clang++ -std=gnu++17 -O1 -g -fsanitize=thread -Wall -Wno-format -Wno-unused-parameter -Wno-unused-function \
+	-I"$O/inc" -I"$T" -I"$T/../../../AnathemaAccel" "$T/pipecheck.cpp" -o "$O/pipecheck-threads" -lpthread
 clang++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wno-format \
 	-Wno-unused-parameter -Wno-unused-function -I"$O/inc" -I"$T" "$T/copycheck.cpp" -o "$O/copycheck" -lpthread
 "$O/pipecheck"
+"$O/pipecheck-threads" threads
 "$O/copycheck"
 wait
 clang++ ${SAN:+-fsanitize=address,undefined} -o "$O/clientcheck" "$O"/{clientcheck,smoke,rm}.o $HAVE -lpthread
