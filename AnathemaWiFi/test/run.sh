@@ -147,6 +147,14 @@ for f in src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31,c
 clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_lost_qwx.cpp $O -o "$t/test_lost_qwx"
 ASAN_OPTIONS=detect_leaks=0 "$t/test_lost_qwx"
 OBJS=$O INC=$t/rekey bash test/mutants_lost_qwx.sh
+# WPA3 and protected management frames there, on a whole made-up access point, and qwx.c's part in them
+mkdir -p "$t/noinc/libkern"; : > "$t/noinc/libkern/libkern.h"
+clang++ -std=gnu++17 $CF -O1 -w -fno-access-control -I"$t/rekey" -Isrc/crypto -Isrc/qwx test/host/test_wpa3_qwx.cpp $O -o "$t/test_wpa3_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_wpa3_qwx"
+clang -std=gnu11 $CF -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$t/noinc" -Isrc/qwx test/host/test_mgmt_qwx.c \
+	-no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$t/test_mgmt_qwx"
+ASAN_OPTIONS=detect_leaks=0 "$t/test_mgmt_qwx"
+OBJS=$O NOINC=$t/noinc bash test/mutants_wpa3_qwx.sh
 # an access point that loses its answers: asked again before it is given up, in all four makers' drivers
 bash test/join_tries.sh
 # there the machine stands still for seconds in the middle of a wait, and while the watchdog of qwx_xnu.c counts

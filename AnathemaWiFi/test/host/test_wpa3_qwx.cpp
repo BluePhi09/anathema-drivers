@@ -11,8 +11,8 @@
  */
 #include <deque>
 #include "kit.h"
+#include "../../src/qwx/QwxBackend.cpp"         /* first, so that it brings its own headers */
 #include "wpa3_ap.h"
-#include "../../src/qwx/QwxBackend.cpp"
 #define BACKEND QwxBackend
 #define RIG_NO_BLOCKACK         /* this driver agrees to none */
 #define startAnew up = true, B0->events &= ~EV_FW_ERROR, B0->macDirty
