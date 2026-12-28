@@ -27,7 +27,7 @@ static const struct chip { const char *name, *fw; u16 id; u32 rf[2], sipi[2], ef
 	{ "8822b", "rtw8822b_fw.bin", 0xb822, { 0x2800, 0x2c00 }, { 0xc90, 0xe90 }, 1024, 0xd0, 0xca, 48, 3, 2 },
 	{ "8822c", "rtw8822c_fw.bin", 0xc822, { 0x3c00, 0x4c00 }, { 0x1808, 0x4108 }, 512, 0x120, 0xca, 48, 0xf, 1, false, true },
 	{ "8723d", "rtw8723d_fw.bin", 0xd723, { 0, 0 }, { 0x840, 0x844 }, 512, 0xd0, 0xca, 40, 3, 2, true, true },
-	{ "8723b", "rtw8723b_fw.bin", 0xb723, { 0, 0 }, { 0x840, 0x844 }, 512, 0xd0, 0xca, 40, 3, 2, true, true, true },
+	{ "8723b", "rtl8723befw_36.bin", 0xb723, { 0, 0 }, { 0x840, 0x844 }, 512, 0xd0, 0xca, 40, 3, 2, true, true, true },
 }, *C = chips;
 #define BAR 0x10000			/* this much is all the driver asks for */
 #define R(a) (*(u32 *)(card + (a)))

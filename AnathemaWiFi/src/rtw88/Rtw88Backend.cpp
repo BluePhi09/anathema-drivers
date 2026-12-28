@@ -13,7 +13,7 @@ const struct Card { uint16_t id; const char *chip, *fw; } cards[] = {	/* as in r
 	{ 0xb821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin" }, { 0xc821, "Realtek RTL8821CE Wi-Fi 5", "rtw8821c_fw.bin" },
 	{ 0xb822, "Realtek RTL8822BE Wi-Fi 5", "rtw8822b_fw.bin" }, { 0xc822, "Realtek RTL8822CE Wi-Fi 5", "rtw8822c_fw.bin" },
 	{ 0xc82f, "Realtek RTL8822CE Wi-Fi 5", "rtw8822c_fw.bin" }, { 0xd723, "Realtek RTL8723DE Wi-Fi 4", "rtw8723d_fw.bin" },
-	{ 0xb723, "Realtek RTL8723BE Wi-Fi 4", "rtw8723b_fw.bin" },
+	{ 0xb723, "Realtek RTL8723BE Wi-Fi 4", "rtl8723befw_36.bin" },
 };
 
 class Rtw88Card : public Rtw88Backend {

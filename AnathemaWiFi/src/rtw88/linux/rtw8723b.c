@@ -2470,7 +2470,7 @@ static const struct rtw_chip_ops rtw8723b_ops = {
 const struct rtw_chip_info rtw8723b_hw_spec = {
 	.ops = &rtw8723b_ops,
 	.id = RTW_CHIP_TYPE_8723B,
-	.fw_name = "rtw88/rtw8723b_fw.bin",
+	.fw_name = "rtlwifi/rtl8723befw_36.bin",	/* ANX: what PCIe cards run elsewhere; rtw88/rtw8723b_fw.bin (41) was only ever tried on SDIO */
 	.wlan_cpu = RTW_WCPU_8051,
 	.tx_pkt_desc_sz = 40,
 	.tx_buf_desc_sz = 64,	/* ANX: PCI Express, rtw88_linked.h */
@@ -2563,7 +2563,7 @@ const struct rtw_chip_info rtw8723b_hw_spec = {
 };
 EXPORT_SYMBOL(rtw8723b_hw_spec);
 
-MODULE_FIRMWARE("rtw88/rtw8723b_fw.bin");
+MODULE_FIRMWARE("rtlwifi/rtl8723befw_36.bin");
 
 MODULE_AUTHOR("Luka Gejak <luka.gejak@linux.dev>");
 MODULE_AUTHOR("Michael Straube <straube.linux@gmail.com>");

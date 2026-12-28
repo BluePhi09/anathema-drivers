@@ -872,7 +872,6 @@ void rtw_write_firmware_page(struct rtw_dev *rtwdev, u32 page,
 	u32 write_addr = FW_START_ADDR_LEGACY;
 	const __le32 *ptr = (const __le32 *)data;
 	u32 block;
-	__le32 remain_data = 0;
 
 	block_nr = size >> DLFW_BLK_SIZE_SHIFT_LEGACY;
 	remain_size = size & (DLFW_BLK_SIZE_LEGACY - 1);
@@ -889,10 +888,9 @@ void rtw_write_firmware_page(struct rtw_dev *rtwdev, u32 page,
 		ptr++;
 	}
 
-	if (remain_size) {
-		memcpy(&remain_data, ptr, remain_size);
-		rtw_write32(rtwdev, write_addr, le32_to_cpu(remain_data));
-	}
+	/* ANX: byte by byte (as FreeBSD's rtwn on PCIe does), nothing goes behind the file's end */
+	for (block = 0; block < remain_size; block++)
+		rtw_write8(rtwdev, write_addr + block, ((const u8 *)ptr)[block]);
 }
 EXPORT_SYMBOL(rtw_write_firmware_page);
 
