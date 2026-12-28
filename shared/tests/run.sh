@@ -35,8 +35,6 @@ for k in ("AnathemaWiFi", "AnxWiFi80211"):
     # intel wi-fi 7 (BE200, BE201) is off without anxwifi7=1 and has no files of its own yet: nobody is asked for any.
     # that the driver leaves these four alone without it: AnathemaWiFi/test/host/test_bz.cpp
     ids -= {"8086:272b", "8086:7740", "8086:4d40", "8086:a840"} - set(have)
-    # the same for the 8260 and 8265: off without anxwifi_8000=1 (AnathemaWiFi/test/host/test_mgmt.cpp), their files are not in the list yet
-    ids -= {"8086:24f3", "8086:24f4", "8086:24fd"} - set(have)
     # AnxWiFi80211, which people get, takes the cards whose drivers are ready and no others
     want = set(have) if k == "AnathemaWiFi" else {i for c in d["cards"] if c.get("on", True) for i in c.get("pci", []) if i in have}
     assert ids == want, (k, ids ^ want)
