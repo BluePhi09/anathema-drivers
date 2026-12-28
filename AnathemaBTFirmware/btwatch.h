@@ -4,6 +4,8 @@
  * off), or that comes first long after the start, is seen and left alone: Bluetooth stays dead until it is switched off and on, or macOS restarts. A service
  * that starts afresh takes it. So an adapter that stays unopened beside a service that has long finished starting gets that
  * service ended once; launchd starts it again within a second or two. Nothing is connected then: it has no adapter.
+ * After a sleep the port often gives the adapter anew. The service then takes it within 1.2 to 5.4 s (a real adapter, 10 wakes),
+ * or never, and still says "On" (4 of 14 wakes): an adapter free for longer than that is dead, and waiting only makes it last.
  * No IOKit here: test/test_watch.c plays the kernel. */
 #pragma once
 #include <stdbool.h>
@@ -13,7 +15,8 @@ enum {
 	BTWATCH_FREE_MS = 5000,         /* so long beside a running service without being opened */
 	BTWATCH_AGE_MS = 30000,         /* a younger service may still be looking for its adapter */
 	BTWATCH_OFF_MS = 30000,         /* switched off: how often to look at the switch; and moved to on, the service opens the adapter itself */
-	BTWATCH_WOKE_MS = 30000,        /* after a sleep, or one that was called off, it finds its adapter again by itself */
+	BTWATCH_WOKE_MS = 8000,         /* after a sleep, or one that was called off, it finds its adapter again by itself, or not at all */
+	BTWATCH_LATE_MS = 30000,        /* an adapter that comes so long after a wake (a slow hub, its firmware) still belongs to it */
 	BTWATCH_AFTER_MS = 60000,       /* so long the new service has for it */
 	BTWATCH_TRIES = 3,              /* in a row without success, then only one in BTWATCH_REST_MS: an adapter with a loose contact */
 	BTWATCH_REST_MS = 600000,
@@ -35,8 +38,15 @@ struct btwatch {
 /* an adapter comes; what is known about the ones before stays */
 static inline void btwatch_new(struct btwatch *w) { w->over = w->tried = w->off = w->late = false; w->pid = 0; }
 
+/* may a free adapter be judged again after a sleep? `up`: when the last one ended, 0 = none yet; `came`: when this adapter came */
+static inline bool btwatch_calm(uint64_t now, uint64_t up, uint64_t came)
+{
+	uint64_t from = came > up && came - up < BTWATCH_LATE_MS ? came : up;
+	return !up || now - from >= BTWATCH_WOKE_MS;
+}
+
 /* Asked about once a second until it is over. `open`: somebody has the adapter open; `other`: the service has another one open;
- * `asleep`: between "will sleep" and BTWATCH_WOKE_MS after the wake, or on the way down; `pid`: of the service, 0 = it doesn't run; `age`: how long it has run.
+ * `asleep`: between "will sleep" and btwatch_calm(), or on the way down; `pid`: of the service, 0 = it doesn't run; `age`: how long it has run.
  * BTWATCH_ASK: it is time to end the service, if btwatch_may() says so too */
 static inline enum btwatch_next btwatch_look(struct btwatch *w, uint64_t now, bool open, bool other, bool asleep, int pid, uint64_t age)
 {

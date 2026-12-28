@@ -183,6 +183,7 @@ static void takeAway(IOUSBHostDevice *d)
 /* ---- an adapter nobody uses (btwatch.h) ---- */
 
 static struct btwatch gWatch;           /* under gPastLock, about gOut */
+static uint64_t gCame;                  /* gOut came then */
 
 static int servicePid()                 /* it keeps a client open there, with or without an adapter; 0: it doesn't run */
 {
@@ -300,7 +301,7 @@ static void watch(IOUSBHostDevice *d)
 	auto look = [&] {               /* under the lock: sleep and shutdown are told under it */
 		if (gOut != d || d->isInactive())
 			return BTWATCH_WAIT;
-		bool calm = !gDown && !gSleep.asleep && (!gUp || nowMs() - gUp >= BTWATCH_WOKE_MS);
+		bool calm = !gDown && !gSleep.asleep && btwatch_calm(nowMs(), gUp, gCame);
 		return btwatch_look(&gWatch, nowMs(), open, other, !calm, pid, age);
 	};
 	enum btwatch_next n = look();
@@ -578,6 +579,7 @@ static void given(IOUSBHostDevice *d, bool ours)
 	gSleeping = sleep;
 	gWatching = look;
 	btwatch_new(&gWatch);
+	gCame = nowMs();
 	if (ours)
 		btsleep_given(&gSleep);
 	IOUSBHostDevice *old = gOut;
