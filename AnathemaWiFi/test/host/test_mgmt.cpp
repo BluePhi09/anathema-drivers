@@ -143,7 +143,7 @@ static void deauth(const FakeCard &c)
 /* the 8000 family is off until it is asked for: nothing of the card is touched */
 static void untried()
 {
-	static const uint16_t ids[] = { 0x24fd, 0x24f3, 0x24f4 };
+	static const uint16_t ids[] = { 0x24fd, 0x24f3, 0x24f4, 0x24f5, 0x24f6 };
 	card = "8265";
 	for (uint16_t id : ids) {
 		IOPCIDevice *pci = fakePci({ "8265", id, 0x230, 0 });

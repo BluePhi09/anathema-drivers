@@ -57,6 +57,7 @@ static void wholeWay()
 
 /* ---- WPA2: the access point and the card's CCMP are fake_wpa2.h's and fake_8265.h's ---- */
 
+#include "storm.h"
 struct Locked : Card {
 	std::string log; uint64_t bcnAt = 0;            /* what the driver said; the access point's next beacon */
 	int eapol = 0;                                  /* handshake frames under the pairwise key */
@@ -297,6 +298,68 @@ static void noMemory()
 		{ kitDmaCalls = 0; kitDmaFail = i; Card c CARD; if (c.b) { T((c.b->powerOn() == kWiFiOK) == (i <= early), "allocation %ld of %ld (%ld at attach)", i, calls, early); } kitDmaFail = 0; c.rules(); }
 		T(kitDmaLive == dma && kitMallocLive == heap, "allocation %ld: something isn't given back", i);
 	}
+}
+/*
+ * Every message lost while the receive ring fills to the last place: the card has nowhere to put anything and no news to
+ * send, so only a timer that looks at the ring gets it going again. First without the timer (nothing may arrive, else
+ * this shows nothing), then with it and the messages still lost, then with the messages back.
+ */
+static void ringFull()
+{
+	what = "every interrupt lost while the ring fills";
+	Card c CARD; if (!c.b || c.b->powerOn() || c.scan() || c.join()) { T(false, "no link"); return; }
+	uint8_t d[24 + 8 + 60] = { 0x08, 0x02 };
+	memcpy(d + 4, c.b->mac, 6); memcpy(d + 10, c.b->cur.r.bssid, 6); memcpy(d + 16, "\x02\0\0\0\0\7", 6);
+	memcpy(d + 24, "\xaa\xaa\3\0\0\0\x08\0", 8); memset(d + 32, 0x37, 60);
+	int n = 0;
+	auto some = [&](int k) { while (k--) { n++; d[22] = (uint8_t)(n << 4); d[23] = (uint8_t)(n >> 4); c.hw.deliver(d, sizeof d, -50, c.b->cur.r.channel); } };
+	c.hw.packPackets = false; c.cl.rx.clear();
+	c.deaf = c.noTimer = true;
+	some(700); c.idle(500);
+	T(c.hw.rbHead == c.hw.rbWptr && c.hw.rxq.size() > 300, "the ring is not full (%u of %u, %zu wait)", c.hw.rbHead, c.hw.rbWptr, c.hw.rxq.size());
+	T(c.cl.rx.empty(), "%zu frames without message or timer", c.cl.rx.size());
+	c.noTimer = false; c.idle(2000);
+	T(c.cl.rx.size() == 700, "%zu of 700 frames with the timer alone", c.cl.rx.size());
+	some(700); c.idle(2000);
+	T(c.cl.rx.size() == 1400, "%zu of 1400 frames, messages still lost", c.cl.rx.size());
+	c.deaf = false; some(700); c.idle(300);
+	T(c.cl.rx.size() == 2100, "%zu of 2100 frames, messages back", c.cl.rx.size());
+	c.hw.associated = true;
+	T(c.scan() == kWiFiOK, "no scan afterwards");
+	c.rules();
+}
+
+/* a card that interrupts without end */
+static void storm()
+{
+	what = "a storm of interrupts";
+	Locked c CARD; if (!c.on() || c.join2()) { T(false, "no link"); return; }
+	c.hw.onIrq = nullptr;                           /* storm.h sends the messages */
+	auto feed = [](int n) { auto &h = Card::it()->hw; while (n--) { h.notify(0xfe, std::vector<uint8_t>(16)); h.step(); } };   /* a buffer each */
+	auto left = [] { auto &h = Card::it()->hw; return (int)h.rxq.size() + !!(h.intStatus & h.intMask); };
+	static decltype(c.b->irq->act) irqAct; static decltype(c.b->poller->act) tickAct;      /* in the work loop, as macOS does it */
+	irqAct = c.b->irq->act; tickAct = c.b->poller->act;
+	c.b->irq->act = [](OSObject *o, IOInterruptEventSource *s, int n) { auto *w = Card::it()->b->wl; w->closeGate(); irqAct(o, s, n); w->openGate(); };
+	c.b->poller->act = [](OSObject *o, IOTimerEventSource *s) { auto *w = Card::it()->b->wl; w->closeGate(); tickAct(o, s); w->openGate(); };
+	int f = stormTest(std::string(what).c_str(), feed, left, c.pci, c.b->irq, c.b->poller, &c.b->storm); T(!f, "%d rules broken", f);
+	T(c.log.find("interrupts without end") != std::string::npos, "nothing said");
+	/* switched off in the middle of one: the card may send messages again, for whoever comes next */
+	c.pci->configWrite16(0x52, 0x81);
+	auto quiet = [&] { return !(c.pci->cfg[0x52] & 1); };
+	for (int i = 0; i < 1000 && !quiet(); i++) { kitNs += 1000000; c.b->irq->act(c.b->irq->owner, c.b->irq, 20); }
+	T(quiet(), "not quiet in a storm");
+	/* a cause that is there again whenever it was cleared: the frames are taken as they come, the registers left alone */
+	size_t late = 0; uint32_t r0 = c.hw.intReads;
+	for (int i = 0; i < 1000; i++) {
+		kitNs += 1000000; feed(1); c.hw.intStatus |= f8265reg::INT_FH_RX;
+		c.b->poller->act(c.b->poller->owner, c.b->poller); late += c.hw.rxq.size();
+	}
+	T(quiet() && !late && c.hw.intReads - r0 <= 250, "a stale cause in a storm: %zu frames late, its register read %u times in 1000 ms", late, c.hw.intReads - r0);
+	c.hw.raiseFwError();
+	for (int i = 0; i < 10; i++) { kitNs += 1000000; c.b->poller->act(c.b->poller->owner, c.b->poller); }
+	T(quiet() && c.b->fwDead, "the firmware died in a storm, and nobody saw it for 10 ms");
+	c.b->powerOff(); T(!quiet() && !c.b->storm.end, "off, and the card still kept quiet");
+	c.rules();
 }
 static void groupRefused()
 {

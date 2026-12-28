@@ -483,6 +483,7 @@ public:
 	/* true: the causes were in CSR_INT, and are handled. COUNT: the messages that came, 0: a look without one */
 	virtual bool legacyInterrupt(int count) { return false; }
 	/* a card that interrupts without end and has no mask over its messages (the MSI-X cards: irqHeld) */
+	uint32_t stormLooks = 0;
 	virtual bool stormTick() { return false; }      /* true: it is kept quiet, look again in a millisecond */
 	virtual void stormOver() {}                     /* irqOn has changed: the card may send messages again */
 	virtual void maskRfKill() { wr(CSR_MSIX_HW_INT_MASK_AD, 0xffffffff); }
@@ -1531,7 +1532,11 @@ void IwlBackend::pollTick(IOTimerEventSource *t)
 		/* a message that got lost is the last one: the card masks its vector with each, until interrupt() opens it
 		 * again. So look at the causes too, not at the receive ring alone. Once is seldom: come back soon */
 		uint32_t before = rxRead, n = irqCount;
-		bool closed = irqEmpty >= kEmptyIrqs && irqOn && !fwDead, cause = irqOn && !fwDead && causesWait();
+		bool closed = irqEmpty >= kEmptyIrqs && irqOn && !fwDead, cause = false;
+		/* in a storm this runs every millisecond, and a card gone wrong may show a cause each time that nothing comes
+		 * of. The ring costs nothing to look at, the registers do: they get every tenth look */
+		if (!storming || ++stormLooks % 10 == 0)
+			cause = irqOn && !fwDead && causesWait();
 		if (closed)
 			irqEmpty = kEmptyIrqs - 2;      /* one more try, until something is received again */
 		if (cause) {

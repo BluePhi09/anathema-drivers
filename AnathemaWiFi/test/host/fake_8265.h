@@ -226,7 +226,7 @@ struct Fake8265 {
 		if (r >= 0x400 && !accessOk(r, false)) return 0x5a5a5a5a;
 		switch (r) {
 		case HW_IF_CONFIG: return (csr[r] & ~NIC_READY) | (nicReady ? (uint32_t)NIC_READY : 0);
-		case INT: return intStatus;
+		case INT: intReads++; return intStatus;
 		case INT_MASK: return intMask;
 		case FH_INT_STATUS: return fhInt;
 		case RESET: return csr[r] | (csr[r] & STOP_MASTER ? (uint32_t)MASTER_DISABLED : 0);
@@ -324,7 +324,7 @@ private:
 
 	/* registers and device state: all cleared by a software reset (NIC_READY stays) */
 	std::map<uint32_t, uint32_t> csr, fh, prph, sram;
-	uint32_t intStatus = 0, intMask = 0, fhInt = 0, memR = 0, memW = 0, prphR = 0, prphW = 0;
+	uint32_t intReads = 0, intStatus = 0, intMask = 0, fhInt = 0, memR = 0, memW = 0, prphR = 0, prphW = 0;
 	bool nicReady = false, prepared = false, rfKill = false, dead = false, inStep = false, inIrq = false;
 	uint64_t resetUntil = 0, initAt = 0, preparedAt = 0;
 	uint32_t ictIdx = 0, ictSent = 0;

@@ -68,7 +68,7 @@ struct Client : WiFiBackendClient {
 
 struct Card {
 	static Card *&it() { static Card *p; return p; }
-	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false; IwlGen1Backend *b = nullptr; std::string log;
+	Fake8265 hw; Client cl; IOPCIDevice *pci; bool deaf = false, noTimer = false; IwlGen1Backend *b = nullptr; std::string log;
 	explicit Card(int k = 0, uint32_t hwRev = 0, uint16_t id = 0)
 	{
 		it() = this;
@@ -89,7 +89,7 @@ struct Card {
 	{
 		if (!b || !b->irq || !b->irq->on || b->wl->gate) return;
 		if (deaf) {                                     /* the message is lost: the timer has to find the cause */
-			if (!b->poller->due || kitNs < b->poller->due) return;
+			if (noTimer || !b->poller->due || kitNs < b->poller->due) return;
 			b->wl->closeGate(); b->pollTick(b->poller); b->wl->openGate();
 			return;
 		}
@@ -109,7 +109,6 @@ struct Card {
 static int kindNow;                                     /* the joins are done with each of them */
 #define CARD (kindNow)
 #include "iwl_card_tests.h"
-#include "storm.h"
 
 /* off unless it is asked for, by its own boot argument, and it says so; every id is taken when it is on */
 static void optIn()
@@ -396,28 +395,6 @@ static void badNvm()
 	c.rules();
 }
 
-/* a card that interrupts without end */
-static void storm()
-{
-	what = "a storm of interrupts";
-	Locked c CARD; if (!c.on() || c.join2()) { T(false, "no link"); return; }
-	c.hw.onIrq = nullptr;                           /* storm.h sends the messages */
-	auto feed = [](int n) { auto &h = Card::it()->hw; while (n--) { h.notify(0xfe, std::vector<uint8_t>(16)); h.step(); } };   /* a buffer each */
-	auto left = [] { auto &h = Card::it()->hw; return (int)h.rxq.size() + !!(h.intStatus & h.intMask); };
-	static decltype(c.b->irq->act) irqAct; static decltype(c.b->poller->act) tickAct;      /* in the work loop, as macOS does it */
-	irqAct = c.b->irq->act; tickAct = c.b->poller->act;
-	c.b->irq->act = [](OSObject *o, IOInterruptEventSource *s, int n) { auto *w = Card::it()->b->wl; w->closeGate(); irqAct(o, s, n); w->openGate(); };
-	c.b->poller->act = [](OSObject *o, IOTimerEventSource *s) { auto *w = Card::it()->b->wl; w->closeGate(); tickAct(o, s); w->openGate(); };
-	int f = stormTest("7000", feed, left, c.pci, c.b->irq, c.b->poller, &c.b->storm); T(!f, "%d rules broken", f);
-	T(c.log.find("interrupts without end") != std::string::npos, "nothing said");
-	/* switched off in the middle of one: the card may send messages again, for whoever comes next */
-	c.pci->configWrite16(0x52, 0x81);
-	auto quiet = [&] { return !(c.pci->cfg[0x52] & 1); };
-	for (int i = 0; i < 1000 && !quiet(); i++) { kitNs += 1000000; c.b->irq->act(c.b->irq->owner, c.b->irq, 20); }
-	T(quiet(), "not quiet in a storm");
-	c.b->powerOff(); T(!quiet() && !c.b->storm.end, "off, and the card still kept quiet");
-	c.rules();
-}
 template <void (*F)()> static void each()
 {
 	for (kindNow = 0; kindNow < kKinds; kindNow++) { const int was = bad; F(); if (bad != was) printf("  (with the %s)\n", kinds[kindNow].name); }
@@ -429,7 +406,7 @@ int main(int argc, char **argv)
 {
 	static const struct { const char *name; void (*fn)(); } all[] = {
 		{ "optIn", optIn }, { "dCard", dCard }, { "country", country }, { "images", images }, { "badImages", badImages }, { "held", held }, { "scans", scans }, { "stuckScan", stuckScan }, { "badNvm", badNvm },
-		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
+		{ "join", each<wholeWay> }, { "noMessages", each<noMessages> }, { "ringFull", each<ringFull> }, { "beaconFirst", each<beaconFirst> }, { "goneAtStart", each<goneAtStart> }, { "noMemory", each<noMemory> }, { "groupRefused", each<groupRefused> }, { "pairRefused", each<pairRefused> }, { "storm", each<storm> }, { "wpa2", each<wpa2> }, { "wpa2Stripped", each<wpa2Stripped> }, { "loop", each<theLoop> }, { "wrongPassword", each<wrongPassword> },
 		{ "groupCard", each<groupCard> }, { "groupLeft", each<groupLeft> }, { "groupSoft", each<groupSoft> },
 		{ "msg1Twice", each<msg1Twice> }, { "msg4Lost", each<msg4Lost> }, { "msg3Again", each<msg3Again> }, { "msg3Clear", each<msg3Clear> },
 	};

@@ -14,7 +14,7 @@ Two drivers for Intel Wi-Fi 5, 6 and 6E cards on macOS 27.3. They share one chip
 | Wireless-AC 9260 (discrete, M.2) | 2526 271b 271c | `iwlwifi-9260-th-b0-jf-b0-46` |
 | Wireless-AC 9560, 9462, 9461 in 8th-9th generation laptops and Gemini Lake (CNVi) | 9df0 a370 30dc 31dc | `iwlwifi-9000-pu-b0-jf-b0-46` |
 | the same modules in 10th-11th generation laptops and Jasper Lake | the AX201's seven | by the MAC step: `iwlwifi-Qu-b0-jf-b0-77`, `iwlwifi-Qu-c0-jf-b0-77` or `iwlwifi-QuZ-a0-jf-b0-77` |
-| Wireless-AC 8265 and 8260 (C step only): **never run on a real card**, off without boot-arg `anxwifi_8000=1` | 24fd; 24f3 24f4 | `iwlwifi-8265-36`; `iwlwifi-8000C-36` |
+| Wireless-AC 8265 and 8260 (C step only): **never run on a real card**, off without boot-arg `anxwifi_8000=1` | 24fd; 24f3 24f4, 24f5 24f6 (sold as 4165) | `iwlwifi-8265-36`; `iwlwifi-8000C-36` |
 
 The four with an AX210 or AX211 firmware (`ty`, `so`, `ma`) are the "AX210 generation": another boot (an image loader and a context the device reads by itself), a
 platform NVM file (PNVM) with regulatory and calibration data for the card's SKU, and other ring formats
