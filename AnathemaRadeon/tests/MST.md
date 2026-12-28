@@ -7,7 +7,9 @@ channel. There are no hardware calls in the test program.
 
 The link and payload readers accept a native AUX read callback that returns
 the number of bytes received. The caller owns port routing and serializes
-hotplug and topology changes. Inspect only a known connector. An AUX read
+hotplug and topology changes. Supply a generation callback that advances
+on every hotplug or topology change, including identical reconnects.
+Inspect only a known connector. An AUX read
 may require hardware register writes in a live backend, even though this
 diagnostic never sends a DPCD write. No live backend is selected here.
 

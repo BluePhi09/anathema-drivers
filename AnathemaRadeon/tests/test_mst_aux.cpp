@@ -12,12 +12,16 @@ struct Port {
     unsigned inst;
     unsigned samples=0;
     bool changeSlot=false, changeRate=false;
+    bool reconnect=false;
+    uint64_t epoch=1;
+    static uint64_t generation(void *ctx) { return static_cast<Port *>(ctx)->epoch; }
     static size_t read(void *ctx,uint32_t addr,uint8_t *out,size_t len) {
         Port &p=*static_cast<Port *>(ctx);
         assert(len<=16);
         int n=aux_dpcd_read(&p.io,p.inst,addr,out,len);
         if (n<0) return 0;
         if (addr==0x2c0 && ++p.samples==2 && p.changeSlot) out[1]=3;
+        if (addr==0x2c0 && p.samples==2 && p.reconnect) ++p.epoch;
         if (addr==0x100 && p.samples>=2 && p.changeRate) out[0]=10;
         return size_t(n);
     }
@@ -29,7 +33,7 @@ int main()
     Payload p{};
     auto inspectPort=[&]{
         port.samples=0;
-        return inspectPayload(Port::read,&port,p);
+        return inspectPayload(Port::read,Port::generation,&port,p);
     };
     assert(inspectPort()==Snapshot::Unavailable);
     Chan &ch=m.ch[2];
@@ -47,6 +51,11 @@ int main()
     for (unsigned i=1;i<=63;++i) r[0x2c0+i]=i<=20?1:i<=42?2:63;
     assert(inspectPort()==Snapshot::Allocated && p.occupied==63 && p.distinct==3);
     assert(p.slots[0]==1 && p.slots[62]==63 && p.status==3);
+    port.reconnect=true;
+    assert(inspectPort()==Snapshot::Unstable && !p.occupied && !p.distinct);
+    port.reconnect=false;
+    assert(inspectPort()==Snapshot::Allocated && p.distinct==3);
+    assert(inspectPayload(Port::read,nullptr,&port,p)==Snapshot::Unavailable && !p.occupied);
     port.changeSlot=true;
     assert(inspectPort()==Snapshot::Unstable && !p.occupied);
     port.changeSlot=false; port.changeRate=true;

@@ -19,9 +19,12 @@ inline bool readSlots(Read read, void *ctx, uint8_t *buf)
 
 // Serialize against topology changes in the caller. Two identical samples
 // reduce the chance of interpreting a table midway through an update.
-inline Snapshot inspectPayload(Read read, void *ctx, Payload &out)
+using Generation = uint64_t (*)(void *);
+inline Snapshot inspectPayload(Read read, Generation generation, void *ctx, Payload &out)
 {
     out={};
+    if (!generation) return Snapshot::Unavailable;
+    const uint64_t start=generation(ctx);
     Link link{};
     if (inspect(read,ctx,link)!=State::Enabled) return Snapshot::Unavailable;
     uint8_t a[64], b[64];
@@ -44,6 +47,7 @@ inline Snapshot inspectPayload(Read read, void *ctx, Payload &out)
         seen|=mask;
         ++p.occupied;
     }
+    if (generation(ctx)!=start) return Snapshot::Unstable;
     out=p;
     return p.occupied ? Snapshot::Allocated : Snapshot::Empty;
 }
