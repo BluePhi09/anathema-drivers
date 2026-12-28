@@ -41,5 +41,7 @@ for x in iwl/IwlBackend:INTEL mt76/Mt76Backend:MEDIATEK qwx/QwxBackend:QUALCOMM 
 	mut $c $f 'switching off waits' 'return r || !up' 'return r || false'
 	mut $c $f 'a called off join forgets the network' 'if (!ok && joinCancelled())' 'if (false)'
 done
+mut REALTEK rtw89/Rtw89Backend.cpp 'a WPA3 network is asked' 'if (!psk)' 'if (false)'
+mut REALTEK rtw89/Rtw89Backend.cpp 'a count is believed' 'if (4 * k > l - o)' 'if (false)'
 [ $bad = 0 ] && echo "join_tries: $n of $n mutants caught"
 exit $bad

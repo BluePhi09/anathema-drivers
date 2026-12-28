@@ -53,7 +53,7 @@ bash ../AnxWiFi80211/test/test_start_again.sh "$t" -fsanitize=address,undefined
 bash ../AnxWiFi80211/test/test_offer_again.sh "$t"
 "$t/test_beacon"
 # every maker's driver hands its beacons up: without them macOS' question whether a network is hidden has no answer
-# (ath9k and rtw88 are Rtw89Backend.cpp under another name)
+# (ath9k, rtw88 and dvm are Rtw89Backend.cpp under another name)
 for f in src/*/*Backend.cpp; do grep -q 'client->wifiBeacon(\|^#include "../rtw89/Rtw89Backend.cpp"' "$f" || { echo "$f: no wifiBeacon()"; false; }; done
 "$t/test_scan_plan"
 # the Intel driver's own source on a stand-in for IOKit (test/host): no contiguous memory, one request at a time

@@ -60,6 +60,8 @@ cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/
 [ -n "${NO_INTEL:-}" ] || { . $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"; }
 # Qualcomm QCA6164, 6174, 9377: their firmware always from the disk
 [ -n "${NO_INTEL:-}" ] || { . $SRC/ath10k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH10K"; }
+# Intel Wireless-N 105, 2230, 6235: their firmware always from the disk
+[ -n "${NO_INTEL:-}" ] || { . $SRC/dvm/build.inc; HAVE="$HAVE -DANX_HAVE_DVM"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue

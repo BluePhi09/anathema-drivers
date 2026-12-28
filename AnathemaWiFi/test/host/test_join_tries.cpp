@@ -138,6 +138,7 @@ static void tick()
 	}
 }
 struct Out { int r; unsigned ms; bool known; };
+static const uint8_t *rsn; static uint32_t rsnLen;       /* given: the network has a password, and this is what it says about itself */
 static Out run(const char *w, Air a)
 {
 	what = w; air = a; static FakeClient cl; kitOnSleep = nullptr;
@@ -145,6 +146,7 @@ static Out run(const char *w, Air a)
 	b->up = true; b->bss[0].valid = true; b->bss[0].seenAt = nowMs(); auto &r = b->bss[0].r;
 	memcpy(r.bssid, "\x0a\xaa\xaa\xaa\xaa\xaa", 6); r.ssidLen = 4; memcpy(r.ssid, "home", 4); r.channel = 11; r.rssi = -40; r.beaconInterval = 100;
 	WiFiJoinParams p; bzero(&p, sizeof p); p.ssidLen = 4; memcpy(p.ssid, "home", 4); p.security = kWiFiSecOpen;
+	if (rsn) { memcpy(b->bss[0].ies, rsn, rsnLen); r.iesLen = rsnLen; p.security = kWiFiSecWPA2PSK; p.flags = kJoinExternalSupplicant; }
 	kitOnSleep = tick; uint64_t t = kitNs; if (air.orderAt) air.orderAt += kitNs;
 	Out o; o.r = b->doJoin(p); o.ms = (unsigned)((kitNs - t) / 1000000); kitOnSleep = nullptr;
 	o.known = b->bss[0].valid;
@@ -170,6 +172,24 @@ int main()
 		T(o.r && o.ms <= 600 + 100, "went on for %u ms", o.ms); T(o.known, "the access point is forgotten though it was not asked for long");
 	}
 	{ Air a; a.loseAuth = 5; a.order = 4; a.orderAt = 100000000; run("macOS looks around meanwhile", a); T(air.joined, "gave up for a scan"); }
+#ifdef REALTEK          /* the cards behind Rtw89Backend.cpp: a WPA2 password by way of macOS, which knows no protected management frames */
+	#define RSN(n, ...) 48, n, 1, 0, 0, 15, 0xac, 4, 1, 0, 0, 15, 0xac, 4, __VA_ARGS__
+	static const struct { const char *what; uint8_t len, ie[40]; bool asks; } kinds[] = {
+		{ "WPA2", 22, { RSN(20, 1, 0, 0, 15, 0xac, 2, 0, 0) }, true },
+		{ "WPA2, protection possible", 22, { RSN(20, 1, 0, 0, 15, 0xac, 2, 0x80, 0) }, true },
+		{ "WPA2, no capabilities", 20, { RSN(18, 1, 0, 0, 15, 0xac, 2) }, true },
+		{ "WPA2 and WPA3", 26, { RSN(24, 2, 0, 0, 15, 0xac, 8, 0, 15, 0xac, 2, 0x80, 0) }, true },
+		{ "WPA3 only", 22, { RSN(20, 1, 0, 0, 15, 0xac, 8, 0xc0, 0) }, false },
+		{ "WPA2, protection required", 22, { RSN(20, 1, 0, 0, 15, 0xac, 2, 0xc0, 0) }, false },
+		{ "company login", 22, { RSN(20, 1, 0, 0, 15, 0xac, 1, 0, 0) }, false },
+		{ "a count beyond the end", 22, { RSN(20, 0xff, 0xff, 0, 15, 0xac, 8, 0xc0, 0) }, true },
+	};
+	for (auto &k : kinds) {
+		rsn = k.ie; rsnLen = k.len; Air a; Out o = run(k.what, a);
+		if (k.asks) T(air.auths == 1 && air.assocs == 1 && o.r != kWiFiErrUnsupported, "result %d, asked %d + %d times", o.r, air.auths, air.assocs);
+		else T(o.r == kWiFiErrUnsupported && !air.auths && o.known, "result %d, asked %d times", o.r, air.auths);
+	}
+#endif
 	printf(jtBad ? "%d FAILED\n" : "test_join_tries: ok\n", jtBad);
 	return jtBad != 0;
 }

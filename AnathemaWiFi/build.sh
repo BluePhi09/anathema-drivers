@@ -53,6 +53,8 @@ HAVE=
 . $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"
 # Qualcomm QCA6164, 6174, 9377: always in, their firmware always from the disk
 . $SRC/ath10k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH10K"
+# Intel Wireless-N 105, 2230, 6235: always in, their firmware always from the disk
+. $SRC/dvm/build.inc; HAVE="$HAVE -DANX_HAVE_DVM"
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cxx1 AnathemaWiFi.cpp frontend
 cc1 anx_sysctl.c sysctl

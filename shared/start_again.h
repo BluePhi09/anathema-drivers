@@ -8,11 +8,14 @@
 #define ANX_START_AGAIN_H
 #include <stdint.h>
 
-/* the pause in ms before try number N (from 0); -1: no more. Some 14 minutes in all */
+/*
+ * the pause in ms before try number N (from 0); -1: no more. Some 14 minutes in all. Never a minute or more: macOS unloads a kext
+ * that has had no driver running for 60 s, and the thread that waits here ends with it: then nobody tries again.
+ */
 static inline int anxStartPause(unsigned n)
 {
-	static const int ms[] = { 500, 2000, 4000, 8000, 15000, 30000, 60000, 120000, 300000, 300000 };
-	return n < sizeof ms / sizeof ms[0] ? ms[n] : -1;
+	static const int ms[] = { 500, 2000, 4000, 8000, 15000, 30000 };
+	return n < sizeof ms / sizeof ms[0] ? ms[n] : n < 26 ? 40000 : -1;
 }
 
 #ifdef KERNEL
