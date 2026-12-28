@@ -82,5 +82,6 @@ try $P 'the queues stay stopped' 'rtw_write8(rtwdev, LNK_DMA_STOP, 0);' ''
 try $P 'the card looks at another queue' 'BIT(rtw88_lnk_q[queue].kick)' 'BIT(queue)'
 try $P 'a frame is never given to the card' 'rtw88_lnk_tx_give(lnk);' ''
 try $P 'the answers are judged by a register of newer cards' 'rtw88_linked(rtwdev) ? LNK_RX_DESA : RTK_PCI_RXBD_DESA_MPDUQ' 'RTK_PCI_RXBD_DESA_MPDUQ'
+CHIP_=8723b ODDLY=paths try src/rtw88/linux/main.c 'one wrong answer about the revision stays' 'hal->cut_version <= 6 && rtw_read32(rtwdev, REG_SYS_CFG1) == hal->chip_version' 'true'
 wait; ok=$(ls "$r" | grep -c 'ok$')
 echo "rtw88 mutants: $ok of $n caught"; [ "$ok" = "$n" ]

@@ -21,7 +21,7 @@ static u32 rnd(void) { seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17
 
 /* what a register reads as */
 const char *__ubsan_default_options(void) { return "halt_on_error=1:print_stacktrace=1"; }	/* a wrong place in a table is a failure, wherever it lies */
-static enum { TRUE_WORD, FLIPPED, RANDOM, ONES, ZEROS, FROZEN, SLOW } odd; static u32 odd_every, odd_reads, odd_only, slow_looks;
+static enum { TRUE_WORD, FLIPPED, RANDOM, ONES, ZEROS, FROZEN, SLOW } odd; static u32 odd_every, odd_reads, odd_only, odd_left, slow_looks;
 u32 host_mmio_read(const volatile void *p, int size)
 {
 	u32 a = (u32)((const volatile char *)p - host_bar), v;
@@ -29,6 +29,7 @@ u32 host_mmio_read(const volatile void *p, int size)
 	v = card_read(p, size);
 	if (odd == SLOW && a == 0x30 && slow_looks++ % 50000 != 49999) return v & 0x7fffffff;		/* each byte of the fuses takes 50 ms */
 	if (odd == TRUE_WORD || odd >= FROZEN || (odd_only && (a & ~3u) != odd_only) || rnd() % odd_every) return v;
+	if (odd_left && !--odd_left) { u32 bad = ~0u >> (32 - 8 * size); odd = TRUE_WORD; odd_reads++; return bad; }	/* the last of a few */
 	odd_reads++;
 	switch (odd) {
 	case FLIPPED: v ^= 1u << rnd() % (8 * (u32)size); break;
@@ -176,6 +177,9 @@ static void odd_paths(void)
 {
 	static const u32 at[] = { 0x9b0, 0x1a2c };
 	on_again(); rtw_sta_remove(); gone(__LINE__); begin("paths"); two_radios = true;
+	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = false; odd_reads = 0; odd_every = 1; odd_only = 0xf0; odd_left = 1; odd = ONES;	/* the revision, asked once: one wrong answer must not stay */
+	OK(probe() == 0); OK(odd_reads == 1); well(); odd_reads = 0;
+	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = true;
 	OK(probe() == 0); OK(rtw_sta_start(NULL) == 0); well();
 	on_again(); rtw_sta_remove(); gone(__LINE__); two_radios = false; OK(probe() == 0); OK(rtw_sta_start(NULL) == 0);
 	if (C->id != 0xc822) return;
