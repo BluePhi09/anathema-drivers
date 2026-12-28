@@ -111,7 +111,7 @@ struct Usb1 {
 		uint8_t tries[16];
 	};
 	// a HID device whose controller sleeps or was reset: macOS keeps it if the same one comes back soon
-	struct Parked { void *hid; uint32_t path, sum; uint16_t vendor, product; uint8_t interface; bool here; uint8_t pipe; };
+	struct Parked { void *hid; uint32_t path, sum; uint16_t vendor, product; uint8_t interface; bool here; uint8_t pipe; OutReport kept[2]; bool due[2]; };        // kept: the last output and feature report, due: still to be sent
 
 	Host *h;
 	Usb1Mem *m;

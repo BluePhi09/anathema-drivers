@@ -225,6 +225,13 @@
 		return done;
 	}
 
+	// false: the controller went away meanwhile, so it has to be said again. A device that refuses is not asked twice.
+	bool send(Parked &k, OutReport &o)
+	{
+		Dev &d = dev[pipe[k.pipe].dev];
+		get(d, addr(d), 0x21, 9, (uint16_t)(o.type << 8 | o.id), k.interface, o.data, o.bytes);
+		return up;
+	}
 	int publish(Dev &d, const uint8_t *in, const uint8_t *hd, const uint8_t *e, uint16_t release, const char *name, const uint8_t *rd, unsigned n)
 	{
 		ReportSizes sizes;
@@ -242,10 +249,12 @@
 			HidInfo i = { d.vendor, d.product, release, in[6], in[7], in[2], hd[4], 0x55000000u | (d.path & 0xffffff), name, rd, n };
 			slot->hid = hostHidNew(h, &i);
 			if (!slot->hid) { closePipe(*p); return up ? kErrNotTaken : kErrGone; }
+			slot->kept[0].bytes = 0; slot->due[0] = slot->due[1] = false;
 			slot->path = d.path; slot->vendor = d.vendor; slot->product = d.product; slot->interface = in[2]; slot->sum = sum;
 		}
 		if (!up) return kErrGone;                       // the slot stays parked
 		slot->here = true;
+		if (slot->kept[0].bytes) slot->due[0] = true;   // macOS believes its lights are as it set them
 		slot->pipe = (uint8_t)(p - pipe);
 		p->hid = slot->hid;
 		return 1;
@@ -340,11 +349,14 @@
 		if (!up || !stillUp()) return 100;
 		OutReport o;
 		for (int i = 0; i < 8 && up && hostNextOut(h, &o); i++)
-			for (auto &k : hids) if (k.hid && k.hid == o.hid && k.here && o.bytes <= sizeof(o.data)) {
-				Dev &d = dev[pipe[k.pipe].dev];
-				get(d, addr(d), 0x21, 9, (uint16_t)(o.type << 8 | o.id), k.interface, o.data, o.bytes);
+			for (auto &k : hids) if (k.hid && k.hid == o.hid && o.bytes <= sizeof(o.data)) {
+				bool feature = o.type == 3;
+				k.kept[feature] = o;
+				k.due[feature] = !k.here || !send(k, o);
 				break;
 			}
+		// what was said while its controller was asleep or reset, and the lights a port reset has put out
+		for (auto &k : hids) for (int f = 0; f < 2 && up; f++) if (k.hid && k.here && k.due[f]) k.due[f] = !send(k, k.kept[f]);
 		mend();
 		again = up && hostNow(h) >= againAt;
 		if (again) {

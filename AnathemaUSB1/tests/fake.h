@@ -53,7 +53,7 @@ struct FakeDev {
 		for (uint8_t b : { 7, 5, 0x81, ic == 8 ? 2 : 3, (int)epmps, 0, 10 }) conf.push_back(b);
 		conf[2] = (uint8_t)conf.size();
 	}
-	void reset() { addr = newAddr = config = 0; tog = 0; resets++; setup.clear(); stall0 = stallIn = false; for (auto &p : pst) p &= 0x100; for (auto *k : kid) if (k) k->enabled = false; }
+	void reset() { addr = newAddr = config = 0; if (led != 0xff) led = 0; tog = 0; resets++; setup.clear(); stall0 = stallIn = false; for (auto &p : pst) p &= 0x100; for (auto *k : kid) if (k) k->enabled = false; }
 	void plug(unsigned p, FakeDev *k) { kid[p] = k; k->enabled = false; if (pst[p] & 0x100) { pst[p] |= 1 | (k->ls ? 0x200 : 0); pch[p] |= 1; } }
 	void unplug(unsigned p) { kid[p] = NULL; if (pst[p] & 1) pch[p] |= 1; pst[p] &= 0x100; }
 	FakeDev *find(uint8_t a)
