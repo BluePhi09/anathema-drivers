@@ -424,6 +424,14 @@ int main()
 		const uint64_t took = t0; w.over("a loss");
 		CHECK(took >= limit && took <= limit + limit / 10 + 20 * each, "%s, naps of %llu ms: given up after %llu ms, not %llu", name[what], (unsigned long long)each, (unsigned long long)took, (unsigned long long)limit);
 	}
+	for (uint64_t each : { 1, 7 }) {      // the end waits 2 s for calls that are still under way, then says lost so that they end
+		World w; { User u(w.card, w.f, &who1); draws(u, "before the end"); }
+		w.f.each = each; w.card.calls = 1; const uint64_t t0 = w.f.now; uint64_t took = 0;
+		w.f.inNap = [&] { if (w.card.lost && w.card.calls) { w.card.calls = 0; took = w.f.now - t0; } };
+		w.card.end(); w.f.inNap = nullptr;
+		CHECK(took >= S3_END_MS && took <= S3_END_MS + 200, "calls under way, naps of %llu ms: lost after %llu ms", (unsigned long long)each, (unsigned long long)took);
+		w.over("calls under way");
+	}
 	{	// the machine stood still for a minute in the middle of a wait: the card gets its time all the same
 		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
 		w.f.silent = true; w.f.slow = 1; int k = 0; w.f.inNap = [&] { if (++k == 20) w.f.now += 60000; if (k == 200) w.f.silent = false; };

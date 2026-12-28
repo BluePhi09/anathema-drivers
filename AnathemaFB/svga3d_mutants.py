@@ -59,9 +59,17 @@ for a, b in [('h.unid(S3_BO, o->id);', ''), ('h.unpages(p); h.uncharge(bytes);',
              ('		const uint64_t now = h.done();\n		if (h.refused(number)) return S3_REFUSED;\n', '		if (h.refused(number)) return S3_REFUSED;\n		const uint64_t now = h.done();\n'), ('!lim.surface', '')][:-1]:
     assert obj.count(a) == 1, a
     M.append((f'objects: {a[:50]!r} -> {b[:30]!r}', obj.replace(a, b), 'svga3d_objects'))
+# 7. waits: each one counts the ms its naps took, not the naps
+card = open(here + '/svga3d_card.h').read()
+for text, name in ((obj, 'svga3d_objects'), (card, 'svga3d_card')):
+    waits = list(re.finditer(r'still \+= [^;]*;', text)); assert len(waits) >= 2, name
+    for m in waits:
+        call = re.search(r'\w+\.nap\(\w*\)', m[0])
+        M.append((f'{name} line {text.count(chr(10), 0, m.start()) + 1}: counts naps, not ms', text[:m.start()] + (call[0] + '; ' if call else '') + 'still++;' + text[m.end():], name))
 first = run('ok', src); print('unchanged:', *first)
 second = run('ok2', obj, 'svga3d_objects'); print('unchanged objects:', *second)
-if first[0] != 'pass' or second[0] != 'pass': sys.exit(1)
+third = run('ok3', card, 'svga3d_card'); print('unchanged card:', *third)
+if not first[0] == second[0] == third[0] == 'pass': sys.exit(1)
 with ThreadPoolExecutor(int(os.environ.get('JOBS', '6'))) as ex: res = list(ex.map(lambda t: run(t[0], *t[1][1:]), enumerate(M)))
 bad = 0
 for (name, *_), (r, why) in zip(M, res):
