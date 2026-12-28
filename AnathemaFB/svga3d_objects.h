@@ -26,8 +26,9 @@ template <class Host> static inline S3Result s3Wait(Host &h, uint64_t number, ui
 	uint64_t was = 0;
 	for (uint32_t i = 0;; i++) {
 		if (h.gone()) return S3_LOST;
-		if (h.refused(number)) return S3_REFUSED;
+		// done first: another program's look may record the refusal between the two questions, and a refused number is passed, too
 		const uint64_t now = h.done();
+		if (h.refused(number)) return S3_REFUSED;
 		if (now >= number) return S3_OK;
 		if (now != was) { was = now; i = 0; }
 		if (i >= naps) return S3_LOST;
@@ -79,7 +80,11 @@ template <class Host> static inline S3Result s3MakeSurface(Host &h, const S3Limi
 	if (r == S3_OK) {
 		r = s3Send(h, S3_BIND_SURFACE, o, &c, nullptr);
 		if (r == S3_OK) return r;
-		if (r == S3_REFUSED && s3Send(h, S3_DESTROY_SURFACE, o, nullptr, nullptr) != S3_OK) r = S3_LOST;
+		if (r == S3_REFUSED) {
+			const S3Result e = s3Send(h, S3_DESTROY_SURFACE, o, nullptr, nullptr);
+			if (e == S3_REFUSED) return r;               // nobody knows what the card has there: the number stays taken until the next start. Not lost: other programs work on
+			if (e == S3_LOST) r = e;
+		}
 	}
 	if (r != S3_LOST) h.unid(S3_SURFACE, o->id);
 	return r;

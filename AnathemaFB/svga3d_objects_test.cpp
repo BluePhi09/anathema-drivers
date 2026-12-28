@@ -89,6 +89,10 @@ int main()
 		y.fullFor = NEVER; CHECK(s3MakeMob(y, l, 4096, &bo, &p) == S3_OK && y.naps == 100 * 1500, "a full queue that moves: %ld naps", y.naps);
 		k = Card(); k.dead = true; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && !k.naps, "gone: no waiting");
 	}
+	{	// 3b. BIND refused and the end, too: that's no silent card, and the number stays taken
+		struct Twice : Card { bool refused(uint64_t n) { return n == 3 || n == 4; } } t; S3Obj bo, s; S3Pages p;
+		s3MakeMob(t, l, MB, &bo, &p); CHECK(s3MakeSurface(t, l, buf(MB), &bo, &s) == S3_REFUSED && t.ids.size() == 2 && t.sent == 4, "end refused: %zu numbers, %llu sent", t.ids.size(), (unsigned long long)t.sent);
+	}
 	for (int at = 0; at < 2; at++) {	// 4. surfaces: each step refused, each step silent
 		Card k; CHECK(s3MakeMob(k, l, MB, &bo, &p) == S3_OK, "memory");
 		k.refuseAt = 1 + at; CHECK(s3MakeSurface(k, l, buf(MB), &bo, &s) == S3_REFUSED && k.ids.size() == 1 && k.defined.size() == 1, "step %d refused", at);
@@ -103,6 +107,8 @@ int main()
 		k.noIds = 1; CHECK(s3MakeSurface(k, l, buf(4), &bo, &s) == S3_NO_ROOM && k.ids.size() == 1, "numbers");
 	}
 	{	// a long queue that moves is waited for however long it takes; one that stops in the middle isn't
+		struct Between { bool bad = false; bool gone() { return false; } bool refused(uint64_t) { return bad; } uint64_t done() { bad = true; return 5; } void nap() {} } between; // another program's look records the refusal right before ours
+		CHECK(s3Wait(between, 5) == S3_REFUSED, "a refusal seen by another program's look counts as done");
 		struct Slow { uint64_t at = 0, stop; long naps = 0; bool gone() { return false; } bool refused(uint64_t) { return false; } uint64_t done() { return at; } void nap() { if (++naps % 1500 == 0 && at < stop) at++; } };
 		Slow a{0, 32}, b{0, 5};
 		CHECK(s3Wait(a, 32) == S3_OK && a.naps == 32 * 1500, "%ld naps", a.naps);

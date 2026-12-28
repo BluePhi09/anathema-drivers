@@ -85,6 +85,7 @@ static inline uint64_t s3SurfaceBytes(const ansvga_surface_create &c, const S3Li
 	const uint32_t samples = c.samples ? c.samples : 1;
 	if (samples != 1 && samples != 2 && samples != 4 && samples != 8) return 0;
 	if (c.format == SVGA3D_BUFFER) {
+		if (c.flags & SVGA3D_SURFACE_CUBEMAP) return 0;       // the card would count six faces
 		if (c.height != 1 || c.depth != 1 || c.mip_levels != 1 || c.array_size != 1 || samples != 1 || c.byte_stride > 2048 || (c.byte_stride & 3)) return 0;
 		return c.width <= lim.surface ? c.width : 0;
 	}
