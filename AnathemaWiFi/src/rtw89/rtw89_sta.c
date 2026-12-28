@@ -19,6 +19,8 @@
 #include "../wpa/replay_row.h"
 #include "../mlme/reorder.h"
 #include "../mlme/tx_meter.h"
+#include "../wpa/pmf.h"
+#include "../crypto/ccmp.h"
 #include "../world/world_channels.h"
 
 #define NTIDS 8				/* TIDs 8 to 15 need a traffic agreement [10.2], which nobody asks for */
@@ -52,6 +54,9 @@ static struct sta_ctx {
 	struct ieee80211_key_conf *ptk, *gtk[4];
 	bool secure, keyless;				/* had a pairwise key since it joined; it is gone or going: no data frame is sent */
 	struct anx_ccmp_replay rx_ptk, rx_gtk[4];
+	/* protected management frames (../wpa/pmf.h): judged here, before anybody acts on them. What there is to say goes out in sa_worker() */
+	struct anx_pmf pmf; struct wiphy_delayed_work sa_work;
+	struct { bool reply, ask; u8 reply_body[4], ask_body[4]; } sa;
 	/* reception */
 	struct rx_ba rx_ba[NTIDS]; struct wiphy_delayed_work reorder_work; u16 last_sc[NTIDS + 1];
 	struct mlme mlme;
@@ -274,6 +279,7 @@ void ieee80211_free_hw(struct ieee80211_hw *hw)
 }
 
 static void ba_worker(struct wiphy *w, struct wiphy_work *x);
+static void sa_worker(struct wiphy *w, struct wiphy_work *x);
 static void reorder_timeout(struct wiphy *w, struct wiphy_work *x);
 static void mlme_worker(struct wiphy *w, struct wiphy_work *x);
 static void scan_worker(struct wiphy *w, struct wiphy_work *x);
@@ -309,6 +315,7 @@ int ieee80211_register_hw(struct ieee80211_hw *hw)
 	skb_queue_head_init(&S.held);
 	wiphy_delayed_work_init(&S.scan_work, scan_worker);
 	wiphy_delayed_work_init(&S.ba_work, ba_worker);
+	wiphy_delayed_work_init(&S.sa_work, sa_worker);
 	wiphy_delayed_work_init(&S.reorder_work, reorder_timeout);
 	/* the driver's own policies only ever take channels away; power follows its worldwide table */
 	if (hw->wiphy->reg_notifier)
@@ -324,6 +331,7 @@ void ieee80211_unregister_hw(struct ieee80211_hw *hw)
 	rtw_work_cancel(&S.mlme.work.w, true);
 	rtw_work_cancel(&S.scan_work.work.w, true);
 	rtw_work_cancel(&S.ba_work.work.w, true);
+	rtw_work_cancel(&S.sa_work.work.w, true);
 	rtw_work_cancel(&S.reorder_work.work.w, true);
 	skb_queue_purge(&S.mlme.q);
 	skb_queue_purge(&S.held);
@@ -756,10 +764,20 @@ static int tx_mgmt(u16 fc, const u8 *body, size_t len)
 	struct sk_buff *s;
 	if (!S.joined || len > 2000)
 		return -ENOTCONN;
-	if (!(s = new_frame((unsigned)(24 + len))))
+	if (!(s = new_frame((unsigned)(24 + len + ANX_CCMP_MORE))))
 		return -ENOMEM;
 	put_hdr(s, fc, S.sta->addr, S.vif->addr, S.sta->addr);
 	skb_put_data(s, body, len);
+	if (S.pmf.on && S.pmf.keyed && anx_pmf_is_robust(s->data, s->len)) {
+		/* the card's own cipher is for data (IEEE80211_KEY_FLAG_SW_MGMT_TX). Without a key it isn't sent: never in clear.
+		 * A card that numbers the data itself counts apart from tx_pn: no harm, a bit in the nonce tells the two kinds apart */
+		if (!S.ptk) {
+			kfree_skb(s);
+			return -ENOTCONN;
+		}
+		skb_put(s, ANX_CCMP_MORE);
+		anx_ccmp_mgmt_seal(S.ptk->key, (u64)atomic64_inc_return(&S.ptk->tx_pn), s->data, 24 + len);
+	}
 	s->priority = 7;
 	return tx_now(s, NULL);
 }
@@ -1190,6 +1208,90 @@ static void note_seen(const struct ieee80211_hdr *h, const struct sk_buff *s, u1
 		memcpy(e->ext, x, e->ext_len);
 }
 
+/* a deauthentication, disassociation or action frame in our access point's name, on a link with protected management frames: may it
+ * be acted on? A protected one comes out in clear, a group addressed one without the element with its MIC */
+static bool believed(struct sk_buff *s)
+{
+	u8 *f = s->data, out[4];
+	const u32 flag = IEEE80211_SKB_RXCB(s)->flag;
+	const bool group = f[4] & 1, sealed = f[1] & 0x40;
+	size_t n;
+	u16 trid = (u16)rtw_os_random();
+	if (!group && !ether_addr_equal(f + 4, S.vif->addr))
+		return false;
+	if (sealed) {
+		/* a whole frame, under the pairwise key (number 0). Not every card opens these, and one that failed is no proof */
+		if (group || !S.pmf.keyed || !S.ptk || s->len < 24 + ANX_CCMP_MORE || (f[1] & 0x84) || (f[22] & 0x0f) || f[27] >> 6 ||
+		    (!(flag & RX_FLAG_DECRYPTED) && !anx_ccmp_mgmt_open(S.ptk->key, f, s->len))) {
+			S.st.rx_dropped++;
+			return false;
+		}
+		if (!anx_ccmp_replay_check(&S.rx_ptk, anx_ccmp_replay_counter(f, s->len), anx_ccmp_hdr_pn(f + 24))) {
+			S.st.rx_replayed++;
+			return false;
+		}
+		memmove(f + 8, f, 24);
+		skb_pull(s, 8);
+		skb_trim(s, s->len - 8);
+		f = s->data;
+	}
+	n = s->len;
+	switch (anx_pmf_rx(&S.pmf, f, &n, sealed, now_ms(), trid, out)) {
+	case ANX_PMF_PASS:
+		skb_trim(s, (unsigned)n);
+		return true;
+	case ANX_PMF_REPLY:
+		memcpy(S.sa.reply_body, out, 4);
+		S.sa.reply = true;
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.sa_work, 0);
+		return false;
+	case ANX_PMF_ASK:
+		rtw_os_log(RTW_LOG_NAME ": a farewell in clear in the access point's name: not believed, asking it\n");
+		memcpy(S.sa.ask_body, out, 4);
+		S.sa.ask = true;
+		wiphy_delayed_work_queue(S.hw->wiphy, &S.sa_work, 0);
+		return false;
+	case ANX_PMF_DROP:
+		break;
+	}
+	S.st.rx_dropped++;
+	return false;
+}
+
+/* what believed() left to say, and the repeats of a question that has no answer yet */
+static void sa_worker(struct wiphy *w, struct wiphy_work *x)
+{
+	enum anx_pmf_tick t;
+	u8 ask[4];
+	(void)x;
+	if (!S.joined || S.dead || !S.pmf.on || !S.pmf.keyed)
+		return;
+	if (S.hold) {						/* the card is on other channels: no time to count an answer as missing */
+		S.pmf.query_sent = now_ms();
+		wiphy_delayed_work_queue(w, &S.sa_work, 20);
+		return;
+	}
+	if (S.sa.reply) {
+		S.sa.reply = false;
+		tx_mgmt(IEEE80211_STYPE_ACTION, S.sa.reply_body, 4);	/* (not sent: it asks again) */
+	}
+	if (S.sa.ask) {
+		S.sa.ask = false;
+		memcpy(ask, S.sa.ask_body, 4);
+		t = ANX_PMF_SEND;
+	} else {
+		t = anx_pmf_poll(&S.pmf, now_ms(), ask);
+	}
+	if (t == ANX_PMF_SEND && tx_mgmt(IEEE80211_STYPE_ACTION, ask, 4))
+		S.pmf.asked--;					/* what was never sent has no answer */
+	if (t == ANX_PMF_LOST) {
+		if (S.ev.forgotten)
+			S.ev.forgotten(S.evctx);
+	} else if (S.pmf.query) {
+		wiphy_delayed_work_queue(w, &S.sa_work, 50);
+	}
+}
+
 static void rx_mgmt(struct sk_buff *s)
 {
 	struct ieee80211_hdr *h = (void *)s->data;
@@ -1199,6 +1301,15 @@ static void rx_mgmt(struct sk_buff *s)
 		note_seen(h, s, st.freq);
 		if (ours)
 			S.st.beacons++;
+	}
+	if (S.pmf.on && S.joined && (ours || ether_addr_equal(h->addr2, S.sta->addr) || ether_addr_equal(h->addr3, S.sta->addr))) {
+		const u16 kind = RTW_FC(h->frame_control) & 0x00f0;
+		if ((kind == 0x00c0 || kind == 0x00a0 || kind == 0x00d0) && !(ours && believed(s))) {	/* (half in its name: a forgery) */
+			S.st.rx_dropped += !ours;
+			kfree_skb(s);
+			return;
+		}
+		h = (void *)s->data;				/* (its CCMP header is gone) */
 	}
 	if (S.ev.mgmt)
 		S.ev.mgmt(S.evctx, s->data, s->len, st.signal, ieee80211_frequency_to_channel(st.freq));
@@ -1846,13 +1957,21 @@ static int sta_to(enum ieee80211_sta_state to)
 	return 0;
 }
 
+static void key_free(struct ieee80211_key_conf *k)
+{
+	if (k)
+		for (volatile u8 *p = k->key; p < k->key + k->keylen; )
+			*p++ = 0;
+	kfree(k);
+}
+
 static void key_off(struct ieee80211_key_conf **k, bool pairwise)
 {
 	struct ieee80211_key_conf *old = *k;
 	if (old && !S.dead)
 		S.hw->ops->set_key(S.hw, DISABLE_KEY, S.vif, pairwise ? S.sta : NULL, old);
 	*k = NULL;
-	kfree(old);
+	key_free(old);
 }
 
 /* true once the card has finished a change of its address memory (which keys are in use) that was command SINCE or later. A second at most:
@@ -1889,7 +2008,7 @@ static void old_key_out(struct ieee80211_key_conf **k, bool pairwise)
 		drain(&S.rx_ba[t]);
 	}
 	*k = NULL;
-	kfree(old);
+	key_free(old);
 }
 
 /* REASON: said to the access point, 0: nothing. True: the card has to start anew. It kept frames, and their key goes: it was told to
@@ -1915,6 +2034,7 @@ static bool leave(int reason)
 		S.hw->ops->flush(S.hw, S.vif, BIT(IEEE80211_NUM_ACS) - 1, false);
 	}
 	rtw_work_cancel(&S.ba_work.work.w, false);	/* it isn't running: we hold the wiphy mutex */
+	rtw_work_cancel(&S.sa_work.work.w, false);
 	for (u8 t = 0; t < NTIDS; t++) {
 		bool on = S.rx_ba[t].r.on;
 		for (u32 i = 0; i < REORDER; i++)		/* nobody wants these any more */
@@ -1936,6 +2056,8 @@ static bool leave(int reason)
 	for (int i = 0; i < 4; i++)
 		key_off(&S.gtk[i], false);
 	S.secure = S.keyless = false;
+	anx_pmf_start(&S.pmf, S.zero_mac, S.zero_mac, 0);	/* and the key for the management frames */
+	memset(&S.sa, 0, sizeof S.sa);
 	if (!S.dead) {
 		if (S.sta)
 			sta_to(IEEE80211_STA_NOTEXIST);
@@ -2213,6 +2335,7 @@ void rtw_sta_stop(void)
 		}
 		leave(0);
 		rtw_work_cancel(&S.ba_work.work.w, false);
+		rtw_work_cancel(&S.sa_work.work.w, false);
 		rtw_work_cancel(&S.reorder_work.work.w, false);
 		S.hw->ops->remove_interface(S.hw, S.vif);
 		S.started = false;
@@ -2390,7 +2513,7 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 	since = rtw_command_number(S.hw);
 	ret = S.hw->ops->set_key(S.hw, SET_KEY, S.vif, pairwise ? S.sta : NULL, k);
 	if (ret)
-		kfree(k);
+		key_free(k);
 	else
 		*slot = k;					/* (frames under it may come at once) */
 	/* nothing is sent before the card has it. A firmware that never says so is taken at its silence */
@@ -2400,6 +2523,8 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 			ret = -ETIMEDOUT;
 	}
 	if (pairwise) {
+		if (!ret)
+			anx_pmf_keyed(&S.pmf);
 		S.keyless = ret != 0;
 		S.changing = false;
 	}
@@ -2408,6 +2533,28 @@ int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uin
 out:
 	LEAVE();
 	return ret;
+}
+
+int rtw_sta_protect(void)
+{
+	int r = -ENOTCONN;
+	ENTER();
+	if (S.joined && !S.ptk) {
+		anx_pmf_start(&S.pmf, S.vif->addr, S.sta->addr, 1);
+		r = 0;
+	}
+	LEAVE();
+	return r;
+}
+
+int rtw_sta_set_mgmt_key(unsigned kid, const uint8_t key[16], const uint8_t ipn[6])
+{
+	int r = -1;
+	ENTER();
+	if (S.joined && S.pmf.on)
+		r = anx_pmf_set_igtk(&S.pmf, kid, ipn, key, 16);
+	LEAVE();
+	return r;
 }
 
 int rtw_sta_tx_mgmt(uint16_t fc, const uint8_t *body, size_t len) { int r; ENTER(); r = tx_mgmt(fc, body, len); LEAVE(); return r; }

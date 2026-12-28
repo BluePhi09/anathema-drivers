@@ -13,6 +13,7 @@ N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/
 	for f in src/rtw88/linux/*.c src/rtw88/rtw88_card.c; do echo "$(basename $f .c) $Z -c $f"; done
 	echo "rtw88_mac $Z -DRTW88_EXTRA_C -c src/rtw88/rtw88_mac.c"
 	echo "rtw89_lnx $N -c src/rtw89/rtw89_lnx.c"
+	for f in crypto/aes crypto/ccmp crypto/cmac crypto/sha2 wpa/pmf; do echo "wpa_${f#*/} -w -Isrc/crypto -c src/$f.c"; done
 	echo "os_host $N -c test/rtw89/os_host.c"
 	echo "test_card $N -c test/rtw88/test_card.c"
 	echo "unset -c test/host/unset.c"

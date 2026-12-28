@@ -6,6 +6,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include "ath10k_names.h"
+#define RTW_OTHER_CARDS
 #include "../rtw89/Rtw89Backend.cpp"
 
 namespace {

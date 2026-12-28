@@ -27,7 +27,7 @@ CXX="-fapple-kext -std=gnu++17 -fno-rtti -fno-exceptions -Wno-unused-parameter -
 O=
 cc1() { clang $F -I$SRC/crypto -I$SRC/iwl -c "$1" -o "$B/$2.o"; O="$O $B/$2.o"; }
 cxx1() { clang++ $F $CXX -I$SRC/crypto -I$SRC/iwl -c "$1" -o "$B/$2.o"; O="$O $B/$2.o"; }
-for c in sha1 hmac aes key_wrap pkcs5_pbkdf2 cmac sha2 ec_p256_m31; do cc1 $SRC/crypto/$c.c c_$c; done
+for c in sha1 hmac aes ccmp key_wrap pkcs5_pbkdf2 cmac sha2 ec_p256_m31; do cc1 $SRC/crypto/$c.c c_$c; done
 cc1 $SRC/wpa/wpa.c wpa
 cc1 $SRC/wpa/pmf.c pmf
 cc1 $SRC/wpa/sae.c sae
