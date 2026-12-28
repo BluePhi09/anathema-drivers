@@ -276,6 +276,10 @@ int main()
 			{ b(0, RGBA, 8, 16385, 1, 1, 1, 1, 0), 0 }, { b(0, RGBA, 8, 8, 2049, 1, 1, 1, 0), 0 }, { b(0, RGBA, 8, 8, 1, 1, 2049, 1, 0), 0 }, { b(0, RGBA, 8, 8, 1, 5, 1, 1, 0), 0 }, { b(0, RGBA, 8, 8, 2, 1, 2, 1, 0), 0 },
 			{ b(0, RGBA, 8, 8, 1, 2, 1, 4, 0), 0 }, { b(0, RGBA, 8, 8, 1, 1, 1, 3, 0), 0 }, { b(0, RGBA, 8, 8, 1, 1, 1, 1, 4), 0 }, { b(SVGA3D_SURFACE_CUBEMAP, RGBA, 8, 8, 1, 1, 5, 1, 0), 0 }, { b(SVGA3D_SURFACE_CUBEMAP, RGBA, 8, 8, 1, 1, 6, 1, 0), 1536 },
 			{ b(SVGA3D_SURFACE_SCREENTARGET, RGBA, 8, 8, 1, 1, 1, 1, 0), 0 }, { b(1ull << 63, RGBA, 8, 8, 1, 1, 1, 1, 0), 0 }, { b(0, RGBA, 16384, 16384, 2048, 1, 1, 8, 0), 0 }, { b(0, RGBA, 16384, 16384, 1, 1, 1, 1, 0), 1u << 30 }, { b(0, RGBA, 16384, 16384, 1, 2, 1, 1, 0), 0 } };
+		for (int i = 0; i < 64; i++) {                    // every flag by its place in VMware's header: these pass, all others are refused
+			bool may = false; for (int k : { 0, 1, 2, 3, 4, 5, 6, 7, 15, 18, 19, 20, 21, 22, 23, 24, 25, 26, 30, 32, 33, 34, 36, 37, 38, 39 }) may |= k == i;
+			CHECK(!!b(1ull << i, RGBA, 8, 8, 1, 1, 6, 1, 0) == may, "flag %d", i);
+		}
 		ansvga_surface_create c{}; c.format = RGBA; c.width = c.height = 64; c.depth = 1; c.mip_levels = c.array_size = 1; S3Limits l = card(); l.tex = 63; l.volume = 1;
 		CHECK(!s3SurfaceBytes(c, l), "wider than the card's textures"); c.width = 1; CHECK(!s3SurfaceBytes(c, l), "higher"); c.height = 1; c.depth = 2; CHECK(!s3SurfaceBytes(c, l), "deeper"); c.depth = 1; CHECK(s3SurfaceBytes(c, l) == 4, "within");
 		for (auto &i : t) CHECK(i.got == i.want, "surface line %zu: %llu, wanted %llu", (size_t)(&i - t), (unsigned long long)i.got, (unsigned long long)i.want);

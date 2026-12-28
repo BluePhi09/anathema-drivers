@@ -85,6 +85,8 @@ int main()
 		Card k; k.silentAt = 0; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == S3_WAIT_NAPS, "%ld naps", k.naps);
 		CHECK(k.charged == 4096 && k.pagesNow == 1 && k.ids.size() == 1 && k.stranded == 4096, "taken back from a card that may use it");
 		k = Card(); k.fullFor = NEVER; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && k.naps == S3_WAIT_NAPS, "%ld naps", k.naps);
+		struct Busy : Card { void nap() { naps++; if (!(naps % 1500) && finished < 100) finished = ++sent; if (finished == 100) fullFor = 0; } } y;      // full for long, but the card works
+		y.fullFor = NEVER; CHECK(s3MakeMob(y, l, 4096, &bo, &p) == S3_OK && y.naps == 100 * 1500, "a full queue that moves: %ld naps", y.naps);
 		k = Card(); k.dead = true; CHECK(s3MakeMob(k, l, 4096, &bo, &p) == S3_LOST && !k.naps, "gone: no waiting");
 	}
 	for (int at = 0; at < 2; at++) {	// 4. surfaces: each step refused, each step silent

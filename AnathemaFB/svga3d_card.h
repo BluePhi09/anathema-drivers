@@ -87,6 +87,7 @@ template <class Os> struct S3Card {
 	Buffer buf[S3_BUFFERS] = {};
 	uint8_t free[S3_BUFFERS], queue[S3_BUFFERS];
 	uint32_t frees = 0, queued = 0, refusedAt = 0, stalls = 0;
+	uint64_t reached = 0;                                // by the card's fence; done: and every buffer up to it was reported finished
 	uint64_t refusals[256] = {};
 	S3Ids mobs, surfaces, contexts;
 	S3Undo *undo = nullptr;
@@ -225,7 +226,7 @@ template <class Os> struct S3Card {
 		const uint64_t was = done;
 		// a number that isn't one of ours (all ones, a ring set up anew, nonsense) changes nothing
 		const int32_t step = (int32_t)(os.fence() - (uint32_t)done);
-		if (step > 0 && (uint64_t)step <= sent - done) done += (uint32_t)step;
+		if (step > 0 && (uint64_t)step <= sent - done) reached = done + (uint32_t)step;
 		if (state != RUN) {
 			const uint32_t st = (uint32_t)((SVGACBHeader *)device.va)->status;
 			if (st == SVGA_CB_STATUS_NONE) return;
@@ -244,9 +245,15 @@ template <class Os> struct S3Card {
 		while (queued && !buf[queue[0]].held) {
 			const uint32_t st = (uint32_t)header(queue[0])->status;
 			if (st == SVGA_CB_STATUS_NONE) break;
-			if (st != SVGA_CB_STATUS_COMPLETED) { refused(0); break; }
-			drop(0);
+			if (st == SVGA_CB_STATUS_COMPLETED) { drop(0); continue; }
+			// anything but a bad command: the queue isn't as we left it (set up anew behind our back), nothing of ours may be there any more
+			if (st != SVGA_CB_STATUS_COMMAND_ERROR) return isLost("its queue was set up anew, or it can't read ours");
+			refused(0);
+			break;
 		}
+		// A later fence doesn't stand for a buffer the card never fetched: what that one should have ended is still in use.
+		const uint64_t most = queued ? buf[queue[0]].number - 1 : sent;
+		if (reached > done) done = reached < most ? reached : most;
 		if (done != was) stalls = 0;
 	}
 	void tick() { uint32_t i; if (start(&i)) finish(i, 0, SVGA3D_INVALID_ID, nullptr); }   // a fence alone
@@ -353,7 +360,7 @@ template <class Os> struct S3Card {
 		refusedAt = stalls = 0;
 		memset(refusals, 0xff, sizeof refusals);
 		// the ring word may still have an old number: ours go on from there, a jump can't be taken for progress
-		sent = done = (sent & ~0xffffffffull) + os.fence() + (1ull << 32);
+		sent = done = reached = (sent & ~0xffffffffull) + os.fence() + (1ull << 32);
 		toDevice(SVGA_DC_CMD_START_STOP_CONTEXT, 1, SVGA_CB_CONTEXT_0, 3);
 		if (!waitDevice()) { isLost("the queue doesn't start"); return S3_LOST; }
 		uint64_t number = 0;
@@ -741,8 +748,8 @@ template <class Os> struct S3Conn {
 				SVGA3dCmdDXBindContext b = {};
 				b.cid = self->id; b.mobid = x->memory->id;
 				r = tell(SVGA_3D_CMD_DX_DEFINE_CONTEXT, d);
-				if (r == S3_REFUSED) m.unid(S3_CONTEXT, self->id);
-				else if (r == S3_OK && (r = tell(SVGA_3D_CMD_DX_BIND_CONTEXT, b)) == S3_REFUSED) { c.os.lock(); c.dead(self); c.os.unlock(); self = nullptr; }
+				// refused: a number the card holds to be in use isn't given out again before the next start, else every program would run into it
+				if (r == S3_OK && (r = tell(SVGA_3D_CMD_DX_BIND_CONTEXT, b)) == S3_REFUSED) { c.os.lock(); c.dead(self); c.os.unlock(); self = nullptr; }
 				if (r != S3_OK) { c.os.lock(); if (r == S3_LOST) c.stuck.add((S3Thing *)x->memory); else check.unref(x->memory); c.os.unlock(); }
 			} else if (r == S3_LOST) self->id = ~0u;             // never told to the card
 			if (r != S3_OK && self) unmade(self, r);

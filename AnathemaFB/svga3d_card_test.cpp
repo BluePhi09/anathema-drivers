@@ -91,6 +91,9 @@ struct Fake {
 	// faults
 	bool silent = false, noFence = false, deadDevice = false, noReset = false, gone = false;
 	std::function<bool(uint32_t cmd)> refuse;            // true: refuse this one
+	std::function<bool(uint32_t cmd)> skip;              // true: the card can't fetch this buffer: it says nothing and takes the next one
+	bool outside = false;                                // reset() came from outside, the kext hasn't been told
+	void resetOutside() { reset(); resets--; outside = true; }
 	int slow = 0;                                        // buffers per nap, 0: all at once
 	std::mt19937 rnd{1};
 	bool uses(uint64_t n)
@@ -136,6 +139,7 @@ struct Fake {
 			h->status = SVGA_CB_STATUS_COMPLETED;
 			return;
 		}
+		if (outside && c == 0 && !started) { h->status = SVGA_CB_STATUS_SUBMISSION_ERROR; return; }
 		CHECK(c == 0 && started, "work for a queue that isn't started");
 		CHECK(q.size() < 32, "more than 32 buffers in the queue");
 		CHECK(h->length && h->length <= 512 << 10 && !(h->length & 3), "length %u", h->length);
@@ -152,6 +156,9 @@ struct Fake {
 			for (uint32_t i = 0; i < w.size(); i++) memcpy(&w[i], host(h->ptr.pa + i * 4), 4);
 			uint32_t i = 0;
 			bool ok = true;
+			bool never = false;
+			for (uint32_t j = 0; skip && !never && j + 2 < w.size(); j += 2 + w[j + 1] / 4) never = skip(w[j]);
+			if (never) { q.erase(q.begin()); continue; }
 			while (i < w.size()) {
 				if (w[i] == SVGA_CMD_FENCE && i + 2 == w.size()) { if (!noFence) word = w[i + 1]; i += 2; continue; }
 				if (i + 2 > w.size() || i + 2 + w[i + 1] / 4 > w.size()) { ok = false; bad("a command runs over the end"); break; }
@@ -394,6 +401,34 @@ int main()
 		{ User u(w.card, w.f, &who1); uint32_t c; if (!u.on || u.context(&c) != S3_OK) { CHECK(fault == 3, "fault %d at %ld", fault, n); w.f.clock += 10; } }     // a start that was never answered is noticed only now
 		{ User u(w.card, w.f, &who1); draws(u, "after a fault"); }
 		w.over("a fault");
+	}
+	for (int slow = 0; slow < 2; slow++) for (uint32_t which : { SVGA_3D_CMD_SET_OTABLE_BASE64, SVGA_3D_CMD_DEFINE_GB_MOB64, SVGA_3D_CMD_DEFINE_GB_SURFACE_V4, SVGA_3D_CMD_BIND_GB_SURFACE, SVGA_3D_CMD_DX_DEFINE_CONTEXT, SVGA_3D_CMD_DX_BIND_CONTEXT,
+	     SVGA_3D_CMD_DX_SET_COTABLE, SVGA_3D_CMD_DX_DESTROY_CONTEXT, SVGA_3D_CMD_DESTROY_GB_SURFACE, SVGA_3D_CMD_DESTROY_GB_MOB }) {      // one buffer never fetched while others go on: a later fence doesn't stand for it
+		World w; w.f.slow = slow; int k = 0;
+		User v(w.card, w.f, &who2); if (which != SVGA_3D_CMD_SET_OTABLE_BASE64) draws(v, "the other one");
+		w.f.skip = [&](uint32_t c) { return c == which && !k++; };
+		w.f.inNap = [&] { if (w.f.naps % 7 || w.card.lost || !w.card.ready) return; w.f.lock(); w.card.tick(); w.f.unlock(); };      // another caller's work goes by
+		{ User u(w.card, w.f, &who1); uint32_t c; ansvga_surface_created p; if (u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK) { u.submit(c, triangle(p.sid)); u.wait(); } }
+		if (which == SVGA_3D_CMD_SET_OTABLE_BASE64) { v.c.end(); w.card.end(); w.f.clock += 10; User u(w.card, w.f, &who1); w.f.clock += 10; }
+		else if (!k) { v.c.end(); w.card.end(); }
+		else { v.submit(0, {}); v.wait(); CHECK(w.card.lost, "command %u skipped: not noticed", which); }
+		CHECK(k, "command %u was never sent", which);
+		w.f.skip = nullptr; w.f.inNap = nullptr; w.f.clock += 10; v.c.end();
+		{ User u(w.card, w.f, &who1); draws(u, "after a skipped buffer"); }
+		w.over("skipped");
+	}
+	for (int busy = 0; busy < 2; busy++) {               // the card's 3D is set up anew from outside: the first one after it learns it, the second one works
+		World w; User v(w.card, w.f, &who2); if (busy) draws(v, "before the reset"); else { v.c.end(); w.card.tend(); }
+		w.f.resetOutside();
+		{ User u(w.card, w.f, &who1); uint32_t c; CHECK(!u.on || u.context(&c) == S3_LOST, "reset not noticed"); }
+		CHECK(w.card.lost, "reset not noticed"); w.f.outside = false; w.f.clock += 10;
+		{ User u(w.card, w.f, &who1); draws(u, "after a reset from outside"); }
+		if (busy) v.c.end();
+		w.over("reset");
+	}
+	{	// a context's number the card refuses isn't tried again for ever
+		World w; User v(w.card, w.f, &who2); w.f.ctx[0]; w.f.expected = true; uint32_t c;
+		CHECK(v.context(&c) == S3_REFUSED, "in use"); w.f.expected = false; draws(v, "with the next number"); v.c.end(); w.f.ctx.erase(0); w.over("number");
 	}
 	{	// a card that can't be switched off: its memory is never used again, and no 3D any more
 		World w; User u(w.card, w.f, &who1); draws(u, "before"); w.f.silent = true; w.f.noReset = true;
