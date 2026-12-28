@@ -2,6 +2,20 @@
 #ifndef XKPI_GUARD_READ_H
 #define XKPI_GUARD_READ_H
 
+/* A stable pipe address can refer to different memory if the framebuffer
+ * moved. AGP and system aperture programming can legitimately change. */
+static inline int
+xkpi_guard_same_fb(const uint32_t before[8], const uint32_t after[8])
+{
+	return (before[0] == after[0] && before[1] == after[1] && before[2] == after[2]);
+}
+
+static inline int
+xkpi_guard_can_submit(int kept, int intact, int unloading)
+{
+	return (kept && intact && !unloading);
+}
+
 /* Register offsets are dwords relative to a discovery segment. Check both
  * the addition and the complete dword against the byte length of BAR5. */
 static inline int

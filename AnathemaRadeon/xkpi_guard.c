@@ -337,13 +337,13 @@ xkpi_guard_setup(struct amdgpu_device *adev, struct pci_dev *pdev)
 	    grow, gdepth);
 	log_pipes("before", before);
 	log_display("before", before);
-	try_drr_120hz();
 	for (i = 0; i < 8; i++)
 		printf("AnathemaRadeon: guard before: MMMC_VM_%s %#x\n", mmhub_names[i], mmhub_before[i]);
 	xkpi_fbguard_plan(&in, &plan);
 	printf("AnathemaRadeon: guard: %s%s\n", plan.ok ? "" : "cannot protect the panel: ", plan.why);
 	if (!plan.ok)
 		return (0);
+	try_drr_120hz();
 	vram_mc = in.fb_base_mc;
 	/* adisp knows DCN 2.1 only, and one lit pipe */
 	for (i = 0; xkpi_chip->gc == XKPI_GC9 && plan.scanning == 1 && i < XKPI_FBGUARD_PIPES; i++)
@@ -393,9 +393,11 @@ int
 xkpi_guard_scanout(uint64_t *addr, uint32_t *pitch, uint32_t *w, uint32_t *h, uint64_t *reserved)
 {
 	struct xkpi_pipe now[XKPI_FBGUARD_PIPES];
+	uint32_t mm[8];
 	int i, live = -1;
 
-	if (!ready || !read_pipes(now) || !same_or_ours(now))
+	if (!ready || !read_pipes(now) || !same_or_ours(now) ||
+	    !read_mmhub(mm) || !xkpi_guard_same_fb(mmhub_before, mm))
 		return (0);
 	for (i = 0; i < XKPI_FBGUARD_PIPES; i++) {
 		if (!now[i].otg_enabled || now[i].hubp_blank)
@@ -441,7 +443,7 @@ xkpi_guard_check(const char *when)
 		if (mm[i] != mmhub_before[i])
 			printf("AnathemaRadeon: guard %s: MMMC_VM_%s %#x -> %#x\n", when, mmhub_names[i], mmhub_before[i],
 			    mm[i]);
-	return (same);
+	return (same && xkpi_guard_same_fb(mmhub_before, mm));
 }
 
 /* amdgpu kept what the plan asked for: stolen VGA + extended cover [0, reserve_end) */

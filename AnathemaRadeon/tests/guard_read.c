@@ -37,5 +37,12 @@ int main(void)
 	count=0; absent=0;
 	assert(xkpi_guard_mmhub(0x4020,0x1000,offsets,read_reg,out));
 	assert(out[0]==0x1000 && out[4]==UINT32_MAX && out[7]==0x1007);
+	for (int i=0;i<8;i++) {
+		uint32_t changed[8];
+		for (int j=0;j<8;j++) changed[j]=out[j];
+		changed[i]^=1;
+		assert(xkpi_guard_same_fb(out,changed)==(i>=3));
+		assert(xkpi_guard_can_submit(i&1,i&2,i&4)==(i==3));
+	}
 	puts("Radeon guard mapping identity, register bounds and MMHUB reads passed");
 }
