@@ -21,6 +21,7 @@ typedef uint32_t UInt32, IOSelect, IOOptionBits;
 typedef int32_t SInt32, IOIndex;
 typedef uint8_t UInt8;
 typedef uint64_t IOByteCount;
+enum : IOOptionBits { kSetTransform = 0x400, kRotateFlags = 0xf, kIOScaleRotateFlags = 0xf0 };
 enum { kIOReturnSuccess = 0, kIOReturnBusy = 1, kIOReturnUnsupported = 2, kIOReturnBadArgument = 3, kIOReturnNoMemory = 4 };
 enum { kIOFBVBLInterruptType = 1, kIOFBConnectInterruptType = 2, kIOFBMaxCursorWidth = 128, FB_CURSOR_DIM = 64 };
 enum { kHardwareCursorDescriptorMajorVersion = 1, kHardwareCursorInfoMajorVersion = 1 };
@@ -90,6 +91,9 @@ static int painted;
 struct IOFramebuffer : IOService {
 	volatile unsigned char *fFrameBuffer = nullptr;
 	void close() { if (fFrameBuffer) painted++; }        // it paints the screen black
+	IOReturn requestProbe(IOOptionBits options) { probes++; probeOptions = options; return kIOReturnSuccess; }
+	int probes = 0;
+	IOOptionBits probeOptions = 0;
 	bool startsUp = true;
 	bool start(IOService *) { return startsUp; }
 	bool convertCursorImage(void *, IOHardwareCursorDescriptor *d, IOHardwareCursorInfo *i)
@@ -122,6 +126,7 @@ struct AnathemaFB : IOFramebuffer {
 	bool there = true;
 	bool cardAnswers() { return there; }
 	void close();
+	IOReturn requestProbe(IOOptionBits options);
 	bool start(IOService *provider);
 	IOReturn setCursorImage(void *cursorImage);
 	static bool irqFilter(OSObject *owner, IOFilterInterruptEventSource *);
@@ -259,8 +264,21 @@ static void testClose()
 	CHECK(painted == 1 && !fb.fFrameBuffer);
 }
 
+// a rotated picture is refused before IOFramebuffer notes it; the way back and "Detect Displays" are its own business
+static void testTurn()
+{
+	AnathemaFB fb;
+	static const IOOptionBits turns[] = { 0x30, 0x60, 0x50, 0x10, 0x20, 0x40, 3, 6, 5 };
+	for (IOOptionBits turn : turns)
+		CHECK(fb.requestProbe(0x400 | turn << 16) == kIOReturnUnsupported && !fb.probes);
+	CHECK(fb.requestProbe(0x400) == kIOReturnSuccess && fb.probes == 1 && fb.probeOptions == 0x400);
+	CHECK(fb.requestProbe(0) == kIOReturnSuccess && fb.probes == 2 && !fb.probeOptions);
+	CHECK(fb.requestProbe(0x30u << 16) == kIOReturnSuccess && fb.probes == 3);        // no wish for a rotation without the bit
+}
+
 int main()
 {
+	testTurn();
 	testClose();
 	testCursor();
 	testClient();
