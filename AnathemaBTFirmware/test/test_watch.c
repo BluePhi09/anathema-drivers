@@ -53,6 +53,28 @@ int main(void)
 	plug(false); other = true; run(3000); CHECK(!restarts); other = false; run(5); CHECK(!restarts); run(1); CHECK(restarts == 1); run(100);
 	/* in a sleep never; after it from the beginning */
 	plug(false); run(4); asleep = true; run(600); CHECK(!restarts); asleep = false; run(5); CHECK(!restarts); run(1); CHECK(restarts == 1); run(100);
+	/* a wake with the adapter given anew after `g` s: a service that takes it 1 to 7 s later is left alone (seen: 5.4 at most) ... */
+	for (int g = 0; g < 29; g++) for (int t = 1; t <= 7; t++) {
+		uint64_t up = now;
+		for (int s = 0; s < g + 60; s++) {
+			if (s == g) plug(false);
+			if (s == g + t) open_ = true;
+			asleep = !btwatch_calm(now, up, up + (uint64_t)g * 1000);
+			if (s >= g) run(1); else now += 1000;
+		}
+		CHECK(!restarts && used == 1);
+	}
+	/* ... and one that never does is ended within 15 s: "On" and dead no longer than that */
+	for (int g = 0; g < 29; g++) {
+		uint64_t up = now;
+		plug(false); now += (uint64_t)g * 1000;
+		uint64_t came = now;
+		while (!restarts && now - came < 60000) { asleep = !btwatch_calm(now, up, came); run(1); }
+		CHECK(restarts == 1 && now - came >= 12000 && now - came <= 15000);
+		run(100); CHECK(restarts == 1 && used == 1);
+	}
+	CHECK(btwatch_calm(5, 0, 5) && !btwatch_calm(107999, 100000, 1) && btwatch_calm(108000, 100000, 1) && btwatch_calm(140000, 100000, 139000));
+	asleep = false;
 	/* never used: one try for one adapter, said once */
 	plug(false); takes = false; run(5000); CHECK(restarts == 1 && !used && unused == 1 && w.tries == 1);
 	/* loose contact, plugged in again every 40 s: two more, then one in ten minutes */
