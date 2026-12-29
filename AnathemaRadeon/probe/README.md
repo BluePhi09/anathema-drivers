@@ -82,3 +82,20 @@ Other firmware layouts may be valid but unsupported. This checks layout
 only. It neither authenticates files nor selects a firmware variant or
 loads anything onto a card. No firmware is included. The format reference
 is tinygrad's MIT [AMD structures](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/autogen/am/am.py).
+
+### Comparing a Navi 31 SMU command offline
+
+`xtx_smu_plan.h` builds the 1024 command bytes and 64 ring-frame bytes
+for one observed case. LOAD_TOC has completed, the write pointer is at
+16 dwords, and LOAD_IP_FW for SMU precedes SETUP_TMR. The caller supplies
+the original SMU file and MC addresses for four disjoint VRAM reservations.
+The image address refers to the start of the staged code, without the file
+header or trailing power tables. All unused bytes are zero. A nonzero
+return leaves the output unchanged.
+
+This models the [tinygrad PCI path](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/support/am/ip.py)
+with the [matching packet layouts](https://github.com/tinygrad/tinygrad/blob/a65049c3d2c8bb025b05ab706630c6c42f49cc06/tinygrad/runtime/autogen/am/am.py).
+Only the observed sizes and versions are accepted. Layout checks cannot
+authenticate firmware, prove residency or establish PSP readiness. The
+helper does no staging, register access, submission or waiting. Run
+`bash probe/host-tests/run.sh` from AnathemaRadeon for the synthetic test.
