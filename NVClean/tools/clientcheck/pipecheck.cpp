@@ -366,9 +366,12 @@ static void allAtOnce(void *server)
     over = false; many = false; cardSecond = 0;
 }
 
+#include "scan_copy_test.cpp"
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && !strcmp(argv[1], "threads")) { allAtOnce((void *)0x1000); printf("pipecheck threads: %s\n", fails ? "FAILED" : "ok"); return fails != 0; }
+    check_scan_copy();
     void *const server = (void *)0x1000, *const other = (void *)0x2000;
     static uint32_t lit[64 * 16];
     uint64_t state = 9;

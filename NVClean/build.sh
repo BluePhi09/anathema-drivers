@@ -85,6 +85,7 @@ make -s -f "$HERE/build/nvos.mk" NV="$W/ogkm" OUT="$W/out/nvos" "$W/out/nvos/gpu
 export NVC_SPEED=${NVC_SPEED:-warn}
 "$HERE/tools/clientcheck/run.sh" "$W"
 bash "$HERE/tools/abicheck.sh"
+FAMILY=gb205 "$W/out/clientcheck/clientcheck"
 FAMILY=turing "$W/out/clientcheck/clientcheck"
 FAMILY=ampere "$W/out/clientcheck/clientcheck"
 FAMILY=ada "$W/out/clientcheck/clientcheck"

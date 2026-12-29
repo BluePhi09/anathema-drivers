@@ -71,6 +71,7 @@ static NvU32 failDup, failMap;
 static nvc_dev dev;
 nvc_dev *nvc_the_dev = &dev;
 #define DOORBELL (DRF_BASE(NV_VIRTUAL_FUNCTION_FULL_PHYS_OFFSET) + NV_VIRTUAL_FUNCTION_DOORBELL)
+int model_gb205;                       /* GB205 and GB206 share engine classes */
 int model_turing;                       /* 2: Ampere, which differs from Turing in its classes only. 3: Ada, the same again */
 #define CHAN_CLASS (model_turing >= 2 ? 0xc56fu : model_turing ? 0xc46fu : 0xca6fu)
 #define PARTNER NV2080_ENGINE_TYPE_COPY2     /* not COPY0: a fallback shows */
@@ -98,6 +99,7 @@ static void model_init(void)
 {
     dev.started = 1;
     dev.desc.vendor = 0x10de; dev.desc.device = model_turing == 3 ? 0x2684 : model_turing == 2 ? 0x25a0 : model_turing ? 0x2188 : 0x2d04;
+    if (model_gb205) { dev.desc.device = 0x2f04; boot0Reg = 0x1b5000a1; }
     if (model_turing) boot0Reg = model_turing == 3 ? 0x192000a1 : model_turing == 2 ? 0x177000a1 : 0x168000a1;
     dev.desc.bar[0].phys = BAR0; dev.desc.bar[0].size = 0x4000000;
     dev.desc.bar[1].phys = BAR1; dev.desc.bar[1].size = 0x10000000;
