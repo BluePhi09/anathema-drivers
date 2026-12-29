@@ -39,9 +39,19 @@ $(OUT)/accelcheck: $(HERE)/../tools/accelcheck.c $(HERE)/../tools/rmmodel.h $(HE
 	@$(CLANG) $(HOSTFLAGS) $< -o $@
 
 # kms.c with monitors that come and go at bad moments
-$(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+$(OUT)/plugsim: $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/olut.h $(SRC)/mocklut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
 	@mkdir -p $(OUT)
-	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g $< -o $@ -lpthread
+	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g -fsanitize=address $< -o $@ -lpthread
+
+# another monitor than the one before, over the same made-up core
+$(OUT)/swapsim: $(HERE)/../tools/swapsim.c $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/olut.h $(SRC)/mocklut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g -fsanitize=address $< -o $@ -lpthread
+
+# several monitors on one card, over the same made-up core
+$(OUT)/headsim: $(HERE)/../tools/headsim.c $(HERE)/../tools/plugsim.c $(HERE)/../tools/plugsim-mk.h $(SRC)/kms.c $(SRC)/plug.h $(SRC)/heads.h $(SRC)/olut.h $(SRC)/mocklut.h $(SRC)/nvos.h $(SRC)/../mk.h $(SRC)/../modes.h
+	@mkdir -p $(OUT)
+	@$(CLANG) $(HOSTFLAGS) -UNVC_TEST_MONITOR -g -fsanitize=address $< -o $@ -lpthread
 
 # the driver's own GPU test over the same model
 $(OUT)/gputestcheck: $(HERE)/../tools/gputestcheck.c $(HERE)/../tools/rmmodel.h $(HERE)/../tools/gpumodel.h $(SRC)/gputest.c $(SRC)/accel.c $(SRC)/family.c $(SRC)/../mk.h $(SRC)/../accel.h $(HERE)/../tools/agpu-shader.h
@@ -53,12 +63,15 @@ $(OUT)/rm.o: $(HERE)/../tools/clientcheck/rm.c $(HERE)/../tools/rmmodel.h $(HERE
 	@mkdir -p $(OUT)
 	@$(CLANG) $(HOSTFLAGS) -O2 -g -c $< -o $@
 
-OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf card
+OURS := os nv registry firmware gpu kms stubs check family mock accel gputest perf card pm
 XZ := xz_crc32 xz_dec_stream xz_dec_lzma2
 OBJS := $(patsubst %,$(OUT)/%.o,$(OURS)) $(patsubst %,$(OUT)/xz_%.o,$(XZ))
 all: $(OBJS)
 .DEFAULT_GOAL := all
 $(OUT)/card.o: $(SRC)/doubt.h
+$(OUT)/pm.o: $(SRC)/pmseq.h $(SRC)/tmpfile.h
+$(OUT)/kms.o $(OUT)/plugsim $(OUT)/headsim: $(SRC)/restkms.h $(SRC)/tmpfile.h
+$(OBJS): $(SRC)/cardgate.h
 $(OUT)/%.o: $(SRC)/%.c $(SRC)/nvos.h $(SRC)/regs.h $(SRC)/../mk.h $(SRC)/../accel.h $(SRC)/../uapi/AnathemaGPU.h $(HERE)/../tools/agpu-shader.h
 	@mkdir -p $(OUT)
 	@echo CC $(notdir $<); $(CLANG) $(CFLAGS) -c $< -o $@

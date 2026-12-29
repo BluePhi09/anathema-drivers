@@ -13,6 +13,7 @@
 #include "join_key.h"
 #include "anx_scan_plan.h"
 #include "anx_back_to_strong.h"
+#include "anx_station_mac.h"
 #include "fatal.inc"
 using namespace anxwifi;
 
@@ -53,6 +54,8 @@ struct Card {
 	bool scanning = false, aborted = false, loseDone = false, mute = false, slowStart = false, on = true;
 	int scans = 0, allScans = 0, leaves = 0, reason = 0; uint8_t in = 0, want = 0; unsigned gen = 0;
 	uint32_t state = kLinkDown; WiFiScanRequest q; int jitter = 0;
+	uint8_t mac[6] = { 2, 0, 0, 0, 0, 1 }, joinedAs = 0;   /* as every backend: taken only without a scan and a link; zeros: its own */
+	int setMacAddress(const uint8_t *m) { static const uint8_t zero[6] = {}; if (req != kNone || scanning || in) return kWiFiErrBusy; if (memcmp(m, zero, 6)) memcpy(mac, m, 6); else mac[5] = 1; return 0; }
 	bool isPoweredOn() { return on; }
 	int startScan(const WiFiScanRequest &r);
 	void abortScan() { aborted = true; }
@@ -77,6 +80,7 @@ struct AnxWiFiController {
 	Card card, *be = &card; Interface i, *iface = &i; IOTimerEventSource jt, lt, *joinTimer = &jt, *lqmTimer = &lt;
 	bool radioOn = true, scanActive = false, scanWaits = false, looking = false, moving = false, testJoined = false;
 	bool joinSecured = false, joinSAE = false, sent211 = false, leaving = false;
+	uint32_t backendLink = kLinkDown; bool oldLink = false; void joinBegins();
 	uint64_t lookingMs = 0, movingMs = 0; uint32_t lqmCount = 0; WiFiStats lqmPrev{}; void *testCall = nullptr;
 	static void testLinkUpCall(void *, void *) {}
 	uint8_t joinBssid[6] = {}, joinName[32] = {}, joinNameLen = 0, curChannel = 0, lastChannel = 6;
@@ -84,15 +88,17 @@ struct AnxWiFiController {
 	AnxScanPlan scanPlan{}; WiFiScanRequest scanReq{}; AnxBackToStrong back;
 	void stopScan(); void onScanDone(int); void backLook(); void backMove(); void postJoinFailure(uint16_t, int); void onLink(uint32_t, int);
 	void lqmStart(); void lqmTick(IOTimerEventSource *);
+	AnxStationMac stationMac; bool mockBackend = false; IOReturn setStationMac(const uint8_t *); int giveStationMac();
 	IOReturn reqScan(const uint8_t *); IOReturn reqScanAbort(); IOReturn reqAssociate(const uint8_t *); IOReturn reqLeave(const uint8_t *, bool);
 	void result(const Ap &a);
-	AnxWiFiController() { ctl = this; lt.f = [this] { lqmTick(&lt); }; jt.f = [this] { if (phase == kJoining || phase == kAssociated) { leaving = true; be->disconnect(15); postJoinFailure(1, 4); phase = kIdle; } }; }
+	AnxWiFiController() { ctl = this; stationMac.begin(card.mac); lt.f = [this] { lqmTick(&lt); }; jt.f = [this] { if (phase == kJoining || phase == kAssociated) { leaving = true; be->disconnect(15); postJoinFailure(1, 4); phase = kIdle; } }; }
 	/* as drainGated */
 	void fatal(int e) { FATAL; stopScan(); }
 };
 #define thread_call_allocate(a, b) ((void *)nullptr)
 #define thread_call_enter(a) ((void)0)
 #define thread_call_t void *
+#define anxwifi_mock_set_mac(b, m) ((void)0)
 
 /* macOS: after a loss it scans and joins the strongest that has not just refused it */
 struct Mac {
@@ -181,7 +187,7 @@ void Card::work()
 	} else if (r == kJoin) {
 		Ap *a = ap(want);
 		if (!a || !a->on || a->refuses) { after(500, [this] { loss(1); }); return; }
-		in = want; after(200, [this] { ctl->onLink(kLinkKeying, 0); if (ctl->phase) ctl->onLink(kLinkUp, 0); });
+		in = want; joinedAs = mac[5]; after(200, [this] { ctl->onLink(kLinkKeying, 0); if (ctl->phase) ctl->onLink(kLinkUp, 0); });
 	}
 }
 #include "back.inc"
@@ -249,6 +255,11 @@ int main()
 	{ Flat f("macOS leaves during a move", -40, -80); f.onB(); UNTIL(f.c.moving); f.m.autoJoin = false; int d = f.m.deauths, l = f.m.lost; f.c.reqLeave(nullptr, false); f.m.in = 0; run(20000); CHECK(f.m.deauths == d); CHECK(f.m.lost == l); CHECK(!f.c.moving); CHECK(f.c.phase == 0); }
 	{ Flat f("the card never says that it left", -40, -80); f.onB(); f.c.card.mute = true; UNTIL(f.c.moving); run(14000); CHECK(f.m.lost == 1); }
 	{ Flat f("told only once the card has left", -40, -80); f.onB(); UNTIL(f.c.moving); CHECK(f.m.lost == 0); CHECK(f.c.card.leaves == 1); run(10000); CHECK(f.m.in == A); CHECK(f.m.refused == 0); }
+	{ Flat f("another address while connected, then the card's own", -90, -60); f.onB(); CHECK(f.c.card.joinedAs == 1);
+	  for (uint8_t last : { 7, 1 }) { const uint8_t m[6] = { 2, 0, 0, 0, 0, last }; int l = f.m.lost; f.m.lostMs = 0; CHECK(f.c.setStationMac(m) == 0); run(10000);
+	    CHECK(f.m.in == B); CHECK(f.m.lost == l + 1); CHECK(f.m.gap < 6000); CHECK(f.c.card.joinedAs == last); run(hour); CHECK(f.m.lost == l + 1); } CHECK(f.m.refused == 0); }
+	{ Flat f("another address during a look", -90, -80); f.onB(); UNTIL(f.c.looking); const uint8_t m[6] = { 2, 0, 0, 0, 0, 7 }; CHECK(f.c.setStationMac(m) == 0); run(15000);
+	  CHECK(f.m.in == B); CHECK(f.m.lost == 1); CHECK(f.c.card.joinedAs == 7); }
 	if (!bad) printf("back: the rule and its hooks hold\n");
 	return bad != 0;
 }

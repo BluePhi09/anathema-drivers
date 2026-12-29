@@ -23,9 +23,11 @@ static void go(int ms = 10000)	// the timers, for that long
 static void event(int pin, bool in)
 {
 	Node &w = chip.n[pin]; w.plugged = in;
-	if ((w.pin & 4) && (w.unsol & 0x80)) { dev->unsolFrom[dev->unsolWrite % 16] = 0; dev->unsol[dev->unsolWrite++ % 16] = (UInt32)(w.unsol & 0x3f) << 26; }
+	if ((w.pin & 4) && (w.unsol & 0x80) && !dev->immediate) {	// a report comes by the rings only
+		 dev->unsolFrom[dev->unsolWrite % 16] = 0; dev->unsol[dev->unsolWrite++ % 16] = (UInt32)(w.unsol & 0x3f) << 26; }
 	AnathemaHDADevice::interrupt(dev, nullptr, 0);
 }
+static void rings() { if (dev->ringsDelay->armed) { dev->ringsDelay->armed = false; AnathemaHDADevice::ringsTimer(dev, nullptr); go(); } }
 static void jackTo(int pin, bool in) { event(pin, in); go(); }
 static AnathemaHDAEngine *mainOut() { return dev->engines[kAnaHDAOutput]; }
 static AnathemaHDAEngine *lineOut()
@@ -96,7 +98,7 @@ static void twoDevices(const char *name)
 	when = "a loose plug"; said.clear(); uint64_t t = waited; for (int i = 0; i < 100; i++) { event(kLine, i & 1); go(200); } int n = ::lines("is a device now"); t = (waited - t) / 1000000; go(); SOUND(kSpk);
 	ok(n <= int(t / 2) + 2, "%s: %d devices in %d s", when, n, int(t)); ok(lineOut(), "%s: no line out at the end", when);
 	when = "a bouncing plug"; said.clear(); for (int i = 0; i < 40; i++) { event(kLine, i & 1); go(20); } go(); ok(!::lines("device now"), "%s: %d changes", when, ::lines("device now"));
-	when = "no answer"; deaf = kLine; event(kLine, false); go(); ok(lineOut(), "%s: the line out goes", when); SOUND(kSpk); deaf = 0; dev->immediate = false;
+	when = "no answer"; deaf = kLine; event(kLine, false); go(); ok(lineOut(), "%s: the line out goes", when); SOUND(kSpk); deaf = 0; rings();
 	when = "no memory"; for (int f = 1; f < 12; f++) { jackTo(kLine, false); waited += 3000000; failAlloc = f; jackTo(kLine, true); failAlloc = 0; SOUND(kSpk); if (!lineOut()) SOUND(kLine); }
 	jackTo(kLine, false); jackTo(kLine, true); ok(lineOut(), "%s: none comes afterwards", when);
 	when = "stopped"; dev->stop(badPCI); gone(when);
@@ -110,6 +112,11 @@ static void oneDevice(const char *name)
 	turn(control(out, 2), 1); SILENCE(kLine); SILENCE(kSpk); turn(control(out, 2), 0); ok(level(kLine) == l, "unmuted at another volume");
 	when = "headphones too"; jackTo(kHP, true); called(out, kIHP, "Headphones"); SILENCE(kSpk); SILENCE(kLine); SOUND(kHP); jackTo(kHP, false); called(out, kILine, "Line Out"); SILENCE(kSpk); SILENCE(kHP); ok(level(kLine) == l, "lost its volume");
 	when = "headphones touched"; event(kHP, true); event(kHP, false); go(); SILENCE(kSpk); SOUND(kLine);
+	UInt32 none; when = "one answer lost"; answers = 0; dev->command(0x000f0000, &none); answers = -1; ok(dev->immediate, "%s: the rings go on", when); event(kHP, true); rings();
+	SOUND(kHP); SILENCE(kLine); ok(!dev->immediate, "%s: left with immediate commands", when); jackTo(kHP, false); SILENCE(kHP); SOUND(kLine);
+	when = "the rings are dead"; noRings = true; dev->command(0x000f0000, &none); for (int i = 0; i < 9; i++) rings(); ok(dev->immediate, "%s: not noticed", when); event(kHP, true); rings(); SOUND(kHP); SILENCE(kLine);
+	event(kHP, false); rings(); SILENCE(kHP); SOUND(kLine); ok(lines("CORB/RIRB timed out") < 8, "%s: %d lines", when, lines("CORB/RIRB timed out"));
+	noRings = false; sleepNow(true); ok(!dev->immediate && !dev->ringsDelay->armed, "%s: not after a sleep", when);
 	when = "slept"; sleepNow(true); called(out, kILine, "Line Out"); SILENCE(kSpk); ok(level(kLine) == l, "lost its volume in a sleep");
 	when = "pulled out"; jackTo(kLine, false); called(out, kISpk, "Internal Speakers"); ok(level(kSpk) == s && control(out, 1)->v == 50, "the speaker lost its volume");
 	when = "put in asleep"; sleepNow(true); called(out, kILine, "Line Out"); SILENCE(kSpk); ok(level(kLine) == l, "volume after %s", when); jackTo(kLine, false);
@@ -161,7 +168,7 @@ static void allLineOuts()
 			case 0: case 1: event(kLine, rand() & 1); break; case 2: event(kHP, rand() & 1); break; case 3: go(rand() % 3000); break;
 			case 4: if (auto *e = rand() & 1 ? lineOut() : out) { if (e->started) e->stopAudioEngine(); else e->startAudioEngine(); } break;
 			case 5: if (auto *e = rand() & 1 ? lineOut() : out) turn(control(e, 1 + rand() % 2), rand() % 2); break; case 6: if (!(rand() % 20)) sleepNow(rand() & 1); break; }
-		nonsense = 0; for (int i = 0; i < 9; i++) again(); if (dev->asleep) { ok(false, "%s: lost for good", when); continue; } dev->immediate = false; jackTo(kHP, false); jackTo(kLine, false); sleepNow(false); if (!out->started) out->startAudioEngine(); turn(control(out, 2), 0); called(out, kISpk, "Internal Speakers"); SOUND(kSpk); ok(!lineOut(), "a line out"); ok(streamAt(kSpk) == out->tag, "stream");
+		nonsense = 0; for (int i = 0; i < 9; i++) again(); if (dev->asleep) { ok(false, "%s: lost for good", when); continue; } rings(); jackTo(kHP, false); jackTo(kLine, false); sleepNow(false); if (!out->started) out->startAudioEngine(); turn(control(out, 2), 0); called(out, kISpk, "Internal Speakers"); SOUND(kSpk); ok(!lineOut(), "a line out"); ok(streamAt(kSpk) == out->tag, "stream");
 		jackTo(kLine, true); ok(!!lineOut() == shown, "%s: the line out", when);
 	}
 	dev = nullptr;

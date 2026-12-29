@@ -2630,7 +2630,8 @@ int ath10k_wmi_event_mgmt_rx(struct ath10k *ar, struct sk_buff *skb)
 
 	ath10k_wmi_handle_wep_reauth(ar, skb, status);
 
-	if (ath10k_wmi_rx_is_decrypted(ar, hdr)) {
+	/* ANX: a wrong check value is reported on a frame that was opened all the same: that one doesn't count as decrypted */
+	if (!(rx_status & WMI_RX_STATUS_ERR_MIC) && ath10k_wmi_rx_is_decrypted(ar, hdr)) {
 		status->flag |= RX_FLAG_DECRYPTED;
 
 		if (!ieee80211_is_action(hdr->frame_control) &&

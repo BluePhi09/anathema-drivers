@@ -8,12 +8,16 @@ class IOMemoryDescriptor;
 struct CardCopy;
 struct nvc_accel_conn;
 // NULL: the card takes no work, or something failed (the log says what); the processor copies then.
-CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch);
+// head: the screen whose lit surface it is.
+CardCopy *card_copy_create(int head, uint32_t width, uint32_t height, uint32_t pitch);
 void card_copy_destroy(CardCopy *c);
 // Surface sid's picture is in memory that connection from has mapped at va (accel.h, nvc_accel_bo_at): shown from there until
 // it is cleared. owner: whose it is. The caller keeps from alive and its mappings unchanged meanwhile.
 int card_twin_set(CardCopy *c, const void *owner, uint32_t sid, nvc_accel_conn *from, uint64_t va, uint64_t size, uint32_t pitch);
 void card_twin_clear(CardCopy *c, const void *owner, uint32_t sid);     // sid 0: all of the owner's
+// c gets the twin that another screen's copy has of the surface. 0: it has it.
+int card_twin_share(CardCopy *c, CardCopy *from, uint32_t sid);
+bool card_twin_known(const CardCopy *c, uint32_t sid);       // there may be one, from or for this surface; takes no lock
 bool card_twin_is_set(CardCopy *c, uint32_t sid);
 // The surface's own pages are older than its picture. After a failure that holds until the owner clears the twin, which it
 // does when it has written the picture into the pages.

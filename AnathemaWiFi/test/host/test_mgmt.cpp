@@ -140,8 +140,28 @@ static void deauth(const FakeCard &c)
 	T(a.join() == kWiFiOK && lines(a, 1) == 1, "the first one of the next network counts again");
 }
 
+/* the 8000 family is off until it is asked for: nothing of the card is touched */
+static void untried()
+{
+	static const uint16_t ids[] = { 0x24fd, 0x24f3, 0x24f4, 0x24f5, 0x24f6 };
+	card = "8265";
+	for (uint16_t id : ids) {
+		IOPCIDevice *pci = fakePci({ "8265", id, 0x230, 0 });
+		FakeClient cl;
+		static uint8_t before[0x4000];
+		memcpy(before, kitRegs, sizeof before);
+		kitBootArgs = "";
+		T(!anxwifi_intel_create((IOService *)pci, (OSObject *)pci, &cl) && strstr(kitLastLog, "anxwifi_8000=1"),
+		    "attached without the boot-arg");
+		T(!memcmp(before, kitRegs, sizeof before), "a register was written");
+		kitBootArgs = "anxwifi_8000=1";
+		pci->release();
+	}
+}
+
 int main()
 {
+	untried();
 	for (auto &c : kCards) {
 		if (c.device == 0x2526) continue;       /* its commands go another way; the frames take the same */
 		card = c.name;

@@ -3,7 +3,9 @@
  * told to let go or gets another of the same number, decrypts whatever is under one of them, and says of the key number the
  * truth, always 0, or something wrong, or changes its mind. Whatever it says: no frame is taken twice (each carries its key
  * and number, wifiRxPacket keeps the list), and unless it names a wrong key the new key's frames come in at once, though
- * their numbers begin below those of the old one. A chip that tells the truth never loses its key while connected.
+ * their numbers begin below those of the old one. A chip that tells the truth never loses its key while connected. No frame
+ * at or below its own key's start is taken, whatever the chip calls it.
+ * RUNS=first,number: other runs of the random part than 0,400.
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -268,6 +270,25 @@ int main()
 		T(c.air(&c.has.back(), 1) == 0, "a frame below the start");
 		T(!c.give(K(4, 2, 9)) && c.removes == 2, "a refused frame is no word of the chip");
 	}
+	for (bool soon : { false, true }) {     /* a chip that calls every key 1 is taken at its word until the second key: a frame of that one below its start */
+		name = "always 1, a start above the old numbers"; Chip c(ONE);
+		const Key k1 = K(1, 1, 20), k2 = K(2, 2, 300);
+		c.give(k1); T(c.many(k1, 21, 5) == 5, "the first key's frames");
+		if (soon) c.atInstall = [&] { c.restUntil = 0; c.afterRemove = [&] { c.air(&k2, 90); c.air(&k2, 300); }; };       /* before the driver goes on */
+		T(!c.give(k2) && !c.afterRemove && !c.removes, "the second key");
+		T(!c.taken.count({ 2, 90 }) && !c.taken.count({ 2, 300 }), "a frame below the start while the key went in");
+		T(c.many(k2, 91, 210) == 0, "frames below the start");
+		T(c.many(k2, 301, 20) == 20 && c.many(k2, 280, 41) == 0, "the second key's frames");
+		c.atInstall = nullptr;
+		T(!c.give(K(3, 1, 0)) && c.removes == 1 && c.many(K(3, 1, 0), 1, 5) == 5, "the third key");
+	}
+	{       /* the same start, and the truth: as soon as the chip has named the new key, all that is left of the old one is good */
+		name = "the truth, a start above the old numbers"; Chip c(TRUTH);
+		const Key k1 = K(1, 1, 20), k2 = K(2, 2, 300);
+		c.give(k1); c.many(k1, 21, 5); c.give(k2);
+		T(c.many(k2, 290, 11) == 0 && c.many(k2, 301, 5) == 5, "the new key's frames");
+		T(c.many(k1, 21, 5) == 0 && c.many(k1, 26, 5) == 5, "the old key's");
+	}
 	/* A chip that changes its mind. (One that has named two keys rightly and then gives one the other's number can't be found
 	 * out by anybody; not claimed.) */
 	for (Says then : { ZERO, OTHER }) {
@@ -315,8 +336,9 @@ int main()
 		c.says = OTHER; T(c.many(k4, 10, 5) == 0, "a number no key has had since the join");
 		c.says = TRUTH; c.many(k4, 15, 5); c.give(k5); T(c.removes == 1, "it was not noticed");
 	}
-	unsigned beside = 0, out = 0;
-	for (unsigned run = 0; run < 400; run++) {      /* anything, in any order */
+	unsigned beside = 0, out = 0, last = 0, first = 0, number = 400;
+	if (getenv("RUNS")) sscanf(getenv("RUNS"), "%u,%u", &first, &number);
+	for (unsigned run = first; run < first + number; run++) {      /* anything, in any order */
 		name = "at random"; srand(run);
 		bool steady = run % 5 == 0;             /* tells the truth all the time; or always 0, always 1, the wrong one; or truth and 0 in turn */
 		Chip c(run % 5 < 4 ? (Says)(run % 5) : TRUTH);
@@ -334,15 +356,22 @@ int main()
 			} else if (w < 5) {                     /* the newest key's next frame */
 				unsigned g = c.air(&ks.back(), ++top.back());
 				if (steady) T(g == 1, "run %u: a new frame was refused", run);
+				size_t o = ks.size() - 2;       /* and one the key before it still had on its way */
+				if (steady && ks.size() > 1 && c.has.size() > 1 && c.has[c.has.size() - 2].k[0] == ks[o].k[0]) {
+					T(c.air(&ks[o], ++top[o]) == 1, "run %u: a last frame of the old key was refused", run);
+					last++;
+				}
 			} else if (w < 9) {                     /* any number under any key */
 				size_t j = (size_t)rand() % ks.size();
 				uint64_t pn = (uint64_t)rand() % (steady ? top[j] + 1 : 400);
-				if (c.air(&ks[j], pn) && says_low(ks[j], pn)) T(0, "run %u: a number below the key's start", run);
+				c.air(&ks[j], pn);              /* (reads what else lay on the ring, too) */
 			} else if (run % 5 == 4) c.says = rand() % 2 ? TRUTH : ZERO;
 		}
 		T(!c.twice, "run %u: %u frames taken twice", run, c.twice);
+		for (auto &x : c.taken) T(!says_low(ks[x.first - 1u], x.second), "run %u: number %llu of key %u taken, its start is %llu", run,
+		    (unsigned long long)x.second, x.first, (unsigned long long)ks[x.first - 1u].rsc);
 	}
-	name = "at random"; T(beside > 300 && out > 300, "%u keys put in beside the old one, %u with that one taken out", beside, out);
+	name = "at random"; T(number < 400 || (beside > 300 && out > 300 && last > 300), "%u keys put in beside the old one, %u with that one taken out, %u last frames", beside, out, last);
 	if (getenv("LOUD")) printf("%u keys beside the old one, %u without it\n", beside, out);
 	for (Says says : { ZERO, TRUTH }) {     /* 200 changes, numbers from anywhere: the case that lost broadcasts */
 		name = "200 changes"; Chip c(says); unsigned g = 0, again = 0;

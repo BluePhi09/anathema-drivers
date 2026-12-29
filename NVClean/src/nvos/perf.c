@@ -19,6 +19,7 @@
 #include "class/cl0080.h"
 #include "class/cl2080.h"
 #include "ctrl/ctrl0000/ctrl0000gpu.h"
+#include "ctrl/ctrl2080/ctrl2080fb.h"
 #include "ctrl/ctrl2080/ctrl2080perf.h"
 #include "ctrl/ctrl2080/ctrl2080thermal.h"
 
@@ -92,8 +93,8 @@ static NvU32 thermal(NvHandle c, NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *t
     return control(c, H_SUB, NV2080_CTRL_CMD_THERMAL_SYSTEM_EXECUTE_V2, t, sizeof(*t));
 }
 
-/* On card.c's thread, one at a time. Only RM's words for a card that doesn't answer count; another refusal is an answer. */
-NvU32 nvc_gsp_answers(void)
+/* One at a time: card.c's thread, or the wake while that one waits at the gate. Only RM's words for a card that doesn't answer count; another refusal is an answer. */
+NvU32 nvc_gsp_ask(void)
 {
     static NvHandle c;
     NV2080_CTRL_THERMAL_SYSTEM_EXECUTE_V2_PARAMS *t = mk_alloc(sizeof(*t));
@@ -107,6 +108,37 @@ NvU32 nvc_gsp_answers(void)
     return 0;
 }
 
+NvU32 nvc_gsp_answers(void)
+{
+    NvU32 st;
+    if (!nvc_card_enter()) return NV_ERR_GPU_IS_LOST;
+    st = nvc_gsp_ask();
+    nvc_card_leave();
+    return st;
+}
+
+/* The video memory RM would have to save. 0: *bytes says it */
+int nvc_vram_used(NvU64 *bytes)
+{
+    static NvHandle c;
+    NV2080_CTRL_FB_GET_INFO_V2_PARAMS *p = mk_alloc(sizeof(*p));
+    NvU32 st;
+    if (!p) return -1;
+    if (!nvc_card_enter()) { mk_free(p, sizeof(*p)); return -1; }
+    st = c ? 0 : client(&c);
+    if (st) c = 0;
+    else {
+        p->fbInfoListSize = 2;
+        p->fbInfoList[0].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_SIZE;       /* both in KiB */
+        p->fbInfoList[1].index = NV2080_CTRL_FB_INFO_INDEX_HEAP_FREE;
+        st = control(c, H_SUB, NV2080_CTRL_CMD_FB_GET_INFO_V2, p, sizeof(*p));
+    }
+    nvc_card_leave();
+    if (!st) *bytes = p->fbInfoList[0].data > p->fbInfoList[1].data ? (NvU64)(p->fbInfoList[0].data - p->fbInfoList[1].data) << 10 : 0;
+    mk_free(p, sizeof(*p));
+    return st ? -1 : 0;
+}
+
 static void perf_thread(void *arg)
 {
     const NvU32 every = (NvU32)(NvUPtr)arg;
@@ -115,16 +147,21 @@ static void perf_thread(void *arg)
     NvU32 st = 1;
     int lastP = -2, lastT = -1000, lastS = -1;
 
-    if (!t || !nvc_the_dev || (st = client(&c))) goto fail;
+    if (!t || !nvc_the_dev || !nvc_card_enter()) goto fail;
+    st = client(&c);
+    nvc_card_leave();
+    if (st) goto fail;
     while (nvc_accel_ready()) {
         NV2080_CTRL_PERF_GET_CURRENT_PSTATE_PARAMS p = { 0 };
         NV2080_CTRL_PERF_GET_POWERSTATE_PARAMS s;
         NvU32 sp, ss, stt;
         int temp;
         mk_memset(&s, 0, sizeof(s));
+        if (!nvc_card_enter()) break;
         sp = control(c, H_SUB, NV2080_CTRL_CMD_PERF_GET_CURRENT_PSTATE, &p, sizeof(p));
         ss = control(c, H_SUB, NV2080_CTRL_CMD_PERF_GET_POWERSTATE, &s, sizeof(s));
         stt = thermal(c, t);
+        nvc_card_leave();
         temp = stt || t->instructionList[0].result ? -999 : t->instructionList[0].operands.getStatusSensorReading.value;
         if (level(p.currPstate) != lastP || temp > lastT + 3 || temp < lastT - 3 || (int)s.powerStateInfo.powerState != lastS) {
             lastP = level(p.currPstate); lastT = temp; lastS = (int)s.powerStateInfo.powerState;
@@ -162,7 +199,9 @@ static void power_thread(void *unused)
         if (now != power_told) {
             power_told = now;
             mk_log("the power source is now %s", now ? "mains" : "battery");
+            if (!nvc_card_enter()) break;
             rm_power_source_change_event(NULL, !now);
+            nvc_card_leave();
         }
         mk_sleep_ms(3000);
     }

@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>1.5.3</string>
+	<string>1.5.9</string>
 	<key>CFBundleVersion</key>
-	<string>1.5.3</string>
+	<string>1.5.9</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>Intel 8087</key>
@@ -650,6 +650,8 @@
 		<key>com.apple.kpi.libkern</key>
 		<string>9.0</string>
 		<key>com.apple.kpi.mach</key>
+		<string>9.0</string>
+		<key>com.apple.kpi.private</key>
 		<string>9.0</string>
 		<key>com.apple.kpi.unsupported</key>
 		<string>9.0</string>

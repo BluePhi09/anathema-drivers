@@ -246,10 +246,10 @@ static void mixed(const FakeCard &c)
 	}
 }
 
-int main()
+int main(int argc, char **argv)
 {
 	kitQuiet = !getenv("LOUD");
-	for (auto &c : kCards) {
+	for (auto &c : cardList(argc > 1 ? argv[1] : nullptr)) {
 		card = c.name;
 		for (int h = 0; h < 2; h++) {
 			good(c, h, 0, kRequired, "a join"); good(c, h, 0, kOptional, "a mixed network"); good(c, h, kAtOnce, kRequired, "both frames at once");
@@ -258,7 +258,7 @@ int main()
 			bad_(c, h, kNoCommit, 16, "no answer"); bad_(c, h, kNoConfirm, kWiFiErrTimeout, "no confirm");
 			bad_(c, h, kSay15, kWiFiErrAuth, "a wrong password, told", "wrong horse"); bad_(c, h, 0, kWiFiErrAuth, "a wrong password", "wrong horse");
 			bad_(c, h, kTokens, 76, "tokens without end"); bad_(c, h, 0, kWiFiErrInval, "no password", "");
-			if (&c == &kCards[0]) nonsense(c, h);    /* the same code for every card */
+			if (c.device == kCards[0].device) nonsense(c, h);    /* the same code for every card */
 		}
 		mixed(c);
 		{ Wpa3 a(c, false, 0, kPlain); T(a.go() == kWiFiErrUnsupported && !a.count(0xb0), "SAE without protected management frames"); }

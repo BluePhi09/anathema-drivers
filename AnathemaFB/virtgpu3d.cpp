@@ -1321,11 +1321,12 @@ void vg3dUnpublish(VGPU *g)
 // The display of a VM whose GPU is another device (a passed-through card): its pipe holds back frames the display
 // server's GPU still draws (AnaBusyMarks.h) as with a 3D side, but there is no AnathemaVirtGPU service to give the marks
 // to. This one takes them, and nothing else: ANVGPU_GETPARAM(ANVGPU_PARAM_SURFACE_BUSY) and ANVGPU_SURFACE_TWIN with
-// ANVGPU_TWIN_BUSY / IDLE, from the task that has the framebuffer open (the display server) only.
+// ANVGPU_TWIN_BUSY / IDLE, from the task that has the framebuffer open (the display server) only. VMware's card, whose 3D side
+// has a service of its own for programs, publishes one too (hw_svga.cpp).
 class AnathemaDisplayMarks : public IOService {
 	OSDeclareDefaultStructors(AnathemaDisplayMarks)
 public:
-	VGPU *g;
+	AnaMarksSide side;
 	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
 	                       IOUserClient **handler) override;
 };
@@ -1351,7 +1352,7 @@ IOReturn AnathemaDisplayMarks::newUserClient(task_t owningTask, void *securityID
                                              IOUserClient **handler)
 {
 	if (type != 0) return kIOReturnBadArgument;
-	if (isInactive() || !vgIsServer(g, owningTask)) return kIOReturnNotPrivileged;
+	if (isInactive() || !side.isServer(side.card, owningTask)) return kIOReturnNotPrivileged;
 	AnathemaDisplayMarksUserClient *c = OSTypeAlloc(AnathemaDisplayMarksUserClient);
 	if (!c) return kIOReturnNoMemory;
 	if (!c->initWithTask(owningTask, securityID, type, properties) || !c->attach(this)) {
@@ -1385,7 +1386,7 @@ bool AnathemaDisplayMarksUserClient::start(IOService *provider)
 bool AnathemaDisplayMarksUserClient::willTerminate(IOService *provider, IOOptionBits options)
 {
 	IOLockLock(lock);
-	svc = nullptr;                     // the framebuffer is going, and its VGPU with it
+	svc = nullptr;                     // the framebuffer is going, and its card with it
 	IOLockUnlock(lock);
 	return IOUserClient::willTerminate(provider, options);
 }
@@ -1407,8 +1408,8 @@ IOReturn AnathemaDisplayMarksUserClient::externalMethod(uint32_t selector, IOExt
 	if (!t.surface_id || t.pad || (t.op != ANVGPU_TWIN_BUSY && t.op != ANVGPU_TWIN_IDLE)) return kIOReturnBadArgument;
 	IOLockLock(lock);
 	const IOReturn rc = !svc ? kIOReturnNotAttached
-	                  : !vgIsServer(svc->g, task) ? kIOReturnNotPrivileged
-	                  : vgBusy(svc->g, t.surface_id, t.address, t.op == ANVGPU_TWIN_BUSY);
+	                  : !svc->side.isServer(svc->side.card, task) ? kIOReturnNotPrivileged
+	                  : svc->side.busy(svc->side.card, t.surface_id, t.address, t.op == ANVGPU_TWIN_BUSY);
 	IOLockUnlock(lock);
 	if (a->scalarOutputCount) a->scalarOutput[0] = 0;
 	return rc;
@@ -1427,16 +1428,22 @@ void AnathemaDisplayMarksUserClient::free()
 	IOUserClient::free();
 }
 
+IOService *anaMarksPublish(IOService *fb, const AnaMarksSide &side)
+{
+	AnathemaDisplayMarks *s = OSTypeAlloc(AnathemaDisplayMarks);
+	if (!s) return nullptr;
+	s->side = side;
+	if (!s->init() || !s->attach(fb)) { s->release(); return nullptr; }
+	if (!s->start(fb)) { s->detach(fb); s->release(); return nullptr; }
+	s->registerService();
+	return s;
+}
+
 void vgMarksPublish(IOService *fb, VGPU *g)
 {
 	if (!g || g->virgl || g->marks) return;       // (with a 3D side AnathemaVirtGPU takes them)
-	AnathemaDisplayMarks *s = OSTypeAlloc(AnathemaDisplayMarks);
-	if (!s) return;
-	s->g = g;
-	if (!s->init() || !s->attach(fb)) { s->release(); return; }
-	if (!s->start(fb)) { s->detach(fb); s->release(); return; }
-	g->marks = s;
-	s->registerService();
+	g->marks = anaMarksPublish(fb, {g, [](void *c, const void *t) { return vgIsServer((VGPU *)c, (task_t)t); },
+	                                [](void *c, uint32_t sid, uint64_t seq, bool start) { return vgBusy((VGPU *)c, sid, seq, start); }});
 }
 
 void vgMarksUnpublish(VGPU *g)

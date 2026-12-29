@@ -56,7 +56,10 @@ static bool toCome()                                    // on any card: a second
 			// in this order: the key is set before the wait ends
 			const bool waits = pci->getProperty(kIntelDeskWait) == kOSBooleanTrue || pci->getProperty(kRadeonDeskWait) == kOSBooleanTrue,
 			           key = pci->getProperty(kAnaIntelKey) || pci->getProperty(kRadeonGPUKey);
-			any |= anaAcceleratorToCome(pci->configRead32(kIOPCIConfigVendorID), c.named, c.decided, waits, key);
+			const uint32_t id = pci->configRead32(kIOPCIConfigVendorID);
+			uint32_t v = 0;
+			const bool vmware = anaVMware3D(id, PE_parse_boot_argn(kAnaVMwareArg, &v, sizeof v), v);
+			any |= anaAcceleratorToCome(id, c.named, c.decided, waits, key || vmware);
 			if (waits) lookAgain();         // nobody calls when it is over
 		}
 	return any;

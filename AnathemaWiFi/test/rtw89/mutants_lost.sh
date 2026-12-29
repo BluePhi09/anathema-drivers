@@ -3,6 +3,7 @@
 # (or test_radio, for the rules about a new start).
 # Called by run.sh: O and OBJ, its objects, CARD, RTW89_FW
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; d=$r/AnathemaWiFi; bad=0; n=0
 mkdir -p "$d/test"; cp -r ../shared "$r/"; cp -r include src "$d/"; cp -r test/rtw89 test/host "$d/test/"; sh "$d/test/host/forward.sh" "$d/inc"
 F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -w -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function -fno-strict-aliasing -I$d/src/rtw89/include"
@@ -15,7 +16,7 @@ try() {         # FILE, WHAT, the text, what it becomes, [the test: sending or r
 	nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -DCARD_$CARD -I"$O" -I"$d/inc" -I"$d/src/iwl" -c "$d/test/rtw89/test_$t.cpp" -o "$d/t.o" &&
 	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$O/bss_params.o" "$d/card.o" "$d/t.o" -lpthread -o "$d/m" ||
 	    { echo "does not build: $2"; bad=1; }
-	! KEYS=50 ASAN_OPTIONS=detect_leaks=0 timeout 200 "$d/m" > /dev/null 2>&1 || { echo "NOT caught: $2"; bad=1; }
+	KEYS=50 ASAN_OPTIONS=detect_leaks=0 judge "$2" "$d/log" 200 "$d/m" || bad=1
 	cp "$1" "$d/$1"
 }
 S=src/rtw89/rtw89_sta.c; B=src/rtw89/Rtw89Backend.cpp

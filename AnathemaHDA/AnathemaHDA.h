@@ -18,6 +18,7 @@
 #include <IOKit/IOFilterInterruptEventSource.h>
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IOLocks.h>
+#include <sys/proc.h>
 #include "../shared/pci_back.h"
 #include "../shared/irq_storm.h"
 #include "azalia/azalia.h"
@@ -63,10 +64,11 @@ public:
 	void w16(UInt32 o, UInt16 v) { *(volatile UInt16 *)(regs + o) = v; }
 	void w32(UInt32 o, UInt32 v) { *(volatile UInt32 *)(regs + o) = v; }
 
-	void setVolume(AnaHDAWay way, SInt32 steps);
-	void setMute(bool line, bool m);
+	// false: the codec did not take it, and the old value stands
+	bool setVolume(AnaHDAWay way, SInt32 steps);
+	bool setMute(bool line, bool m);
 	bool connectOutputs();		// where split: each converter to the stream of the engine it belongs to
-	void setInput(int index, SInt32 gain, bool mute);
+	bool setInput(int index, SInt32 gain, bool mute);
 	nid_t openInput(int index);	// an ADC that now listens to that jack, 0: none is free
 	void closeInput(int index);
 
@@ -97,6 +99,13 @@ private:
 	bool setupRings();
 	bool pollRing(UInt32 *resp, UInt32 from = 0);
 	bool openCodec();
+	bool openCodecs();
+	bool missing() const { return !codecOpen && unheard; }
+	void lookForCodec();
+	void forget();
+	bool offer(bool running);
+	bool audioRuns();
+	static void codecTimer(OSObject *owner, IOTimerEventSource *src);
 	void openHDMI();
 	bool wakeHDMI(bool ok);
 	void screensChanged();
@@ -116,11 +125,13 @@ private:
 	void rest();
 	void endRest();
 	void quiet();
+	static void ringsTimer(OSObject *owner, IOTimerEventSource *src);
 	static void againTimer(OSObject *owner, IOTimerEventSource *src);
-	void muteAmp(nid_t nid, bool output, int index, bool mute);
-	void applyVolume();
-	void setOutputPin(nid_t pin, bool on);
-	void applyOutput();
+	bool muteAmp(nid_t nid, bool output, int index, bool mute);
+	bool settled(bool answered) const;
+	bool applyVolume();
+	bool setOutputPin(nid_t pin, bool on);
+	bool applyOutput();
 	bool routeInput(nid_t from, nid_t pin, int depth);
 	bool present(nid_t pin);
 	bool headphonesIn();
@@ -153,6 +164,9 @@ private:
 	IOTimerEventSource *silentDelay = nullptr;	// a stream that has just started: does it move?
 	IOTimerEventSource *again = nullptr;	// after a stuck interrupt, or for a codec that was lost
 
+	IOTimerEventSource *codecDelay = nullptr;	// a codec that was silent at the start: does it answer now?
+	IOTimerEventSource *ringsDelay = nullptr;	// immediate commands in use: do the rings answer again?
+
 	IOLock *cmdLock = nullptr;
 	IOBufferMemoryDescriptor *ringMem = nullptr;	// CORB (1 KiB) then RIRB (2 KiB)
 	UInt64 ringPhys = 0;
@@ -164,6 +178,7 @@ private:
 	bool ungated = false;	// its resets need clock saving off, checkRings() found
 	bool gateTold = false;
 	bool immediate = false;	// CORB/RIRB failed, use the immediate command registers
+	UInt32 ringTries = 0;	// since the start or the last wake
 	bool asleep = false;	// nobody there to talk to: asleep, or did not come back
 	bool waking = false;
 	struct AnaPCIBack back = {};	// what macOS wrote into its configuration space
@@ -184,6 +199,8 @@ private:
 
 	codec_t codec;
 	bool codecOpen = false;
+	UInt16 unheard = 0;	// codecs that did not answer when they were opened; all of them if none showed up
+	UInt32 looks = 0;	// how often they were looked for since the start or the last wake
 
 	// output: the pins of each way, and the one that the built-in output plays through now
 	nid_t outPins[kAnaHDAWays][8];

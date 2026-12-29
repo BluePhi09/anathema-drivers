@@ -9,21 +9,22 @@ out=${1:-$(cd "$(dirname "$0")" && pwd)/wifi-report.txt}; t=${WIFI_REPORT_TEST:-
 [ -n "$t" ] || [ "$(id -u)" = 0 ] || { echo "wifi-report: start it with sudo"; exit 1; }
 klog() { if [ -n "$t" ]; then cat "$t/log"; else   # the system log goes back further, but is not written on every system: whichever has more of our lines
     since=$(sysctl -n kern.boottime | sed 's/.*[{] sec = \([0-9]*\),.*/\1/')
-    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "AnathemaWiFi: " OR eventMessage CONTAINS "rtw89: " OR eventMessage CONTAINS "rtw88: " OR eventMessage CONTAINS "ath9k: " OR eventMessage CONTAINS "ath10k: ")' 2>/dev/null | grep -E 'AnathemaWiFi: |rtw8[89]: |ath(9|10)k: ')
-    b=$(dmesg 2>/dev/null | grep -E 'AnathemaWiFi: |rtw8[89]: |ath(9|10)k: ')
+    a=$(/usr/bin/log show --start "$(date -r "$since" '+%Y-%m-%d %H:%M:%S')" --style compact --predicate 'process == "kernel" AND (eventMessage CONTAINS "AnathemaWiFi: " OR eventMessage CONTAINS "rtw89: " OR eventMessage CONTAINS "rtw88: " OR eventMessage CONTAINS "ath9k: " OR eventMessage CONTAINS "ath10k: " OR eventMessage CONTAINS "dvm: ")' 2>/dev/null | grep -E 'AnathemaWiFi: |rtw8[89]: |ath(9|10)k: |dvm: ')
+    b=$(dmesg 2>/dev/null | grep -E 'AnathemaWiFi: |rtw8[89]: |ath(9|10)k: |dvm: ')
     if [ "$(echo "$a" | wc -l)" -gt "$(echo "$b" | wc -l)" ]; then echo "$a"; else echo "$b"; fi
 fi; }
 pci() { if [ -n "$t" ]; then cat "$t/pci"; else ioreg -r -c IOPCIDevice -d 1 -l -w0; fi; }
 airport() { if [ -n "$t" ]; then cat "$t/airport"; else system_profiler SPAirPortDataType 2>/dev/null; fi; }
 # our lines as fields; whatever is not recognised is only counted
 facts() { awk '
-/(rtw8[89]|ath9k|ath10k): / && !/AnathemaWiFi: / { card = /ath10k: / ? "qualcomm: " : /ath9k: / ? "atheros: " : "realtek: "; sub(/^.*(rtw8[89]|ath9k|ath10k): /, ""); n++; if ($0 ~ /^C2H log/) { other++; next }   # the lines of the chip maker: numbers only, checked all the same
+/(rtw8[89]|ath9k|ath10k|dvm): / && !/AnathemaWiFi: / { card = /dvm: / ? "intel: " : /ath10k: / ? "qualcomm: " : /ath9k: / ? "atheros: " : "realtek: "; sub(/^.*(rtw8[89]|ath9k|ath10k|dvm): /, ""); n++; if ($0 ~ /^C2H log/) { other++; next }   # the lines of the chip maker: numbers only, checked all the same
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); gsub(/[^ -~]/, ""); say(card substr($0, 1, 170)); next }
 { if (!sub(/^.*AnathemaWiFi: /, "")) next; n++ }
 /^rtw8852(c_fw-2|a_fw-1) [0-9. ]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
 /^scan: [0-9]+ networks, [0-9]+ of them on 5 GHz, strongest -?[0-9]+ dBm$/ { scans++; last = $2 + 0; if (last > most) most = last; strong = " (" $4 " on 5 GHz, strongest " $(NF - 1) " dBm)"; next }
 /^scan: no network$/ { scans++; last = 0; strong = ""; next }
 /^WLAN[.][0-9A-Z.-]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $1 ", " $4 " ms, " $0); next }
+/^iwlwifi-[0-9a-z]+-6[.]ucode up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $1 ", " $4 " ms, " $0); next }
 /^rtw8[0-9a-z]+_fw[.]bin [0-9.]+ up in [0-9]+ ms, (no )?MSI: [0-9]+ interrupts, [0-9]+ times work found by polling$/ { starts++; say("card started, firmware " $2 ", " $5 " ms, " $0); next }
 /^link up \((open network|WPA2-PSK, CCMP keys in the card)\)$/ { ups++; say("joined, channel " ch ": " $0); next }
 /^join: network not found$/ { say("join failed: the network was not found"); next }
@@ -49,6 +50,9 @@ facts() { awk '
 /^NVM version 0x[0-9a-f]+, SKU 0x[0-9a-f]+, tx\/rx antennas 0x[0-9a-f]+\/0x[0-9a-f]+, [0-9]+ channels, LAR (on|off), MAC / { sub(/, MAC .*/, ""); say($0); next }
 /^(LAR: country|LAR: regulatory domain) "[A-Z0-9][A-Z0-9]"[ a-z0-9(),]*$/ { say($0); next }
 /^so far [0-9]+ frames received, [0-9]+ not taken: [0-9a-z ,]+$/ { sofar = $0; next }
+/^8086:[0-9a-f]+: the Intel 8260\/8265 driver has never run on a real card: off without boot-arg anxwifi_8000=1$/ { say($0); next }
+/^broadcasts under WPA2(:| in the first 30 s:) [0-9a-zA-Z ,;_=().\x27]+$/ { say($0); next }
+/^group key [0-3] kept in the driver \((ok|failed)\)$/ { say($0); next }
 /^link up \(WPA2-PSK, CCMP keys in the firmware\)$/ { ups++; say("joined, channel " ch ": " $0); next }
 /^(4-way handshake|EAPOL-Key from|association |associated, AID|authentication |authenticated$|external supplicant|data queue|command [0-9a-f]+[.][0-9a-f]+|SCD_QUEUE|TLC: |rates: |PNVM|MAC clock|MSI-X|NIC not|INIT image|no (MSI|MAC address in|usable|INIT|beacon|news|access)|the (AP goes|AP.s network|card|radio|INIT|image loader|OTP|NVM|persistence|bus master|receive DMA)|firmware (REPLY|chunk|paging|reports)|critical|cooled|smart FIFO|time event|temperature|multicast|runtime|leaving:|draining|cannot (use|allocate)|backend stopped|restart of|followed the AP|message 3|scan: |(Intel|Killer) [-A-Za-z0-9 ]+ needs iwl)[^"]*$/ {
 	gsub(/([0-9a-fA-F][0-9a-fA-F]:)+[0-9a-fA-F][0-9a-fA-F]/, "(address)"); say(substr($0, 1, 170)); next }

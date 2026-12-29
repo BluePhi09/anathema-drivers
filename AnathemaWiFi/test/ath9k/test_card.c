@@ -67,8 +67,10 @@ static void ap_window(struct session *t, u16 sn)					/* what is before SN won't 
 }
 static void ap_answer(const u8 *f, u32 len) { if (net.nowed < 8) { memcpy(net.owed[net.nowed].d, f, len); net.owed[net.nowed++].len = len; } }
 static bool away;						/* it hears nothing of this chain */
+static bool other_ap;						/* wpa3_card.c has an access point of its own: this one acknowledges and says nothing */
 static bool ap_takes(const u8 *d, u32 len, u32 key)				/* true: acknowledged */
 {
+	if (other_ap) return true;
 	const u32 hl = d[0] & 0x80 ? 26 : 24;
 	bool lost = away || (net.lose && rnd(net.lose) == 0), ack_lost = lost && !away && rnd(3) == 0;
 	if (d[4] & 1) return true;
@@ -168,7 +170,8 @@ static void card_tx(void)							/* one chain of the highest queue that has any *
 			len += l;
 		}
 		sent[k].len = len; sent[k].key = slot; sent[k].air = d[11] & 0xfff; sent[k].aes = d[17] >> 26 & 7; sent[k].has_key = d[11] >> 30 & 1;
-		const u32 hl = (f[0] & 0x8c) == 0x88 ? 26 : f[0] == 0x84 ? 16 : 24, secret = f[1] & 0x40;
+		/* (a protected management frame comes sealed: for the card it's a frame like any other) */
+		const u32 hl = (f[0] & 0x8c) == 0x88 ? 26 : f[0] == 0x84 ? 16 : 24, secret = (f[0] & 0x0c) == 8 ? f[1] & 0x40 : 0;
 		if (sent[k].air != len - (hl == 26 ? 2 : 0) + (secret ? 8 : 0) + 4) FAULT("%u bytes on the air for a frame of %u", sent[k].air, len);
 		if (!secret != !sent[k].has_key) FAULT("the cipher and the frame's header don't agree");
 		if (secret) {							/* the cipher takes what the key table has now */
@@ -217,9 +220,12 @@ static void card_rx_as(const u8 *f, u32 len, u32 rate, u32 word, u32 state, bool
 		else end = R(0x8800 + 32 * slot) == word ? 3 | 0x100 | slot << 9 : 1 | 8 | 0x100 | slot << 9;	/* a wrong code: the key's number comes all the same */
 	}
 	memcpy(b + 12, f, len); memset((u8 *)(b + 12) + len, 0xfc, 4);
+	/* protected management frames: untouched only if the card was told so (0x8344, bit 2). Else it takes them for data: spoilt, and an error */
+	if (f[1] & 0x40 && !(f[0] & 0x0c) && len > 40 && !(R(0x8344) & 4)) { for (u32 k = 32; k < len; k++) ((u8 *)(b + 12))[k] ^= (u8)(k * 29 + 1); end = 1 | 8 | 0x100 | 4 << 9; }
 	memset(b, 0, 48);
 	b[1] = rate << 24 | 40; b[2] = len + 4; b[3] = received; b[5] = 40u << 24; b[0] = 0x168cu << 16 | 12;
-	b[11] = state ? state | (end & (0x100 | 0x7f << 9)) : end;		/* a damaged one names its key as well */
+	/* a damaged one names its key as well; with a PHY error the error's code stands in the same bits instead */
+	b[11] = !state ? end : state & 0x10 ? state : state | (end & (0x100 | 0x7f << 9));
 	received++;
 	if (odd) nonsense(b, 12, 11);
 	if (lose_status && rnd(lose_status) == 0) { memset(b, 0, 48); lost_reports++; }
@@ -380,6 +386,34 @@ static void second(void)
 static u32 waiting(void) { u32 n; rtw_os_lock(); n = S.queued + S.in_flight; rtw_os_unlock(); return n; }
 static bool drained(int ms) { while (waiting() && ms--) card_time(1000); return !waiting(); }
 static u8 ptk[16] = { 7, 7, 1, 2, 3 }, gtk[16] = { 9 };
+/* The access point's key messages before there is a key: in clear. One with a new signal right behind it is whole and counts; one that is
+ * damaged is lost, and its repeat comes through */
+static u32 data_in(u8 *f, u32 i, u32 sn, u64 pn, bool retry);
+static u32 clear_in(u8 *f, u32 i, u32 sn, bool retry)
+{
+	u32 len = data_in(f, i, sn, 0, retry) - 8;
+	f[1] &= ~0x40; memmove(f + 28, f + 36, len - 36); f[34] = 0x88; f[35] = 0x8e;
+	return len - 8;
+}
+static void test_before_keys(void)
+{
+	static u8 f[128];
+	rx_next = rx_got = rx_wrong = 0;
+	rtw_os_lock();
+	card_rx_as(f, clear_in(f, 0, 4000, false), 0x0b, 0, 1 | 0x10 | 23 << 8 | 1 << 18, false);
+	rtw_os_unlock();
+	card_time(20000);
+	OK(rx_got == 1 && !rx_wrong);			/* looked at before its repeat, which would hide the loss */
+	rtw_os_lock();
+	card_rx_as(f, clear_in(f, 0, 4000, true), 0x0b, 0, 0, false);
+	card_rx_as(f, clear_in(f, 1, 4001, false), 0x0b, 0, 1 | 0x10 | 5 << 8, false);
+	rtw_os_unlock();
+	card_time(20000);
+	OK(rx_got == 1 && !rx_wrong);
+	rtw_os_lock(); card_rx_as(f, clear_in(f, 1, 4001, true), 0x0b, 0, 0, false); rtw_os_unlock();
+	card_time(20000);
+	OK(rx_got == 2 && !rx_wrong);
+}
 static void test_join(bool with_ht)
 {
 	struct rtw_sta_bss b = { .channel = 1, .beacon_int = 100, .capability = 1 };
@@ -393,6 +427,7 @@ static void test_join(bool with_ht)
 	memcpy(b.bssid, ap, 6);
 	OK((r = rtw_sta_join(&b)) == 0); if (r) printf("  join: %d, last word: %s\n", r, host_last);
 	OK(rtw_sta_authenticated() == 0); OK(rtw_sta_associated(1, ies, n) == 0);
+	test_before_keys();
 	OK((r = rtw_sta_set_key(1, 0, ptk, NULL)) == 0); OK(rtw_sta_set_key(0, 1, gtk, rsc) == 0);
 	rtw_os_lock(); net.secure = true; rtw_os_unlock();
 	OK(rtw_sta_authorize() == 0);
@@ -529,6 +564,24 @@ static void test_receive(u32 frames)
 	{ u32 l = data_in(f, 9, in_sn, in_pn + 60, false); f[1] &= ~0x40; card_rx_as(f, l, 0x80, 0, 0, false); }
 	rtw_os_unlock();
 	card_time(20000);
+	OK(rx_got == frames && !rx_wrong);
+	/* received to its end, but the chip doesn't call it good: a new signal came right behind it (its number, 23, lies where the key's
+	 * number would), or no reason at all. Nothing says that the code was right, so it wasn't */
+	for (u32 k = 0; k < 3; k++) {
+		static const u32 state[3] = { 1 | 0x10 | 23 << 8 | 1 << 18, 1 | 0x10 | 8 | 23 << 8 | 1 << 18, 1 };
+		const u32 before = rx_got;
+		rtw_os_lock(); card_rx_as(f, data_in(f, frames, in_sn, in_pn + 1 + k, false), 0x80, key_word(ptk) ^ 1, state[k], false); rtw_os_unlock();
+		card_time(20000);
+		if (rx_got != before) printf("  a frame came through that nobody has checked, state %x\n", state[k]);
+		OK(rx_got == before);
+	}
+	/* the same with a genuine frame: not taken either, but nothing is remembered of it, so its repeat comes through */
+	rtw_os_lock(); card_rx_as(f, data_in(f, frames, in_sn, in_pn + 1, false), 0x80, key_word(ptk), 1 | 0x10 | 23 << 8 | 1 << 18, false); rtw_os_unlock();
+	card_time(20000);
+	OK(rx_got == frames);
+	rtw_os_lock(); card_rx_as(f, data_in(f, frames, in_sn, in_pn + 1, true), 0x80, key_word(ptk), 0, false); rtw_os_unlock();
+	card_time(20000);
+	frames++; in_pn++; in_sn = (in_sn + 1) & 0xfff;
 	OK(rx_got == frames && !rx_wrong);
 	/* to us alone but with a group key's number and a high packet number, said to be decrypted (this card itself picks the key by the
 	 * sender and would not, no reason to rely on it): refused, and what comes under our own key still does */

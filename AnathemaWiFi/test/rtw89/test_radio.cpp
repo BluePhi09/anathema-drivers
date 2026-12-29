@@ -16,13 +16,6 @@ bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 bool anx_fw_need(const char *const *, unsigned) { return true; }
 }
 extern "C" void rtw_want_start(bool want);
-extern "C" {                                            /* no handshake here */
-int anx_wpa_pmk_from_passphrase(uint8_t *, const char *, const uint8_t *, size_t) { return 0; }
-void anx_wpa_reset(struct anx_wpa *, const uint8_t *, const uint8_t *, size_t) {}
-int anx_wpa_wants_snonce(const struct anx_wpa *, const uint8_t *, size_t) { return 0; }
-void anx_wpa_default_ie(struct anx_wpa *) {}
-int anx_wpa_input(struct anx_wpa *, const uint8_t *, size_t, uint8_t *, size_t *) { return 0; }
-}
 void rtw_xnu_reserve() {} void rtw_xnu_detach() {} void rtw_xnu_kick() {}
 void rtw_xnu_run(bool on) { if (!on) rtw_os_bus_master(nullptr, false); }
 bool rtw_xnu_attach(IOPCIDevice *, void (*)(void *), void *) { return true; }

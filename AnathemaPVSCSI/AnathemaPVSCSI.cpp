@@ -167,6 +167,11 @@ IOInterruptEventSource *AnathemaPVSCSI::CreateDeviceInterrupt(IOInterruptEventSo
 		for (auto &g : me->fHotGone) g = ~0u;
 		me->kickHot();
 	};
+	os.down = [](void *c) {
+		AnathemaPVSCSI *me = (AnathemaPVSCSI *)c;
+		me->arm(TICK_MS);
+		me->kickHot();                  // to look whether the start disk is on it
+	};
 	os.hung = [](void *c, uint32_t target) {
 		AnathemaPVSCSI *me = (AnathemaPVSCSI *)c;
 		OSBitOrAtomic(1u << (target & 31), &me->fHung[target / 32]);
@@ -251,7 +256,7 @@ bool AnathemaPVSCSI::InitializeDMASpecification(IODMACommand *command)
 // Afterwards the device touches nothing of ours. In the gate, or when nobody else is left.
 void AnathemaPVSCSI::bringDown(bool flush)
 {
-	if (!fPV.up()) return;
+	if (!fPV.up() && !fPV.trying()) return;
 	if (flush) {
 		if (!fPV.waitIdle(10000)) LOG("%u commands still under way", fPV.busy());
 		(void)fPV.flush(10000);
@@ -392,9 +397,11 @@ void AnathemaPVSCSI::tick(IOTimerEventSource *)
 		if (++fFoundByClock == 3 && !fInterrupts) { fPolling = true; LOG("no interrupt ever came, asking every millisecond"); }
 		else if (fFoundByClock == 1) LOG("an answer without its interrupt");
 	}
+	if (fPV.trying()) (void)fPV.revive();
 	if (fPV.busy()) (void)fPV.lose();       // pulled out: no interrupt and no answer will say so
 	if (fPolling && fInterrupts) { fPolling = false; LOG("interrupts come after all"); }
-	if (fPV.busy()) arm(fPolling ? 1 : TICK_MS);
+	if (fPV.trying()) arm(TICK_MS);
+	else if (fPV.busy()) arm(fPolling ? 1 : TICK_MS);
 }
 
 // From ProcessParallelTask only ever this way: the family takes any other answer than "in process" for a finished
@@ -531,6 +538,8 @@ bool AnathemaPVSCSI::holdsStartDisk(UInt32 id)
 // Disks that came or went, on a thread of its own: making a target sends it commands and waits for them.
 void AnathemaPVSCSI::hot()
 {
+	for (UInt32 id = 0; fPV.trying() && id < fPV.maxTargets() && !fGoing; id++)
+		if (holdsStartDisk(id)) { LOG("target %u: holds the start disk, the controller is tried until it runs", id); fPV.keep(); break; }
 	for (UInt32 id = 0; id < fPV.maxTargets() && !fGoing; id++) {
 		const UInt32 bit = 1u << (id & 31);
 		bool gone = OSBitAndAtomic(~bit, &fHotGone[id / 32]) & bit, fresh = OSBitAndAtomic(~bit, &fHotNew[id / 32]) & bit;

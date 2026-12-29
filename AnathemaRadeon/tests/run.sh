@@ -1,5 +1,5 @@
 #!/bin/bash
-# Every test of this folder that runs on a Linux x86_64 host.
+# Every test of this folder that runs on a Linux x86_64 host; CI runs this (.github/workflows/radeon.yml).
 #   AnathemaRadeon/tests/run.sh SRC OUT     SRC: filled by fetch_sources.sh
 # Needs clang and llvm-nm, llvm-objdump, llvm-objcopy, llvm-symbolizer on PATH. env CC, CXX, JOBS.
 # Not run here: cez_mac.c (the pretend chip's programs inside macOS, against the built kext) and the QEMU device

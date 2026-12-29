@@ -44,7 +44,10 @@ static void aftercare(void *unused)
                 }
             }
         }
-        if (card.state == NVC_CARD_GONE && nvc_the_dev && nvc_the_dev->private_state) { rm_check_for_gpu_surprise_removal(NULL, &nvc_the_dev->nv); break; }
+        if (card.state == NVC_CARD_GONE && nvc_the_dev && nvc_the_dev->private_state) {
+            if (nvc_card_enter()) { rm_check_for_gpu_surprise_removal(NULL, &nvc_the_dev->nv); nvc_card_leave(); }
+            break;
+        }
         mk_sleep_ms(1000);              /* not more often, should reads go on getting lost */
     }
     __atomic_store_n(&care_runs, 0, __ATOMIC_RELEASE);

@@ -487,7 +487,8 @@ void rtw_regd_notifier(struct wiphy *wiphy, struct regulatory_request *request)
 			  request->initiator);
 
 	rtw_phy_adaptivity_set_mode(rtwdev);
-	rtw_phy_set_tx_power_level(rtwdev, hal->current_channel);
+	if (test_bit(RTW_FLAG_POWERON, rtwdev->flags))	/* ANX: else nobody listens; the next channel sets it anyway */
+		rtw_phy_set_tx_power_level(rtwdev, hal->current_channel);
 	mutex_unlock(&rtwdev->mutex);
 }
 

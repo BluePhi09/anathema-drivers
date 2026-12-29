@@ -44,7 +44,10 @@ MISTAKES = [
 missed = 0
 for old, new in MISTAKES:
     assert good.count(old) == 1, old
-    ok, said = run(good.replace(old, new))
+    # some of them show only when two processors are at it in the same nanoseconds, which a machine full of other work doesn't always give
+    for _ in range(8):
+        ok, said = run(good.replace(old, new))
+        if not ok: break
     if ok: missed += 1
     print("%s %-60r %s" % ("NOT CAUGHT" if ok else "caught    ", old[:58], said))
 sys.exit("%d not caught" % missed if missed else print("ok, %d mistakes caught" % len(MISTAKES)))

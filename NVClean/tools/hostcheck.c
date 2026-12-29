@@ -123,11 +123,18 @@ int main(void)
     CHECK((0x80012345u & t->phys_keep) == 0);
     /* its channels, which have never run: RM's doorbell (gpuGetRegBaseOffset_TU102), not NV_USERMODE's 0x810090 */
     CHECK(t->doorbell == 0xBB0090 && t->chan_class == 0xc46f && t->sem64 && t->gp_get && t->snoop && t->ce_partner);
-    {   /* Ampere/Ada: Turing's registers, their own channel class (clc56f.h) */
+    {   /* Ampere: Turing's registers, their own channel class (clc56f.h) */
         const nvc_regs *g = nvc_regs_for(NVC_FAMILY_GA10X_AD10X);
         CHECK(g && g != t && g->bar1_block == t->bar1_block && g->bar0_window == t->bar0_window && g->mmu_ver == 2 &&
               g->bar2_block == t->bar2_block && g->bind_status == t->bind_status && g->mode_mask == t->mode_mask &&
               g->doorbell == 0xBB0090 && g->chan_class == 0xc56f && g->sem64 && g->gp_get);
+        /* Ada: every register and rule of Ampere's, but no job is interrupted in the middle before a card has shown that it can be */
+        const nvc_regs *a = nvc_regs_for(NVC_FAMILY_AD10X);
+        nvc_regs same;
+        CHECK(a && a != g && g->interrupt && !a->interrupt && !t->interrupt && !nvc_regs_for(NVC_FAMILY_GB20X)->interrupt);
+        if (a) { same = *a; same.name = g->name; same.interrupt = g->interrupt; CHECK(!memcmp(&same, g, sizeof(same))); }
+        CHECK(!strcmp(nvc_family_name(NVC_FAMILY_AD10X), "Ada") && !strcmp(nvc_family_name(NVC_FAMILY_GA10X_AD10X), "Ampere"));
+        CHECK(nvc_desktop_by_default(NVC_FAMILY_AD10X));     /* once it is let in: the one start it gets is to show the desktop */
     }
 
     /* GB20x: gh100/dev_vm.h FUNC_BAR1_BLOCK_LOW_ADDR 0xF60 (+0xB80000), HIGH 0xF64, BAR2 0xF70/0xF74, mode 9:9,
@@ -151,7 +158,8 @@ int main(void)
     CHECK(nvc_family_of_boot42(0x18000000u) == NVC_FAMILY_NONE);       /* GH100 */
     CHECK(nvc_family_of_boot42(0x17000000u) == NVC_FAMILY_NONE);       /* GA100 */
     CHECK(nvc_family_of_boot42(0x17200000u) == NVC_FAMILY_GA10X_AD10X);
-    CHECK(nvc_family_of_boot42(0x19400000u) == NVC_FAMILY_GA10X_AD10X);
+    for (NvU32 i = 0; i < 16; i++)      /* AD102, 103, 104, 106, 107 (nv_arch.h); every other implementation is unknown */
+        CHECK(nvc_family_of_boot42(0x19000000u | i << 20) == (i == 2 || i == 3 || i == 4 || i == 6 || i == 7 ? NVC_FAMILY_AD10X : NVC_FAMILY_NONE));
 
     irq_checks();
 
@@ -168,6 +176,24 @@ int main(void)
     CHECK(family(0x25a0, 0x177000a1u, 0) == NVC_FAMILY_GA10X_AD10X);  /* RTX 3050 Ti Laptop (GA107): has run */
     CHECK(family(0x2560, 0x176000a1u, 0) == -1 && family(0x2204, 0x172000a1u, 0) == -1);  /* GA106, GA102: not yet */
     CHECK(family(0x28a0, 0x197000a1u, 0) == -1);                      /* AD107: Ada, not yet */
+    {
+        /* Ada: a desktop card and a laptop's of each chip. Refused as they are, taken with nvc_untested=1, whatever a card that is gone,
+         * asleep or not yet awake answers instead: refused with the argument, too, and looked at once each time */
+        static const struct { uint16_t device; NvU32 boot42; } ada[] = {
+            { 0x2684, 0x192000a1u }, { 0x2704, 0x193000a1u }, { 0x2786, 0x194000a1u }, { 0x2803, 0x196000a1u }, { 0x2882, 0x197000a1u },
+            { 0x2717, 0x192000a1u }, { 0x27e0, 0x193000a1u }, { 0x2820, 0x194000a1u }, { 0x2860, 0x196000a1u }, { 0x28e1, 0x197000a1u } };
+        static const NvU32 none[] = { 0xffffffffu, 0, 0xbadf1100u, 0xbadf5040u, 0x195000a1u };
+        for (unsigned i = 0; i < sizeof(ada) / sizeof(ada[0]); i++) {
+            CHECK(family(ada[i].device, ada[i].boot42, 0) == -1);
+            CHECK(family(ada[i].device, ada[i].boot42, 1) == NVC_FAMILY_AD10X);
+            for (unsigned k = 0; k < sizeof(none) / sizeof(none[0]); k++) {
+                reads = 0;
+                CHECK(family(ada[i].device, none[k], 1) == -1 && reads == 1);
+            }
+            CHECK(family(ada[i].device, ada[i].boot42, 1) == NVC_FAMILY_AD10X);     /* it answers at the next look */
+        }
+        CHECK(family(0x2684, 0x172000a1u, 1) == NVC_FAMILY_GA10X_AD10X);    /* the chip's own word counts, not the id */
+    }
     CHECK(family(0x1c03, 0, 1) == -1);                                /* Pascal */
     CHECK(family(0x3000, 0x1b6000a1u, 1) == -1);                      /* outside the ranges looked at */
 

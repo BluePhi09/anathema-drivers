@@ -19,6 +19,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/pci_again.h"
 #include "../shared/pci_back.h"
 #include "../shared/pci_keep.h"
@@ -73,6 +74,7 @@ public:
     IOReturn disable(IONetworkInterface *netif) override;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
@@ -434,6 +436,7 @@ IOOutputQueue *AnathemaRGE::createOutputQueue() { return IOGatedOutputQueue::wit
 
 /* Decide by the revision in TxConfig, before start(): the PCI id alone does not tell the chips apart. */
 IOService *AnathemaRGE::probe(IOService *provider, SInt32 *score) {
+    if (anxOff("rge")) return NULL;   /* here: the look at the revision below already touches the card */
     IOPCIDevice *dev = OSDynamicCast(IOPCIDevice, provider);
     if (!super::probe(provider, score) || !dev) return NULL;
     powerUp(dev);
@@ -754,6 +757,11 @@ UInt32 AnathemaRGE::outputPacket(mbuf_t m, void *) {
     }
     if (stats) stats->outputPackets++;
     return kIOReturnOutputSuccess;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaRGE::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaRGE::getHardwareAddress(IOEthernetAddress *addr) {

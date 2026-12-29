@@ -14,6 +14,7 @@
 #include "accel_hsw.h"
 #include "desk.h"
 #include "../shared/intel_desk.h"
+#include "desk_watch.h"
 
 // ---- what NVClean's files ask of its OS layer (mk.h)
 void mk_log(const char *f, ...) { char b[256]; va_list a; va_start(a, f); vsnprintf(b, sizeof b, f, a); va_end(a); IOLog("AnathemaHSW: %s\n", b); }
@@ -29,6 +30,10 @@ void mk_random(void *p, size_t n) { read_random(p, (u_int)n); }
 void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 0; }
 struct ThreadStart { mk_thread_fn *fn; void *arg; };
+// Most threads of NVClean's files run as long as the system does. An unload takes their locks from under them (panic in IOLockLock on the
+// chip, 2026-12-28), so the module refuses to go once there was one: xnu then keeps it loaded
+static volatile bool threadsRan;
+extern "C" kern_return_t hswModuleStop(kmod_info_t *, void *) { return threadsRan ? KERN_FAILURE : KERN_SUCCESS; }
 static void threadMain(void *p, wait_result_t) { ThreadStart s = *(ThreadStart *)p; IOFree(p, sizeof s); s.fn(s.arg); }
 int mk_thread_start(mk_thread_fn *fn, void *arg)
 {
@@ -37,6 +42,7 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
 	if (!s) return -1;
 	*s = ThreadStart{fn, arg};
 	if (kernel_thread_start(threadMain, s, &t) != KERN_SUCCESS) { IOFree(s, sizeof *s); return -1; }
+	threadsRan = true;
 	thread_deallocate(t);
 	return 0;
 }
@@ -50,10 +56,13 @@ void scan_twin_gone(const void *) {}
 IOReturn scan_busy(const void *task, uint32_t sid, uint64_t seq, bool start)
 {
 	if (!seq) return kIOReturnBadArgument;
-	IOService *fb = hswDeskScreen();
-	if (!fb) return kIOReturnNoResources;
-	const IOReturn r = fb->callPlatformFunction(kIntelDeskMark, false, (void *)task, &sid, &seq, start ? &seq : nullptr);
-	fb->release();
+	IOService *fb[kHswScreens];
+	const uint32_t n = hswDeskScreens(fb);
+	if (!n) return kIOReturnNoResources;
+	const IOReturn r = hswDeskMarkAll(n, start, kIOReturnSuccess, kIOReturnNoResources, kIOReturnUnsupported, [&](uint32_t i, bool on) -> int {
+		return fb[i]->callPlatformFunction(kIntelDeskMark, false, (void *)task, &sid, &seq, on ? &seq : nullptr);
+	});
+	for (uint32_t i = 0; i < n; i++) fb[i]->release();
 	return r == kIOReturnUnsupported ? kIOReturnNoResources : r;
 }
 // no list of programs that are kept out: a user's lost time is hgt.cpp's

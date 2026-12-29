@@ -308,7 +308,17 @@ int rp_xtx_display(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, un
                    const struct rp_result *r, struct rp_display *out)
 {
 	if (!out) return -22;
-	*out = (struct rp_display){0};
+	struct rp_dcn_snapshot snapshot;
+	int rc = rp_xtx_snapshot(m, dwords, vendor, device, r, &snapshot);
+	*out = snapshot.masks;
+	return rc;
+}
+
+int rp_xtx_snapshot(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
+                    const struct rp_result *r, struct rp_dcn_snapshot *out)
+{
+	if (!out) return -22;
+	*out = (struct rp_dcn_snapshot){0};
 	if (!m || !m->rd || m->allow_index || !r || vendor != 0x1002 || device != 0x744c ||
 	    r->ip_version != 3 || r->num_dies != 1 || r->count < 1 || r->count >= RP_MAX_BLOCKS)
 		return -22;
@@ -321,21 +331,25 @@ int rp_xtx_display(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, un
 		d = b;
 	}
 	if (!d || dwords <= d->base2 + 0x1f36) return -22;
-	struct rp_display v = {0};
+	struct rp_dcn_snapshot v = {0};
 	for (unsigned i = 0; i < 4; ++i) {
 		uint32_t otg = m->rd(m->ctx, d->base2 + 0x1b41 + 0x80*i);
 		uint32_t hubp = m->rd(m->ctx, d->base2 + 0x5f3 + 0xdc*i);
 		if (otg == ~0u || hubp == ~0u) return -5;
-		v.timing |= (otg & 1) << i;
-		v.blank |= (hubp & 1) << i;
+		v.otg[i] = otg;
+		v.hubp[i] = hubp;
+		v.masks.timing |= (otg & 1) << i;
+		v.masks.blank |= (hubp & 1) << i;
 	}
 	for (unsigned i = 0; i < 5; ++i) {
 		uint32_t status = m->rd(m->ctx, d->base2 + 0x1f14 + 8*i);
 		uint32_t control = m->rd(m->ctx, d->base2 + 0x1f16 + 8*i);
 		if (status == ~0u || control == ~0u) return -5;
-		v.enabled |= ((control >> 28) & 1) << i;
-		v.sense |= ((status >> 1) & 1) << i;
-		v.delayed |= ((status >> 4) & 1) << i;
+		v.hpd_status[i] = status;
+		v.hpd_control[i] = control;
+		v.masks.enabled |= ((control >> 28) & 1) << i;
+		v.masks.sense |= ((status >> 1) & 1) << i;
+		v.masks.delayed |= ((status >> 4) & 1) << i;
 	}
 	*out = v;
 	return 0;

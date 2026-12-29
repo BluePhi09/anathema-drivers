@@ -24,7 +24,7 @@ struct CardSlot {
 struct CardTwin {
     const void *owner;
     nvc_accel_bo *bo;
-    uint64_t va, mapped;            // of the first pixel; bytes mapped from the slot's start
+    uint64_t va, mapped, size;      // va, size: from the first pixel; bytes mapped from the slot's start
     uint32_t sid, pitch;            // sid 0: free
     uint64_t order;
     bool fresh;                     // after the failure: the surface's pages hold the picture again
@@ -134,12 +134,26 @@ int card_twin_set(CardCopy *c, const void *owner, uint32_t sid, nvc_accel_conn *
         t.mapped = (skip + size + 0xffff) & ~0xffffULL;
         e = nvc_accel_map(c->conn, t.bo, off - skip, slot, t.mapped, 0);
         if (e) nvc_accel_bo_free(c->conn, t.bo);
-        t.va = slot + skip; t.owner = owner; t.sid = sid; t.pitch = pitch; t.order = ++c->twins;
+        t.va = slot + skip; t.size = size; t.owner = owner; t.sid = sid; t.pitch = pitch; t.order = ++c->twins;
         if (!e) c->twin[at] = t;
     }
     IOLockUnlock(c->lock);
     if (e) mk_log("card copy: no twin for surface %u (%d)", sid, e);
     else mk_log("card copy: surface %u has a twin, %llu bytes, pitch %u", sid, (unsigned long long)size, pitch);
+    return e;
+}
+
+int card_twin_share(CardCopy *c, CardCopy *from, uint32_t sid)
+{
+    int e = AGPU_EINVAL;
+    IOLockLock(from->lock);                             // its connection and the twin stay; nobody takes two of these the other way round (pipeLock)
+    for (uint32_t i = 0; i < kTwins; i++) {
+        const CardTwin &t = from->twin[i];
+        if (!sid || t.sid != sid || from->dead) continue;
+        e = card_twin_set(c, t.owner, sid, from->conn, t.va, t.size, t.pitch);
+        break;
+    }
+    IOLockUnlock(from->lock);
     return e;
 }
 
@@ -152,6 +166,13 @@ void card_twin_clear(CardCopy *c, const void *owner, uint32_t sid)
             else twinDrop(c, i);
         }
     IOLockUnlock(c->lock);
+}
+
+bool card_twin_known(const CardCopy *c, uint32_t sid)
+{
+    bool is = false;
+    for (uint32_t i = 0; i < kTwins; i++) is |= sid && __atomic_load_n(&c->twin[i].sid, __ATOMIC_ACQUIRE) == sid;
+    return is;
 }
 
 bool card_twin_is_set(CardCopy *c, uint32_t sid)
@@ -172,7 +193,7 @@ bool card_twin_stale(CardCopy *c, uint32_t sid)
     return is;
 }
 
-CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
+CardCopy *card_copy_create(int head, uint32_t width, uint32_t height, uint32_t pitch)
 {
     if (!nvc_accel_ready()) return nullptr;
     CardCopy *c = (CardCopy *)IOMallocZero(sizeof(CardCopy));
@@ -187,7 +208,7 @@ CardCopy *card_copy_create(uint32_t width, uint32_t height, uint32_t pitch)
     const char *what = "connection";
     int e = nvc_accel_open(&c->conn);
     if (!e) { what = "address space"; e = nvc_accel_vm_init(c->conn, kKernelVA, kKernelSize); }
-    if (!e) { what = "lit surface"; e = nvc_accel_bo_lit(c->conn, &c->lit, &litSize); }
+    if (!e) { what = "lit surface"; e = nvc_accel_bo_lit(c->conn, head, &c->lit, &litSize); }
     if (!e && (litSize < (uint64_t)pitch * height || litSize > kSlotVA - kLitVA)) e = AGPU_EINVAL;
     if (!e) { what = "lit surface's mapping"; e = nvc_accel_map(c->conn, c->lit, 0, kLitVA, litSize, 0); c->litMapped = !e; }
     if (!e) {

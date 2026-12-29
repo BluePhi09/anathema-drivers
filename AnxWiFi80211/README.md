@@ -14,6 +14,7 @@ Two drivers for Intel Wi-Fi 5, 6 and 6E cards on macOS 27.3. They share one chip
 | Wireless-AC 9260 (discrete, M.2) | 2526 271b 271c | `iwlwifi-9260-th-b0-jf-b0-46` |
 | Wireless-AC 9560, 9462, 9461 in 8th-9th generation laptops and Gemini Lake (CNVi) | 9df0 a370 30dc 31dc | `iwlwifi-9000-pu-b0-jf-b0-46` |
 | the same modules in 10th-11th generation laptops and Jasper Lake | the AX201's seven | by the MAC step: `iwlwifi-Qu-b0-jf-b0-77`, `iwlwifi-Qu-c0-jf-b0-77` or `iwlwifi-QuZ-a0-jf-b0-77` |
+| Wireless-AC 8265 and 8260 (C step only): **never run on a real card**, off without boot-arg `anxwifi_8000=1` | 24fd; 24f3 24f4, 24f5 24f6 (sold as 4165) | `iwlwifi-8265-36`; `iwlwifi-8000C-36` |
 
 The four with an AX210 or AX211 firmware (`ty`, `so`, `ma`) are the "AX210 generation": another boot (an image loader and a context the device reads by itself), a
 platform NVM file (PNVM) with regulatory and calibration data for the card's SKU, and other ring formats
@@ -158,7 +159,8 @@ firmware; Linux's ath11k passes on it), headless 27.3:
 
 Known limits:
 
-- The chips in the table at the top only; 7000 and 8000 series cards are older than the 9000 and not covered.
+- The chips in the table at the top only; 7000 series cards are not covered. The 8265 and 8260 have only been built
+  and host tested.
 - 9260/9560 on their own ids: the firmware has no rate control of its own, so the driver does it (AMRR): it starts at the
   slowest rate after a join and goes up one step every half second while there is traffic.
 - 2.4 and 5 GHz only: no 6 GHz on the AX210/AX211 (no scan of those channels, and the front ends have no 6 GHz band).
@@ -168,7 +170,9 @@ Known limits:
   for it). The QCA2066 (also 17cb:1103) is recognised and refused. OpenBSD has the QCA6390 switched off, so that chip is
   the less proven one.
 - Legacy rates only (11a/b/g, at most 54 Mb/s): the association carries no HT/VHT/HE capabilities.
-- WPA2-PSK (CCMP) and open only: no WPA3/SAE, 802.1X, TKIP or PMF. No power save, no background scanning, roaming
+- WPA2-PSK, WPA3-Personal (SAE) and protected management frames, all with CCMP, and open networks. No 802.1X, TKIP or GCMP. Atheros ath9k
+  and ath10k cards: WPA2 and open only, a WPA3-only network can't be joined with them. A network that offers WPA2 AND WPA3 is joined with
+  WPA2 for ten minutes after WPA3 failed twice; one that offers WPA3 only never is. No power save, no background scanning, roaming
   only after link loss. An access point that moves to another channel of the same band is followed; to the other band,
   the link is dropped and joined again.
 - The country comes from `anxwifi_country=XX`, `sysctl net.anxwifi.country` (AnathemaWiFi) or macOS (AnxWiFi80211), or from
@@ -277,14 +281,23 @@ Limits, besides those above for all cards:
 - The antenna isn't shared with Bluetooth: on the combined cards (AR9462, QCA9565) Wi-Fi may suffer while Bluetooth is busy.
 - Power saving is off. Neighbours with 802.11b only aren't protected by CTS.
 
-## Realtek RTL8821CE, 8822BE, 8822CE and 8723DE
+## Realtek RTL8821CE, 8822BE, 8822CE, 8723DE and 8723BE
 
-`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 with Wi-Fi 4). The chip code is
+`../AnathemaWiFi/src/rtw88` is for Realtek's Wi-Fi 5 cards (PCI 10ec:b821, c821, b822, c822, c82f, and d723 and b723 with Wi-Fi 4). The chip code is
 Realtek's rtw88 from Linux 7.3.8, only files under "GPL-2.0 OR BSD-3-Clause", taken under BSD-3-Clause (`linux/LICENSE.BSD-3-Clause`). The
 station code and the IOKit side are the RTL8852CE's, compiled a second time under other names (`rtw88_names.h`).
-`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin` and `rtw8723d_fw.bin` builds it in.
+`RTW88_FW_DIR=dir` with linux-firmware's `rtw88/rtw8821c_fw.bin`, `rtw8822b_fw.bin`, `rtw8822c_fw.bin`, `rtw8723d_fw.bin`, and its `rtlwifi/rtl8723befw_36.bin`, builds it in.
 
-**State: it compiles, links, and passes its host test on a made-up card (`test/rtw88/run.sh`). It has not run in macOS, in QEMU or on a real card.**
+The RTL8723BE is one step older than the others. Linux has its chip in rtw88 since October 2026 (commit a79543c10b20), but only on SDIO. What is
+different on PCI Express, rings with owner bits instead of indexes above all, is ours (`rtw88_linked.h`), with registers and layouts from
+FreeBSD's rtwn(4) (BSD-2-Clause). Bluetooth on the same card shares its antenna; that has been tried nowhere. **Simulated only: no real card.**
+
+**WPA3.** All five chips encrypt data in the card and nothing else: management frames are sealed, opened and checked by the driver, for groups
+too (BIP). GCMP and 256-bit ciphers are not offered. `test/rtw88/wpa3.sh` runs WPA3, the way back to WPA2, new keys, forged and repeated
+frames and a card pulled out on each chip; `test/rtw88/mutants_wpa3.sh` checks that these tests notice mistakes.
+
+**State: simulated only, nobody has run it on a real card.** In macOS on simulated cards: RTL8822CE and RTL8821CE with WPA2, WPA3 and protected
+WPA2, RTL8723BE with WPA2 (its simulated network has no WPA3). RTL8822BE and RTL8723DE only in the host tests (`test/rtw88/run.sh`).
 
 ## Qualcomm QCA6174, QCA6164 and QCA9377
 
@@ -300,6 +313,21 @@ still, an access point that vanishes. That proves the driver's own logic, not th
 - Board data are chosen by the card's subsystem, and by the name some laptops give in their SMBIOS. If the exact one isn't in the file, the log
   says which was looked for, and the general one is used: reach and transmit power may then be worse.
 - WPA2 with CCMP only. Power saving is off. Bluetooth on the same card isn't this driver's business.
+
+## Intel Wireless-N 105, 2230 and Advanced-N 6235
+
+A backend for Intel's Wi-Fi 4 cards of 2011 and 2012, `../AnathemaWiFi/src/dvm` (PCI 8086:0894, 0895, 0887, 0888, 088e, 088f). The hardware layer comes from
+OpenBSD's iwn(4) (ISC), the station above it is the one the Realtek backend uses. The newer Intel cards have another backend (`src/iwl`). It is always built in; the
+firmware comes from the disk, from linux-firmware's `intel/iwlwifi`, unchanged. Tests, without a card or macOS: `test/dvm/run.sh`, and `test/dvm/mutants.sh`.
+
+**Never ran on a card, and not in macOS yet. Tested only against a made-up card in a host program**: start, scan, join, encrypted frames both ways, aggregates with
+losses, new keys, lost reports and interrupts, a transmitter that stands still, firmware that stops, a card that is too hot, the radio switch, a card pulled out.
+That proves the driver's own logic and that it keeps to the rules we know, not that a radio is heard.
+
+- WPA2 with CCMP only. WPA3 asks for protected management frames, and Intel's three firmware files don't offer them (the flag for it isn't set in any).
+- 105 and 2230: 2.4 GHz, one stream. 6235: 2.4 and 5 GHz, two streams. The card's own memory names the channels and the highest power; both are kept.
+- After a fault the connection is made anew: some seconds without a network. After more than five in a row the card is left alone for a while.
+- On the 2230 and the 6235 the firmware shares the antenna with Bluetooth; that was never tried. Power saving is off.
 
 ## How it was written: clean room
 

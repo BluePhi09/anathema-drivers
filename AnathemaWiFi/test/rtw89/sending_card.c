@@ -56,6 +56,7 @@ void (*card_on_mgmt)(void);			/* a question went out: called without the lock */
 void (*card_answer)(const uint8_t *f, unsigned len);	/* what the access point says to it */
 void card_pull(bool out) { rtw_os_lock(); S.dead = out; rtw_os_unlock(); }
 static bool asked;
+void (*card_sent)(const u8 *f, unsigned len, bool enc);	/* sees every frame that goes out (the card's lock is held); ENC: the card puts the key on it */
 /* up to N frames go out, or are thrown away unsent */
 static void out(unsigned n, bool sent)
 {
@@ -64,6 +65,8 @@ static void out(unsigned n, bool sent)
 	for (; n && from != to; n--, from++) {
 		struct sk_buff *s = has[from % ARRAY_SIZE(has)].s;
 		bool enc = has[from % ARRAY_SIZE(has)].enc;
+		if (sent && card_sent)
+			card_sent(s->data, s->len, enc);
 		const struct ieee80211_hdr *h = (const void *)s->data;
 		unsigned at = ieee80211_is_data_qos(h->frame_control) ? 26 : 24;
 		if (IV && enc && ieee80211_is_data(h->frame_control)) {		/* without its header nobody can decrypt it */
@@ -160,3 +163,16 @@ int card_associate(uint8_t bssid[6])
 		return r;
 	return rtw_sta_associated(0xc005, ies80, sizeof ies80);
 }
+
+/* a whole frame from the air, without its check sum; DEC: the card has decrypted it */
+void card_hears(const u8 *f, unsigned len, bool dec)
+{
+	struct sk_buff *s;
+	if (len < 24)
+		return;
+	s = air((u16)(f[0] | f[1] << 8), f + 4, f + 10, f + 16, (u16)((f[22] | f[23] << 8) >> 4), f + 24, len - 24, dec ? RX_FLAG_DECRYPTED : 0, 5180);
+	s->data[22] = f[22];
+	rx(s);
+}
+unsigned card_ies(const u8 **p) { *p = ies80; return sizeof ies80; }
+void card_events(const struct rtw_sta_events *e, void *ctx) { rtw_os_lock(); S.ev = *e; S.evctx = ctx; rtw_os_unlock(); }

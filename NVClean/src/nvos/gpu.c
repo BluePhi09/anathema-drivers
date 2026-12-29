@@ -140,12 +140,22 @@ int nvc_card_gone(const nvc_gpu_desc *desc)
     return 1;
 }
 
-uint32_t nvc_card_look(const nvc_gpu_desc *desc)
+/* One read and no more: a wake asks again and again, and nvc_card_ask would give the card up for good. */
+uint32_t nvc_card_peek(const nvc_gpu_desc *desc)
 {
     static volatile NvU32 *p;               /* one card draws the desktop, one thread asks, once a second: mapped once and kept */
-    if (nvc_card_id()) return nvc_card_ask();
     if (!p) p = mk_map_phys(desc->bar[0].phys, 4, MK_CACHE_UNCACHED);
     return p ? *p : 0;                      /* no mapping says nothing about the card */
+}
+
+uint32_t nvc_card_look(const nvc_gpu_desc *desc)
+{
+    static volatile NvU32 last;
+    if (nvc_gate_enter(&nvc_card_gate, 0, nvc_gate_nap)) {
+        last = nvc_card_id() ? nvc_card_ask() : nvc_card_peek(desc);
+        nvc_card_leave();
+    } else if (nvc_gate_is(&nvc_card_gate) == NVC_GATE_LOST) return 0xffffffffu;        /* whatever its ID says: nothing goes to it any more */
+    return last;                            /* it sleeps, and is as it was */
 }
 
 /* Stop the time limit first, so it cannot fire in the middle of the undo; skip the clear if it already fired (drawing
@@ -601,6 +611,51 @@ static void rc_timer_end(nvc_dev *d)
     if (!d->rc_timer) return;
     mk_timer_cancel_wait(d->rc_timer);
     mk_timer_cancel_wait(d->rc_timer);
+}
+
+/* ---- a sleep that keeps RM (pm.c) ---- */
+static int rc_was;
+int nvc_gpu_quiet(void)
+{
+    nvc_dev *d = nvc_the_dev;
+    int bad = 0;
+    if (irq_lock) { mk_mutex_lock(irq_lock); irq_on = 0; mk_mutex_unlock(irq_lock); }      /* one being handled is waited for */
+    if (!d) return 0;
+    if (d->rc_running) rc_was = 1;
+    rc_timer_end(d);
+    if (d->queue && os_flush_work_queue(d->queue, NV_FALSE) != NV_OK) bad = 1;      /* the queue stays: RESUME puts items in it */
+    if (nvc_global_queue && os_flush_work_queue(nvc_global_queue, NV_FALSE) != NV_OK) bad = 1;
+    return bad;
+}
+void nvc_gpu_listen(void) { if (irq_lock) { mk_mutex_lock(irq_lock); irq_on = 1; mk_mutex_unlock(irq_lock); } }
+
+int nvc_gpu_save(void)
+{
+    nvc_dev *d = nvc_the_dev;
+    NV_STATUS st;
+    if (nvc_mock()) return nvc_mock_save();
+    rc_was = d->rc_running;
+    rc_timer_end(d);                        /* its callback works on the card */
+    if (d->queue) os_flush_work_queue(d->queue, NV_FALSE);
+    st = rm_power_management(NULL, &d->nv, NV_PM_ACTION_STANDBY);
+    if (st != NV_OK) mk_log("sleep: RM's standby: 0x%x", st);
+    else d->nv.flags |= NV_FLAG_SUSPENDED;
+    return st != NV_OK;
+}
+
+/* RM says "well" whatever happened (RmPowerManagementInternal ignores gpuResumeFromStandby's word), so the card is asked. */
+int nvc_gpu_restore(void)
+{
+    nvc_dev *d = nvc_the_dev;
+    NvU32 st;
+    if (nvc_mock()) return nvc_mock_restore();
+    st = rm_power_management(NULL, &d->nv, NV_PM_ACTION_RESUME);
+    if (st != NV_OK) { mk_log("wake: RM's resume: 0x%x", st); return 1; }
+    d->nv.flags &= ~NV_FLAG_SUSPENDED;
+    if (nvc_card_id() && nvc_card_ask() != nvc_card_id()) { mk_log("wake: the card has gone again while RM started it"); return 1; }
+    if ((st = nvc_gsp_ask())) { mk_log("wake: the card's processor does not answer (0x%x)", st); return 1; }
+    if (rc_was) { rc_was = 0; nv_start_rc_timer(&d->nv); }      /* refused where RM has started it itself */
+    return 0;
 }
 
 void nvc_gpu_stop(void)

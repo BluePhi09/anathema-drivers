@@ -33,6 +33,9 @@ static const u32 rtw_pci_tx_queue_idx_addr[] = {
 	[RTW_TX_QUEUE_H2C]	= RTK_PCI_TXBD_IDX_H2CQ,
 };
 
+/* ANX: the RTL8723BE's rings, which have owner bits instead of indexes */
+#include "../rtw88_linked.h"
+
 static u8 rtw_pci_get_tx_qsel(struct sk_buff *skb,
 			      enum rtw_tx_queue_type queue)
 {
@@ -204,6 +207,8 @@ static int rtw_pci_init_tx_ring(struct rtw_dev *rtwdev,
 	tx_ring->r.desc_size = desc_size;
 	tx_ring->r.wp = 0;
 	tx_ring->r.rp = 0;
+	if (rtw88_linked(rtwdev))	/* ANX */
+		rtw88_lnk_tx_empty(tx_ring);
 
 	return 0;
 }
@@ -220,11 +225,17 @@ static int rtw_pci_reset_rx_desc(struct rtw_dev *rtwdev, struct sk_buff *skb,
 	if (!skb)
 		return -EINVAL;
 
+	if (rtw88_linked(rtwdev))	/* ANX */
+		buf_sz += LNK_HEADROOM;
 	dma = dma_map_single(&pdev->dev, skb->data, buf_sz, DMA_FROM_DEVICE);
 	if (dma_mapping_error(&pdev->dev, dma))
 		return -EBUSY;
 
 	*((dma_addr_t *)skb->cb) = dma;
+	if (rtw88_linked(rtwdev)) {	/* ANX */
+		rtw88_lnk_rx_give(rx_ring->r.head, idx, dma);
+		return 0;
+	}
 	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
 						     idx * desc_sz);
 	memset(buf_desc, 0, sizeof(*buf_desc));
@@ -244,6 +255,10 @@ static void rtw_pci_sync_rx_desc_device(struct rtw_dev *rtwdev, dma_addr_t dma,
 
 	dma_sync_single_for_device(dev, dma, buf_sz, DMA_FROM_DEVICE);
 
+	if (rtw88_linked(rtwdev)) {	/* ANX */
+		rtw88_lnk_rx_give(rx_ring->r.head, idx, dma);
+		return;
+	}
 	buf_desc = (struct rtw_pci_rx_buffer_desc *)(rx_ring->r.head +
 						     idx * desc_sz);
 	memset(buf_desc, 0, sizeof(*buf_desc));
@@ -264,6 +279,8 @@ static int rtw_pci_init_rx_ring(struct rtw_dev *rtwdev,
 	int i, allocated;
 	int ret = 0;
 
+	if (rtw88_linked(rtwdev))	/* ANX */
+		buf_sz += LNK_HEADROOM;
 	head = dma_alloc_coherent(&pdev->dev, ring_sz, &dma, GFP_KERNEL);
 	if (!head) {
 		rtw_err(rtwdev, "failed to allocate rx ring\n");
@@ -387,6 +404,11 @@ static int rtw_pci_init(struct rtw_dev *rtwdev)
 			      0;
 	rtwpci->irq_mask[3] = IMR_H2CDOK |
 			      0;
+	if (rtw88_linked(rtwdev)) {	/* ANX: as FreeBSD */
+		rtwpci->irq_mask[0] &= ~IMR_BCNDMAINT_E;
+		rtwpci->irq_mask[0] |= IMR_PSTIMEOUT;
+		rtwpci->irq_mask[1] = IMR_RXFOVW;
+	}
 	spin_lock_init(&rtwpci->irq_lock);
 	spin_lock_init(&rtwpci->hwirq_lock);
 	ret = rtw_pci_init_trx_ring(rtwdev);
@@ -401,6 +423,10 @@ static void rtw_pci_reset_buf_desc(struct rtw_dev *rtwdev)
 	u8 tmp;
 	dma_addr_t dma;
 
+	if (rtw88_linked(rtwdev)) {	/* ANX */
+		rtw88_lnk_reset(rtwdev, rtwpci);
+		return;
+	}
 	tmp = rtw_read8(rtwdev, RTK_PCI_CTRL + 3);
 	rtw_write8(rtwdev, RTK_PCI_CTRL + 3, tmp | 0xf7);
 
@@ -520,6 +546,10 @@ out:
 
 static void rtw_pci_dma_reset(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci)
 {
+	if (rtw88_linked(rtwdev)) {	/* ANX: the queues may go; no tags */
+		rtw_write8(rtwdev, LNK_DMA_STOP, 0);
+		return;
+	}
 	/* reset dma and rx tag */
 	rtw_write32_set(rtwdev, RTK_PCI_CTRL,
 			BIT_RST_TRXDMA_INTF | BIT_RX_TAG_EN);
@@ -602,6 +632,8 @@ static void rtw_pci_stop(struct rtw_dev *rtwdev)
 
 	synchronize_irq(pdev->irq);
 	rtw_pci_napi_stop(rtwdev);
+	if (rtw88_linked(rtwdev))	/* ANX */
+		rtw_write8(rtwdev, LNK_DMA_STOP, 0xff);
 	rtw88_bus(rtwdev, false);	/* ANX: before its memory goes */
 
 	spin_lock_bh(&rtwpci->irq_lock);
@@ -723,7 +755,11 @@ static bool rtw_pci_dma_check(struct rtw_dev *rtwdev,
 static u32 __pci_get_hw_tx_ring_rp(struct rtw_dev *rtwdev, u8 pci_q)
 {
 	u32 bd_idx_addr = rtw_pci_tx_queue_idx_addr[pci_q];
-	u32 bd_idx = rtw_read16(rtwdev, bd_idx_addr + 2);
+	u32 bd_idx;
+
+	if (rtw88_linked(rtwdev))	/* ANX */
+		return rtw88_lnk_tx_rp(&((struct rtw_pci *)rtwdev->priv)->tx_rings[pci_q]);
+	bd_idx = rtw_read16(rtwdev, bd_idx_addr + 2);
 
 	return FIELD_GET(TRX_BD_IDX_MASK, bd_idx);
 }
@@ -801,7 +837,10 @@ static void rtw_pci_tx_kick_off_queue(struct rtw_dev *rtwdev,
 	spin_lock_bh(&rtwpci->irq_lock);
 	if (!rtw_fw_feature_check(&rtwdev->fw, FW_FEATURE_TX_WAKE))
 		rtw_pci_deep_ps_leave(rtwdev);
-	rtw_write16(rtwdev, bd_idx, ring->r.wp & TRX_BD_IDX_MASK);
+	if (rtw88_linked(rtwdev))	/* ANX: and the queues' stop bits stay off */
+		rtw_write16(rtwdev, RTK_PCI_CTRL, BIT(rtw88_lnk_q[queue].kick));
+	else
+		rtw_write16(rtwdev, bd_idx, ring->r.wp & TRX_BD_IDX_MASK);
 	spin_unlock_bh(&rtwpci->irq_lock);
 }
 
@@ -831,11 +870,14 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 	u32 psb_len;
 	u8 *pkt_desc;
 	struct rtw_pci_tx_buffer_desc *buf_desc;
+	struct rtw88_lnk_tx *lnk = NULL;	/* ANX */
 
 	ring = &rtwpci->tx_rings[queue];
 
 	size = skb->len;
 
+	if (queue == RTW_TX_QUEUE_BCN && rtw88_linked(rtwdev))	/* ANX: one that was never fetched */
+		WRITE_ONCE(rtw88_lnk_tx(ring, 0)->w[0], 0);
 	if (queue == RTW_TX_QUEUE_BCN)
 		rtw_pci_release_rsvd_page(rtwpci, ring);
 	else if (!avail_desc(ring->r.wp, ring->r.rp, ring->r.len))
@@ -851,6 +893,11 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 		return -EBUSY;
 
 	/* after this we got dma mapped, there is no way back */
+	if (rtw88_linked(rtwdev)) {	/* ANX */
+		lnk = rtw88_lnk_tx(ring, ring->r.wp);
+		rtw88_lnk_tx_fill(lnk, skb->data, tx_pkt_desc_sz, dma + tx_pkt_desc_sz, size);
+		goto filled;
+	}
 	buf_desc = get_tx_buffer_desc(ring, tx_buf_desc_sz);
 	memset(buf_desc, 0, tx_buf_desc_sz);
 	psb_len = (skb->len - 1) / 128 + 1;
@@ -863,6 +910,7 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 	buf_desc[1].buf_size = cpu_to_le16(size);
 	buf_desc[1].dma = cpu_to_le32(dma + tx_pkt_desc_sz);
 
+filled:	/* ANX */
 	tx_data = rtw_pci_get_tx_data(skb);
 	tx_data->dma = dma;
 	tx_data->sn = pkt_info->sn;
@@ -870,6 +918,9 @@ static int rtw_pci_tx_write_data(struct rtw_dev *rtwdev,
 	spin_lock_bh(&rtwpci->irq_lock);
 
 	skb_queue_tail(&ring->queue, skb);
+	/* ANX: only now, or the card is done with it before anybody can look for it */
+	if (lnk)
+		rtw88_lnk_tx_give(lnk);
 
 	if (queue == RTW_TX_QUEUE_BCN)
 		goto out_unlock;
@@ -896,7 +947,7 @@ static int rtw_pci_wrong_answers(struct rtw_dev *rtwdev, int reads)
 	int i, wrong = 0;
 
 	for (i = 0; i < reads; i++)
-		wrong += rtw_read32(rtwdev, RTK_PCI_RXBD_DESA_MPDUQ) != dma;
+		wrong += rtw_read32(rtwdev, rtw88_linked(rtwdev) ? LNK_RX_DESA : RTK_PCI_RXBD_DESA_MPDUQ) != dma;
 
 	return wrong == reads ? -1 : wrong;
 }
@@ -919,6 +970,10 @@ static int rtw_pci_write_data_rsvd_page(struct rtw_dev *rtwdev, u8 *buf,
 		return ret;
 	}
 
+	if (rtw88_linked(rtwdev)) {	/* ANX */
+		rtw_pci_tx_kick_off_queue(rtwdev, RTW_TX_QUEUE_BCN);
+		return 0;
+	}
 	/* reserved pages go through beacon queue. Anathema: the byte is also the
 	 * upper half of the receive ring's length (RTK_PCI_RXBD_NUM_MPDUQ). It is
 	 * written from what we know: added to a wrong answer of the card, it made
@@ -991,7 +1046,10 @@ static void rtw_pci_tx_isr(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 	ring = &rtwpci->tx_rings[hw_queue];
 
 	bd_idx_addr = rtw_pci_tx_queue_idx_addr[hw_queue];
-	bd_idx = rtw_read32(rtwdev, bd_idx_addr);
+	if (rtw88_linked(rtwdev))	/* ANX */
+		bd_idx = rtw88_lnk_tx_rp(ring) << 16;
+	else
+		bd_idx = rtw_read32(rtwdev, bd_idx_addr);
 	cur_rp = bd_idx >> 16;
 	cur_rp &= TRX_BD_IDX_MASK;
 	if (cur_rp >= ring->r.len)	/* ANX: a card that is gone reads as all ones */
@@ -1097,6 +1155,8 @@ static int rtw_pci_get_hw_rx_ring_nr(struct rtw_dev *rtwdev,
 	u32 tmp, cur_wp;
 
 	ring = &rtwpci->rx_rings[RTW_RX_QUEUE_MPDU];
+	if (rtw88_linked(rtwdev))	/* ANX */
+		return rtw88_lnk_rx_count(ring);
 	tmp = rtw_read32(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ);
 	cur_wp = u32_get_bits(tmp, TRX_BD_HW_IDX_MASK);
 	/* Anathema: a card that is gone answers with all ones. No place in the
@@ -1140,11 +1200,15 @@ static u32 rtw_pci_rx_napi(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 		dma = *((dma_addr_t *)skb->cb);
 		dma_sync_single_for_cpu(rtwdev->dev, dma, RTK_PCI_RX_BUF_SIZE,
 					DMA_FROM_DEVICE);
+		if (rtw88_linked(rtwdev)) {	/* ANX */
+			rx_desc = rtw88_lnk_rx_status(ring, cur_rp, skb);
+		} else {
 		if (!rtw_pci_dma_check(rtwdev, ring, cur_rp, skb->data)) {
 			empty++;
 			goto next_rp;
 		}
 		rx_desc = skb->data;
+		}
 		ret = rtw_rx_query_rx_desc(rtwdev, rx_desc,
 					   &pkt_stat, &rx_status);
 		if (ret)
@@ -1168,7 +1232,7 @@ static u32 rtw_pci_rx_napi(struct rtw_dev *rtwdev, struct rtw_pci *rtwpci,
 			goto next_rp;
 
 		/* put the DMA data including rx_desc from phy to new skb */
-		skb_put_data(new, skb->data, new_len);
+		skb_put_data(new, rx_desc, new_len);	/* ANX: was skb->data */
 
 		if (pkt_stat.is_c2h) {
 			rtw_fw_c2h_cmd_rx_irqsafe(rtwdev, pkt_offset, new);
@@ -1203,7 +1267,8 @@ next_rp:
 	 * of 'wp' that is used to calculate 'count' next time.
 	 */
 	ring->r.wp = cur_rp;
-	rtw_write16(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ, ring->r.rp);
+	if (!rtw88_linked(rtwdev))	/* ANX */
+		rtw_write16(rtwdev, RTK_PCI_RXBD_IDX_MPDUQ, ring->r.rp);
 
 	return rx_done;
 }
@@ -1546,6 +1611,9 @@ static void rtw_pci_interface_cfg(struct rtw_dev *rtwdev)
 			rtw_write32_mask(rtwdev, REG_HCI_MIX_CFG,
 					 BIT_PCIE_EMAC_PDN_AUX_TO_FAST_CLK, 1);
 		break;
+	case RTW_CHIP_TYPE_8723B:	/* ANX */
+		rtw88_lnk_card_cfg(rtwdev);
+		break;
 	default:
 		break;
 	}
@@ -1564,6 +1632,9 @@ static void rtw_pci_phy_cfg(struct rtw_dev *rtwdev)
 	int i;
 	int ret;
 
+	/* ANX: no table for this one, and its link registers are other ones than those the code below writes: the link stays as macOS set it up */
+	if (rtw88_linked(rtwdev))
+		return;
 	cut = BIT(0) << rtwdev->hal.cut_version;
 
 	for (i = 0; i < chip->intf_table->n_gen1_para; i++) {
@@ -1965,6 +2036,7 @@ int rtw_pci_probe(struct pci_dev *pdev,
 		ieee80211_unregister_hw(hw);
 		goto err_destroy_pci;
 	}
+	rtw88_radio_switch(hw);	/* ANX: before the first start */
 
 	return 0;
 

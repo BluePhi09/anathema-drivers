@@ -2,6 +2,7 @@
 # mutants_lost_qwx.sh: the same as mutants_lost.sh for the Qualcomm driver; test/host/test_lost_qwx (WHICH=reserve: test_reserve_qwx) must notice every time.
 # From run.sh: OBJS (the C objects), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/qwx/QwxBackend.cpp; bad=0; n=0
@@ -11,7 +12,7 @@ try() {         # WHAT, the text, what it becomes
 	n=$((n + 1))
 	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/qwx" "$t/test/host/test_${WHICH:-lost}_qwx.cpp" $OBJS -o "$t/m" ||
 	    { echo "does not build: $1"; bad=1; return; }
-	! ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > /dev/null 2>&1 || { echo "NOT caught: $1"; bad=1; }
+	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 300 "$t/m" || bad=1
 }
 try 'a frame that stays is not thrown away' '(txDrained(2000) || txEmpty())' 'txDrained(2000)'
 try 'a second is all a new key gets' 'txDrained(2000)' 'txDrained(1000)'

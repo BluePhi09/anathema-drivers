@@ -3,6 +3,7 @@
 # SPDX-License-Identifier: BSD-3-Clause      test_eth_restart.sh FOLDER-FOR-THE-PROGRAM [COMPILER FLAGS]
 # MUTANTS=1: also takes out one cure at a time; the test must then fail
 set -e; cd "$(dirname "$0")"; t=$1; shift
+. ./judge.sh
 one() {         # SOURCE PROGRAM
 	body() { awk -v f="$1" 'index($0, f) == 1 {on=1} on {print} on && /^}/ {n++; exit} END {exit !n}' "$2"; }
 	{ for f in 'void AnathemaWiFi::startFailed(' 'void AnathemaWiFi::joinTick(' 'IOReturn AnathemaWiFi::applyPower(' 'void AnathemaWiFi::radioBlocked(' \
@@ -18,7 +19,8 @@ import sys
 a, b, old, new = sys.argv[1:]; s = open(a).read(); assert s.count(old) == 1, (s.count(old), old); open(b, "w").write(s.replace(old, new))
 P
 	one "$t/eth_mutant.cpp" "$t/eth_mutant"
-	if timeout 60 "$t/eth_mutant" > /dev/null 2>&1; then echo "eth restart: mutant NOT caught: $1"; exit 1; else echo "eth restart: mutant caught: $1"; fi
+	judge "eth restart, $1" "$t/eth_mutant.txt" 60 "$t/eth_mutant" || exit 1
+	echo "eth restart: mutant caught: $1"
 }
 mutant "a good start forgets the short runs" 'shortRuns.startedWell(uptimeMs());' 'shortRuns.anew();'
 mutant "a join shortens the pause" 'if (restartAt > ms) {' 'if (0) {'

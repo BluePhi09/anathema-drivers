@@ -38,8 +38,17 @@ void mk_wakeup(void *ev, int all) { (void)ev; (void)all; if (sleeping) pthread_c
 void mk_sleep_ms(uint32_t ms) { nap((int)ms); }
 void mk_delay_us(uint64_t us) { (void)us; }
 void mk_yield(void) { sched_yield(); }
-uint64_t mk_boot_arg(const char *n, uint64_t def) { (void)n; return def; }
-int mk_boot_screen(mk_screen *s) { (void)s; return 0; }
+static volatile uint64_t arg_heads;                     /* headsim.c: nvc_heads */
+static int arg_swap;      /* nvc_mock_swap */
+uint64_t mk_boot_arg(const char *n, uint64_t def) { return arg_swap && !strcmp(n, "nvc_mock_swap") ? 1 : arg_heads && !strcmp(n, "nvc_heads") ? arg_heads : def; }
+extern int sim_mock;
+int mk_boot_screen(mk_screen *s)
+{
+    if (!sim_mock) return 0;
+    memset(s, 0, sizeof(*s));
+    s->base = the_dev.desc.bar[1].phys; s->width = 1280; s->height = 800; s->pitch = 5120;
+    return 1;
+}
 void mk_backtrace(void) {}
 int mk_desktop_offered(void) { return 1; }
 uint64_t mk_mapped_phys(const void *va) { return (uint64_t)(uintptr_t)va; }
@@ -55,6 +64,7 @@ void mk_trace_sync(int a, int b) { (void)a; (void)b; }
 /* the driver's log; the test counts the lines that have `look_for` in them */
 static const char *volatile look_for, *volatile look_way, *volatile look_text;
 static volatile int found, found_way, found_text;
+static volatile int refusals;                          /* lines about a monitor there is no room for */
 void mk_log(const char *fmt, ...)
 {
     char b[512]; va_list ap; const char *f = look_for;
@@ -62,6 +72,7 @@ void mk_log(const char *fmt, ...)
     if (f && strstr(b, f)) found++;
     if (look_way && strstr(b, look_way)) found_way++;
     if (look_text && strstr(b, look_text)) found_text++;
+    if (strstr(b, "stays dark")) refusals++;
     if (talk) printf("%8.3f %s\n", (double)(mk_now_ns() / 1000000 % 10000000) / 1000, b);
 }
 SAY(mk_trace) SAY(mk_trace_all) SAY(mk_trace_error) SAY(mk_trace_pin) SAY(mk_trace_pin_error)
@@ -77,7 +88,10 @@ int nvc_card_given_up(void) { return 0; }
 void nvc_display_failed(void) {}
 NvU32 nvc_enumerate_gpus(nv_gpu_info_t *i) { (void)i; return 1; }
 void nvc_kapi_memory(const struct NvKmsKapiDevice *d, const struct NvKmsKapiMemory *m, NvU32 *c, NvU32 *h, NvU64 *s) { (void)d; (void)m; *c = *h = 1; *s = 1ull << 30; }
-int nvc_mock(void) { return 0; }
+int sim_mock;                                        /* 1: the simulated card's made-up screens (kms.c) */
+int nvc_mock(void) { return sim_mock; }
+volatile uint32_t *sim_switch; void (*sim_changed)(void);
+void mk_test_switch(const char *n, volatile uint32_t *v, void (*c)(void)) { (void)n; sim_switch = v; sim_changed = c; }
 int nvc_mock_at(const char *s) { (void)s; return 0; }
 int nvc_mock_injected(const char *s) { (void)s; return 0; }
 int nvc_open_gpu(NvU32 id) { (void)id; return 0; }

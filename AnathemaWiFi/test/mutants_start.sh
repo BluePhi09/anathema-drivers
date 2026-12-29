@@ -2,6 +2,7 @@
 # mutants_start.sh: each rule about a firmware that fails during a start, and each check for memory, taken out once; the start test must notice every time.
 # From run.sh: OBJS (the C objects), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/mt76/Mt76Backend.cpp; bad=0; n=0
@@ -11,7 +12,7 @@ try() {         # WHAT, the text, what it becomes
 	n=$((n + 1))
 	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/mt76" "$t/test/host/test_start_mt76.cpp" $OBJS -o "$t/m" ||
 	    { echo "does not build: $1"; bad=1; return; }
-	! ASAN_OPTIONS=detect_leaks=0 timeout 100 "$t/m" > /dev/null 2>&1 || { echo "NOT caught: $1"; bad=1; }
+	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 100 "$t/m" || bad=1
 }
 try 'nobody asks whether it failed' 'up = !fwDied;' 'up = true;'
 try 'the news is not kept' 'fwDied = true;' ';'

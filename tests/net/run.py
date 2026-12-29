@@ -13,7 +13,8 @@ MODELS = {
     "igb": ("EM", "", "igb"), "i210": ("EM", "", "igb"),
     "e1000": ("GbE", "", "e1000"), "e1000-em": ("EM", "", "e1000"), "e1000e-gbe": ("GbE", "", "e1000"), "i219-gbe": ("GbE", "", "i219"),
     "igc": ("IGC", "", "igc"), "x520": ("IX", "", "ix"), "x550": ("IX", "", "ix"),
-    "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
+    "aqc107": ("AQ", "", "aq"), "aqc113": ("AQ", "", "aq"), "aqc107-108": ("AQ", "device-id=0x08b1,speed=10000", "aq"),   # a 5 Gbit/s part whose link says 10
+    "bcm57766": ("BGE", "", "bge"), "yukon": ("MSK", "", "msk"),
     "rtl8168": ("RE", "", "re"), "rtl8125": ("RGE", "", "rge"), "rtl8126": ("RGE", "", "rge"), "ar8171": ("ALC", "", "alc"),
     "vmxnet3": ("VMX", "", "vmx"), "vmxnet3-tap": ("VMX", "", "vmx"),   # -tap: on a tap device in a network namespace of our own, so that QEMU offers large receive and checked sums
 }
@@ -37,7 +38,7 @@ def build(tree, drv, tmp, edits=()):
     if drv in SUB: src += sorted((k / SUB[drv]).glob("*.c")) + sorted((k).glob("ix_glue.c"))
     else: src += [k / s for s in SHARED.get(drv) or []]
     objs = []; san = ["-fsanitize=address,bounds,shift-exponent,integer-divide-by-zero", "-fno-sanitize-recover=all"] if os.getenv("SAN") else []
-    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
+    flags = [*san, "-g", "-O1", "-w", "-fno-strict-aliasing", "-fwrapv", f'-DDRIVER="{drv.lower()}"', f"-I{inc}", f"-I{HERE}", f"-I{k}"] + ([f"-I{k / SUB[drv]}"] if drv in SUB else [])
     for s in src + [HERE / "harness.cpp"]:
         o = tmp / (s.name + ".o"); c = s.suffix == ".c"
         r = subprocess.run([os.getenv("CC", "clang") if c else os.getenv("CXX", "clang++"), *([] if c else ["-std=gnu++17", "-fpermissive"]), *flags, "-c", s, "-o", o], capture_output=True, text=True)

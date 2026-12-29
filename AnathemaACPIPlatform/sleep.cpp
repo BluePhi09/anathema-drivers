@@ -7,8 +7,10 @@
 // address. The kernel restores the CPU, its local APIC, MTRRs and time base; everything else of the platform is ours.
 #include "anacpi.h"
 #include "sleep_guard.h"
+#include "wake_light.h"
 #include <IOKit/IOLib.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
+#include <pexpert/pexpert.h>
 #include <machine/machine_routines.h>
 extern "C" {
 #include "acpi.h"
@@ -199,6 +201,49 @@ static void stayAwake(thread_call_param_t, thread_call_param_t) {
 }
 static void tried(bool slept) { if (gGuard.tried(slept) && gStayAwake) thread_call_enter(gStayAwake); }
 
+// After a full wake: is the display dark because of an order from before the sleep (wake_light.h)? Then it is lit.
+// IORequestIdle = false is the display driver's own way to end such an order and report activity. anwakelight=0 leaves it out.
+static_assert(WakeLight::kGraphics == (uint32_t)kIOPMSystemCapabilityGraphics && WakeLight::kDidChange == (uint32_t)kIOPMSystemCapabilityDidChange, "RootDomain.h");
+static WakeLight gWakeLight;
+static thread_call_t gLook;
+static bool isTrue(IOService *s, const char *key) {
+    OSObject *o = s->copyProperty(key);
+    bool yes = o == kOSBooleanTrue;
+    OSSafeReleaseNULL(o);
+    return yes;
+}
+static void look(thread_call_param_t, thread_call_param_t) {
+    IOService *root = IOService::getPMRootDomain();
+    OSDictionary *match = IOService::serviceMatching("IODisplayWrangler");
+    IOService *displays = match ? IOService::copyMatchingService(match) : NULL;
+    OSDictionary *awake = OSDictionary::withCapacity(1);
+    if (displays && awake && awake->setObject("IORequestIdle", kOSBooleanFalse)) {
+        unsigned state = displays->getPowerState();
+        if (gWakeLight.light(state, isTrue(root, "AppleClamshellState") && isTrue(root, "AppleClamshellCausesSleep"))) {
+            IOReturn r = displays->setProperties(awake);
+            IOLog("AnathemaACPI: the display was still dark (%u) after a full wake, lit now (0x%x)\n", state, r);
+        }
+    }
+    OSSafeReleaseNULL(awake);
+    OSSafeReleaseNULL(displays);
+    OSSafeReleaseNULL(match);
+}
+static IOReturn capabilityChanged(void *, void *, UInt32 message, IOService *, void *argument, vm_size_t) {
+    if (message != kIOMessageSystemCapabilityChange || !argument) return kIOReturnUnsupported;
+    const IOPMSystemCapabilityChangeParameters *c = (const IOPMSystemCapabilityChangeParameters *)argument;
+    switch (gWakeLight.changed(c->changeFlags, c->fromCapabilities, c->toCapabilities)) {
+    case WakeLight::kLookLater: {
+        uint64_t when;
+        clock_interval_to_deadline(WakeLight::kLookAfterMs, kMillisecondScale, &when);
+        thread_call_enter_delayed(gLook, when);
+        break;
+    }
+    case WakeLight::kDontLook: thread_call_cancel(gLook); break;
+    case WakeLight::kNothing: break;
+    }
+    return kIOReturnSuccess;
+}
+
 void AnathemaPlatform::startSleep(void) {
     UINT8 a, b;
     // PM1 control in memory space would need a mapping made with interrupts off (AcpiOsReadMemory): not attempted
@@ -207,6 +252,10 @@ void AnathemaPlatform::startSleep(void) {
     gCanSleep = machine && anacpiHasS3Block();
     if (!gCanSleep) { IOLog("AnathemaACPI: no sleep, %s\n", machine ? "the loader has not prepared it" : "no S3 on this machine"); return; }
     gStayAwake = thread_call_allocate(stayAwake, NULL);
+    uint32_t wakeLight = 1;
+    PE_parse_boot_argn("anwakelight", &wakeLight, sizeof(wakeLight));
+    if (wakeLight && (!(gLook = thread_call_allocate(look, NULL)) || !registerPrioritySleepWakeInterest(capabilityChanged, this)))
+        IOLog("AnathemaACPI: can't see to the display after a wake\n");
     AcpiGetDevices(NULL, addWakeDevice, getProperty("AnathemaACPIEvents"), NULL);      // set by startEvents
     for (unsigned i = 0; i < gWakeCount; i++)
         IOLog("AnathemaACPI: %s can wake the machine (GPE 0x%x)%s\n", gWake[i].name, (unsigned)gWake[i].gpe, gWake[i].enabled ? ", enabled" : "");

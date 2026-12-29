@@ -1,4 +1,5 @@
 #include "AnathemaHDA.h"
+#include "../shared/anx_off.h"
 #include "../shared/dma_low.h"
 #include "../shared/pci_again.h"
 #include <IOKit/IOLib.h>
@@ -29,6 +30,11 @@ static const UInt32 kStuckMs = 10, kStuckMostMs = 1000;
 static const UInt32 kPollMs = 10, kRestMs = 1000, kRestMostMs = 16000;	// interrupts without end
 static const UInt32 kAgainMs = 1000;		// after 1, 2, 4, 8 and 16 s it is looked for again
 static const UInt32 kAgainTimes = 5;
+static const UInt32 kSlowMs = 60000, kSlowTimes = 10;	// a codec that was silent from the start: then once a minute, this often
+static const UInt32 kRingsMs = 2000;		// after a time-out the rings are tried again, as often; then the jacks are asked instead
+
+// on the controller, left by a driver that was unloaded for the next one
+static const char kWasHere[] = "AnathemaHDA was here";
 
 // 10 ms at most. A chip that answers does so in the first; without one no processor should be kept busy for the rest
 static inline void waitStep(int i)
@@ -311,10 +317,13 @@ bool AnathemaHDADevice::command(UInt32 v, UInt32 *resp, bool spare)
 				waitStep(i);
 		}
 		if (!ok && !spare) {
-			LOG("CORB/RIRB timed out, switching to immediate commands");
+			if (!looks)
+				LOG("CORB/RIRB timed out, switching to immediate commands");
 			immediate = true;
 			w8(HDA_CORBCTL, 0);
 			w8(HDA_RIRBCTL, 0);
+			if (ringsDelay && !waking)	// the jacks' reports come by the rings only
+				ringsDelay->setTimeoutMS(kRingsMs);
 		}
 	}
 	if (!ok && immediate && WAIT_FOR(!(r16(HDA_IRS) & HDA_IRS_ICB))) {
@@ -445,6 +454,35 @@ void AnathemaHDADevice::jackTimer(OSObject *owner, IOTimerEventSource *)
 	}
 }
 
+// One lost answer is no reason to do without the rings for good: no jack would report a plug any more until the next
+// sleep. If they stay silent the jacks are asked at every turn.
+void AnathemaHDADevice::ringsTimer(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+
+	if (d->asleep || !d->immediate)
+		return;
+	if (d->ringTries < kAgainTimes) {
+		d->ringTries++;
+		IOLockLock(d->cmdLock);
+		d->immediate = !d->setupRings();
+		IOLockUnlock(d->cmdLock);
+		if (!d->immediate && d->ringsAnswer() && !d->immediate) {
+			LOG("CORB/RIRB answer again");
+			d->jackDelay->setTimeoutMS(kJackSettleMs);	// what was plugged in meanwhile
+			return;
+		}
+		IOLockLock(d->cmdLock);
+		d->immediate = true;
+		d->w8(HDA_CORBCTL, 0);
+		d->w8(HDA_RIRBCTL, 0);
+		IOLockUnlock(d->cmdLock);
+	}
+	jackTimer(d, nullptr);
+	if (!d->asleep)
+		d->ringsDelay->setTimeoutMS(kRingsMs);
+}
+
 void AnathemaHDADevice::lookAgain()
 {
 	w32(HDA_INTCTL, 0);
@@ -481,6 +519,100 @@ bool AnathemaHDADevice::goOn()
 	return true;
 }
 
+// Nobody answered when macOS started, only later: the start does not wait for it, this timer looks again. Between two
+// looks nothing is held, and nothing but the timer is left to cancel
+void AnathemaHDADevice::codecTimer(OSObject *owner, IOTimerEventSource *)
+{
+	AnathemaHDADevice *d = (AnathemaHDADevice *)owner;
+
+	if (d->over || d->isInactive() || !d->missing())
+		return;
+	d->looks++;
+	d->lookForCodec();
+	if (!d->missing())
+		d->looks = 0;
+	else if (d->looks < kAgainTimes)
+		d->codecDelay->setTimeoutMS(kAgainMs << d->looks);
+	else if (d->looks < kAgainTimes + kSlowTimes)
+		d->codecDelay->setTimeoutMS(kSlowMs);
+	else
+		LOG("still no codec that can be used: not looked for any more until the next sleep");
+}
+
+// on the work loop: the link, the rings, all codecs and their engines from nothing
+void AnathemaHDADevice::lookForCodec()
+{
+	if (pci->configRead32(kIOPCIConfigVendorID) == 0xffffffff)
+		return;
+	if (hdmi.there()) {	// the screens' sound is not disturbed before the other codec answers, and not while it plays
+		UInt32 id = 0;
+		bool speaks = false;
+		for (UInt32 a = 0; a < HDA_MAX_CODECS && !asleep && !speaks; a++)
+			speaks = (unheard & (1u << a)) && command(a << 28 | CORB_GET_PARAMETER << 8 | COP_VENDOR_ID, &id, true);
+		if (!speaks)
+			return;
+		for (int i = 0; i < ANA_HDA_ENGINES; i++)
+			if (engines[i] && engines[i]->running) {
+				looks--;
+				return;
+			}
+		screenDelay->cancelTimeout();
+		again->cancelTimeout();
+		forget();
+	}
+	if (anaPCIBack(&back, pci, kIOPCIConfigBaseAddress0, false))
+		LOG("its addresses were lost, written back");
+	setUpPCI();
+	waking = true;	// a codec that falls silent on the way is given up soon, and looked for by codecTimer()
+	UInt16 before = unheard;
+	bool ok = resetController();
+	w32(HDA_INTCTL, 0);
+	unsolRead = unsolWrite;
+	immediate = asleep = false;
+	unanswered = ringTries = 0;
+	if (ok && (ok = setupRings())) {
+		checkRings();
+		ok = openCodecs() && !asleep;
+	}
+	waking = false;
+	if (ok) {
+		stuck = false;
+		endRest();
+		intctl = HDA_INTCTL_GIE | HDA_INTCTL_CIE;
+		w32(HDA_INTCTL, intctl);
+		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST | HDA_GCTL_UNSOL);
+		if (codecOpen)
+			LOG("the codec that was silent at the start answers now");
+		if ((ok = offer(pci->getProperty(kWasHere) || audioRuns())))
+			anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
+	}
+	if (ok)
+		return;
+	unheard |= before;	// whatever it was, silence again or no memory: the next look may do better
+	forget();
+	w32(HDA_INTCTL, 0);
+	asleep = true;
+}
+
+// as before the first codec was opened
+void AnathemaHDADevice::forget()
+{
+	for (int i = 0; i < ANA_HDA_ENGINES; i++)
+		if (engines[i])
+			dropEngine(i);
+	if (codecOpen)
+		azalia_codec_delete(&codec);
+	codecOpen = false;
+	hdmi.npins = 0;
+	bzero(nOut, sizeof(nOut));
+	nInputs = 0;
+	way = kAnaHDASpeakers;
+	bzero(connected, sizeof(connected));
+	lineIn = lineEmpty = lineUsed = lineMuted = split = false;
+	lineDacs = 0;
+	lineGone = 0;
+}
+
 void AnathemaHDADevice::tearDownInterrupt()
 {
 	if (regs)
@@ -494,6 +626,16 @@ void AnathemaHDADevice::tearDownInterrupt()
 		jackDelay->cancelTimeout();
 		getWorkLoop()->removeEventSource(jackDelay);
 		OSSafeReleaseNULL(jackDelay);
+	}
+	if (ringsDelay) {
+		ringsDelay->cancelTimeout();
+		getWorkLoop()->removeEventSource(ringsDelay);
+		OSSafeReleaseNULL(ringsDelay);
+	}
+	if (codecDelay) {
+		codecDelay->cancelTimeout();
+		getWorkLoop()->removeEventSource(codecDelay);
+		OSSafeReleaseNULL(codecDelay);
 	}
 	if (again) {
 		again->cancelTimeout();
@@ -534,6 +676,11 @@ bool AnathemaHDADevice::setUpInterrupt()
 	screenDelay = IOTimerEventSource::timerEventSource(this, screenTimer);
 	silentDelay = IOTimerEventSource::timerEventSource(this, silentTimer);
 	again = IOTimerEventSource::timerEventSource(this, againTimer);
+	ringsDelay = IOTimerEventSource::timerEventSource(this, ringsTimer);
+	codecDelay = IOTimerEventSource::timerEventSource(this, codecTimer);
+	if (!ringsDelay || getWorkLoop()->addEventSource(ringsDelay) != kIOReturnSuccess ||
+	    !codecDelay || getWorkLoop()->addEventSource(codecDelay) != kIOReturnSuccess)
+		return false;
 	if (!irq || !jackDelay || !screenDelay || !silentDelay || !again || getWorkLoop()->addEventSource(again) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(irq) != kIOReturnSuccess ||
 	    getWorkLoop()->addEventSource(jackDelay) != kIOReturnSuccess ||
@@ -555,9 +702,12 @@ bool AnathemaHDADevice::setUpInterrupt()
 bool AnathemaHDADevice::openCodec()
 {
 	UInt16 there = r16(HDA_STATESTS) & HDA_STATESTS_SDIWAKE;
+	const bool rings = !immediate;
 
-	LOG("controller %04x:%04x gcap %04x codecs %04x", pci->configRead16(kIOPCIConfigVendorID),
-	    pci->configRead16(kIOPCIConfigDeviceID), gcap, there);
+	unheard = there ? 0 : HDA_STATESTS_SDIWAKE;
+	if (!looks)
+		LOG("controller %04x:%04x gcap %04x codecs %04x", pci->configRead16(kIOPCIConfigVendorID),
+		    pci->configRead16(kIOPCIConfigDeviceID), gcap, there);
 	for (int a = 0; a < HDA_MAX_CODECS; a++) {
 		if (!(there & (1u << a)))
 			continue;
@@ -565,57 +715,88 @@ bool AnathemaHDADevice::openCodec()
 		codec.az = (struct azalia_t *)this;
 		codec.address = a;
 		codec.subid = pci->configRead32(kIOPCIConfigSubSystemVendorID);
+		unanswered = 0;
 		int err = azalia_codec_init(&codec);
 		if (!err && codec.codec_type == AZ_CODEC_TYPE_ANALOG && codec.dacs.ngroups > 0 && !azalia_mixer_default(&codec)) {
 			LOG("codec %d: %s (%08x, subsystem %08x)", a, codec.name ? codec.name : "unknown", codec.vid, codec.subid);
 			codecOpen = true;
 			return true;
 		}
-		LOG("codec %d (%08x) is not used: %s", a, codec.vid, err ? "it did not start" : "no analog output");
+		if (err && unanswered)
+			unheard |= 1u << a;
+		if (!looks)
+			LOG("codec %d (%08x) is not used: %s", a, codec.vid, err ? "it did not start" : "no analog output");
 		azalia_codec_delete(&codec);
+		if (rings && immediate)		// a silent one must not cost the next one, which may be the screens', the rings
+			immediate = !setupRings();
 	}
 	return false;
 }
 
-// Some Realtek codecs can have the external amplifier's power (EAPD) taken out of the pin verb's hands by bit 1 of
-// processing coefficient 7, in the vendor widget 0x20: azalia turns EAPD on, and the jack stays silent. Clear, the
-// verb controls it. Which bit it is, and for which codecs (ALC898, ALC1150, ALC1200, ALC1220 under both its ids), is
-// known from Linux only, sound/hda/codecs/realtek/realtek.c (alc_fill_eapd_coef); OpenBSD does not touch it. That fact
-// is all that was taken: this code is ours. Wanted after every reset of the codec.
+// Some Realtek codecs can have the external amplifier's power (EAPD) taken out of the pin verb's hands by a bit of a
+// processing coefficient, in the vendor widget 0x20: azalia turns EAPD on, and speakers and jack stay silent. Clear, the
+// verb controls it. Bit 1 of coefficient 7 of the ALC898, ALC1150, ALC1200, ALC1220 (under both its ids) is known from
+// Linux only, sound/hda/codecs/realtek/realtek.c (alc_fill_eapd_coef); OpenBSD does not touch it. That fact is all that
+// was taken: this code is ours. Bit 15 of coefficient 4 of the ALC269VC comes from the description of our simulated one;
+// what older revisions under the same id keep there is not known, they are left alone. Wanted after every reset.
 void AnathemaHDADevice::eapdToVerb()
 {
-	static const uint32_t known[] = { 0x10ec0899, 0x10ec0900, 0x10ec0b00, 0x10ec1168, 0x10ec1220 };
+	static const struct { uint32_t vid, index, taken; } known[] = {
+		{ 0x10ec0269, 4, 0x8000 }, { 0x10ec0899, 7, 2 }, { 0x10ec0900, 7, 2 }, { 0x10ec0b00, 7, 2 },
+		{ 0x10ec1168, 7, 2 }, { 0x10ec1220, 7, 2 }
+	};
 	const nid_t vendor = 0x20;
-	const uint32_t index = 7, taken = 0x0002;
-	uint32_t v = 0;
-	bool ours = false;
 
-	for (uint32_t id : known)
-		ours |= codec.vid == id;
-	if (!ours || azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, index, nullptr) ||
-	    azalia_comresp(&codec, vendor, CORB_GET_PROCESSING_COEFFICIENT, 0, &v) || !(v & taken))
+	for (auto &k : known) {
+		if (codec.vid != k.vid)
+			continue;
+		uint32_t rev = 0;
+		if (k.vid == 0x10ec0269 && (azalia_comresp(&codec, CORB_NID_ROOT, CORB_GET_PARAMETER, COP_REVISION_ID, &rev) ||
+		    COP_RID_REVISION(rev) != 2))
+			return;
+		// written from what was read, so only from an answer that came twice, and looked at again afterwards.
+		// The index moves on with every access
+		uint32_t last = ~0u, v = 0;
+		bool told = false;
+		for (int i = 0; i < 8; i++, last = v) {
+			if (azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, k.index, nullptr) ||
+			    azalia_comresp(&codec, vendor, CORB_GET_PROCESSING_COEFFICIENT, 0, &v))
+				return;
+			if (v > 0xffff || v != last)
+				continue;
+			if (!(v & k.taken))
+				return;
+			azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, k.index, nullptr);
+			azalia_comresp(&codec, vendor, CORB_SET_PROCESSING_COEFFICIENT, v & ~k.taken, nullptr);
+			if (!told)
+				LOG("coefficient %u was %04x: EAPD given back to the pins", k.index, v);
+			told = true;
+			v = ~0u;
+		}
 		return;
-	// the index moves on with every access
-	azalia_comresp(&codec, vendor, CORB_SET_COEFFICIENT_INDEX, index, nullptr);
-	azalia_comresp(&codec, vendor, CORB_SET_PROCESSING_COEFFICIENT, v & 0xffff & ~taken, nullptr);
-	LOG("coefficient 7 was %04x: EAPD given back to the pins", v & 0xffff);
+	}
 }
 
-void AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
+// false: the codec did not answer
+bool AnathemaHDADevice::muteAmp(nid_t nid, bool output, int index, bool mute)
 {
 	uint32_t caps = output ? codec.w[nid].outamp_cap : codec.w[nid].inamp_cap;
 	static const uint32_t side[2][2] = { { CORB_GAGM_LEFT, CORB_AGM_LEFT }, { CORB_GAGM_RIGHT, CORB_AGM_RIGHT } };
+	bool ok = true;
 
 	if (!(codec.w[nid].widgetcap & (output ? COP_AWCAP_OUTAMP : COP_AWCAP_INAMP)) || !(caps & COP_AMPCAP_MUTE))
-		return;
+		return true;
 	for (int s = 0; s < WIDGET_CHANNELS(&codec.w[nid]); s++) {
 		uint32_t v = 0;
-		azalia_comresp(&codec, nid, CORB_GET_AMPLIFIER_GAIN_MUTE,
-			       (output ? CORB_GAGM_OUTPUT : CORB_GAGM_INPUT | index) | side[s][0], &v);
-		azalia_comresp(&codec, nid, CORB_SET_AMPLIFIER_GAIN_MUTE,
-			       (output ? CORB_AGM_OUTPUT : CORB_AGM_INPUT | (index << CORB_AGM_INDEX_SHIFT)) | side[s][1] |
-			       CORB_GAGM_GAIN(v) | (mute ? CORB_AGM_MUTE : 0), nullptr);
+		// its gain has to be known: written as 0 it would stay there
+		if (azalia_comresp(&codec, nid, CORB_GET_AMPLIFIER_GAIN_MUTE,
+				   (output ? CORB_GAGM_OUTPUT : CORB_GAGM_INPUT | index) | side[s][0], &v) ||
+		    azalia_comresp(&codec, nid, CORB_SET_AMPLIFIER_GAIN_MUTE,
+				   (output ? CORB_AGM_OUTPUT : CORB_AGM_INPUT | (index << CORB_AGM_INDEX_SHIFT)) | side[s][1] |
+				   CORB_GAGM_GAIN(v) | (mute ? CORB_AGM_MUTE : 0), nullptr))
+			ok = false;
 	}
+	return ok;
 }
 
 // sorts the jacks into what macOS is shown, and undoes what a mixer(1) user would have set up by hand
@@ -790,19 +971,33 @@ bool AnathemaHDADevice::canSplit()
 	return true;
 }
 
-void AnathemaHDADevice::setVolume(AnaHDAWay of, SInt32 v)
+// May macOS be told that a setting is done? Yes too if the codec sleeps or is being looked for: it gets what is kept here
+// when it comes back. No if it did not answer although it is there, or is given up.
+bool AnathemaHDADevice::settled(bool answered) const
 {
-	volumes[of] = v;
-	applyVolume();
+	return answered || (asleep && !over && (!lost || tries < kAgainTimes));
 }
 
-void AnathemaHDADevice::applyVolume()
+bool AnathemaHDADevice::setVolume(AnaHDAWay of, SInt32 v)
+{
+	SInt32 was = volumes[of];
+
+	volumes[of] = v;
+	if (settled(applyVolume()))
+		return true;
+	volumes[of] = was;	// what macOS goes on showing
+	applyVolume();
+	return false;
+}
+
+bool AnathemaHDADevice::applyVolume()
 {
 	SInt32 steps = COP_AMPCAP_NUMSTEPS(volCaps);
 	const convgroup_t *g = &codec.dacs.groups[0];
+	bool ok = true;
 
 	if (!steps)
-		return;
+		return true;
 	// azalia counts in 255ths, of which a whole number make one of the amplifier's steps
 	mixer_ctrl_t mc = {};
 	mc.type = AUDIO_MIXER_VALUE;
@@ -812,28 +1007,29 @@ void AnathemaHDADevice::applyVolume()
 	};
 	level(way);
 	if (!split)
-		azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
+		ok = !azalia_mixer_set(&codec, codec.playvols.master, MI_TARGET_PLAYVOL, &mc);
 	// the DACs of the surround jacks are not in azalia's group
 	for (int i = split ? 0 : 1; i < g->nconv; i++) {
 		if (split)
 			level(lineOwn() && (lineDacs & (1u << i)) ? kAnaHDALineOut : way);
-		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps)
-			azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc);
+		if (COP_AMPCAP_NUMSTEPS(codec.w[g->conv[i]].outamp_cap) == (uint32_t)steps &&
+		    azalia_mixer_set(&codec, g->conv[i], MI_TARGET_OUTAMP, &mc))
+			ok = false;
 	}
+	return ok;
 }
 
-void AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
+bool AnathemaHDADevice::setOutputPin(nid_t pin, bool on)
 {
 	const widget_t *w = &codec.w[pin];
 
-	if ((w->widgetcap & COP_AWCAP_OUTAMP) && (w->outamp_cap & COP_AMPCAP_MUTE)) {
-		muteAmp(pin, true, 0, !on);
-		return;
-	}
+	if ((w->widgetcap & COP_AWCAP_OUTAMP) && (w->outamp_cap & COP_AMPCAP_MUTE))
+		return muteAmp(pin, true, 0, !on);
 	uint32_t v = 0;
-	azalia_comresp(&codec, pin, CORB_GET_PIN_WIDGET_CONTROL, 0, &v);
+	if (azalia_comresp(&codec, pin, CORB_GET_PIN_WIDGET_CONTROL, 0, &v))
+		return false;
 	v = on ? v | CORB_PWC_OUTPUT : v & ~CORB_PWC_OUTPUT;
-	azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
+	return !azalia_comresp(&codec, pin, CORB_SET_PIN_WIDGET_CONTROL, v & 0xff, nullptr);
 }
 
 // Does the line out play its own sound? A jack that has never said "empty" may have had speakers in it since the start:
@@ -867,22 +1063,23 @@ bool AnathemaHDADevice::sounds(AnaHDAWay w) const
 	return (way == kAnaHDASpeakers && w == kAnaHDALineOut) || (way == kAnaHDALineOut && w == kAnaHDASpeakers && !lineEmpty);
 }
 
-void AnathemaHDADevice::applyOutput()
+bool AnathemaHDADevice::applyOutput()
 {
+	bool ok = true;
 	auto on = [&](int w) { return sounds((AnaHDAWay)w) && !(w == kAnaHDALineOut && lineOwn() ? lineMuted : muted); };
 
 	// the pins that go silent first
 	for (int pass = 0; pass < 2; pass++)
 		for (int w = 0; w < kAnaHDAWays; w++)
 			for (int i = 0; on(w) == !!pass && i < nOut[w]; i++)
-				setOutputPin(outPins[w][i], pass);
+				ok = setOutputPin(outPins[w][i], pass) && ok;
 	// a codec whose pins cannot mute does it at the DAC
 	bool changed = false;
 	if (split) {
 		const convgroup_t *g = &codec.dacs.groups[0];
 		for (int i = 0; i < g->nconv; i++)
 			if (codec.w[g->conv[i]].outamp_cap & COP_AMPCAP_MUTE) {
-				muteAmp(g->conv[i], true, 0, lineOwn() && (lineDacs & (1u << i)) ? lineMuted : muted);
+				ok = muteAmp(g->conv[i], true, 0, lineOwn() && (lineDacs & (1u << i)) ? lineMuted : muted) && ok;
 				changed = true;
 			}
 	} else {
@@ -890,19 +1087,26 @@ void AnathemaHDADevice::applyOutput()
 			nid_t nid = codec.playvols.slaves[k];
 			if ((codec.playvols.cur & (1 << k)) && codec.w[nid].type != COP_AWTYPE_PIN_COMPLEX &&
 			    (codec.w[nid].outamp_cap & COP_AMPCAP_MUTE)) {
-				muteAmp(nid, true, 0, muted);
+				ok = muteAmp(nid, true, 0, muted) && ok;
 				changed = true;
 			}
 		}
 	}
 	if (changed && (!muted || (lineOwn() && !lineMuted)))
-		applyVolume();	// azalia does not move an amplifier that is muted
+		ok = applyVolume() && ok;	// azalia does not move an amplifier that is muted
+	return ok;
 }
 
-void AnathemaHDADevice::setMute(bool line, bool m)
+bool AnathemaHDADevice::setMute(bool line, bool m)
 {
-	(line ? lineMuted : muted) = m;
+	bool &now = line ? lineMuted : muted, was = now;
+
+	now = m;
+	if (settled(applyOutput()))
+		return true;
+	now = was;
 	applyOutput();
+	return false;
 }
 
 bool AnathemaHDADevice::connectOutputs()
@@ -982,17 +1186,22 @@ void AnathemaHDADevice::closeInput(int i)
 	inputs[i].adc = 0;
 }
 
-void AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
+bool AnathemaHDADevice::setInput(int i, SInt32 gain, bool mute)
 {
 	nid_t adc = inputs[i].adc;
+	const Input was = inputs[i];
 
 	inputs[i].gain = IOMin(gain, (SInt32)COP_AMPCAP_NUMSTEPS(adcCaps));
 	inputs[i].muted = mute;
-	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))
-		return;
-	azalia_comresp(&codec, adc, CORB_SET_AMPLIFIER_GAIN_MUTE, CORB_AGM_INPUT | CORB_AGM_LEFT | CORB_AGM_RIGHT |
+	if (!adc || !(codec.w[adc].widgetcap & COP_AWCAP_INAMP))	// openInput() gives it to the ADC
+		return true;
+	if (settled(!azalia_comresp(&codec, adc, CORB_SET_AMPLIFIER_GAIN_MUTE, CORB_AGM_INPUT | CORB_AGM_LEFT | CORB_AGM_RIGHT |
 		       (inputs[i].gain & CORB_AGM_GAIN_MASK) |
-		       (mute && (adcCaps & COP_AMPCAP_MUTE) ? CORB_AGM_MUTE : 0), nullptr);
+		       (mute && (adcCaps & COP_AMPCAP_MUTE) ? CORB_AGM_MUTE : 0), nullptr)))
+		return true;
+	inputs[i].gain = was.gain;
+	inputs[i].muted = was.muted;
+	return false;
 }
 
 // --- jacks ----------------------------------------------------------------------
@@ -1122,7 +1331,7 @@ bool AnathemaHDADevice::hdmiCommand(void *to, UInt32 v, UInt32 *resp)
 // the display codec, on a controller of its own or beside the analog codec: the first with a pin for a screen
 void AnathemaHDADevice::openHDMI()
 {
-	UInt16 there = r16(HDA_STATESTS) & HDA_STATESTS_SDIWAKE;
+	UInt16 there = r16(HDA_STATESTS) & HDA_STATESTS_SDIWAKE & ~unheard;
 
 	for (int a = 0; a < HDA_MAX_CODECS && !hdmi.there(); a++)
 		if ((there & (1u << a)) && !(codecOpen && a == codec.address)) {
@@ -1291,9 +1500,6 @@ bool AnathemaHDADevice::publish(AnaHDAKind kind, int jack)
 	return true;
 }
 
-// on the controller, left by a driver that was unloaded for the next one
-static const char kWasHere[] = "AnathemaHDA was here";
-
 // the mainboard's sound of AMD's SB600 to SB950 (boards for AMD FX), 1002:4383: ATI's vendor number, but no graphics card
 static const UInt32 kSBx00 = 0x43831002;
 
@@ -1311,7 +1517,8 @@ void AnathemaHDADevice::setUpPCI()
 		case 0x14571022: case 0x14871022: case 0x157a1022: case 0x15e31022: case 0x780d1022: case kSBx00:
 			pci->configWrite8(0x44, (UInt8)(pci->configRead8(0x44) & ~0x07));
 			pci->configWrite8(0x42, (UInt8)((pci->configRead8(0x42) & 0xf8) | 0x02));
-			LOG("AMD controller: snooping %s", (pci->configRead8(0x42) & 0x07) == 0x02 ? "on" : "refused");
+			if (!looks)
+				LOG("AMD controller: snooping %s", (pci->configRead8(0x42) & 0x07) == 0x02 ? "on" : "refused");
 			break;
 		}
 	}
@@ -1319,6 +1526,8 @@ void AnathemaHDADevice::setUpPCI()
 
 bool AnathemaHDADevice::initHardware(IOService *provider)
 {
+	if (anxOff("hda"))
+		return false;
 	// the class match (0x0403) also hits GPU HDMI/DP audio functions (NVIDIA 10de, AMD/ATI 1002). None has been tried
 	// on a real card yet, so they are left alone; anahda_gpu=1 takes NVIDIA's, whose codec answers the standard verbs
 	IOPCIDevice *cand = OSDynamicCast(IOPCIDevice, provider);
@@ -1370,18 +1579,59 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		return false;
 	}
 	checkRings();
-	bool analog = openCodec();
-	if (analog) {
+	bool there = openCodecs();
+	if (!there && !missing()) {
+		LOG("no codec with an analog output or a pin for a screen");
+		return false;
+	}
+	if (!setUpInterrupt() || (there && !offer(pci->getProperty(kWasHere)))) {
+		LOG("no interrupt or no output engine");
+		deactivateAllAudioEngines();
+		tearDownInterrupt();
+		return false;
+	}
+	anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
+	if (missing()) {
+		LOG("a codec does not answer (STATESTS %04x): looked for again by itself", r16(HDA_STATESTS));
+		if (!there) {
+			w32(HDA_INTCTL, 0);
+			asleep = true;
+		}
+		codecDelay->setTimeoutMS(kAgainMs);
+	}
+	return true;
+}
+
+bool AnathemaHDADevice::openCodecs()
+{
+	if (openCodec()) {
 		eapdToVerb();
 		setUpRouting();
 		jacksChanged(true);
 		askForJackEvents();
 	}
 	openHDMI();
-	if (!analog && !hdmi.there()) {
-		LOG("no codec with an analog output or a pin for a screen");
+	return codecOpen || hdmi.there();
+}
+
+// Is macOS's sound server up? Drivers start long before it. Asked once, and only for a codec found late that has S/PDIF
+bool AnathemaHDADevice::audioRuns()
+{
+	if (!codecOpen || codec.dacs.ngroups < 2)
 		return false;
+	for (int pid = 1; pid < 100000; pid++) {
+		char name[32] = "";
+		proc_name(pid, name, sizeof(name));
+		if (!strcmp(name, "coreaudiod"))
+			return true;
 	}
+	return false;
+}
+
+// the engines of what was found. running: macOS's sound is up already
+bool AnathemaHDADevice::offer(bool running)
+{
+	bool analog = codecOpen, digital = analog && codec.dacs.ngroups > 1;
 
 	setDeviceName(analog ? "Built-in Audio" : "Screen Audio");
 	setDeviceShortName(analog ? "Built-in" : "Screen");
@@ -1393,18 +1643,13 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 	// With no choice of the user's, macOS plays through the first output it finds when it starts, but through the one that
 	// came last when they come while it runs. So after an unload the built-in output comes behind S/PDIF, or S/PDIF would
 	// have the sound and the line out be silent
-	bool irqs = setUpInterrupt(), again = pci->getProperty(kWasHere), digital = analog && codec.dacs.ngroups > 1;
-	if (irqs && digital && again)
+	if (digital && running)
 		publish(kAnaHDADigital, 0);
-	if (!irqs || (analog && !publish(kAnaHDAOutput, 0))) {
-		LOG("no interrupt or no output engine");
-		deactivateAllAudioEngines();
-		tearDownInterrupt();
+	if (analog && !publish(kAnaHDAOutput, 0))
 		return false;
-	}
 	for (int i = 0; i < nInputs; i++)
 		publish(kAnaHDAInput, i);
-	if (digital && !again)
+	if (digital && !running)
 		publish(kAnaHDADigital, 0);
 	LOG("ready: %d line outs or speakers, %d headphones, %d inputs%s", nOut[kAnaHDASpeakers] + nOut[kAnaHDALineOut], nOut[kAnaHDAHeadphones], nInputs,
 	    engines[kAnaHDADigital] ? ", S/PDIF" : "");
@@ -1412,7 +1657,8 @@ bool AnathemaHDADevice::initHardware(IOService *provider)
 		jackDelay->setTimeoutMS(kJackSettleMs);
 	if (hdmi.there())
 		screenDelay->setTimeoutMS(kJackSettleMs);
-	anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
+	if (immediate)
+		ringsDelay->setTimeoutMS(kRingsMs);
 	return true;
 }
 
@@ -1480,6 +1726,9 @@ bool AnathemaHDADevice::bringBack(int times)
 		w32(HDA_GCTL, r32(HDA_GCTL) | HDA_GCTL_CRST | HDA_GCTL_UNSOL);
 		anaPCIBackKeep(&back, pci, kIOPCIConfigBaseAddress0);
 		LOG("wake: codec %d set up again", codecOpen ? codec.address : hdmi.address);
+		ringTries = 0;
+		if (immediate)
+			ringsDelay->setTimeoutMS(kRingsMs);
 		if (split)	// the line out's plug may have moved
 			jackDelay->setTimeoutMS(kJackSettleMs);
 		if (hdmi.there())	// a graphics driver needs its time after a wake, and the output should not go meanwhile
@@ -1499,7 +1748,9 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 		jackDelay->cancelTimeout();
 		screenDelay->cancelTimeout();
 		silentDelay->cancelTimeout();
+		ringsDelay->cancelTimeout();
 		again->cancelTimeout();
+		codecDelay->cancelTimeout();
 		lost = false;
 		w32(HDA_INTCTL, 0);
 		endRest();	// macOS keeps its configuration space over the sleep
@@ -1509,6 +1760,12 @@ IOReturn AnathemaHDADevice::performPowerStateChange(IOAudioDevicePowerState from
 		asleep = true;	// a verb from now on would only time out, and leave us with immediate commands
 		return kIOReturnSuccess;
 	}
+	if (missing()) {	// it may have been the sleep that it needed
+		looks = 0;
+		codecDelay->setTimeoutMS(kAgainMs);
+	}
+	if (!codecOpen && !hdmi.there())
+		return kIOReturnSuccess;	// nothing to bring back
 	if (!bringBack(3)) {
 		LOG("wake: the codec did not come back (GCTL %08x, STATESTS %04x)", r32(HDA_GCTL), r16(HDA_STATESTS));
 		lookAgain();
@@ -1973,24 +2230,19 @@ IOReturn AnathemaHDAEngine::volumeChanged(OSObject *target, IOAudioControl *, SI
 {
 	AnathemaHDAEngine *e = (AnathemaHDAEngine *)target;
 
-	if (e->input())
-		e->hda->setInput(e->jack, v, e->hda->inputs[e->jack].muted);
-	else
-		e->hda->setVolume(e->way(), v);
-	LOG("%s: volume %d", e->sourceName(), (int)v);
-	return kIOReturnSuccess;
+	bool ok = e->input() ? e->hda->setInput(e->jack, v, e->hda->inputs[e->jack].muted) : e->hda->setVolume(e->way(), v);
+	LOG("%s: volume %d%s", e->sourceName(), (int)v, ok ? "" : " refused, the codec does not answer");
+	return ok ? kIOReturnSuccess : kIOReturnNotResponding;	// then macOS keeps the old value
 }
 
 IOReturn AnathemaHDAEngine::muteChanged(OSObject *target, IOAudioControl *, SInt32, SInt32 v)
 {
 	AnathemaHDAEngine *e = (AnathemaHDAEngine *)target;
 
-	if (e->input())
-		e->hda->setInput(e->jack, e->hda->inputs[e->jack].gain, v != 0);
-	else
-		e->hda->setMute(e->kind == kAnaHDALine, v != 0);
-	LOG("%s: mute %d", e->sourceName(), (int)v);
-	return kIOReturnSuccess;
+	bool ok = e->input() ? e->hda->setInput(e->jack, e->hda->inputs[e->jack].gain, v != 0) :
+			       e->hda->setMute(e->kind == kAnaHDALine, v != 0);
+	LOG("%s: mute %d%s", e->sourceName(), (int)v, ok ? "" : " refused, the codec does not answer");
+	return ok ? kIOReturnSuccess : kIOReturnNotResponding;
 }
 
 void AnathemaHDAEngine::free()

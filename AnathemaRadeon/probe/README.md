@@ -33,7 +33,11 @@ drm-kmod's amdgpu (MIT). No firmware in the repo.
 ### Optional Navi 31 display status
 
 With `radeonprobe=dcn32`, successful BAR0 discovery on 1002:744c can
-also log five masks. Timing and blank use bits 0 through 3 for OTG and
+log the full 32-bit OTG and HUBP words for each pipe and the status
+and control words for each HPD block, followed by five masks. All
+come from the same 18 reads. No partial sample is logged on error.
+A block of zeros is inconclusive. A disabled pipe may still have
+nonzero control bits. Timing and blank use bits 0 through 3 for OTG and
 HUBP respectively. HPD enabled, sense and delayed use bits 0 through 4
 for the corresponding hot-plug blocks. The indices do not identify
 physical ports. An asserted sense bit alone cannot establish a usable

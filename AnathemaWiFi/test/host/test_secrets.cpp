@@ -16,6 +16,7 @@ typedef Rtw89Backend B;
 #endif
 #include <pthread.h>
 #include <sys/mman.h>
+#include <unistd.h>
 
 static B *drv;
 static unsigned ended;
@@ -137,8 +138,11 @@ static void element(int form)
 }
 #endif
 
-int main()
+int main(int, char **argv)
 {
+	/* Everything is bound before the start: at the first call of a function the loader saves the vector registers on the stack,
+	 * with what a memcpy left in them. A kext has no such loader, and its key code uses no such registers */
+	if (!getenv("LD_BIND_NOW") && !setenv("LD_BIND_NOW", "1", 1)) execv("/proc/self/exe", argv);
 	static Quits host;
 	kitQuiet = !getenv("LOUD");
 	for (int i = 0; i < 32; i++) kPmk[i] = (uint8_t)(0x91 + 7 * i);

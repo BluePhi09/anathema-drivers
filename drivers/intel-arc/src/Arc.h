@@ -3,6 +3,8 @@
 #include <stdint.h>
 
 namespace arc {
+constexpr const char *bootSwitch = "anarcprobe";
+inline bool allowed(uint32_t bootArg) { return bootArg == 1; }
 enum class Family { unknown, dg2, meteor };
 inline Family identify(uint16_t vendor, uint16_t device, uint8_t baseClass) {
     if (vendor != 0x8086 || baseClass != 0x03) return Family::unknown;

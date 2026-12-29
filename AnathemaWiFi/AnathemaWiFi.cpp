@@ -28,10 +28,12 @@
 #include "src/wpa/wpa.h"
 #include "../shared/fw_file.h"
 #include "../shared/start_again.h"
+#include "../shared/pci_again.h"
 #include <sys/random.h>
 
 extern "C" {
 int anx_sysctl_register(const char *ssid, int anybody);
+extern int anx_ctl_wpa3;
 void anx_sysctl_unregister(void);
 int anx_ctl_status(char *buf, size_t len);
 int anx_ctl_scan_results(char *buf, size_t len);
@@ -73,6 +75,10 @@ public:
 	bool didTerminate(IOService *provider, IOOptionBits options, bool *defer) override {     // the card is gone: IOKit calls stop() only once nobody holds the device open any more
 		if (provider == pci && provider->isOpen(this)) provider->close(this);
 		return IOEthernetController::didTerminate(provider, options, defer);
+	}
+	void detach(IOService *provider) override {     // unloaded by hand: the next load must find the card (shared/pci_again.h)
+		IOEthernetController::detach(provider);
+		anaPCIAgain(this, provider);
 	}
 	void free() override;
 	bool createWorkLoop() override;
@@ -863,7 +869,7 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	memcpy(joinParams.ssid, ssid, n);
 	joinParams.ssidLen = (uint8_t)n;
 	if (psk && psk[0]) {
-		joinParams.security = kWiFiSecWPA2PSK;
+		joinParams.security = anx_ctl_wpa3 ? kWiFiSecWPA3SAE : kWiFiSecWPA2PSK;
 		strlcpy(joinParams.passphrase, psk, sizeof joinParams.passphrase);
 	} else {
 		joinParams.security = kWiFiSecOpen;
@@ -871,7 +877,8 @@ IOReturn AnathemaWiFi::applyJoin(const char *ssid, const char *psk)
 	setupExtSup();
 	haveJoin = true;
 	joinAttempts = 0;
-	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" : "WPA2-PSK");
+	LOG("will join a network (%s, sysctl)", joinParams.security == kWiFiSecOpen ? "open" :
+	    joinParams.security == kWiFiSecWPA3SAE ? "WPA3" : "WPA2-PSK");
 	/* join now; if the backend is busy, the join timer retries */
 	joining = true;
 	clock_get_uptime(&joinStarted);

@@ -127,7 +127,8 @@ OS layer has almost nothing per family. What it has (`src/nvos/family.c`, `regs.
   collection and are read from `/private/var/db/nvclean/` before `rm_init_adapter` (on the start-up thread, never
   inside RM's call, which holds RM's locks deep in a 16 KiB stack).
 - **How GSP boots** is RM's business, but differs: Turing, Ampere and Ada go through booter and FWSEC
-  (`kgspBootstrap_TU102`); Blackwell through the FSP chain of trust (`kgspBootstrap_GH100`: RM waits for FSP's own
+  (`kgspBootstrap_TU102`); Ada has booter programs of its own and first runs a memory scrubber on SEC2 if the VBIOS
+  has not done it (`kgspExecuteScrubberIfNeeded_AD102`). They are arrays in RM's source, so in the kext, not files; Blackwell through the FSP chain of trust (`kgspBootstrap_GH100`: RM waits for FSP's own
   secure boot, sends it the boot commands, FSP starts GSP-FMC, which is compiled into RM, and that starts GSP-RM).
 - **Display.** nvkms takes NVCA7D (display 5.x, `nvEvoCA`) on GB20x and C57D (`nvEvoC5`) on Turing. The build embeds
   every shader set, `gb20x` included.

@@ -29,6 +29,7 @@
 enum { MT_HDR_FORMAT_802_3, MT_HDR_FORMAT_CMD, MT_HDR_FORMAT_802_11 };
 enum { MT_TX_TYPE_CT, MT_TX_TYPE_SF, MT_TX_TYPE_CMD, MT_TX_TYPE_FW };
 #define MT_LMAC_AC01			0x01	/* best effort */
+#define MT_LMAC_AC03			0x03	/* voice */
 #define MT_LMAC_ALTX0			0x10	/* management */
 #define MT_TX_MCU_PORT_RX_Q0		0x20
 #define MT_TX_PORT_IDX_MCU		1
@@ -534,6 +535,7 @@ struct mt76_sta_rec_sec {
 	struct mt76_sec_key key[2];
 } MT_PACKED;
 #define MCU_CIPHER_AES_CCMP		5
+#define MCU_CIPHER_BIP_CMAC_128		10
 /* the WTBL part of a station record: a nested request with its own TLVs */
 #define WTBL_RESET_AND_SET		1
 #define WTBL_GENERIC			0

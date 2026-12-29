@@ -23,6 +23,11 @@
 // on the PCI device of an Intel GPU whose engine runs (AnathemaHSW): an accelerator with display pipes may be tried there
 #define kAnaIntelKey "AnathemaIntelGPU"
 
+// VMware's display, and the boot argument that turns its 3D on (AnathemaFB/svga3d.cpp: only 1 does)
+#define kAnaVMwarePCI 0x040515adu
+#define kAnaVMwareArg "ansvga3d"
+static inline bool anaVMware3D(uint32_t pciID, bool hasArg, uint32_t value) { return pciID == kAnaVMwarePCI && hasArg && value == 1; }
+
 enum AnaMetalWay {
 	kAnaMetalDefault,  // no anametal, the device has a 3D side: on
 	kAnaMetalArg,      // anametal other than 0 on a device that can take it: on

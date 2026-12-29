@@ -117,6 +117,26 @@ static inline plug_rect plug_fit(unsigned sw, unsigned sh, unsigned mw, unsigned
     return r;
 }
 
+/* The size and rate somebody chose for a monitor, told by its EDID's sum: when it is back after another one it gets them again. The one not used for longest makes room. */
+enum { PLUG_CHOICES = 8 };
+typedef struct { unsigned sum, w, h, mhz, used; } plug_choice;
+static inline const plug_choice *plug_recall(plug_choice *c, unsigned sum, unsigned *clock)
+{
+    int i;
+    for (i = 0; sum && i < PLUG_CHOICES; i++) if (c[i].sum == sum) { c[i].used = ++*clock; return &c[i]; }
+    return (const plug_choice *)0;
+}
+static inline void plug_remember(plug_choice *c, unsigned sum, unsigned w, unsigned h, unsigned mhz, unsigned *clock)
+{
+    int i, to = 0;
+    if (!sum) return;
+    for (i = 0; i < PLUG_CHOICES; i++) {
+        if (c[i].sum == sum) { to = i; break; }
+        if (c[i].used < c[to].used) to = i;
+    }
+    c[to].sum = sum; c[to].w = w; c[to].h = h; c[to].mhz = mhz; c[to].used = ++*clock;
+}
+
 /* A mode fits a surface of at most cap bytes: bytes per row, or 0. */
 static inline unsigned plug_pitch(unsigned width, unsigned height, unsigned align, unsigned long long cap)
 {

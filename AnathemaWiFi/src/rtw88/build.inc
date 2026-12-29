@@ -17,7 +17,7 @@ GF="$RF -std=gnu11 -fno-strict-aliasing -Wframe-larger-than=2048 -Wno-unused-var
 F="-I$SRC/rtw89/include $GF -include $SRC/rtw88/rtw88_names.h"
 cc1 $SRC/rtw89/rtw89_lnx.c s_rtw89_lnx; cc1 $SRC/rtw88/rtw88_sta.c s_sta
 F="-I$SRC/rtw88/include -I$SRC/rtw89/include $GF -include $SRC/rtw88/rtw88_80211.h"
-for c in main mac80211 mac phy fw efuse regd sar coex ps rx tx sec bf util pci rtw8723x rtw8723d rtw8723d_table rtw8821c rtw8821c_table rtw8822b rtw8822b_table \
+for c in main mac80211 mac phy fw efuse regd sar coex ps rx tx sec bf util pci rtw8723x rtw8723b rtw8723b_table rtw8723d rtw8723d_table rtw8821c rtw8821c_table rtw8822b rtw8822b_table \
 	rtw8822c rtw8822c_table; do cc1 $SRC/rtw88/linux/$c.c s_$c; done
 cc1 $SRC/rtw88/rtw88_card.c s_card
 F="$F -DRTW88_EXTRA_C"; cc1 $SRC/rtw88/rtw88_mac.c s_mac80211_calls

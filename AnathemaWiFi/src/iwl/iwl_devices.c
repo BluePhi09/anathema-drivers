@@ -51,6 +51,21 @@ static const struct iwl_pci_dev iwl_pci_devs[] = {
 	{ 0x31dc, IWL_GEN1, 1, IWL_LTR_DELAY_NONE,   0, 0, 46, 670, 0 },
 	{ 0x9df0, IWL_GEN1, 1, IWL_LTR_DELAY_NONE,   0, 0, 46, 650, 0 },
 	{ 0xa370, IWL_GEN1, 1, IWL_LTR_DELAY_NONE,   0, 0, 46, 650, 0 },
+	/* the 8000 family (OpenBSD if_iwm.c iwm_attach): the 8265 and 8260 cards */
+	{ 0x24fd, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	{ 0x24f3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	{ 0x24f4, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	/* the AC 4165, sold with the 8260's silicon (ids: OpenBSD and NetBSD pcidevs; if_iwm.c doesn't list them) */
+	{ 0x24f5, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	{ 0x24f6, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 36, 0, IWL_DEV_8000 },
+	/* the 7000 family (OpenBSD if_iwm.c iwm_attach): 7260, 3160, 7265; the last file made for all three is version 17
+	 * (the 7265D among the 095a and 095b takes 29: iwl_fw_file_name) */
+	{ 0x08b1, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x08b2, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x08b3, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x08b4, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x095a, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
+	{ 0x095b, IWL_GEN1, 0, IWL_LTR_DELAY_NONE,   0, 0, 17, 0, IWL_DEV_7000 },
 };
 
 const struct iwl_pci_dev *iwl_pci_lookup(uint16_t device)
@@ -79,6 +94,14 @@ static size_t fwname_pre(const struct iwl_pci_dev *d, uint32_t hw_rev, uint32_t 
 	if (!d || !buf || len < 48)
 		return 0;
 	step[0] = (char)('a' + IWL_HW_REV_STEP(hw_rev));
+	/* no radio id register: the card says what it is by its PCI id. (The 8260's firmware is for step C only, which
+	 * the backend checks on the device: CSR_HW_REV alone does not say) */
+	if (d->flags & IWL_DEV_8000)
+		return put(buf, len, 0, d->device == 0x24fd ? "iwlwifi-8265" : "iwlwifi-8000C");
+	if (iwl_is_7265d(d->device, hw_rev))
+		return put(buf, len, 0, "iwlwifi-7265D");
+	if (d->flags & IWL_DEV_7000)
+		return put(buf, len, 0, d->device >= 0x095a ? "iwlwifi-7265" : d->device >= 0x08b3 ? "iwlwifi-3160" : "iwlwifi-7260");
 	if (d->gen == IWL_GEN1) {
 		/* one file per MAC, whatever its step; iwlwifi refuses steps other than B and C, and these firmware files
 		 * are for the JF radio only */
@@ -175,11 +198,13 @@ const char *iwl_fw_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uint3
 {
 	char api[4];
 	size_t o = fwname_pre(d, hw_rev, hw_rf_id, buf, len);
+	unsigned v;
 
 	if (!o)
 		return NULL;
-	api[0] = (char)('0' + d->ucode_api / 10 % 10);
-	api[1] = (char)('0' + d->ucode_api % 10);
+	v = iwl_is_7265d(d->device, hw_rev) ? 29 : d->ucode_api;
+	api[0] = (char)('0' + v / 10 % 10);
+	api[1] = (char)('0' + v % 10);
 	api[2] = 0;
 	o = put(buf, len, o, "-");
 	o = put(buf, len, o, api);
@@ -201,10 +226,22 @@ const char *iwl_pnvm_file_name(const struct iwl_pci_dev *d, uint32_t hw_rev, uin
 
 /* the part of pcie/drv.c's dev-info table for these devices; Linux takes the last matching row, so the more
  * specific rows are tested first here */
-const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rf_id)
+const char *iwl_dev_name(uint16_t device, uint16_t subdevice, uint32_t hw_rev, uint32_t hw_rf_id)
 {
 	uint32_t rf = IWL_HW_RFID_TYPE(hw_rf_id);
 
+	if (device == 0x24fd)
+		return "Intel Wireless-AC 8265";
+	if (device == 0x24f3 || device == 0x24f4)
+		return "Intel Wireless-AC 8260";
+	if (device == 0x24f5 || device == 0x24f6)
+		return "Intel Wireless-AC 4165";
+	if (device == 0x08b1 || device == 0x08b2)
+		return "Intel Wireless-AC 7260";
+	if (device == 0x08b3 || device == 0x08b4)
+		return "Intel Wireless-AC 3160";
+	if (device == 0x095a || device == 0x095b)
+		return iwl_is_7265d(device, hw_rev) ? "Intel Wireless-AC 7265D" : "Intel Wireless-AC 7265";
 	if (device == 0x2723 && subdevice == 0x1653)
 		return "Killer Wi-Fi 6 AX1650w";
 	if (device == 0x2723 && subdevice == 0x1654)

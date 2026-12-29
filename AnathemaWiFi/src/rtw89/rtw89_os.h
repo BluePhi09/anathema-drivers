@@ -707,6 +707,7 @@ void rtw_os_lock(void); void rtw_os_unlock(void);
 void rtw_os_log(const char *f, ...) __printf(1, 2);
 void *rtw_os_alloc(size_t n); void rtw_os_free(void *p, size_t n);
 u64 rtw_os_now_ns(void); u32 rtw_os_random(void);
+bool rtw_os_machine(u8 *out, size_t n);			/* up to 32 bytes that are always the same on this machine and name it to nobody */
 void rtw_os_delay_us(u32 us);				/* keeps the card lock */
 void rtw_os_sleep_us(u64 us);				/* gives it up meanwhile */
 int rtw_os_wait(void *chan, u64 ns);			/* the same, until rtw_os_wake(chan); 0, or non-zero after ns */

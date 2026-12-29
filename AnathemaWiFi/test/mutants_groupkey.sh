@@ -2,6 +2,7 @@
 # mutants_groupkey.sh: each rule about a new group key taken out once; test/host/test_groupkey must notice every time.
 # From run.sh: OBJS (the C objects), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/mt76/Mt76Backend.cpp; bad=0; n=0
@@ -11,7 +12,7 @@ try() {         # WHAT, the text, what it becomes
 	n=$((n + 1))
 	clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/mt76" "$t/test/host/test_groupkey.cpp" $OBJS -o "$t/m" ||
 	    { echo "does not build: $1"; bad=1; return; }
-	! ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > /dev/null 2>&1 || { echo "NOT caught: $1"; bad=1; }
+	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 300 "$t/m" || bad=1
 }
 try 'the numbers are not looked at' 'known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn)' 'known'
 try 'not looked at when the chip names no key' 'known && anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn)' 'known && (!keyId || anx_ccmp_replay_check(&rxGtk[gtkBeside ? keyId : idx], ctr, pn))'
@@ -47,7 +48,12 @@ try 'after a refused key the old one stays again' $'\t\tgtkSays = kGtkStrict;\n\
 try 'a new number goes on with the old numbers' $'if (!beside)\n\t\tfor (auto &g' $'if (false)\n\t\tfor (auto &g'
 try 'the last numbers of the old key are lost' $'if (!beside)\n\t\tfor (auto &g' $'if (true)\n\t\tfor (auto &g'
 try 'the new join remembers the chip'\''s words' $'\tgtkSays = kGtkSilent;\n\tgtkBeside = false;' $'\tgtkBeside = false;'
-try 'the last network'\''s keys count until the first of the new one' $'\tgtkBeside = false;\n\tgtkGiven = gtkOpen = 0;' 'gtkGiven = 0;'
-try 'the new join remembers the numbers' 'gtkGiven = gtkOpen = 0;' 'gtkOpen = 0;'
+try 'the last network'\''s keys count until the first of the new one' $'\tgtkBeside = false;\n\tgtkGiven = gtkOpen = gtkNew = 0;' 'gtkGiven = gtkNew = 0;'
+try 'the new join remembers the numbers' 'gtkGiven = gtkOpen = gtkNew = 0;' 'gtkOpen = gtkNew = 0;'
+low='bool low = gtkNew && keyId != gtkNew && pn <= gtkFrom;'
+try 'the new key'\''s start counts for its own number only' "$low" 'bool low = false;'
+try 'the start itself is above the start' "$low" "${low/<=/<}"
+try 'the old key'\''s frames wait for ever' $'\tif (fresh && keyId == gtkNew)\n\t\tgtkNew = 0;\n' ''
+try 'the start counts only once the chip has answered' $'\t\tgtkNew = idx; ' $'\t\tif (0) gtkNew = idx; '
 [ $bad = 0 ] && echo "mutants_groupkey: $n of $n caught"
 exit $bad

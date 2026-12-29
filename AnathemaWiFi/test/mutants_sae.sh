@@ -2,6 +2,7 @@
 # mutants_sae.sh: each check of WPA3-Personal taken out once; test_sae (sae.c, the curve) or test_sae_drv (wpa.c, the driver)
 # must notice every time. From run.sh: OBJS (the driver's C objects), INC (the forwarding headers). JOBS at a time
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
 C="src/crypto/sha2.c src/crypto/sha1.c src/crypto/hmac.c src/crypto/ec_p256_m31.c src/wpa/sae.c test/host/test_sae.c"
 S=src/wpa/sae.c; W=src/wpa/wpa.c; B=src/iwl/IwlBackend.cpp; E=src/crypto/ec_p256_m31.c; n=0
@@ -14,10 +15,7 @@ one() {         # N FILE WHAT FROM TO
 	*) nice -n 39 clang -w -O1 -g -fsanitize=address,undefined -c "$t/$W" -o "$d/$1.o" &&
 	   nice -n 39 clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_sae_drv.cpp" $(echo $OBJS | tr ' ' '\n' | grep -v '/wpa\.c\.o$') "$d/$1.o" -o "$d/$1.x" || { echo "does not compile: $3" > "$d/$1.bad"; return; } ;;
 	esac
-	ASAN_OPTIONS=detect_leaks=0 timeout ${LIMIT:-600} "$d/$1.x" > /dev/null 2>&1; r=$?
-	[ $r = 0 ] && echo "NOT caught: $3" > "$d/$1.bad"
-	# a slow computer isn't a test that noticed: only a mutant that waits for ever by design may end this way
-	case $r,$3 in 124,*'without end'*) ;; 124,*) echo "ran out of time, nothing shown: $3" > "$d/$1.bad" ;; esac
+	ASAN_OPTIONS=detect_leaks=0 judge "$3" "$d/$1.log" "${LIMIT:-300}" "$d/$1.x" > "$d/$1.said" || mv "$d/$1.said" "$d/$1.bad"
 	rm -rf "$d/$1" "$d/$1.x"
 }
 try() { n=$((n + 1)); while [ "$(jobs -rp | wc -l)" -ge "${JOBS:-6}" ]; do wait -n; done; one $n "$@" & }
@@ -33,7 +31,7 @@ try $S 'another group' ' || le16(f) != GROUP || !tail' ' || !tail'
 try $S 'rejected groups' '			return 0;
 		n -= 2u' '			;
 		n -= 2u'
-try $S 'tokens without end' 's->tokens >= ANX_SAE_TOKENS' '0'
+try $S 'tokens without end (hangs)' 's->tokens >= ANX_SAE_TOKENS' '0'
 try $S 'the first good try does not stay' 'good & (found ^ 1)' 'good'
 try $S 'the sign of y' 'x, seed[31] & 1)' 'x, 0)'
 try $S 'scalar 0 and 1 of our own' 'if (!scalar_good(s->scalar))' 'if (0)'
@@ -75,7 +73,7 @@ try $B 'without the other switch' 'saeCan = pmfCan && ' 'saeCan = '
 try $B 'without protected management frames' '!(p.flags & kJoinExternalSupplicant), wpa3);' '!(p.flags & kJoinExternalSupplicant), 0);'
 try $B 'where it is not offered' 'if (!anx_sae_offered(' 'if (0 && !anx_sae_offered('
 try $B 'our confirm is forgotten' 'if (saeGot && send) {' 'if (0) {'
-try $B 'commits without end' 'commits >= 3 + (int)sae.tokens' 'false'
+try $B 'commits without end (hangs)' 'commits >= 3 + (int)sae.tokens' 'false'
 try $B 'the exchange stays in memory' '		anxWipe(&sae, sizeof sae);
 		if (r && joinCancelled()) {' '		if (r && joinCancelled()) {'
 try $B 'the first frame counts' '		if (saeWanted && sub == 0xb0) {' '		if (saeWanted && sub == 0xb0 && !saeGot) {'

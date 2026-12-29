@@ -35,6 +35,8 @@ static void OSIncrementAtomic(volatile SInt32 *p) { ++*p; } static void OSDecrem
 static bool OSCompareAndSwap(UInt32 a, UInt32 b, volatile UInt32 *p) { return __sync_bool_compare_and_swap(p, a, b); }
 static void IOLogv(const char *, va_list) {}
 #include "../../src/rtw89/rtw89_xnu.cpp"
+/* no machine with a name here: rtw_os_machine() says so before it needs these */
+extern "C" { void SHA256Init(SHA2_CTX *) {} void SHA256Update(SHA2_CTX *, const void *, size_t) {} void SHA256Final(u_int8_t *, SHA2_CTX *) {} }
 extern "C" {
 bool anx_fw_get(const char *, const uint8_t **, size_t *) { return false; }
 int rtw_lnx_interrupt(int) { return 0; } void rtw_lnx_worker(int) {} void rtw_lnx_start(void) {} void rtw_lnx_stop(void) {}

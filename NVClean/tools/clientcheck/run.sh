@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # run.sh NVC_WORK [-v]: builds and runs pipecheck (pipecheck.cpp), copycheck (copycheck.cpp) and clientcheck (clientcheck.cpp). GPUCLIENT=file tests another gpuclient.cpp. SAN=1: with
-# the address and undefined-behaviour sanitizers, on larger stacks. FAMILY=turing or ampere: the model is such a card.
+# the address and undefined-behaviour sanitizers, on larger stacks. FAMILY=gb205, turing, ampere or ada: the model is such a card.
 # USERMEM=1: with BO_FROM_USER, as AnathemaHSW builds it
 set -euo pipefail
 T=$(cd "$(dirname "$0")" && pwd); W=$1; O=${OUT:-$W/out/clientcheck${SAN:+-san}}; mkdir -p "$O/inc/mach"
@@ -14,9 +14,13 @@ clang++ "${F[@]}" -std=gnu++17 -Wno-unused-private-field -Wno-keyword-macro -Wno
 	-c "$T/clientcheck.cpp" -o "$O/clientcheck.o"
 clang++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wno-format \
 	-Wno-unused-parameter -Wno-unused-function -I"$O/inc" -I"$T" -I"$T/../../../AnathemaAccel" "$T/pipecheck.cpp" -o "$O/pipecheck" -lpthread
+# four screens at work at once, under the thread checker: it ends with 66 when two threads touch something without a lock
+clang++ -std=gnu++17 -O1 -g -fsanitize=thread -Wall -Wno-format -Wno-unused-parameter -Wno-unused-function \
+	-I"$O/inc" -I"$T" -I"$T/../../../AnathemaAccel" "$T/pipecheck.cpp" -o "$O/pipecheck-threads" -lpthread
 clang++ -std=gnu++17 -O1 -g -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wno-format \
 	-Wno-unused-parameter -Wno-unused-function -I"$O/inc" -I"$T" "$T/copycheck.cpp" -o "$O/copycheck" -lpthread
 "$O/pipecheck"
+"$O/pipecheck-threads" threads
 "$O/copycheck"
 wait
 clang++ ${SAN:+-fsanitize=address,undefined} -o "$O/clientcheck" "$O"/{clientcheck,smoke,rm}.o $HAVE -lpthread

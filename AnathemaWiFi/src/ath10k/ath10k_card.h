@@ -8,6 +8,7 @@ void ath10k_format(char *to, size_t size, const char *f, va_list ap);
 /* ath10k_card.c */
 void ath10k_before_start(struct ieee80211_hw *hw);
 int ath10k_started(struct ieee80211_hw *hw);
+bool ath10k_protects(void);			/* the firmware seals and opens protected management frames */
 /* ath10k_mac.c */
 struct ath10k_mac_count { u32 refused, torn, amsdu, rx_sessions; };	/* frames thrown away, A-MSDUs that came incomplete, and whole */
 const struct ath10k_mac_count *ath10k_mac_counts(void);

@@ -1,6 +1,7 @@
 #!/bin/bash
 # efuse.sh: linux/efuse.c over the registers it uses (test_efuse.c), then each of its rules taken out once: the test must notice
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; E=src/rtw88/linux/efuse.c; bad=0; n=0
 build() {	# DIRECTORY of src and test
 	(cd "$1" && nice -n 39 clang -DRTW_HOST_MMIO -std=gnu11 -g -O1 -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function \
@@ -13,7 +14,7 @@ try() {		# WHAT, the text, what it becomes
 	grep -qF -- "$2" $E || { echo "rtw88 fuses: '$2' is not in $E"; bad=1; return; }
 	F=$2 T=$3 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' $E > "$d/$E"
 	n=$((n + 1)); build "$d" || { echo "does not build: $1"; bad=1; return; }
-	! ASAN_OPTIONS=detect_leaks=0 timeout 100 "$d/t" > /dev/null 2>&1 || { echo "NOT caught: $1"; bad=1; }
+	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$d/out" 100 "$d/t" || bad=1
 }
 try 'the flag goes back as it was read' '(~(BIT_EF_FLAG | BITS_EF_ADDR' '(~(BITS_EF_ADDR'
 try 'the bits between are made up' '*other = ctl & EFUSE_CTL_OTHER;' '*other = 0;'

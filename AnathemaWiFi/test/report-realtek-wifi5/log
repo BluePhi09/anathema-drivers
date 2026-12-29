@@ -5,3 +5,7 @@ AnathemaWiFi: scan: 4 networks, 2 of them on 5 GHz, strongest -40 dBm
 AnathemaWiFi: will join "Nachbar rtw88: Geheim" (WPA2-PSK, sysctl)
 rtw88: something about 52:54:00:88:21:ce here
 ath9k: no answer from the chip
+rtw88: calibration: the oscillator finished, 12 ms
+rtw88: calibration: the firmware did not answer, going on without, 50 ms
+AnathemaWiFi: cannot use this network: it asks for WPA3, this driver joins WPA2 and open networks with this card
+AnathemaWiFi: so far 6400 frames received, 100 not taken: 99 sent twice, 1 replayed, 0 unencrypted, 0 in pieces, 0 ahead of the keys
