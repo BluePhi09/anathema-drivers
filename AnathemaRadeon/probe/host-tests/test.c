@@ -96,7 +96,7 @@ static int aper(void *c, uint64_t pos, uint8_t *b, size_t len)
 	return 0;
 }
 
-struct display_fixture { unsigned reads, fail; };
+struct display_fixture { unsigned reads, fail; const uint32_t *data; };
 static uint32_t display_read(void *ctx, uint32_t reg)
 {
 	struct display_fixture *f = ctx;
@@ -110,12 +110,12 @@ static uint32_t display_read(void *ctx, uint32_t reg)
 	};
 	unsigned i = f->reads++;
 	assert(i < 18 && reg == 0x34c0 + offsets[i]);
-	return i == f->fail ? ~0u : values[i];
+	return i == f->fail ? ~0u : (f->data ? f->data : values)[i];
 }
 
 static void test_display(void)
 {
-	struct display_fixture f = {0,18};
+	struct display_fixture f = {0,18,NULL};
 	struct rp_mmio io = {.rd=display_read,.ctx=&f};
 	struct rp_result r = {.ip_version=3,.num_dies=1,.count=1};
 	r.block[0] = (struct rp_block){.hw_id=271,.major=3,.minor=2,.num_base=3,.base2=0x34c0};
@@ -126,7 +126,7 @@ static void test_display(void)
 	assert(rp_xtx_display(&io,size,0x1002,0x13c0,&r,&v)<0);
 	io.allow_index=1; assert(DISPLAY()<0); io.allow_index=0;
 	r.block[1]=r.block[0]; r.count=2; assert(DISPLAY()<0); r.count=1;
-	r.block[0].base2++; assert(DISPLAY()<0); r.block[0].base2--;
+	r.block[0].base2--; assert(DISPLAY()<0); r.block[0].base2++;
 	r.block[0].harvest=1; assert(DISPLAY()<0); r.block[0].harvest=0;
 	r.block[0].minor=1; assert(DISPLAY()<0); r.block[0].minor=2;
 	assert(!f.reads && !DISPLAY() && f.reads==18);
@@ -136,6 +136,29 @@ static void test_display(void)
 		v=(struct rp_display){1,1,1,1,1};
 		assert(DISPLAY()<0 && !v.timing && !v.blank && !v.enabled && !v.sense && !v.delayed);
 	}
+	// The mask is zero in both cases. Preserve nonzero, unrelated bits without rereading MMIO.
+	uint32_t words[18] = {0};
+	struct rp_dcn_snapshot snap, zero = {0};
+#define SNAP() rp_xtx_snapshot(&io,size,0x1002,0x744c,&r,&snap)
+	f=(struct display_fixture){0,18,words};
+	assert(!SNAP() && f.reads==18 && !memcmp(&snap,&zero,sizeof(snap)));
+	for (unsigned i=0;i<18;++i) words[i]=0x80000100u + (i<<8);
+	f.reads=0;
+	assert(!SNAP() && f.reads==18 && !memcmp(&snap.masks,&zero.masks,sizeof(snap.masks)));
+	for (unsigned i=0;i<4;++i)
+		assert(snap.otg[i]==words[2*i] && snap.hubp[i]==words[2*i+1]);
+	for (unsigned i=0;i<5;++i)
+		assert(snap.hpd_status[i]==words[8+2*i] && snap.hpd_control[i]==words[9+2*i]);
+	for (unsigned i=0;i<18;++i) {
+		memset(&snap,0xa5,sizeof(snap));
+		f.reads=0; f.fail=i;
+		assert(SNAP()==-5 && !memcmp(&snap,&zero,sizeof(snap)));
+	}
+	memset(&snap,0xa5,sizeof(snap));
+	f.reads=0; r.block[0].base2--;
+	assert(SNAP()==-22 && !f.reads && !memcmp(&snap,&zero,sizeof(snap)));
+	assert(rp_xtx_snapshot(&io,size,0x1002,0x744c,&r,NULL)==-22 && !f.reads);
+#undef SNAP
 #undef DISPLAY
 }
 
