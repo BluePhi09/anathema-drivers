@@ -251,3 +251,4 @@ bash test/unset.sh
 # both front ends match the same cards, each Intel one has a row
 python3 -I test/test_ids.py
 python3 -I test/test_names.py
+python3 -I ../AnxWiFi80211/test/test_build_objects.py

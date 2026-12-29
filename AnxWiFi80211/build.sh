@@ -5,7 +5,7 @@
 #   IWL_FW_DIR=dir with the Intel firmware files (default /usr/lib/firmware), or IWL_FW=one file: as
 #   ../AnathemaWiFi/build.sh; embedded in the local build only.
 #   WIFI7=1 embeds the BE200's and BE201's files too, as there; WIFI7000=1 the 7260 family's.
-#   NO_INTEL=1 builds without the Intel backend (mock only).
+#   NO_INTEL=1 omits Intel. Without optional backends the mock is all that remains.
 set -e
 cd "$(dirname "$0")"
 IMPL=.; INTEL=${ANX_INTEL_SRC:-../AnathemaWiFi}  # step 70 builds a copy of this directory, so it names the real one
@@ -32,13 +32,20 @@ if [ -z "${NO_INTEL:-}" ]; then
 	done; fi
 	[ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW, or NO_INTEL=1)" >&2; exit 1; }
 	python3 -I $INTEL/src/iwl/fw_blob.py "$B/fw_blob.c" "${FWS[@]}"
+fi
+# All selected hardware backends need the station helpers, including the BSS parser under iwl/.
+if [ -z "${NO_INTEL:-}" ] || [ -n "${QWX_FW_DIR:-}${MT76_FW_DIR:-}${RTW89_FW_DIR:-}${RTW88_FW_DIR:-}" ]; then
 	for c in sha1 hmac aes ccmp key_wrap pkcs5_pbkdf2 cmac sha2 ec_p256_m31; do cc1 $INTEL/src/crypto/$c.c c_$c; done
 	cc1 $INTEL/src/wpa/wpa.c wpa
 	cc1 $INTEL/src/wpa/pmf.c pmf
 	cc1 $INTEL/src/wpa/sae.c sae
-	cc1 $INTEL/src/iwl/fw.c fw
-	cc1 $INTEL/src/iwl/iwl_devices.c devices
+	if [ -z "${NO_INTEL:-}" ]; then
+		cc1 $INTEL/src/iwl/fw.c fw
+		cc1 $INTEL/src/iwl/iwl_devices.c devices
+	fi
 	cc1 $INTEL/src/iwl/bss_params.c bssparams
+fi
+if [ -z "${NO_INTEL:-}" ]; then
 	cc1 $INTEL/src/iwl/gen3/pnvm.c pnvm
 	cc1 $INTEL/src/iwl/amrr.c amrr
 	cc1 $B/fw_blob.c fw_blob
