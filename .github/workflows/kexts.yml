@@ -10,6 +10,10 @@ on:
 permissions:
   contents: read
 
+# Only PRs to the paired development branch need the matching host's Metal sources and firmware list.
+env:
+  ANATHEMA_CI_REF: ${{ github.repository == 'destinal/anathema-drivers' && github.base_ref == 'agent/drivers-020' && 'agent/020-tree' || '' }}
+
 concurrency:
   group: kexts-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
@@ -22,7 +26,8 @@ jobs:
       - &main
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          repository: summythq/anathema
+          repository: ${{ env.ANATHEMA_CI_REF != '' && 'destinal/anathema' || 'summythq/anathema' }}
+          ref: ${{ env.ANATHEMA_CI_REF }}
           path: main
           persist-credentials: false
       - &here
@@ -30,6 +35,8 @@ jobs:
         with:
           path: main/tools/m27/kext
           persist-credentials: false
+      # The Metal source check uses git ls-files --recurse-submodules. Register this checkout without replacing it.
+      - run: git -C main submodule init -- tools/m27/kext
       - run: main/tools/ci/kext-host-tests.sh
       - name: Scripts parse
         working-directory: main/tools/m27/kext
