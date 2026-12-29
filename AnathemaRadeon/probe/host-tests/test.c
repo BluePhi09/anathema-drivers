@@ -96,6 +96,49 @@ static int aper(void *c, uint64_t pos, uint8_t *b, size_t len)
 	return 0;
 }
 
+struct display_fixture { unsigned reads, fail; };
+static uint32_t display_read(void *ctx, uint32_t reg)
+{
+	struct display_fixture *f = ctx;
+	static const uint32_t offsets[] = {
+		0x1b41,0x5f3,0x1bc1,0x6cf,0x1c41,0x7ab,0x1cc1,0x887,
+		0x1f14,0x1f16,0x1f1c,0x1f1e,0x1f24,0x1f26,0x1f2c,0x1f2e,0x1f34,0x1f36
+	};
+	static const uint32_t values[] = {
+		0x101,0,0x100,1,0,1,1,0,
+		0x12,0x10fa09c4,2,0,16,0,1,0,0,0x10000000
+	};
+	unsigned i = f->reads++;
+	assert(i < 18 && reg == 0x34c0 + offsets[i]);
+	return i == f->fail ? ~0u : values[i];
+}
+
+static void test_display(void)
+{
+	struct display_fixture f = {0,18};
+	struct rp_mmio io = {.rd=display_read,.ctx=&f};
+	struct rp_result r = {.ip_version=3,.num_dies=1,.count=1};
+	r.block[0] = (struct rp_block){.hw_id=271,.major=3,.minor=2,.num_base=3,.base2=0x34c0};
+	struct rp_display v;
+	const unsigned size = 0x34c0 + 0x1f37;
+#define DISPLAY() rp_xtx_display(&io,size,0x1002,0x744c,&r,&v)
+	assert(rp_xtx_display(&io,size-1,0x1002,0x744c,&r,&v)<0);
+	assert(rp_xtx_display(&io,size,0x1002,0x13c0,&r,&v)<0);
+	io.allow_index=1; assert(DISPLAY()<0); io.allow_index=0;
+	r.block[1]=r.block[0]; r.count=2; assert(DISPLAY()<0); r.count=1;
+	r.block[0].base2++; assert(DISPLAY()<0); r.block[0].base2--;
+	r.block[0].harvest=1; assert(DISPLAY()<0); r.block[0].harvest=0;
+	r.block[0].minor=1; assert(DISPLAY()<0); r.block[0].minor=2;
+	assert(!f.reads && !DISPLAY() && f.reads==18);
+	assert(v.timing==9 && v.blank==6 && v.enabled==17 && v.sense==3 && v.delayed==5);
+	for (unsigned i=0;i<18;++i) {
+		f.reads=0; f.fail=i;
+		v=(struct rp_display){1,1,1,1,1};
+		assert(DISPLAY()<0 && !v.timing && !v.blank && !v.enabled && !v.sense && !v.delayed);
+	}
+#undef DISPLAY
+}
+
 struct mp_fixture {
 	unsigned reads;
 	uint32_t values[4];
@@ -175,6 +218,7 @@ static void test_mp0(void)
 int main(void)
 {
 	test_mp0();
+	test_display();
 	struct rp_result r; char err[128];
 	int n = (int)(sizeof(krackan) / sizeof(krackan[0]));
 
@@ -185,6 +229,7 @@ int main(void)
 	assert(rp_version(&r, 11) == RP_IP_VERSION(11, 5, 2));
 	assert(rp_version(&r, 12) == RP_IP_VERSION(4, 0, 5));  // VCN: en/decode bits gone
 	assert(rp_version(&r, 271) == RP_IP_VERSION(3, 5, 0));
+	assert(!r.block[0].base2 && r.block[1].base2==0x2002);
 	assert(r.block[0].base0 == 0x1000 && r.block[11].variant == 1 && r.block[11].subrev == 2);
 	seen[0] = 0;
 	int fw = rp_firmware(&r, collect, NULL);
@@ -214,7 +259,7 @@ int main(void)
 
 	// 2. version 3 and 64-bit bases (version 4 flag): base truncated to 30 bits like amdgpu
 	build(krackan, n, 4, 1);
-	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0 && r.count == n && r.block[1].base0 == 0x2000);
+	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0 && r.count == n && r.block[1].base0 == 0x2000 && r.block[1].base2 == 0x2002);
 	build(krackan, n, 2, 0);  // pre-v3: no variant/subrev, nibble is harvest
 	assert(rp_parse_discovery(bin, sizeof(bin), &r, err, sizeof(err)) == 0 && r.block[11].variant == 0 && r.block[11].harvest == 2);
 

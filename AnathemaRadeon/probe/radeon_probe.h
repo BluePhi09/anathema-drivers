@@ -25,6 +25,7 @@ struct rp_block {
 	uint16_t hw_id;
 	uint8_t die, instance, major, minor, revision, variant, subrev, harvest, num_base;
 	uint32_t base0;   // first register base (dwords)
+	uint32_t base2;   // display segment when at least three bases are present
 };
 
 struct rp_result {
@@ -56,7 +57,11 @@ struct rp_mmio {
 	int allow_index;                                           // MM_INDEX/MM_DATA window, as amdgpu reads VRAM
 };
 // Optional, read-only 1002:744c snapshot after successful BAR0 discovery.
-// These are observations only. A nonzero counter does not establish progress.
+struct rp_display { uint32_t timing, blank, enabled, sense, delayed; };
+int rp_xtx_display(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
+                   const struct rp_result *r, struct rp_display *out);
+
+// A nonzero MP0 counter does not establish progress.
 struct rp_mp0 { uint32_t boot, counter; };
 int rp_xtx_mp0(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
                const struct rp_result *r, struct rp_mp0 *out);

@@ -30,6 +30,22 @@ data). Linux comparison on the same machine: `sudo linux-ref.sh` (do not commit 
 `amd/discovery.h` and `amd/soc15_hw_ip.h` are AMD's, unchanged (MIT); `hwnames.h` and `fwtable.h` carry names from
 drm-kmod's amdgpu (MIT). No firmware in the repo.
 
+### Optional Navi 31 display status
+
+With `radeonprobe=dcn32`, successful BAR0 discovery on 1002:744c can
+also log five masks. Timing and blank use bits 0 through 3 for OTG and
+HUBP respectively. HPD enabled, sense and delayed use bits 0 through 4
+for the corresponding hot-plug blocks. The indices do not identify
+physical ports. An asserted sense bit alone cannot establish a usable
+link or a running display. The reads are sequential and may span a change.
+
+This requires one die, discovery v3, one unharvested DMU 3.2.0 instance
+and its known segment 2. It rejects short mappings and all-ones reads.
+The snapshot never acknowledges interrupts, changes modes or writes
+registers. Default probe behavior is unchanged. Register definitions are
+from AMD's MIT DCN 3.2.0 [offsets](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_offset.h)
+and [masks](https://github.com/torvalds/linux/blob/v6.12/drivers/gpu/drm/amd/include/asic_reg/dcn/dcn_3_2_0_sh_mask.h).
+
 ### Optional Navi 31 firmware status
 
 With `radeonprobe=mp0`, a successful BAR0 discovery can also report
