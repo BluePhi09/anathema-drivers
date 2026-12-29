@@ -188,7 +188,16 @@ int main()
 		const RadeonOffer o = radeonDeskOffer(have, l);
 		CHECK(o.screens == ((have & 1) && !l) && o.gpu == (have == 3 && !l));
 	}
-	CHECK(radeonDeskAsked(0x1002, 0x1638, 1) && radeonDeskAsked(0x1002, 0x1638, 2) && !radeonDeskAsked(0x1002, 0x1638, 0) && !radeonDeskAsked(0x1002, 0x1637, 1));
+	// Barcelo shares the Cezanne display registers. It still needs its own panel test before taking the desktop.
+	const struct { uint16_t vendor, device; bool panel; } cases[] = {
+		{0x1002, 0x1638, true}, {0x1002, 0x15e7, false}, {0x1002, 0x1637, false}, {0x8086, 0x1638, false},
+	};
+	for (auto c : cases) {
+		CHECK(radeonPanelChip(c.vendor, c.device) == c.panel);
+		CHECK(radeonDeskDefault(c.vendor, c.device) == c.panel);
+		for (uint32_t apps = 0; apps <= 3; ++apps)
+			CHECK(radeonDeskAsked(c.vendor, c.device, apps) == (c.panel && (apps == 1 || apps == 2)));
+	}
 #endif
 
 	up(true);                                                   // the desktop, 60 frames, each read back from what the chip shows
