@@ -1014,8 +1014,6 @@ static void testGen9Installed()
 	sockets(2, 1, 0, 0);
 }
 
-// A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
-// is back soon after the card works again, however long that took.
 // WindowServer's marks: the pipe's frame waits for the drawing given to the card before it, and one that went to the screen too early
 // is shown again when the drawing is done
 struct Marks { AnaMarksSide side; };
@@ -1025,7 +1023,8 @@ static void testSvgaMarks()
 	IOPCIDevice pci;
 	vmw::Svga s;
 	std::vector<uint8_t> screen(4096 * 64);
-	s.lock = s.markLock = (IOLock *)&s;
+	IOLock ports = {}, marks = {};
+	s.lock = &ports; s.markLock = &marks;
 	s.vram = screen.data();
 	s.card.width = 64; s.card.height = 16; s.card.stride = 256; s.card.up = s.watching = true;
 	h.kind = kFBSvga; h.pci = &pci; h.svga = &s;
@@ -1048,6 +1047,10 @@ static void testSvgaMarks()
 	fa.md = &a; fa.sid = 7; fa.w = 64; fa.h = 16; fa.stride = 256; fa.format = 'BGRA';
 	fb = fa; fb.md = &b; fb.sid = 8;
 	CHECK(taken.busy(taken.card, 7, 0, true) == kIOReturnBadArgument);
+	// only surfaces the display has asked about (AnaBusyMarks.h): refused, WindowServer waits by itself
+	auto asked = [&](uint32_t sid) { uint64_t m = 0; return !vmw::svgaSurfaceBusy(&h, sid, &m) && !m; };
+	CHECK(taken.busy(taken.card, 7, 1, true) == kIOReturnNoResources);
+	CHECK(asked(7) && asked(8) && asked(9)); mark = 0;
 	CHECK(taken.busy(taken.card, 7, 1, true) == kIOReturnSuccess && vmw::svgaSurfaceBusy(&h, 7, &mark) && mark == 1);
 	CHECK(taken.busy(taken.card, 7, 2, true) == kIOReturnSuccess);           // the next frame's drawing doesn't hold this one
 	taken.busy(taken.card, 7, 1, false);
@@ -1079,11 +1082,14 @@ static void testSvgaMarks()
 	for (uint64_t i = 0; i < AnaBusyMarks::kN; i++) taken.busy(taken.card, 9, 100 + i, true);
 	CHECK(taken.busy(taken.card, 9, 999, true) == kIOReturnNoResources);
 	vmw::svgaServer(&h, &other);
-	CHECK(!s.lateFrame.md && taken.busy(taken.card, 9, 1, true) == kIOReturnSuccess && !held);
+	CHECK(!s.lateFrame.md && taken.busy(taken.card, 9, 1, true) == kIOReturnNoResources);       // another server: nothing shown yet
+	CHECK(asked(9) && taken.busy(taken.card, 9, 1, true) == kIOReturnSuccess && !held);
 	s.markService = nullptr;
 	free(s.band);                                                           // svgaFree does it in the kext
 }
 
+// A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
+// is back soon after the card works again, however long that took.
 static void testSvgaBusy()
 {
 	static uint32_t ring[65536 / 4];
