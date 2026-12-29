@@ -58,6 +58,13 @@ struct rp_mmio {
 };
 // Optional, read-only 1002:744c snapshot after successful BAR0 discovery.
 struct rp_display { uint32_t timing, blank, enabled, sense, delayed; };
+// Raw words and masks from one pass. Preserve the original five-word caller ABI.
+struct rp_dcn_snapshot {
+	struct rp_display masks;
+	uint32_t otg[4], hubp[4], hpd_status[5], hpd_control[5];
+};
+int rp_xtx_snapshot(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
+                    const struct rp_result *r, struct rp_dcn_snapshot *out);
 int rp_xtx_display(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
                    const struct rp_result *r, struct rp_display *out);
 
