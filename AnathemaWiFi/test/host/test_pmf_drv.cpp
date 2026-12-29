@@ -12,6 +12,7 @@
 #include "../../src/crypto/crypto.h"
 #include "../../src/crypto/cmac.h"
 #include "fake_card.h"
+#include "wait_limit.h"  /* WaitLimit additions under MIT */
 
 static int bad;
 static const char *card;
@@ -501,7 +502,9 @@ static void again(const FakeCard &c)
 	T(a.join() == kWiFiOK && nowMs() - t >= 1024 && nowMs() - t < 1500, "an access point that holds the old association: %llu ms", (unsigned long long)(nowMs() - t));
 	a.b->doDisconnect(3, true);
 	t = nowMs(); a.sent.clear(); a.refuse = 100; a.refuseIes = B({ 56, 5, 3, 0xff, 0xff, 0xff, 0xff });
+	WaitLimit refusal("repeated association refusal", 5000);
 	T(a.join() == kWiFiErrAuth && a.count(0x00) == 3 && nowMs() - t < 5000, "refused for ever: %u requests, %llu ms", a.count(0x00), (unsigned long long)(nowMs() - t));
+	refusal.finish();
 	t = nowMs(); a.sent.clear(); a.refuseIes = {};
 	T(a.join() == kWiFiErrAuth && a.count(0x00) == 1, "refused without a time: %u requests", a.count(0x00));
 	a.refuseIes = tie; a.sent.clear();

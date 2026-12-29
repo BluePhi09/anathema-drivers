@@ -161,6 +161,12 @@ static void attacks(int h2e)
 int main(void)
 {
 	static const uint8_t zero[sizeof(struct anx_sae)]; struct anx_sae s; uint8_t r[64]; int only;
+	/* Test cleanup before any fixture depends on it for initialization. */
+	struct anx_sae scratch;
+	memset(&scratch, 0xa5, sizeof scratch);
+	anx_sae_wipe(&scratch);
+	T(!memcmp(&scratch, zero, sizeof scratch), "scratch state was not cleared");
+	if (bad) return 1;
 	srand(1); vectors(); offers(); for (int h = 0; h < 2; h++) { exchange(h); attacks(h); }
 	T(anx_sae_start(&s, 0, J10_A, J10_B, NAME, 6, "", 0) && anx_sae_start(&s, 0, J10_A, J10_B, NAME, 0, "x", 1), "nothing as a password or name");
 	/* random numbers that cannot be used */
