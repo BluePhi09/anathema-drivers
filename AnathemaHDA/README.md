@@ -53,8 +53,11 @@ Test in QEMU with `-audiodev wav,id=a0,path=out.wav -device intel-hda -device hd
 QEMU and its model of the Realtek ALC1220 (`-device intel-hda,id=hda,device-id=0x06c8 -device
 hda-alc1220,bus=hda.0,audiodev=a0`), which is silent unless the path is really set up.
 
-`test/laptops.sh` runs the driver itself on the codecs of 67 laptops and small PCs (ALC255, 256, 257, 269, 294; `test/laptops.txt`) and two
-desktops: speakers, headphones in and out, volume, mute, microphones, a sleep. It proves what the driver asks of the
-codec, not that a given laptop is heard; the amplifiers some laptops have beside the codec (I2C, SPI) are not in it.
+`test/laptops.sh` runs the driver itself against 71 machine profiles in `test/laptops.txt`, including four desktops.
+The tests cover speakers, headphones in and out, volume, mute, microphones and sleep.
+The two ASUS ALC1220 cases share the analog wiring. Only `10438724` has S/PDIF. To replay the TUF GAMING X870-PLUS WIFI,
+run `test/laptops.sh 1043886d`. These tests check what the driver tells the codec. Hearing the result needs a physical
+machine, especially on laptops with additional I2C or SPI amplifiers.
+
 `test/laptops.sh lineout` (`test/lineout.h`) has the rules for a speaker beside a line out, on the codec of a Dell OptiPlex
 3040 and on every way its three outputs can reach its two DACs.
