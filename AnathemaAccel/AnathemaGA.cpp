@@ -409,8 +409,9 @@ static uintptr_t startOn(void *self, uintptr_t provider)
 	}
 	const bool intel = (pciID & 0xffff) == 0x8086;
 	if (intel && !(pci->getProperty(kAnaIntelKey) && intelWithOurScreen(pci, 10000))) return false;
-	// a Radeon whose programs may use it (radeonapps=1), on a panel AnathemaFB shows; any other one stays as it was
-	const bool radeon = (pciID & 0xffff) == 0x1002 && pci->getProperty(kRadeonGPUKey) && intelWithOurScreen(pci, 10000);
+	// a Radeon whose programs may use it (radeonapps=1): on a chip whose panel AnathemaFB can show only with that picture, on any other without pipes
+	const bool radeonPanel = radeonPanelChip(pciID & 0xffff, pciID >> 16);
+	const bool radeon = (pciID & 0xffff) == 0x1002 && pci->getProperty(kRadeonGPUKey) && (!radeonPanel || intelWithOurScreen(pci, 10000));
 	const bool path = virtio || nouveau;
 	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0, ansvga3d = 0;
 	// VMware's display: Metal for programs with ansvga3d=1, and the pipes AnathemaFB implements for it (svgaFlipShow); else no accelerator, as before
@@ -437,7 +438,7 @@ static uintptr_t startOn(void *self, uintptr_t provider)
 	st.metal = metal;
 	// virtio-gpu, Intel, and a card whose driver asks for it (kAnaPipesKey, NVClean): per metal_policy.h (anaiop=0 off); an
 	// AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio || intel || radeon || vmware || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	st.pipes = anaPipesOn(metal, virtio || intel || (radeon && radeonPanel) || vmware || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",

@@ -27,7 +27,7 @@
 			<key>IOMatchCategory</key>
 			<string>AnathemaRadeon</string>
 			<key>IOPCIMatch</key>
-			<string>0x16381002</string>
+			<string>0x16381002 0x11141002</string>
 			<key>IOProbeScore</key>
 			<integer>-1000</integer>
 			<key>IOProviderClass</key>

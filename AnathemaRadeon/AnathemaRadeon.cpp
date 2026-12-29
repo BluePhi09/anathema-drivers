@@ -262,8 +262,14 @@ AnathemaRadeon::offerDesk()
 	IOPCIDevice *pci = device.pci;
 	RadeonScreens s = { 0, 0, 3, kRadeonScreensVersion };
 	const int have = xkpi_desk_state(&s.off, &s.room);
-	if (!radeonPanelChip(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID)))
+	if (!radeonPanelChip(pci->configRead16(kIOPCIConfigVendorID), pci->configRead16(kIOPCIConfigDeviceID))) {
+		if (have & 2) {		// the screen stays IONDRV's, programs get the 3D side (radeonapps=)
+			setProperty("AnathemaGPU3D", true);
+			pci->setProperty(kRadeonGPUKey, true);
+			pci->registerService();
+		}
 		return;
+	}
 	const bool late = pci->getProperty(kIntelDeskLate) != NULL;
 	const RadeonOffer offer = radeonDeskOffer(have, late);
 	OSData *d = offer.screens ? OSData::withBytes(&s, sizeof(s)) : NULL;

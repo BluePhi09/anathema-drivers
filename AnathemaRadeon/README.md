@@ -10,8 +10,9 @@ display core (DC/DCN stays off, the panel stays on the boot framebuffer). Nothin
 `radeon=<mode>`, but on the chips of `shared/radeon_desk.h` (today Cezanne, 1002:1638): there `radeon=sdma radeonapps=1` is the default
 together with AnathemaFB on the panel; `radeon=off` or `anfb=0` turns it off. Seen on one laptop's chip, in a virtual machine; macOS
 started straight on such a laptop is not tested. `anx_off=radeon` leaves the screen to macOS' own display driver, as before.
-`Info.plist` names those chips and no others, so macOS never offers this driver any other card. To try the stages below on another chip,
-add its id to `IOPCIMatch` in a kext of your own.
+`Info.plist` names those chips and the 860M, so macOS never offers this driver any other card. On the 860M nothing starts without
+`radeon=`; with `radeon=sdma radeonapps=1` programs get Metal (AnathemaAccel) while the screen stays on the boot framebuffer without display pipes.
+To try the stages below on another chip, add its id to `IOPCIMatch` in a kext of your own.
 
 | Mode | What it does | Status |
 |---|---|---|
@@ -118,7 +119,7 @@ The standalone Vulkan test above only checks the stages it runs.
 The [desktop test](https://github.com/destinal/anathema/blob/9a6a87ea8c69c104b7bc84593dc1ce4cbd04158f/PROGRESS.md#L86)
 used a real Cezanne GPU (`1002:1638`) passed through to a virtual machine, with the laptop's own panel.
 Bare metal and other panels still need testing. [Barcelo](xkpi_amdgpu.c) (`1002:15e7`) shares the GC9, DCN 2.1
-and SMU 12 entries with Cezanne. Only Cezanne is selected by [the PCI match](Info.plist) and
+and SMU 12 entries with Cezanne. [The PCI match](Info.plist) has Cezanne and the 860M, and only Cezanne is in
 [the panel and desktop defaults](../shared/radeon_desk.h). A chip table entry alone cannot enable the desktop.
 
 ## Sleep (`radeonsleep=<n>`, off by default)
