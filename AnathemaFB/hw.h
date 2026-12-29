@@ -122,6 +122,16 @@ bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
 bool svgaOwnWatch(FBHW *h, bool on);
 struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
 void svgaStats(FBHW *h, SvgaStats *st);
+struct AnaScanoutFrame;
+IOReturn svgaFlipShow(FBHW *h, AnaScanoutFrame *f);               // the display pipe's frame; on the way to the screen when it returns
+class IOService;
+void svgaMarksPublish(IOService *fb, FBHW *h);                     // with the 3D side: "AnathemaFBSurfaceBusy" (AnaBusyMarks.h)
+uint64_t svgaFrames(FBHW *h);                                      // frames of the display pipe that went to the screen
+uint64_t svgaFramesChanged(FBHW *h);                               // of these, the ones that changed something on it
+void svgaServer(FBHW *h, const void *task);                        // another WindowServer
+bool svgaSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
+IOMemoryDescriptor *svgaFlipMemory(FBHW *h);                       // not retained
+void svgaFlipPush(FBHW *h);                                        // the pipe has copied a frame into svgaFlipMemory's
 void svgaStop(FBHW *h);
 void svgaFree(FBHW *h);
 
@@ -156,7 +166,6 @@ void virtioSleep(FBHW *h);
 bool virtioWake(FBHW *h);
 void virtioFree(FBHW *h);
 
-struct AnaScanoutFrame;
 // hw_amd.cpp: the firmware's picture on an AMD laptop's panel, and the display pipe's frames there
 bool amdProbe(FBHW *h);
 bool amdStart(FBHW *h);

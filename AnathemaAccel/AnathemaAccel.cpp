@@ -37,6 +37,7 @@ bool AnathemaAccel::start(IOService *provider)
 // AnathemaGA.cpp
 bool anathemaDisplayPipesOn(IOService *pci);
 bool anathemaNouveauCard(IOService *pci, uint32_t waitMs);
+bool anathemaVMwareWithout3D(IOPCIDevice *pci);
 bool anathemaScanoutTiming(IOService *fb, AnaScanoutTiming *t);
 
 class AnathemaAGDC : public AppleGraphicsDeviceControl {
@@ -58,6 +59,8 @@ bool AnathemaAGDC::start(IOService *provider)
 		IOLog("anathema-agdc: NVIDIA card on %s is not AnathemaNouveau's: no AGDC from us\n", provider->getName());
 		return false;
 	}
+	// VMware's display without its 3D (ansvga3d=1) keeps what it had: neither this nor an accelerator
+	if (pci && anathemaVMwareWithout3D(pci)) return false;
 	bool ok = AppleGraphicsDeviceControl::start(provider);
 	IOLog("anathema-agdc: start on %s -> %d\n", provider->getName(), ok);
 	return ok;

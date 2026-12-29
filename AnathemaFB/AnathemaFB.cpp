@@ -115,7 +115,7 @@ class AnathemaFB : public IOFramebuffer {
 	// the HD 4600: the picture after a sleep is this driver's own mode set, with the 3D driver running or not (anhsw=0, a failed
 	// start). Not where the firmware's mode stays (VGA, eDP, no usable EDID), and not on the other Intel chips: none of them was tried
 	bool hd4600Wakes() { return hw.kind == kFBIntelHSW && intelDeskDefault(hw.deviceID) && intelSetsModes(&hw); }
-	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW || hw.kind == kFBAmd) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
+	bool metalOn() const { return (hw.kind == kFBVirtio || hw.kind == kFBIntelHSW || hw.kind == kFBAmd || hw.kind == kFBSvga) && hw.pci && hw.pci->getProperty("AnathemaMetal") == kOSBooleanTrue; }
 	uint32_t wsaa;                 // the last state accepted (kIOWSAA_*, with kIOWSAA_Transactional)
 	volatile uint32_t curLogN, curLogDone;
 	// virtio-gpu outputs 1..n-1: framebuffers this one (output 0) makes and attaches to the same PCI device, so
@@ -412,7 +412,7 @@ bool AnathemaFB::start(IOService *provider)
 	// virtio-gpu with 3D: the service Vulkan (Mesa's Venus) opens, under output 0
 	if (hw.kind == kFBVirtio && hw.head == 0) vg3dPublish(this, (VGPU *)hw.virt);
 	if (hw.kind == kFBVirtio && hw.head == 0) vgMarksPublish(this, (VGPU *)hw.virt);
-	if (hw.kind == kFBSvga) s3dPublish(this, &hw);             // VMware's 3D, with ansvga3d=1 only
+	if (hw.kind == kFBSvga) { s3dPublish(this, &hw); svgaMarksPublish(this, &hw); }             // VMware's 3D, with ansvga3d=1 only
 	if (hw.intel && intelSwitches(&hw) && getWorkLoop() && (darkTimer = IOTimerEventSource::timerEventSource(this, stillDark)) &&
 	    getWorkLoop()->addEventSource(darkTimer) != kIOReturnSuccess) OSSafeReleaseNULL(darkTimer);
 	if ((hw.kind == kFBIntelHSW || hasVblank()) && (flipLoop = IOWorkLoop::workLoop())) {
@@ -1235,6 +1235,7 @@ IOReturn AnathemaFB::newUserClient(task_t task, void *security, UInt32 type, IOU
 	const IOReturn rc = IOFramebuffer::newUserClient(task, security, type, client);
 	if (desk && rc == kIOReturnSuccess) { deskPid = proc_selfpid(); deskTask = task; intelMarksReset(&hw); intelFlipAsked(&hw, true); deskAt = nowNs(); }
 	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBVirtio) virtioServer(&hw, task);
+	if (rc == kIOReturnSuccess && type == kIOFBServerConnectType && hw.kind == kFBSvga) svgaServer(&hw, task);
 	return rc;
 }
 
@@ -1506,7 +1507,7 @@ const AnaScanoutOps AnathemaFB::intelOps = {
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
 };
 
-// The laptop Radeon: a frame show() declines is copied into ordinary pages (cached, so no device memory), and flush() shows them
+// The laptop Radeon and VMware's card: a frame show() declines is copied into ordinary pages (cached, so no device memory), and flush() shows them
 const AnaScanoutOps AnathemaFB::amdOps = {
 	kAnaScanoutMagic, kAnaScanoutVersion, sizeof(AnaScanoutOps), kAnaScanoutShowCopies,
 	opScanoutMemory, opShow, opDone, opRelease, opAnnounceMode, nullptr, opCopyBegin, opFlush, opHostVisible, nullptr,
@@ -1519,6 +1520,7 @@ IOReturn AnathemaFB::opFlush(IOService *s)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && fb->hw.kind == kFBAmd && fb->metalOn()) amdFlipPush(&fb->hw);
 	if (fb && fb->hw.kind == kFBIntelHSW) intelCopied(&fb->hw);
+	if (fb && fb->hw.kind == kFBSvga && fb->metalOn()) svgaFlipPush(&fb->hw);
 	if (!fb || fb->hw.kind != kFBVirtio) return kIOReturnSuccess;
 	return virtioFlush(&fb->hw) ? kIOReturnSuccess : kIOReturnError;
 }
@@ -1530,6 +1532,12 @@ IOReturn AnathemaFB::opShow(IOService *s, AnaScanoutFrame *f)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	if (fb && f && fb->hw.kind == kFBIntelHSW) return fb->metalOn() ? intelFlipShow(&fb->hw, f) : kIOReturnUnsupported;
 	if (fb && f && fb->hw.kind == kFBAmd) return fb->metalOn() ? amdFlipShow(&fb->hw, f) : kIOReturnUnsupported;
+	if (fb && f && fb->hw.kind == kFBSvga) {
+		const IOReturn rc = fb->metalOn() ? svgaFlipShow(&fb->hw, f) : kIOReturnUnsupported;
+		fb->setProperty("Anathema,PipeFrames", svgaFrames(&fb->hw), 64);
+		fb->setProperty("Anathema,PipeChanged", svgaFramesChanged(&fb->hw), 64);
+		return rc;
+	}
 	if (!fb || fb->hw.kind != kFBVirtio || !f) return kIOReturnUnsupported;
 	return virtioPipeShow(&fb->hw, f);
 }
@@ -1577,7 +1585,8 @@ IOReturn AnathemaFB::opScanoutMemory(IOService *s, IOMemoryDescriptor **out)
 	AnathemaFB *fb = OSDynamicCast(AnathemaFB, s);
 	IOMemoryDescriptor *md = !fb ? nullptr : fb->hw.kind == kFBVirtio ? virtioScanoutMemory(&fb->hw) :
 	                         fb->hw.kind == kFBIntelHSW && fb->metalOn() ? intelFlipMemory(&fb->hw) :
-	                         fb->hw.kind == kFBAmd && fb->metalOn() ? amdFlipMemory(&fb->hw) : nullptr;
+	                         fb->hw.kind == kFBAmd && fb->metalOn() ? amdFlipMemory(&fb->hw) :
+	                         fb->hw.kind == kFBSvga && fb->metalOn() ? svgaFlipMemory(&fb->hw) : nullptr;
 	if (!md || !out) return kIOReturnUnsupported;
 	md->retain();
 	*out = md;
@@ -1630,7 +1639,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	}
 	if (name->isEqualTo(kAnaScanoutGetOps)) {
 		if (!p1) return kIOReturnBadArgument;
-		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW ? &intelOps : hw.kind == kFBAmd ? &amdOps : &scanoutOps;
+		*(const AnaScanoutOps **)p1 = hw.kind == kFBIntelHSW ? &intelOps : hw.kind == kFBAmd || hw.kind == kFBSvga ? &amdOps : &scanoutOps;
 		if (p2) *(uint32_t *)p2 = kAnaScanoutVersion;
 		return kIOReturnSuccess;
 	}
@@ -1648,6 +1657,7 @@ IOReturn AnathemaFB::callPlatformFunction(const OSSymbol *name, bool wait, void 
 	// (a platform function, not a contract op: the contract's other providers have no busy marks)
 	if (name->isEqualTo("AnathemaFBSurfaceBusy")) {
 		if (hw.kind == kFBIntelHSW && p1 && p2) return intelSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
+		if (hw.kind == kFBSvga && p1 && p2) return svgaSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
 		if (hw.kind != kFBVirtio || !p1 || !p2) return kIOReturnSuccess;
 		return virtioSurfaceBusy(&hw, *(uint32_t *)p1, (uint64_t *)p2) ? kIOReturnBusy : kIOReturnSuccess;
 	}

@@ -4,6 +4,9 @@
 #include "svga_core.h"
 #include "svga3d.h"
 #include "edid_make.h"
+#include "flip.h"
+#include "AnaScanout.h"
+#include "AnaBusyMarks.h"
 #include "../shared/pci_back.h"
 #include <IOKit/IOLocks.h>
 #include <IOKit/IOPlatformExpert.h>
@@ -41,9 +44,20 @@ struct Svga {
 	bool away;                     // said that it did not come back
 	bool dark;                     // woke without the card: what its memory still shows is from before the screen was locked
 	SvgaStats st;
+	uint32_t *band;                // 16 rows of a display pipe frame on their way
+	uint32_t bandW;
+	IOBufferMemoryDescriptor *wire; // what the pipe copies into when show() declines a frame
+	uint64_t frames, changed, frameNS, frameWorst;    // changed: of frames, those that differed from what the screen showed
 	AnaPCIBack back;               // the card's config space as it was while it ran
+	IOLock *markLock;              // the five below, and one frame at a time to the screen; taken before `lock`
+	AnaBusyMarks marks;            // surfaces WindowServer's 3D work still draws into
+	const void *server;            // WindowServer's task
+	uint32_t late;                 // the surface whose frame the pipe asked for last, if its drawing was not done
+	AnaScanoutFrame lateFrame;     // md retained: that frame, once it was shown; shown again when the drawing is done
+	IOService *markService;
 	Svga() : io(), card(io), lock(nullptr), vramMap(nullptr), vram(nullptr), drawnW(0), drawnH(0), shadow(nullptr), shadowBytes(0), wasOn(false), compare(false),
-	         watching(false), asked(0), last(2), again(0), resets(0), good(0), wakes(0), away(false), dark(false), st(), back() {}
+	         watching(false), asked(0), last(2), again(0), resets(0), good(0), wakes(0), away(false), dark(false), st(), band(nullptr), bandW(0), wire(nullptr), frames(0), frameNS(0), frameWorst(0), back(),
+	         markLock(nullptr), marks(), server(nullptr), late(0), lateFrame(), markService(nullptr) {}
 };
 
 static Svga *S(FBHW *h) { return (Svga *)h->svga; }
@@ -74,6 +88,7 @@ bool svgaProbe(FBHW *h)
 	Svga *s = new (mem) Svga();
 	h->svga = s;
 	s->lock = IOLockAlloc();
+	s->markLock = IOLockAlloc();
 	s->io.port = (uint16_t)(bar & ~3u);
 	s->io.fifo = (volatile uint32_t *)h->mmio;
 	s->io.fifoBytes = (uint32_t)h->mmioLen;
@@ -318,6 +333,180 @@ void svgaRefresh(FBHW *h, bool *sent)
 	s3dTend(h);
 }
 
+// ---- the display pipe: WindowServer's frame, drawn by the card, comes here as a surface's pages and goes the way software's picture goes.
+// What is shown is always the picture memory, so there is no way back to software to get wrong: it draws on into the same place.
+struct SvgaFrameSource {
+	IOMemoryDescriptor *md;
+	uint64_t at, len;
+	uint32_t stride, w, h, dw;
+	int format;
+	bool operator()(uint32_t y, uint32_t *to) const
+	{
+		const uint32_t n = y >= h ? 0 : w < dw ? w : dw;
+		if (n && md->readBytes(at + (uint64_t)y * stride, to, (uint64_t)n * 4) != (uint64_t)n * 4) return false;
+		if (format == 2)
+			for (uint32_t x = 0; x < n; x++) { const uint32_t v = to[x]; to[x] = 0xff000000u | (v >> 22 & 0xff) << 16 | (v >> 12 & 0xff) << 8 | (v >> 2 & 0xff); }
+		if (n < dw) memset(to + n, 0, (dw - n) * 4);
+		return true;
+	}
+};
+
+// lock held. false: the frame can't be read, nothing or only its first rows are shown
+static bool svgaPut(Svga *s, SvgaFrameSource &src)
+{
+	const uint32_t w = s->card.width, h = s->card.height;
+	if (!s->vram || !src.w || !src.h || (uint64_t)src.w * 4 > src.stride || (uint64_t)src.stride * (src.h - 1) + (uint64_t)src.w * 4 > src.len) return false;
+	if (!s->card.up) return true;           // a card that is gone takes frames and shows none: nothing waits for it
+	if (s->bandW != w) {
+		if (s->band) IOFree(s->band, (size_t)s->bandW * 16 * 4);
+		s->band = (uint32_t *)IOMalloc((size_t)w * 16 * 4);
+		s->bandW = s->band ? w : 0;
+	}
+	if (!s->band) return false;
+	const uint64_t t0 = mach_absolute_time();
+	src.dw = w;
+	SvgaRect r[16];
+	bool whole, ok = true;
+	const uint32_t n = svgaFrame(src, s->vram, s->card.stride, s->shadow, w, h, s->band, r, 16, &whole);
+	__asm__ volatile("sfence" ::: "memory");
+	for (uint32_t i = 0; i < n && ok && !s->watching; i++) { ok = s->card.update(r[i]); s->st.rects++; s->st.pixels += (uint64_t)r[i].w * r[i].h; }
+	if (n && !s->watching) s->card.kick();
+	if (!ok) { s->card.up = false; s->again = 1; s->good = 0; s->resets++; }       // the next look makes a new ring and sends the whole screen
+	uint64_t ns = 0;
+	absolutetime_to_nanoseconds(mach_absolute_time() - t0, &ns);
+	s->frames++;
+	if (n) s->changed++;
+	s->frameNS += ns;
+	if (ns > s->frameWorst) s->frameWorst = ns;
+	if (s->frames == 1 || s->frames % 3600 == 0)
+		FB_LOG("svga: display pipe: %llu frames, %llu us each, worst %llu us", s->frames, s->frameNS / s->frames / 1000, s->frameWorst / 1000);
+	return whole;
+}
+
+static IOReturn flipPut(Svga *s, const AnaScanoutFrame *f)
+{
+	const int format = flipFormat(f->format);
+	if (!format || f->addressFormat || f->compression || !f->md || f->md->prepare(kIODirectionOut) != kIOReturnSuccess) return kIOReturnUnsupported;
+	const uint64_t len = f->md->getLength();
+	SvgaFrameSource src = { f->md, f->mdOffset, f->mdOffset < len ? len - f->mdOffset : 0, f->stride, f->w, f->h, 0, format };
+	IOLockLock(s->lock);
+	const bool ok = svgaPut(s, src);
+	IOLockUnlock(s->lock);
+	f->md->complete(kIODirectionOut);
+	return ok ? kIOReturnSuccess : kIOReturnUnsupported;
+}
+
+IOReturn svgaFlipShow(FBHW *h, AnaScanoutFrame *f)
+{
+	Svga *s = S(h);
+	IOLockLock(s->markLock);
+	const IOReturn rc = flipPut(s, f);
+	OSSafeReleaseNULL(s->lateFrame.md);
+	if (s->late == f->sid && f->sid && rc == kIOReturnSuccess) { s->lateFrame = *f; f->md->retain(); }
+	IOLockUnlock(s->markLock);
+	return rc;
+}
+
+// ---- WindowServer's marks (AnaBusyMarks.h): its Metal reports a frame "scheduled" when it is handed to the card, and the display pipe
+// waits for the card here. WindowServer waited itself before, twice a frame, and drew nothing meanwhile.
+static uint64_t markStale()
+{
+	static uint64_t t;
+	if (!t) nanoseconds_to_absolutetime(1000000000ull, &t);
+	return t;
+}
+
+static IOReturn svgaMark(Svga *s, uint32_t sid, uint64_t seq, bool start)
+{
+	if (!seq) return kIOReturnBadArgument;
+	IOReturn rc = kIOReturnSuccess;
+	IOLockLock(s->markLock);
+	if (start) {
+		if (!s->marks.add(sid, seq, mach_absolute_time(), markStale())) rc = kIOReturnNoResources;
+	} else {
+		s->marks.remove(sid, seq);
+		// the pipe holds a frame 250 ms at most, and a renderer on a busy PC takes longer: what it showed then was the
+		// surface before the drawing, and nothing else would come to put that right
+		uint64_t left = 0;
+		if (s->lateFrame.md && s->lateFrame.sid == sid && !s->marks.busy(sid, &left, mach_absolute_time(), markStale())) {
+			flipPut(s, &s->lateFrame);
+			OSSafeReleaseNULL(s->lateFrame.md);
+		}
+	}
+	IOLockUnlock(s->markLock);
+	return rc;
+}
+
+bool svgaSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark)
+{
+	Svga *s = S(h);
+	if (!s || !s->markService) return false;
+	IOLockLock(s->markLock);
+	const bool b = s->marks.busy(sid, mark, mach_absolute_time(), markStale());
+	s->late = b ? sid : 0;
+	if (!b) OSSafeReleaseNULL(s->lateFrame.md);      // a newer frame, whole
+	IOLockUnlock(s->markLock);
+	return b;
+}
+
+static void marksFor(Svga *s, const void *task)
+{
+	IOLockLock(s->markLock);
+	s->marks.reset();
+	s->late = 0;
+	OSSafeReleaseNULL(s->lateFrame.md);
+	s->server = task;
+	IOLockUnlock(s->markLock);
+}
+
+void svgaServer(FBHW *h, const void *task) { if (Svga *s = S(h)) marksFor(s, task); }
+
+void svgaMarksPublish(IOService *fb, FBHW *h)
+{
+	Svga *s = S(h);
+	uint32_t on = 1;
+	if (!s || !h->svga3d || s->markService) return;
+	PE_parse_boot_argn("ansvgamarks", &on, sizeof on);                     // 0: WindowServer waits for the card itself, as before (to compare)
+	if (!on) return;
+	s->markService = anaMarksPublish(fb, {s, [](void *c, const void *t) {
+		Svga *v = (Svga *)c;
+		IOLockLock(v->markLock);
+		const bool is = t && t == v->server;
+		IOLockUnlock(v->markLock);
+		return is;
+	}, [](void *c, uint32_t sid, uint64_t seq, bool start) -> int { return svgaMark((Svga *)c, sid, seq, start); }});
+}
+
+// Ordinary pages: the accelerator's family can't wire the card's own memory. Asked again after each mode set.
+uint64_t svgaFrames(FBHW *h) { Svga *s = S(h); return s ? s->frames : 0; }
+uint64_t svgaFramesChanged(FBHW *h) { Svga *s = S(h); return s ? s->changed : 0; }
+
+IOMemoryDescriptor *svgaFlipMemory(FBHW *h)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	const uint64_t need = round_page((uint64_t)s->card.stride * s->card.height);
+	if (need && (!s->wire || s->wire->getLength() != need)) {
+		OSSafeReleaseNULL(s->wire);
+		if ((s->wire = IOBufferMemoryDescriptor::withOptions(kIODirectionInOut, need, page_size))) memset(s->wire->getBytesNoCopy(), 0, need);
+	}
+	IOMemoryDescriptor *md = s->wire;
+	IOLockUnlock(s->lock);
+	return md;
+}
+
+// the pipe copied a frame we didn't take into svgaFlipMemory's
+void svgaFlipPush(FBHW *h)
+{
+	Svga *s = S(h);
+	IOLockLock(s->lock);
+	if (s->wire) {
+		SvgaFrameSource src = { s->wire, 0, s->wire->getLength(), s->card.stride, s->card.width, s->card.height, 0, 1 };
+		svgaPut(s, src);
+	}
+	IOLockUnlock(s->lock);
+}
+
 // ---- for the 3D side (svga3d.cpp); its commands do not go through the ring
 uint32_t svgaReg(FBHW *h, uint32_t reg)
 {
@@ -399,6 +588,8 @@ void svgaStop(FBHW *h)
 {
 	Svga *s = S(h);
 	if (!s) return;
+	if (IOService *m = s->markService) { s->markService = nullptr; m->terminate(kIOServiceSynchronous); m->release(); }
+	marksFor(s, nullptr);
 	s3dUnpublish(h);
 	IOLockLock(s->lock);
 	if (!s->card.watch(true) && !s->wasOn) s->card.off();
@@ -413,7 +604,10 @@ void svgaFree(FBHW *h)
 	if (!s) return;
 	h->svga = nullptr;
 	if (s->shadow) IOFreePageable(s->shadow, s->shadowBytes);
+	if (s->band) IOFree(s->band, (size_t)s->bandW * 16 * 4);
+	OSSafeReleaseNULL(s->wire);
 	if (s->vramMap) s->vramMap->release();
 	if (s->lock) IOLockFree(s->lock);
+	if (s->markLock) IOLockFree(s->markLock);
 	IOFree(s, sizeof(Svga));
 }

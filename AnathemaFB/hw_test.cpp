@@ -17,7 +17,7 @@ typedef uint64_t IOPhysicalAddress, IOByteCount;
 typedef int IOInterruptState;
 typedef struct Thread *thread_t;
 typedef int task_t;
-enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1 };
+enum { kIOReturnSuccess = 0, kIOReturnUnsupported = 1, kIOReturnBadArgument = 2, kIOReturnNoResources = 3 };
 enum { kIOPCIConfigBaseAddress0 = 0x10, kIOPCIConfigBaseAddress1 = 0x14, kIOPCIConfigBaseAddress2 = 0x18, kIOMapInhibitCache = 1, kIOMapWriteCombineCache = 2,
        kIODirectionOut = 2, kIODirectionInOut = 3, kIOMemoryPhysicallyContiguous = 16, kIOMemoryIncoherentIOFlush = 1, kIOMemoryMapperNone = 0 };
 static const task_t kernel_task = 0;
@@ -32,6 +32,7 @@ static void *memory(uint64_t n) { if (no()) return nullptr; void *p = malloc(n);
 #define bzero(p, n) memset((void *)(p), 0, n)
 #define round_page(x) (((x) + 4095) & ~(uint64_t)4095)
 #define OSSafeReleaseNULL(x) do { if (x) (x)->release(); (x) = nullptr; } while (0)
+static void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *t) { *t = ns; }
 static uint64_t delayed;                    // microseconds waited with the processor held
 static void IODelay(unsigned us) { delayed += us; }
 static void IOSleep(unsigned) {}
@@ -43,7 +44,7 @@ static void absolutetime_to_nanoseconds(uint64_t t, uint64_t *ns) { *ns = t; }
 static int aThread;
 static thread_t current_thread() { return (thread_t)&aThread; }
 
-class OSObject { public: int refs = 1; void release() { if (!--refs) delete this; } virtual ~OSObject() {} };
+class OSObject { public: int refs = 1; void retain() { refs++; } void release() { if (!--refs) delete this; } virtual ~OSObject() {} };
 class IOMemoryDescriptor : public OSObject { public:
 	std::vector<uint8_t> b;
 	IOReturn prepare(int) { return 0; }
@@ -55,6 +56,7 @@ class IOMemoryDescriptor : public OSObject { public:
 };
 struct IOBufferMemoryDescriptor : IOMemoryDescriptor {
 	static IOBufferMemoryDescriptor *inTaskWithPhysicalMask(task_t, int, uint64_t n, uint64_t) { if (no()) return nullptr; auto *m = new IOBufferMemoryDescriptor; m->b.resize(n); return m; }
+	static IOBufferMemoryDescriptor *withOptions(int, uint64_t n, uint64_t) { return inTaskWithPhysicalMask(0, 0, n, 0); }
 	void *getBytesNoCopy() { return b.data(); }
 };
 struct IOMemoryMap : OSObject { uint64_t getLength() { return 0; } uint64_t getVirtualAddress() { return 0; } };
@@ -130,13 +132,19 @@ static void cardWrite(FBHW *h, uint32_t off, uint16_t v)
 // the 3D side is another file with its own test; here: when it is called, and never with the port pair's lock held
 static uint32_t s3dGones, s3dTends, s3dSleeps, s3dLocked;
 void s3dUnpublish(FBHW *) { s3dLocked += held; }
+#include "AnaBusyMarks.h"
+static uint32_t marksArg = 1;                         // what the boot argument says
+static bool PE_parse_boot_argn(const char *, void *to, int n) { memcpy(to, &marksArg, n); return true; }
+enum { kIOServiceSynchronous = 2 };
+static AnaMarksSide taken;                            // what a marks service would call
+IOService *anaMarksPublish(IOService *, const AnaMarksSide &side) { taken = side; return (IOService *)&taken; }
 void s3dTend(FBHW *) { s3dTends++; s3dLocked += held; }
 void s3dGone(FBHW *) { s3dGones++; s3dLocked += held; }
 void s3dSleep(FBHW *) { s3dSleeps++; s3dLocked += held; }
 #include <new>
 struct PE_Video { uint64_t v_baseAddr, v_width, v_height; };
 struct IOPlatformExpert { int getConsoleInfo(PE_Video *) { return 1; } };
-class IOService { public: static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
+class IOService { public: void terminate(int) {} void release() {} static IOPlatformExpert *getPlatform() { static IOPlatformExpert p; return &p; } };
 #define IOMallocPageable(n, a) malloc(n)
 #define IOFreePageable(p, n) free(p)
 enum { page_size = 4096 };
@@ -1008,6 +1016,74 @@ static void testGen9Installed()
 
 // A card that takes no command any more and is busy for ever: no look at the picture holds the lock for long, and the picture
 // is back soon after the card works again, however long that took.
+// WindowServer's marks: the pipe's frame waits for the drawing given to the card before it, and one that went to the screen too early
+// is shown again when the drawing is done
+struct Marks { AnaMarksSide side; };
+static void testSvgaMarks()
+{
+	FBHW h = {};
+	IOPCIDevice pci;
+	vmw::Svga s;
+	std::vector<uint8_t> screen(4096 * 64);
+	s.lock = s.markLock = (IOLock *)&s;
+	s.vram = screen.data();
+	s.card.width = 64; s.card.height = 16; s.card.stride = 256; s.card.up = s.watching = true;
+	h.kind = kFBSvga; h.pci = &pci; h.svga = &s;
+	int task, other;
+	uint64_t mark = 0;
+	vmw::svgaMarksPublish(nullptr, &h);
+	CHECK(!s.markService && !vmw::svgaSurfaceBusy(&h, 7, &mark));         // no 3D side: nothing to wait for
+	h.svga3d = &s;
+	marksArg = 0;
+	vmw::svgaMarksPublish(nullptr, &h);
+	CHECK(!s.markService);                                                  // ansvgamarks=0
+	marksArg = 1;
+	vmw::svgaMarksPublish(nullptr, &h);
+	CHECK(s.markService && !taken.isServer(taken.card, nullptr) && !taken.isServer(taken.card, &task));
+	vmw::svgaServer(&h, &task);
+	CHECK(taken.isServer(taken.card, &task) && !taken.isServer(taken.card, &other));
+	IOMemoryDescriptor a, b;
+	a.b.assign(4096, 0x11); b.b.assign(4096, 0x77);
+	AnaScanoutFrame fa = {}, fb = {};
+	fa.md = &a; fa.sid = 7; fa.w = 64; fa.h = 16; fa.stride = 256; fa.format = 'BGRA';
+	fb = fa; fb.md = &b; fb.sid = 8;
+	CHECK(taken.busy(taken.card, 7, 0, true) == kIOReturnBadArgument);
+	CHECK(taken.busy(taken.card, 7, 1, true) == kIOReturnSuccess && vmw::svgaSurfaceBusy(&h, 7, &mark) && mark == 1);
+	CHECK(taken.busy(taken.card, 7, 2, true) == kIOReturnSuccess);           // the next frame's drawing doesn't hold this one
+	taken.busy(taken.card, 7, 1, false);
+	CHECK(!vmw::svgaSurfaceBusy(&h, 7, &mark));
+	taken.busy(taken.card, 7, 2, false);
+	// shown before its drawing was done: the pixels that come later get to the screen
+	taken.busy(taken.card, 7, 3, true); mark = 0;
+	CHECK(vmw::svgaSurfaceBusy(&h, 7, &mark) && mark == 3);
+	CHECK(vmw::svgaFlipShow(&h, &fa) == kIOReturnSuccess && screen[0] == 0x11);
+	memset(a.b.data(), 0x22, 4096);
+	taken.busy(taken.card, 7, 3, false);
+	CHECK(screen[0] == 0x22 && !s.lateFrame.md);
+	// not when a newer frame is there already
+	taken.busy(taken.card, 7, 4, true); mark = 0;
+	CHECK(vmw::svgaSurfaceBusy(&h, 7, &mark) && vmw::svgaFlipShow(&h, &fa) == kIOReturnSuccess);
+	mark = 0;
+	CHECK(!vmw::svgaSurfaceBusy(&h, 8, &mark) && vmw::svgaFlipShow(&h, &fb) == kIOReturnSuccess && screen[0] == 0x77);
+	taken.busy(taken.card, 7, 4, false);
+	CHECK(screen[0] == 0x77);
+	// a newer frame that still waits: the older one's end doesn't show it, its own end before it is shown shows nothing
+	taken.busy(taken.card, 7, 5, true); mark = 0;
+	CHECK(vmw::svgaSurfaceBusy(&h, 7, &mark) && vmw::svgaFlipShow(&h, &fa) == kIOReturnSuccess && screen[0] == 0x22);
+	taken.busy(taken.card, 8, 6, true); mark = 0;
+	CHECK(vmw::svgaSurfaceBusy(&h, 8, &mark));
+	memset(a.b.data(), 0x33, 4096);
+	taken.busy(taken.card, 8, 6, false);
+	CHECK(screen[0] == 0x22);
+	// all places taken: WindowServer waits by itself
+	for (uint64_t i = 0; i < AnaBusyMarks::kN; i++) taken.busy(taken.card, 9, 100 + i, true);
+	CHECK(taken.busy(taken.card, 9, 999, true) == kIOReturnNoResources);
+	vmw::svgaServer(&h, &other);
+	CHECK(!s.lateFrame.md && taken.busy(taken.card, 9, 1, true) == kIOReturnSuccess && !held);
+	s.markService = nullptr;
+	free(s.band);                                                           // svgaFree does it in the kext
+}
+
 static void testSvgaBusy()
 {
 	static uint32_t ring[65536 / 4];
@@ -1551,7 +1627,7 @@ int main(int argc, char **argv)
 	if (!only || only == 4) testStride();
 	if (!only || only == 5) testBochs();
 	if (!only || only == 6) testSvgaWake();
-	if (!only || only == 12) testSvgaBusy();
+	if (!only || only == 12) { testSvgaMarks(); testSvgaBusy(); }
 	if (!only || only == 13) testBochsAddresses();
 	if (!only || only == 14) testSvgaAddresses();
 	if (!only || only == 7) { testSilentHome(true); testSilentHome(false); }

@@ -145,7 +145,9 @@ struct Fake {
 		CHECK(c == 0 && started, "work for a queue that isn't started");
 		CHECK(q.size() < 32, "more than 32 buffers in the queue");
 		CHECK(h->length && h->length <= 512 << 10 && !(h->length & 3), "length %u", h->length);
-		CHECK(!!(h->flags & SVGA_CB_FLAG_DX_CONTEXT) == (h->dxContext != ~0u), "flag and context");
+		// VMware Workstation 26.0.1 answers CB_HEADER_ERROR to a context number without the flag, 0xffffffff included
+		if (!(h->flags & SVGA_CB_FLAG_DX_CONTEXT) && h->dxContext) { bad("context %u without the flag", h->dxContext); h->status = SVGA_CB_STATUS_CB_HEADER_ERROR; return; }
+		CHECK(!(h->flags & SVGA_CB_FLAG_DX_CONTEXT) || h->dxContext != ~0u, "flag without a context");
 		for (uint32_t o = 0; o < h->length; o += 4096) host(h->ptr.pa + o);
 		q.push_back(a);
 		if (!slow) run(100);
@@ -164,7 +166,7 @@ struct Fake {
 			while (i < w.size()) {
 				if (w[i] == SVGA_CMD_FENCE && i + 2 == w.size()) { if (!noFence) word = w[i + 1]; i += 2; continue; }
 				if (i + 2 > w.size() || i + 2 + w[i + 1] / 4 > w.size()) { ok = false; bad("a command runs over the end"); break; }
-				if (!one(h->dxContext, w[i], &w[i + 2], w[i + 1])) { ok = false; break; }
+				if (!one(h->flags & SVGA_CB_FLAG_DX_CONTEXT ? h->dxContext : ~0u, w[i], &w[i + 2], w[i + 1])) { ok = false; break; }
 				i += 2 + w[i + 1] / 4;
 			}
 			q.erase(q.begin());
@@ -195,6 +197,7 @@ struct Fake {
 		if (refuse && refuse(cmd)) { expected |= cmd == SVGA_3D_CMD_DESTROY_GB_SURFACE || cmd == SVGA_3D_CMD_DX_DESTROY_CONTEXT; return false; }      // then what it held can't go either
 		switch (cmd) {
 		case SVGA_3D_CMD_SET_OTABLE_BASE64: { IS(SVGA3dCmdSetOTableBase64);
+			CHECK(c.type != SVGA_OTABLE_SCREENTARGET, "a table of screen targets takes the plain picture off the screen");
 			if (c.type > 5) return no(cmd, "type");
 			if (!c.sizeInBytes) { table[c.type] = {}; if (c.type == SVGA_OTABLE_MOB) mob.clear(); if (c.type == SVGA_OTABLE_SURFACE) surface.clear(); return true; }
 			return walk(c.baseAddress, c.ptDepth, c.sizeInBytes, &table[c.type]) || no(cmd, "pages"); }
@@ -206,7 +209,7 @@ struct Fake {
 			for (auto &s : surface) if (s.second == c.mobid) return no(cmd, "a surface still has it");
 			for (auto &x : ctx) { if (x.second.mob == c.mobid) return no(cmd, "a context still has it"); for (auto &t : x.second.table) if (t.second == c.mobid) return no(cmd, "a table of a context"); }
 			return mob.erase(c.mobid) || no(cmd, "number"); }
-		case SVGA_3D_CMD_DEFINE_GB_SURFACE_V4: { IS(SVGA3dCmdDefineGBSurface_v4);
+		case SVGA_3D_CMD_DEFINE_GB_SURFACE_V4: { IS(SVGA3dCmdDefineGBSurface_v4); if (!c.arraySize) { bad("a surface without a layer: VMware refuses it"); return false; }
 			if (surface.count(c.sid) || (uint64_t)c.sid * 64 >= table[SVGA_OTABLE_SURFACE].bytes) return no(cmd, "number");
 			surface[c.sid] = ~0u; return true; }
 		case SVGA_3D_CMD_BIND_GB_SURFACE: { IS(SVGA3dCmdBindGBSurface); if (!surface.count(c.sid) || !mob.count(c.mobid)) return no(cmd, "number"); surface[c.sid] = c.mobid; return true; }
@@ -441,10 +444,10 @@ int main()
 		w.f.silent = false; }
 		w.over("waits in pieces");
 	}
-	{	// six pieces of work, one done every 4 s: 24 s with something always under way, and the card is a good one
+	{	// six pieces of work, each done after 2/5 of the limit: 2.4 times the limit with something always under way, and the card is a good one
 		World w; { User u(w.card, w.f, &who1); uint32_t c = 0; ansvga_surface_created p{}; CHECK(u.on && u.context(&c) == S3_OK && u.picture(64, 64, &p) == S3_OK && u.submit(c, triangle(p.sid)) == Conn::SENT && u.wait() == S3_OK, "set up");
 		w.f.slow = 1; w.f.silent = true; for (int i = 0; i < 6; i++) CHECK(u.submit(c, triangle(p.sid)) == Conn::SENT, "sent");
-		const uint64_t t0 = w.f.now; uint64_t next = t0 + 4000; w.f.inNap = [&] { w.f.silent = w.f.now < next; if (!w.f.silent) next += 4000; };
+		const uint64_t t0 = w.f.now; uint64_t next = t0 + S3_WAIT_MS * 2 / 5; w.f.inNap = [&] { w.f.silent = w.f.now < next; if (!w.f.silent) next += S3_WAIT_MS * 2 / 5; };
 		const S3Result r = u.wait(); const uint64_t took = w.f.now - t0;
 		CHECK(r == S3_OK && !w.card.lost && took > 2 * S3_WAIT_MS, "a slow card that works: result %d, lost %d after %llu ms", (int)r, w.card.lost, (unsigned long long)took);
 		w.f.silent = false; w.f.slow = 0; w.f.inNap = nullptr; }

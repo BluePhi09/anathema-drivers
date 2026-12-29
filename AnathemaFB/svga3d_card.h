@@ -83,7 +83,7 @@ template <class Os> struct S3Card {
 	uint64_t sent = 0, done = 0, bytes = 0, tried = 0;
 	State state = RUN;
 	S3Mem headers = {}, device = {};             // S3_BUFFERS headers; one device command: header, then its words
-	S3Mem ot[6][2] = {};
+	S3Mem ot[5][2] = {};
 	Buffer buf[S3_BUFFERS] = {};
 	uint8_t free[S3_BUFFERS], queue[S3_BUFFERS];
 	uint32_t frees = 0, queued = 0, refusedAt = 0, stalls = 0, quiet = 0;
@@ -158,7 +158,7 @@ template <class Os> struct S3Card {
 		h->flags = cid == SVGA3D_INVALID_ID ? SVGA_CB_FLAG_NONE : SVGA_CB_FLAG_DX_CONTEXT;
 		h->length = length + 8;
 		h->ptr.pa = os.pa(b.data, 0);
-		h->dxContext = cid;
+		h->dxContext = cid == SVGA3D_INVALID_ID ? 0 : cid;      // without the flag it must be 0: VMware refuses the header otherwise (CB_HEADER_ERROR)
 		queue[queued++] = (uint8_t)i;
 		issue(i);
 		return b.number;
@@ -186,7 +186,6 @@ template <class Os> struct S3Card {
 		h->flags = SVGA_CB_FLAG_NO_IRQ;
 		h->length = words * 4;
 		h->ptr.pa = os.pa(device, 256);
-		h->dxContext = SVGA3D_INVALID_ID;
 		os.barrier();
 		os.command(os.pa(device, 0) | SVGA_CB_CONTEXT_DEVICE);
 	}
@@ -355,16 +354,18 @@ template <class Os> struct S3Card {
 	}
 	S3Result bring()                                     // big lock held, nobody uses the card's 3D
 	{
-		static const struct { SVGAOTableType type; uint32_t entry; } kind[6] = {
+		// No table of screen targets: with it VMware Workstation 26 takes the plain picture (picture memory and UPDATE) off the screen until a reset,
+		// and nothing but a screen target is shown from then on. Ours is the plain picture.
+		static const struct { SVGAOTableType type; uint32_t entry; } kind[5] = {
 			{ SVGA_OTABLE_MOB, sizeof(SVGAOTableMobEntry) }, { SVGA_OTABLE_SURFACE, sizeof(SVGAOTableSurfaceEntry) }, { SVGA_OTABLE_CONTEXT, sizeof(SVGAOTableContextEntry) },
-			{ SVGA_OTABLE_SHADER, sizeof(SVGAOTableShaderEntry) }, { SVGA_OTABLE_SCREENTARGET, sizeof(SVGAOTableScreenTargetEntry) }, { SVGA_OTABLE_DXCONTEXT, sizeof(SVGAOTableDXContextEntry) } };
+			{ SVGA_OTABLE_SHADER, sizeof(SVGAOTableShaderEntry) }, { SVGA_OTABLE_DXCONTEXT, sizeof(SVGAOTableDXContextEntry) } };
 		const uint32_t nSurfaces = lim.surfaces < 32768 ? lim.surfaces : 32768u, nContexts = lim.contexts < 256 ? lim.contexts : 256;
-		const uint32_t n[6] = { S3_MOBS, nSurfaces, 1, 1, 1, nContexts };
+		const uint32_t n[5] = { S3_MOBS, nSurfaces, 1, 1, nContexts };
 		bool ok = os.mem(4096, true, &headers) && os.mem(4096, true, &device) && ids(&mobs, S3_MOBS) && ids(&surfaces, nSurfaces) && ids(&contexts, nContexts) &&
 		          (undo = (S3Undo *)os.alloc(S3_JOURNAL * sizeof(S3Undo)));
 		frees = queued = 0;
 		for (uint32_t i = 0; ok && i < S3_BUFFERS; i++) { ok = os.mem(S3_CHUNK, true, &buf[i].data); free[frees++] = (uint8_t)i; }
-		for (uint32_t i = 0; ok && i < 6; i++) ok = os.mem(((uint64_t)n[i] * kind[i].entry + 4095) & ~4095ull, false, &ot[i][0]) && list(ot[i][0], &ot[i][1]);
+		for (uint32_t i = 0; ok && i < 5; i++) ok = os.mem(((uint64_t)n[i] * kind[i].entry + 4095) & ~4095ull, false, &ot[i][0]) && list(ot[i][0], &ot[i][1]);
 		if (!ok) { leaked = false; release(); return S3_NO_MEMORY; }
 		done = sent;
 		state = RUN;
@@ -377,7 +378,7 @@ template <class Os> struct S3Card {
 		if (!waitDevice()) { isLost("the queue doesn't start"); return S3_LOST; }
 		uint64_t number = 0;
 		os.lock();
-		for (uint32_t i = 0; i < 6; i++) {
+		for (uint32_t i = 0; i < 5; i++) {
 			SVGA3dCmdSetOTableBase64 c = {};
 			c.type = kind[i].type;
 			c.baseAddress = root(ot[i][0], ot[i][1]);
@@ -436,9 +437,9 @@ template <class Os> struct S3Card {
 		if (quiet) {
 			uint64_t number = 0;
 			os.lock();
-			for (uint32_t i = 6; i--;) {
+			for (uint32_t i = 5; i--;) {
 				SVGA3dCmdSetOTableBase64 c = {};
-				c.type = (SVGAOTableType)(i == 5 ? (uint32_t)SVGA_OTABLE_DXCONTEXT : i);
+				c.type = (SVGAOTableType)(i == 4 ? (uint32_t)SVGA_OTABLE_DXCONTEXT : i);
 				c.ptDepth = SVGA3D_MOBFMT_INVALID;
 				one(SVGA_3D_CMD_SET_OTABLE_BASE64, c, &number);
 			}
@@ -529,7 +530,7 @@ template <class Os> struct S3Make {
 			m.qualityLevel = s->samples > 1 ? SVGA3D_MS_QUALITY_FULL : SVGA3D_MS_QUALITY_NONE;
 			m.autogenFilter = SVGA3D_TEX_FILTER_NONE;
 			m.size.width = s->width; m.size.height = s->height; m.size.depth = s->depth;
-			m.arraySize = s->array_size > 1 || (s->flags & SVGA3D_SURFACE_ARRAY) ? s->array_size : 0;
+			m.arraySize = s->array_size;                 // 1 for what is no array: VMware refuses 0 in this command
 			m.bufferByteStride = s->byte_stride;
 			ok = c.one(SVGA_3D_CMD_DEFINE_GB_SURFACE_V4, m, number);
 		} else if (what == S3_BIND_SURFACE) { SVGA3dCmdBindGBSurface m = { o->id, o->bo->id }; ok = c.one(SVGA_3D_CMD_BIND_GB_SURFACE, m, number); }

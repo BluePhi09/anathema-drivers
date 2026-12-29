@@ -236,6 +236,12 @@ static bool anyPipesOn()
 		if (pipesOn(ga)) return true;
 	return false;
 }
+bool anathemaVMwareWithout3D(IOPCIDevice *pci)       // for the AGDC service
+{
+	uint32_t v = 0;
+	const uint32_t id = pci->configRead32(kIOPCIConfigVendorID);
+	return id == kAnaVMwarePCI && !anaVMware3D(id, PE_parse_boot_argn(kAnaVMwareArg, &v, sizeof v), v);
+}
 bool anathemaDisplayPipesOn(IOService *pci)          // for the AGDC service (AnathemaAccel.cpp)
 {
 	return pipesOn(gaFor(pci));
@@ -316,14 +322,15 @@ static bool familySizesFit()
 // Is there a working 3D side under this PCI device: a service with kAnaGPU3DKey (AnathemaVirtGPU, published by
 // AnathemaFB's start)? AnathemaFB's personality outranks ours, so it has normally started by now; where it takes the
 // device with 3D (its own policy) but has not published yet, it is waited for, briefly.
-static bool gpu3DUnder(IOService *pci, bool expected)
+// VMware's 3D service (AnathemaFB/svga3d.cpp) carries no key: it is known by its class.
+static bool gpu3DUnder(IOService *pci, bool expected, const char *service = nullptr)
 {
 	if (!pci) return false;
 	// NVClean says it on the device itself, before the card is up: WindowServer waits for the start's end, and what does not
 	// work out is taken back (AnathemaMetalOff). The search below finds only services published under the device.
 	if (pci->getProperty(kAnaGPU3DKey) == kOSBooleanTrue) return true;
-	const OSSymbol *key = OSSymbol::withCString(kAnaGPU3DKey);
-	OSDictionary *m = key ? IOService::propertyMatching(key, kOSBooleanTrue) : nullptr;
+	const OSSymbol *key = service ? nullptr : OSSymbol::withCString(kAnaGPU3DKey);
+	OSDictionary *m = service ? IOService::serviceMatching(service) : key ? IOService::propertyMatching(key, kOSBooleanTrue) : nullptr;
 	OSSafeReleaseNULL(key);
 	if (!m) return false;
 	bool found = false;
@@ -405,18 +412,22 @@ static uintptr_t startOn(void *self, uintptr_t provider)
 	// a Radeon whose programs may use it (radeonapps=1), on a panel AnathemaFB shows; any other one stays as it was
 	const bool radeon = (pciID & 0xffff) == 0x1002 && pci->getProperty(kRadeonGPUKey) && intelWithOurScreen(pci, 10000);
 	const bool path = virtio || nouveau;
-	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0;
+	uint32_t anametal = 0, anaiop = 0, anvgpu3d = 0, ansvga3d = 0;
+	// VMware's display: Metal for programs with ansvga3d=1, and the pipes AnathemaFB implements for it (svgaFlipShow); else no accelerator, as before
+	const bool vmware = pciID == kAnaVMwarePCI;
+	if (vmware && !anaVMware3D(pciID, PE_parse_boot_argn(kAnaVMwareArg, &ansvga3d, sizeof ansvga3d), ansvga3d)) return false;
 	const bool hasMetal = PE_parse_boot_argn("anametal", &anametal, sizeof anametal);
 	const bool hasIop = PE_parse_boot_argn("anaiop", &anaiop, sizeof anaiop);
 	// on virtio-gpu AnathemaFB publishes the 3D side unless anvgpu3d=0 (or anfb=0, which costs this wait)
 	const bool has3DArg = PE_parse_boot_argn("anvgpu3d", &anvgpu3d, sizeof anvgpu3d);
-	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || intel || radeon || (virtio && !(has3DArg && anvgpu3d == 0)));
+	const bool has3D = !(hasMetal && anametal == 0) && gpu3DUnder(pci, render || intel || radeon || vmware || (virtio && !(has3DArg && anvgpu3d == 0)),
+	                                                                 vmware ? "AnathemaSVGA3D" : nullptr);
 	// anametal works on every display-path GPU without a 3D check, as it did on virtio-gpu before metal_policy.h
 	const AnaMetalWay way = anaMetalWay(hasMetal, anametal, has3D, path);
 	const bool metal = anaMetalOn(way);
 	IOLog("anathema-ga: Metal %s (PCI %08x%s, 3D side %s, anametal %s%u)\n", anaMetalWhy(way), pciID,
 	      nouveau ? ", AnathemaNouveau" : "", has3D ? "yes" : "no", hasMetal ? "" : "unset ", anametal);
-	if (way == kAnaMetalNoAccel || ((render || intel || radeon) && !metal)) return false;     // nothing to accelerate but Metal's work
+	if (way == kAnaMetalNoAccel || ((render || intel || radeon || vmware) && !metal)) return false;     // nothing to accelerate but Metal's work
 	// AnathemaFB takes WindowServer's accelerated state by this mark (metalOn)
 	if (pci) pci->setProperty("AnathemaMetal", metal);
 	st.pci = pci;
@@ -426,7 +437,7 @@ static uintptr_t startOn(void *self, uintptr_t provider)
 	st.metal = metal;
 	// virtio-gpu, Intel, and a card whose driver asks for it (kAnaPipesKey, NVClean): per metal_policy.h (anaiop=0 off); an
 	// AnathemaNouveau card's pipes stay opt-in (anaiop non-zero)
-	st.pipes = anaPipesOn(metal, virtio || intel || radeon || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
+	st.pipes = anaPipesOn(metal, virtio || intel || radeon || vmware || (nouveau && pci->getProperty(kAnaPipesKey)), hasIop, anaiop) || (metal && nouveau && hasIop && anaiop);
 	st.vblPeriodNS = 16666667;
 	gaRegister(ga);     // before the family's start: its display machine looks the accelerator up per framebuffer
 	IOLog("anathema-ga: display pipes %s (PCI %08x%s, Metal %s, anaiop %s%u)\n",
@@ -1497,7 +1508,7 @@ static void dp_show(void *self, void *sfc)         // the pipe's surface for pla
 // half-drawn or old picture on the screen. The transaction stays live meanwhile, so the family sends no other on this
 // pipe. The poll shows it as soon as it may go, and the family's isTransactionComplete if it asks first: an extra round
 // trip through the family before the flip cost time, and an interrupt signalled before any flip was sometimes lost
-// (300 ms completions, the family's watchdog). Only AnathemaFB on virtio-gpu answers the function; other framebuffers
+// (300 ms completions, the family's watchdog). AnathemaFB on virtio-gpu and on VMware's card answers; other framebuffers
 // are never busy (their Metal waits for the GPU before it says "scheduled").
 static const uint64_t kHoldMaxNs = 250000000ull;
 static const OSSymbol *gBusySym;

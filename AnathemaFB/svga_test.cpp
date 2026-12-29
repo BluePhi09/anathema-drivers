@@ -207,6 +207,32 @@ int main(int argc, char **argv)
 	  CHECK(svgaLook((uint8_t *)fb.data(), w * 4, shadow.data(), w, h, r, 4, [&](uint32_t) { passes++; for (auto &v : fb) v++; }) > 0 && passes == 3);
 	  SvgaRect o[2]; uint32_t n = 0; for (uint32_t i = 0; i < 5; i++) n = svgaAdd(o, n, 2, { i * 10, i * 10, 2, 2 });   // no room left: the last one grows
 	  CHECK(n == 2 && o[0].w == 2 && o[1].x == 10 && o[1].y == 10 && o[1].w == 32 && o[1].h == 32); }
+	{ // a display pipe's frame: afterwards card, picture memory and shadow all hold it, and only what differs is written and announced
+	  const uint32_t w = 333, h = 201, stride = 350;
+	  std::vector<uint32_t> frame(w * h, 9), vram(stride * h, 9), shadow(w * h, 9), card(w * h, 9), band(w * 16);
+	  for (int i = 0; i < 2000; i++) {
+		const bool with = i % 3;                        // and without a shadow
+		const uint32_t bad = i % 7 == 6 ? rand() % h : h, boxes = rand() % 40;
+		for (uint32_t b = 0; b < boxes; b++) {
+			const uint32_t x = rand() % w, y = rand() % h, bw = 1 + rand() % (w - x), bh = 1 + rand() % (b % 3 ? 3 : h - y);
+			for (uint32_t r = y; r < y + bh && r < h; r++) for (uint32_t c = x; c < x + bw; c++) frame[r * w + c] = rand();
+		}
+		const std::vector<uint32_t> was(vram);
+		SvgaRect r[16]; bool whole;
+		const uint32_t n = svgaFrame([&](uint32_t y, uint32_t *to) { if (y == bad) return false; memcpy(to, &frame[y * w], w * 4); return true; },
+		                             (uint8_t *)vram.data(), stride * 4, with ? shadow.data() : nullptr, w, h, band.data(), r, 16, &whole);
+		CHECK(whole == (bad == h) && n <= 16);
+		std::vector<bool> told(w * h);
+		for (uint32_t j = 0; j < n; j++) { CHECK(r[j].w && r[j].h && r[j].x + r[j].w <= w && r[j].y + r[j].h <= h); for (uint32_t y = r[j].y; y < r[j].y + r[j].h; y++) for (uint32_t x = r[j].x; x < r[j].x + r[j].w; x++) { card[y * w + x] = vram[y * stride + x]; told[y * w + x] = true; } }
+		for (uint32_t y = 0; y < h; y++) for (uint32_t x = 0; x < stride; x++) {
+			if (x >= w) { CHECK(vram[y * stride + x] == 9); continue; }
+			CHECK(vram[y * stride + x] == (y < bad ? frame : was)[y < bad ? y * w + x : y * stride + x] && card[y * w + x] == vram[y * stride + x]);
+			if (vram[y * stride + x] != was[y * stride + x]) CHECK(told[y * w + x]);
+			if (with) CHECK(shadow[y * w + x] == vram[y * stride + x]);
+		}
+		if (!with) for (uint32_t y = 0; y < h; y++) memcpy(&shadow[y * w], &vram[y * stride], w * 4);
+		if (whole && with) CHECK(svgaFrame([&](uint32_t y, uint32_t *to) { memcpy(to, &frame[y * w], w * 4); return true; }, (uint8_t *)vram.data(), stride * 4, shadow.data(), w, h, band.data(), r, 16, &whole) == 0);
+	  } }
 	// a card that answers anything: whatever is accepted stays inside the picture memory and the ring
 	Liar::run();
 	printf("svga: ok\n");
