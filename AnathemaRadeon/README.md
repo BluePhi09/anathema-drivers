@@ -111,10 +111,15 @@ our stack. Unpack `anathema-radv-test-macos-x86_64.tar.gz` at `/`, boot with `ra
 
 ### Metal
 
-Not reachable yet. Upstream's Metal layer (open PRs 320 to 323) sits on any Vulkan driver it finds at
-`/Library/Anathema/Vulkan/lib/libvulkan.1.dylib`; the package has such a library, forwarding to RADV. Still needed:
-those PRs built (LLVM 23 for macOS), and a change to `AnathemaGA`, which on purpose gives real hardware no accelerator
-when `anametal` is set, since a broken one can take the display with it. That waits until `vktest` passes.
+In the [0.2.0 graphics stack](https://github.com/destinal/anathema/blob/9a6a87ea8c69c104b7bc84593dc1ce4cbd04158f/docs/gpu-development.md#L7-L30),
+the Metal layer uses RADV on AMD. WindowServer needs the matching AnathemaAccel and display path too.
+The standalone Vulkan test above only checks the stages it runs.
+
+The [desktop test](https://github.com/destinal/anathema/blob/9a6a87ea8c69c104b7bc84593dc1ce4cbd04158f/PROGRESS.md#L86)
+used a real Cezanne GPU (`1002:1638`) passed through to a virtual machine, with the laptop's own panel.
+Bare metal and other panels still need testing. [Barcelo](xkpi_amdgpu.c) (`1002:15e7`) shares the GC9, DCN 2.1
+and SMU 12 entries with Cezanne. Only Cezanne is selected by [the PCI match](Info.plist) and
+[the panel and desktop defaults](../shared/radeon_desk.h). A chip table entry alone cannot enable the desktop.
 
 ## Sleep (`radeonsleep=<n>`, off by default)
 
