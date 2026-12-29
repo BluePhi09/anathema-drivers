@@ -97,6 +97,7 @@ int rp_parse_discovery(const uint8_t *bin, size_t len, struct rp_result *out, ch
 				b->harvest = ih->version < 3 ? ((const struct ip *)e)->harvest : 0;
 				b->num_base = e->num_base_address;
 				b->base0 = !e->num_base_address ? 0 : wide ? (uint32_t)rd32(bin + at + 8) & 0x3FFFFFFF : rd32(bin + at + 8);
+				b->base2 = e->num_base_address < 3 ? 0 : wide ? rd32(bin + at + 24) & 0x3FFFFFFF : rd32(bin + at + 16);
 			}
 			at = next;
 		}
@@ -299,5 +300,43 @@ int rp_xtx_mp0(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsign
 	if (counter == ~0u || m->rd(m->ctx, RP_mmMP0_SMN_C2PMSG_33) != ready) return -5;
 	out->boot = boot;
 	out->counter = counter;
+	return 0;
+}
+
+// DCN 3.2.0 segment 2. Read status and control only, never interrupt ACK.
+int rp_xtx_display(const struct rp_mmio *m, uint32_t dwords, unsigned vendor, unsigned device,
+                   const struct rp_result *r, struct rp_display *out)
+{
+	if (!out) return -22;
+	*out = (struct rp_display){0};
+	if (!m || !m->rd || m->allow_index || !r || vendor != 0x1002 || device != 0x744c ||
+	    r->ip_version != 3 || r->num_dies != 1 || r->count < 1 || r->count >= RP_MAX_BLOCKS)
+		return -22;
+	const struct rp_block *d = 0;
+	for (int i = 0; i < r->count; ++i) {
+		const struct rp_block *b = &r->block[i];
+		if (b->hw_id != DMU_HWID) continue;
+		if (d || b->die || b->instance || b->harvest || b->major != 3 || b->minor != 2 ||
+		    b->revision || b->num_base < 3 || b->base2 != 0x34c0) return -22;
+		d = b;
+	}
+	if (!d || dwords <= d->base2 + 0x1f36) return -22;
+	struct rp_display v = {0};
+	for (unsigned i = 0; i < 4; ++i) {
+		uint32_t otg = m->rd(m->ctx, d->base2 + 0x1b41 + 0x80*i);
+		uint32_t hubp = m->rd(m->ctx, d->base2 + 0x5f3 + 0xdc*i);
+		if (otg == ~0u || hubp == ~0u) return -5;
+		v.timing |= (otg & 1) << i;
+		v.blank |= (hubp & 1) << i;
+	}
+	for (unsigned i = 0; i < 5; ++i) {
+		uint32_t status = m->rd(m->ctx, d->base2 + 0x1f14 + 8*i);
+		uint32_t control = m->rd(m->ctx, d->base2 + 0x1f16 + 8*i);
+		if (status == ~0u || control == ~0u) return -5;
+		v.enabled |= ((control >> 28) & 1) << i;
+		v.sense |= ((status >> 1) & 1) << i;
+		v.delayed |= ((status >> 4) & 1) << i;
+	}
+	*out = v;
 	return 0;
 }
