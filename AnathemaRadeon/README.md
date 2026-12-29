@@ -140,7 +140,7 @@ was stopped ends in software drawing. Tried on the pretend chip only, so not for
 | `lkpi/` | our FreeBSD base layer: threads/curthread, locks, sleepq, callout, malloc, time, printf console, sysinits | MIT |
 | `xb/` | the narrow bridge to XNU/IOKit (`xb.h` has only C types); `xb_host.c` is a pthreads mock for host tests | MIT |
 | `xkpi_guard.c`, `lkpi/fbguard.c` | display guard: keeps amdgpu's VRAM reservation over the live boot framebuffer, or stops the stage | MIT |
-| `tests/` | self-tests and rule tests; `tests/run.sh` runs all that run on a Linux host (by hand; CI does not run them). The self-tests also run in the kext (`radeon=selftest`) | MIT |
+| `tests/` | self-tests and rule tests; `tests/run.sh` runs all that run on a Linux host, and CI does when the driver or a shared file it includes changes. The self-tests also run in the kext (`radeon=selftest`) | MIT |
 | `probe/` | AnathemaRadeonP0, a read-only probe (IP discovery table, VBIOS, firmware names) | MIT |
 
 Rules `build.py` enforces:
@@ -160,7 +160,7 @@ Sources (not in the repo): a drm-kmod checkout (master), freebsd-src `sys/` (spa
     DRMKMOD=... FBSD_SYS=.../sys python3 -I build.py --host-test OUT     # layer + self-tests on the host
     DRMKMOD=... FBSD_SYS=.../sys XNU=... IOKIT_HEADERS=... python3 -I build.py OUT   # OUT/AnathemaRadeon.kext
 
-All host tests (the first line fetches the sources at the pinned commits):
+All host tests, as CI runs them (`.github/workflows/radeon.yml`; the first line fetches the sources at the pinned commits):
 
     tests/fetch_sources.sh SRC
     tests/run.sh SRC OUT

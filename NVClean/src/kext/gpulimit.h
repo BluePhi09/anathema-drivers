@@ -27,6 +27,7 @@ bool glimit_init(void);                                     // before the first 
 void glimit_set(GLimit what, uint64_t program, uint64_t total, uint64_t others = UINT64_MAX);
 void glimit_get(GLimit what, uint64_t *program, uint64_t *total);
 uint64_t glimit_used(GLimit what);                          // by all programs
+uint64_t glimit_left(GAccount *a, GLimit what);             // so much the program could still take
 
 GAccount *glimit_open(task_t task, bool windowServer = false);                         // the program's account, with one connection more; nullptr: too many
 void glimit_close(GAccount *a);

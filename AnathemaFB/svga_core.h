@@ -178,3 +178,62 @@ static inline uint32_t svgaChanged(const uint8_t *fb, uint32_t stride, uint32_t 
 	}
 	return n;
 }
+
+// one rectangle more: into one it touches, else a place of its own, else the last one grows
+static inline uint32_t svgaAdd(SvgaRect *out, uint32_t n, uint32_t room, const SvgaRect &r)
+{
+	uint32_t i = 0;
+	while (i < n && (r.x > out[i].x + out[i].w || out[i].x > r.x + r.w || r.y > out[i].y + out[i].h || out[i].y > r.y + r.h)) i++;
+	if (i == n) {
+		if (n < room) { out[n] = r; return n + 1; }
+		i = n - 1;
+	}
+	SvgaRect &o = out[i];
+	const uint32_t x0 = r.x < o.x ? r.x : o.x, y0 = r.y < o.y ? r.y : o.y;
+	const uint32_t x1 = r.x + r.w > o.x + o.w ? r.x + r.w : o.x + o.w, y1 = r.y + r.h > o.y + o.h ? r.y + r.h : o.y + o.h;
+	o = { x0, y0, x1 - x0, y1 - y0 };
+	return n;
+}
+
+// A finished frame of the display pipe, on its way to the picture memory. It is compared with the shadow, never with that memory, which
+// is slow to read on some machines; only what differs is written there, and the shadow holds it from then on. The caller announces the
+// rectangles before it gives the lock back. read(y, to): one row of w pixels, false: it can't be read, and *whole is false after that; the rows
+// before it are in the list all the same. band: room for 16 rows of w pixels. Without a shadow everything is written, and is one rectangle.
+template <class Read> static inline uint32_t svgaFrame(Read read, uint8_t *fb, uint32_t stride, uint32_t *shadow, uint32_t w, uint32_t h, uint32_t *band,
+                                                       SvgaRect *out, uint32_t room, bool *whole)
+{
+	uint32_t n = 0;
+	*whole = true;
+	for (uint32_t y = 0; y < h && *whole; y += 16) {
+		uint32_t rows = 0;
+		const uint32_t want = h - y < 16 ? h - y : 16;
+		while (rows < want && (*whole = read(y + rows, band + (uint64_t)rows * w))) rows++;
+		SvgaRect r = { 0, 0, w, rows };
+		if (!rows || (shadow && !svgaChanged((const uint8_t *)band, w * 4, shadow + (uint64_t)y * w, w, rows, &r, 1))) continue;
+		for (uint32_t i = 0; i < rows; i++) memcpy(fb + (uint64_t)(y + i) * stride + r.x * 4, band + (uint64_t)i * w + r.x, r.w * 4);
+		r.y = y;
+		r.h = rows;
+		n = svgaAdd(out, n, room, r);
+	}
+	return n;
+}
+
+// macOS draws straight into this memory and doesn't say when a picture is finished. A comparison that ran while it drew has the new
+// picture in some strips and the old one in others: 1 of 25 to 1 of 9 pictures while a window was dragged. So after news every 16th row
+// is compared once more; if one has changed since, macOS is still drawing and everything is compared again before the card is told.
+// Four times at most: a program that never stops drawing is shown all the same. passed(k): after the k-th comparison, for the test.
+enum { kSvgaPasses = 4, kSvgaSampleRows = 16 };
+template <class Passed> static inline uint32_t svgaLook(const uint8_t *fb, uint32_t stride, uint32_t *shadow, uint32_t w, uint32_t h, SvgaRect *out, uint32_t room, Passed passed)
+{
+	uint32_t n = svgaChanged(fb, stride, shadow, w, h, out, room);
+	for (uint32_t k = 1; n && k < kSvgaPasses; k++) {
+		passed(k);
+		uint32_t y = k;                                  // other rows each time
+		while (y < h && svgaSame((const uint32_t *)(fb + (uint64_t)y * stride), shadow + (uint64_t)y * w, w)) y += kSvgaSampleRows;
+		if (y >= h) break;
+		SvgaRect more[16];
+		const uint32_t m = svgaChanged(fb, stride, shadow, w, h, more, 16);
+		for (uint32_t i = 0; i < m; i++) n = svgaAdd(out, n, room, more[i]);
+	}
+	return n;
+}

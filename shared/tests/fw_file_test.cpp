@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // fw_file.cpp with real threads: the kext unloaded while a thread waits for a file, and loaded again. The kernel is played below;
 // whatever a thread of ours calls after anxFwStop() is a call from code that is gone: a panic in macOS.
+#include "../start_again.h"
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
@@ -87,7 +88,11 @@ static void uio_addiov(uio_t u, uint8_t *p, uint32_t n) { u->p = p; n = u->n >= 
 static uint32_t asked; static uint32_t uio_resid(uio_t u) { return asked - u->n; }
 static void uio_free(uio_t u) { delete u; }
 static int VNOP_READ(vnode_t, uio_t u, int, vfs_context_t) { asked = u->n ? u->n : 1; return 0; }
-extern "C" { const char anx_fw_dir[] = "/fw/"; const anx_fw_pin anx_fw_pins[] = {[0 ... 129] = {"x.bin", 1, {}}, [130] = {"a.bin", 9000, {}}, [131] = {nullptr, 0, {}}};  /* place 130: one word of bits is not enough */
+#define X13 X, X, X, X, X, X, X, X, X, X, X, X, X
+#define X {"x.bin", 1, {}}
+extern "C" { const char anx_fw_dir[] = "/fw/"; const anx_fw_pin anx_fw_pins[] = {X13, X13, X13, X13, X13, X13, X13, X13, X13, X13, {"a.bin", 9000, {}}, {nullptr, 0, {}}};  /* place 130: one word of bits is not enough */
+static_assert(sizeof anx_fw_pins / sizeof *anx_fw_pins == 132, "a.bin is not at place 130");
+#undef X
 int anx_fw_pin_index(const char *n) { return strcmp(n, "a.bin") ? -1 : 130; } int anx_fw_check(int, const uint8_t *, size_t) { return 0; } }
 #define KERNEL
 class IOService;
@@ -132,6 +137,9 @@ int main()
 		still = false; file = 1; anxFwGone(card); for (int i = 0; i < 200 && !registered; i++) ms(5);
 		T(registered == 1, "the other card is not started"); card->inactive = false; card->removeProperty(""); unload("after one card went", other); delete other;
 	}
+	/* macOS unloads a kext without a running driver after 60 s, and the wait with it */
+	{ int all = 0, n = 0; for (int p; n < 1000 && (p = anxStartPause((unsigned)n)) >= 0; n++) { T(p > 0 && p <= 45000, "a pause of %d ms: unloaded before it ends", p); all += p; }
+	  T(all > 13 * 60000 && all < 20 * 60000, "tries for %d s", all / 1000); }
 	/* a card that did not start is matched again after a pause (start_again.h); a second of the driver is 10 ms */
 	for (int round = 0; round < 3; round++) {
 		registered = 0; still = false; T(anxFwLater(card, 2000), "nobody waits for the pause to end"); T(!registered, "matched again without a pause");

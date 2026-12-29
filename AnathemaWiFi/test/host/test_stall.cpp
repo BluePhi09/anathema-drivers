@@ -26,7 +26,7 @@ static void beacon(Mt76Backend *b)
 	uint8_t f[60] = { 0x80 };
 	memset(f + 4, 0xff, 6); memcpy(f + 10, b->cur.r.bssid, 6); memcpy(f + 16, b->cur.r.bssid, 6);
 	f[32] = 100; f[34] = 1; f[37] = 4; memcpy(f + 38, "test", 4);
-	b->handleMgmt(f, 42, -50, 6);
+	b->handleMgmt(f, 42, -50, 6, false, 0, 0, false);
 }
 
 static void turn()

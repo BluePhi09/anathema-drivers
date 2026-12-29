@@ -54,6 +54,7 @@ enum {
 	PV_SLOTS_BYTES = PV_SLOTS * (PV_SG * 16 + PV_SENSE_ROOM),
 	PV_TARGETS = 256,
 	PV_HUNG = 4,
+	PV_TRIES = 30,                          // so many seconds without a start until data disks are given up
 };
 
 enum PvWhat {
@@ -101,6 +102,8 @@ struct PvOS {
 	void (*master)(void *, bool on);        // may the device reach memory? Off once this returns
 	// With the lock. The controller is gone or never comes up again; memory is out of its reach already.
 	void (*lost)(void *);
+	// With the lock. The controller answers but doesn't start after a reset: call revive() once a second while trying().
+	void (*down)(void *);
 	void (*hung)(void *, uint32_t target);  // this disk answered nothing PV_HUNG time-outs in a row
 	void (*log)(void *, const char *fmt, ...) __attribute__((format(printf, 2, 3)));
 };
@@ -128,10 +131,13 @@ public:
 	uint32_t service();                     // takes completions and messages; how many commands were finished
 	bool recover(int slot, void *owner);    // the command took too long; false: it isn't under way (any more)
 	bool taken(int slot, void *owner);      // has its slot but isn't sent yet
+	bool revive();                          // one more try with a controller that didn't start; true: it runs
 	bool waitIdle(uint32_t ms);
 	bool flush(uint32_t ms);                // the caches of all disks written to since their last flush
 
 	uint32_t busy() const { return __atomic_load_n(&fBusy, __ATOMIC_RELAXED); }
+	bool trying() const { return __atomic_load_n(&fTries, __ATOMIC_RELAXED); }
+	void keep() { __atomic_store_n(&fKeep, true, __ATOMIC_RELAXED); }       // the start disk is on it: never give up
 	bool up() const { return __atomic_load_n(&fUp, __ATOMIC_RELAXED); }
 
 	struct { uint64_t commands, strange, aborts, deviceResets, busResets, resets, flushes; } count;
@@ -160,13 +166,15 @@ private:
 	uint32_t fReqProd, fCmpCons, fMsgCons;  // ours; the device's copies are written from them, never read back
 	uint32_t fWrites[PV_TARGETS], fFlushed[PV_TARGETS], fHangSerial[PV_TARGETS];
 	uint8_t fHangs[PV_TARGETS];
-	bool fUp, fMessages, fBroken;
+	bool fUp, fMessages, fBroken, fKeep;
+	uint32_t fTries;                        // not 0: not up, but not given up either
 	uint8_t fOwnEnd[PV_TARGETS];
 	PvDone fAll[PV_SLOTS];                   // too large for a kernel stack
 
 	void command(uint32_t cmd, const void *data, uint32_t bytes);
 	bool setup();
 	bool restart();
+	void off();
 	uint32_t endAll(bool dead = false);
 	bool overdue(uint32_t target, uint32_t serial);
 	uint64_t context(int slot) const { return (uint64_t)fSlot[slot].serial << 32 | (uint32_t)(slot + 1); }

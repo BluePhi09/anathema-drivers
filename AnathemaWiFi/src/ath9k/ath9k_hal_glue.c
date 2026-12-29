@@ -59,6 +59,7 @@ int a9k_hal_attach(struct a9k_hal **out, void *os, uint16_t device, struct a9k_i
 	cfg.ah_sw_beacon_response_time = 10;
 	cfg.ah_additional_swba_backoff = 0;
 	cfg.ah_force_full_reset = 0;
+	cfg.ath_hal_mfp_support = HAL_MFP_PASSTHRU;	/* its cipher is for data: protected management frames are sealed and opened by the station code */
 	h->os = os;
 	h->ah = ath_hal_attach(device, h, 0, os, NULL, &cfg, &st);
 	if (!h->ah) {

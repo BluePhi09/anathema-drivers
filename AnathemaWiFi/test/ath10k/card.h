@@ -38,5 +38,6 @@ extern unsigned card_faults;
 extern uint8_t card_mac[6]; extern const uint8_t *card_beacon; extern uint32_t card_beacon_len; extern uint32_t card_beacon_freq;
 void card_power_on(void); void card_crash(void); void card_ap_gone(void); bool card_irq(void); void card_step(void); void card_rings(const char *when); int card_left(void);
 void card_beacon_now(uint32_t freq);
+void card_hears_mgmt(uint32_t freq, const uint8_t *f, uint32_t len, bool failed);
 void card_seed(uint32_t s);
 uint32_t card_running(void);

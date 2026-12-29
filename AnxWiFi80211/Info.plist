@@ -15,9 +15,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.1</string>
+	<string>0.1.6</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.1</string>
+	<string>0.1.6</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>AnxWiFiBus</key>
@@ -28,7 +28,7 @@
 			<string>AnxWiFiBus</string>
 			<key>IOPCIMatch</key>
 			<string>0x27238086 0x02f08086 0x06f08086 0x34f08086 0x3df08086 0x4df08086 0x43f08086 0xa0f08086 0x27258086 0x7af08086 0x7f708086 0x51f08086 0x51f18086 0x54f08086 0x7a708086 0x7e408086 0x272b8086 0xa8408086 0x77408086 0x4d408086 0x27298086 0x25268086 0x271b8086 0x271c8086 0x30dc8086 0x31dc8086 0x9df08086 0xa3708086
-			        0x796114c3 0x060814c3 0x792214c3 0x061614c3</string>
+			        0x796114c3 0x060814c3 0x792214c3 0x061614c3 0x08878086 0x08888086 0x088e8086 0x088f8086 0x08948086 0x08958086 0x24fd8086 0x24f38086 0x24f48086 0x24f58086 0x24f68086 0x08b18086 0x08b28086 0x08b38086 0x08b48086 0x095a8086 0x095b8086</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>
@@ -54,7 +54,7 @@
 			<key>IOClass</key>
 			<string>AnxWiFiBus</string>
 			<key>IOPCIMatch</key>
-			<string>0xc85210ec 0x885210ec 0xa85a10ec 0xb82110ec 0xc82110ec 0xb82210ec 0xc82210ec 0xc82f10ec 0xd72310ec</string>
+			<string>0xc85210ec 0x885210ec 0xa85a10ec 0xb82110ec 0xc82110ec 0xb82210ec 0xc82210ec 0xc82f10ec 0xd72310ec 0xb72310ec</string>
 			<key>IOProbeScore</key>
 			<integer>1000</integer>
 			<key>IOProviderClass</key>

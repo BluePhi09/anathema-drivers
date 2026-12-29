@@ -21,6 +21,7 @@
 #include "pci.h"
 #include "card.h"
 #include "../rtw89/os_host.h"
+#include "../../src/crypto/ccmp.h"
 int printf(const char *, ...); char *getenv(const char *);
 /* the version of the messages, as the driver must accept it (written out: a wrong constant must not agree with itself) */
 #define ABI_VER0 0x01000000
@@ -68,7 +69,7 @@ static struct up { u8 pipe, delay; u16 len; u8 d[2300]; } q[QUEUE]; static u32 q
 static int credits, credits_back; static u8 ep_htt, ep_wmi, wmi_in, wmi_out, htt_in, htt_out;	/* and the engines, as the driver's table says */
 static struct { bool on; u32 base, shadow, len, bufsize, rd; } rx;
 static struct { bool on; u32 vdev, id, req, at, n, freq[64], wait; } scan;
-static struct { bool used; u8 addr[6]; } peer[16];
+static struct { bool used, pmf; u8 addr[6]; } peer[16];		/* PMF: the driver said so with the association */
 uint32_t card_running(void) { return up; }
 
 static void forget(void)
@@ -194,12 +195,40 @@ static void service_ready(void)
 	}
 	htc_up(wmi_in, ep_wmi, &m, card_sw.wants.says ? sizeof m : offsetof(typeof(m), t5));
 }
-void card_beacon_now(uint32_t freq)
+static void mgmt_up(uint32_t freq, const u8 *f, u32 len, u32 status)
 {
 	struct wmi_tlv_mgmt_rx_ev e = { 0 };
+	e.channel = cpu_to_le32(freq >= 5000 ? (freq - 5000) / 5 : (freq - 2407) / 5); e.snr = cpu_to_le32(40); e.rate = cpu_to_le32(60); e.phy_mode = 0; e.buf_len = cpu_to_le32(len);
+	e.status = cpu_to_le32(status);
+	wmi_up(WMI_TLV_MGMT_RX_EVENTID, WMI_TLV_TAG_STRUCT_MGMT_RX_HDR, &e, sizeof e, WMI_TLV_TAG_ARRAY_BYTE, f, len);
+}
+void card_beacon_now(uint32_t freq)
+{
 	if (!up || !card_beacon || q_in - q_out > QUEUE / 2) return;
-	e.channel = cpu_to_le32(freq >= 5000 ? (freq - 5000) / 5 : (freq - 2407) / 5); e.snr = cpu_to_le32(40); e.rate = cpu_to_le32(60); e.phy_mode = 0; e.buf_len = cpu_to_le32(card_beacon_len);
-	wmi_up(WMI_TLV_MGMT_RX_EVENTID, WMI_TLV_TAG_STRUCT_MGMT_RX_HDR, &e, sizeof e, WMI_TLV_TAG_ARRAY_BYTE, card_beacon, card_beacon_len);
+	mgmt_up(freq, card_beacon, card_beacon_len, 0);
+}
+/* the key under which management frames from and to ADDR go: the pairwise one, if the driver said that this peer protects them */
+static const u8 *mgmt_key(const u8 *addr)
+{
+	for (int i = 1; i < 16; i++)
+		if (peer[i].used && peer[i].pmf && !memcmp(peer[i].addr, addr, 6) && card_key_len[0] == 16 && !memcmp(card_key_peer[0], addr, 6)) return card_key[0];
+	return NULL;
+}
+/* Any management frame from the air, without its check sum. A protected one for us is opened with that key; header, packet number, protected
+ * bit and code stay where they are. A wrong code is told (FAILED: this one's, whatever it is), and what came out goes up all the same.
+ * Without a key it can't be opened, and that is told too */
+void card_hears_mgmt(uint32_t freq, const uint8_t *p, uint32_t len, bool failed)
+{
+	u8 f[1600]; u32 status = 0;
+	if (!up || q_in - q_out > QUEUE / 2) return;
+	if (len > sizeof f || len < 24) { FAULT("the air brings a management frame of %u bytes", len); return; }
+	memcpy(f, p, len);
+	if (f[1] & 0x40 && !(f[4] & 1)) {
+		const u8 *key = mgmt_key(f + 10);
+		if (!key) status = WMI_RX_STATUS_ERR_DECRYPT;
+		else if (len < 40 || !anx_ccmp_mgmt_open(key, f, len) || failed) status = WMI_RX_STATUS_ERR_MIC;
+	}
+	mgmt_up(freq, f, len, status);
 }
 /* the firmware has missed too many beacons of the network it is in; it says so once, not again and again */
 void card_ap_gone(void)
@@ -212,11 +241,27 @@ static void scan_says(u32 what, u32 why, u32 freq)
 	struct wmi_scan_event e = { cpu_to_le32(what), cpu_to_le32(why), cpu_to_le32(freq), cpu_to_le32(scan.req), cpu_to_le32(scan.id), cpu_to_le32(scan.vdev) };
 	wmi_up(WMI_TLV_SCAN_EVENTID, WMI_TLV_TAG_STRUCT_SCAN_EVENT, &e, sizeof e, 0, NULL, 0);
 }
+/* The driver has marked a management frame as protected: header, packet number, the body in clear and eight empty bytes. Body and code are
+ * the firmware's work. false: that can't go out */
+static bool seal(u8 *f, u32 len)
+{
+	static const u8 none[8]; const u8 *key = mgmt_key(f + 4); u64 pn = 0; u32 sub = f[0] & 0xfc;
+	static const u8 at[6] = { 31, 30, 29, 28, 25, 24 };
+	if (sub != 0xa0 && sub != 0xc0 && sub != 0xd0) { FAULT("a protected frame of kind %02x", sub); return false; }
+	if (len <= 40 || f[27] != 0x20) { FAULT("a protected management frame of %u bytes without a packet number", len); return false; }
+	if (memcmp(f + len - 8, none, 8)) { FAULT("no room for the code of a protected management frame"); return false; }
+	if (!key) { FAULT("a protected management frame to a peer without a key or without protection"); return false; }
+	for (int i = 0; i < 6; i++) pn = pn << 8 | f[at[i]];
+	f[1] &= ~0x40; memmove(f + 24, f + 32, len - 40);
+	return anx_ccmp_mgmt_seal(key, pn, f, len - 16) == len;
+}
 static void on_air(bool mgmt, u8 mode, u8 tid, u8 flags0, const u8 *p, u32 len)
 {
 	struct card_sent *s = &card_sent[card_nsent % SENT];
 	if (len > sizeof s->d) { FAULT("a frame of %u bytes", len); return; }
-	s->mgmt = mgmt; s->len = len; s->mode = mode; s->tid = tid; s->flags0 = flags0; memcpy(s->d, p, len); card_nsent++;
+	s->mgmt = mgmt; s->len = len; s->mode = mode; s->tid = tid; s->flags0 = flags0; memcpy(s->d, p, len);
+	if (mgmt && p[1] & 0x40 && !seal(s->d, len)) return;
+	card_nsent++;
 }
 static const u8 *tlv(const u8 *p, u32 len, u16 tag, int skip, u32 *n)
 {
@@ -247,7 +292,7 @@ static void wmi_down(const u8 *p, u32 len)
 	case WMI_TLV_PEER_CREATE_CMDID:
 		for (u32 i = 1; i < 16; i++) if (!peer[i].used) {
 			struct { u8 type; struct htt_rx_peer_map m; } __packed e = { HTT_TLV_T2H_MSG_TYPE_PEER_MAP, { .vdev_id = c[0], .peer_id = cpu_to_le16(i) } };
-			peer[i].used = true; memcpy(peer[i].addr, c + 4, 6); memcpy(e.m.addr, c + 4, 6); card_n.peers++; htt_up(&e, sizeof e); break;
+			peer[i].used = true; peer[i].pmf = false; memcpy(peer[i].addr, c + 4, 6); memcpy(e.m.addr, c + 4, 6); card_n.peers++; htt_up(&e, sizeof e); break;
 		}
 		break;
 	case WMI_TLV_PEER_DELETE_CMDID:
@@ -256,6 +301,10 @@ static void wmi_down(const u8 *p, u32 len)
 			if (peer[i].used && !memcmp(peer[i].addr, c + 4, 6)) { u8 e[4] = { HTT_TLV_T2H_MSG_TYPE_PEER_UNMAP, 0, (u8)i, 0 }; peer[i].used = false; htt_up(e, 4); break; }
 		}
 		break;
+	case WMI_TLV_PEER_ASSOC_CMDID: {
+		const struct wmi_tlv_peer_assoc_cmd *a = (const void *)c;
+		for (int i = 1; i < 16; i++) if (peer[i].used && !memcmp(peer[i].addr, a->mac_addr.addr, 6)) peer[i].pmf = le32_to_cpu(a->flags) & WMI_TLV_PEER_PMF;
+		break; }
 	case WMI_TLV_VDEV_INSTALL_KEY_CMDID: {
 		const struct wmi_vdev_install_key_cmd *k = (const void *)c; u32 i = le32_to_cpu(k->key_idx) & 3; bool found = false;
 		x = tlv(p, len, WMI_TLV_TAG_ARRAY_BYTE, 0, &m);

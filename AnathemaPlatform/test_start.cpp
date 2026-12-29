@@ -23,6 +23,9 @@ enum { kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2
 #define kIODisplayParametersKey "IODisplayParameters"
 #define iokit_vendor_specific_msg(n) (0x1000 + (n))
 #define kIODisplayBrightnessKey "brightness"
+#define kIODisplayLinearBrightnessKey "linear-brightness"
+#define kIODisplayBrightnessProbeKey "brightness-probe"
+#define kIODisplayLinearBrightnessProbeKey "linear-brightness-probe"
 #define kIODisplayPowerStateKey "dsyp"
 #define kIODisplayEDIDKey "IODisplayEDID"
 #define kAppleClamshellStateKey "AppleClamshellState"
@@ -55,21 +58,27 @@ struct OSSymbol : OSString { static OSSymbol *withCString(const char *c) { retur
 struct OSNumber : OSObject { uint64_t v; static OSNumber *withNumber(uint64_t n, unsigned) { if (refused("number")) return nullptr; auto *o = new OSNumber; o->v = n; return o; } uint64_t unsigned64BitValue() { return v; } uint32_t unsigned32BitValue() { return (uint32_t)v; } };
 struct OSData : OSObject { std::vector<uint8_t> b; const void *getBytesNoCopy() { return b.data(); } unsigned getLength() { return (unsigned)b.size(); } };
 struct OSArray : OSObject { std::vector<OSObject *> a; unsigned getCount() { return (unsigned)a.size(); } OSObject *getObject(unsigned i) { return a[i]; } void free() override { for (auto *o : a) o->release(); OSObject::free(); } };
+static int told; static OSObject *given;      // changes the driver told of; the level handed to it
+enum { kIOMessageServicePropertyChange = 0x130, kIOReturnBadArgument = 0x2c2, kIOReturnBusy = 0x2d5 };
 static OSObject *facp, *acpiTables;
 struct OSDictionary : OSObject {
     static OSDictionary *withCapacity(unsigned) { return new OSDictionary; } static OSDictionary *withDictionary(OSDictionary *) { return new OSDictionary; }
-    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K k) { if constexpr (std::is_convertible_v<K, const char *>) return strcmp(k, "FACP") ? nullptr : facp; return nullptr; }
+    template <class K, class V> bool setObject(K, V) { return true; } template <class K> void removeObject(K) {} template <class K> OSObject *getObject(K k) { if constexpr (std::is_convertible_v<K, const char *>) return !strcmp(k, "FACP") ? facp : !strcmp(k, "AnathemaBrightnessLevel") ? given : nullptr; return nullptr; }
 };
 struct OSBoolean : OSObject {}; static OSBoolean yes, no; static OSBoolean *kOSBooleanTrue = &yes, *kOSBooleanFalse = &no;
 struct OSIterator : OSObject { OSObject *getNextObject() { return nullptr; } };
 
-struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane;
+struct IORegistryPlane {}; static IORegistryPlane *gIOServicePlane, devicePlane, *gIODTPlane = &devicePlane;
 struct IORegistryEntry : OSObject {
     static const IORegistryPlane *getPlane(const char *) { static IORegistryPlane p; return &p; }
     const char *getName() { return "test"; } void setName(const char *) {}
     IORegistryEntry *copyParentEntry(const IORegistryPlane *) { return nullptr; } IORegistryEntry *getParentEntry(const IORegistryPlane *) { return nullptr; }
     template <class K, class V> void setProperty(K, V, int = 0) {} template <class K> OSObject *getProperty(K k) { if constexpr (std::is_convertible_v<K, const char *>) return strcmp(k, "ACPI Tables") ? nullptr : acpiTables; return nullptr; } template <class K> OSObject *copyProperty(K) { return nullptr; }
     template <class K> void removeProperty(K) {}
+    // the device tree's /product, for as long as a test puts one there
+    static inline IORegistryEntry *product; uint32_t battery; int says;
+    static IORegistryEntry *fromPath(const char *path, const IORegistryPlane *p) { if (!product || p != gIODTPlane || strcmp(path, "/product")) return nullptr; product->retain(); return product; }
+    void setProperty(const char *k, uint32_t *v, size_t n) { if (strcmp(k, "builtin-battery")) return; says++; battery = 0; memcpy(&battery, v, n < 4 ? n : 4); }
 };
 static std::vector<IORegistryEntry *> plane;        // the devices in the ACPI plane
 struct IORegistryIterator : OSObject { size_t at; static IORegistryIterator *iterateOver(const IORegistryPlane *, int) { return refused("iterator") ? nullptr : new IORegistryIterator; } IORegistryEntry *getNextObject() { return at < plane.size() ? plane[at++] : nullptr; } };
@@ -90,7 +99,7 @@ struct IOService : IORegistryEntry {
     virtual IOReturn message(UInt32, IOService *, void * = nullptr) { return kIOReturnUnsupported; }
     virtual IOReturn setProperties(OSObject *) { return kIOReturnUnsupported; }
     virtual IOReturn callPlatformFunction(const char *, bool, void *, void *, void *, void *) { return kIOReturnUnsupported; }
-    void registerService() {}
+    int shown; void registerService() { shown = product ? 1 + product->says : 1; }     // 2: /product had been told by then
     void PMinit() { powerTree.insert(this); } void PMstop() { powerTree.erase(this); }
     void joinPMtree(IOService *) {} void makeUsable() {} void registerPowerDriver(IOService *, IOPMPowerState *, unsigned) {}
     unsigned long getPowerState() { return 2; }
@@ -99,7 +108,7 @@ struct IOService : IORegistryEntry {
     static IOPMrootDomain *getPMRootDomain() { return nullptr; }
     static OSDictionary *serviceMatching(const char *) { return nullptr; } static OSIterator *getMatchingServices(OSDictionary *) { return nullptr; }
     static IOService *copyMatchingService(OSDictionary *) { return nullptr; }
-    template <class A, class B> static void publishResource(A, B) {} template <class... A> IOReturn messageClient(A...) { return 0; } template <class... A> IOReturn messageClients(A...) { return 0; }
+    template <class A, class B> static void publishResource(A, B) {} template <class... A> IOReturn messageClient(A...) { return 0; } template <class... A> IOReturn messageClients(A...) { told++; return 0; }
     void free() override { if (powerTree.count(this)) { puts("  FAILED: freed while in the power tree"); exit(1); } OSObject::free(); }
 };
 struct IOPMrootDomain : IOService { IOReturn receivePowerNotification(UInt32) { return 0; } };
@@ -109,7 +118,8 @@ struct IOACPIPlatformDevice : IOService {
     const char *kind() const override { return "IOACPIPlatformDevice"; }
     bool compareName(OSString *s, OSString **) { return s->s == id; }
     IOReturn validateObject(const char *n) { return says.count(n) ? kIOReturnSuccess : kIOReturnNotFound; }
-    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject ** = nullptr, int = 0, int = 0) { if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
+    IOReturn evaluateObject(const char *n, OSObject **r = nullptr, OSObject **a = nullptr, int c = 0, int = 0) { if (c == 1 && a && *a && !strcmp(n, "_BCM")) level = (int)((OSNumber *)*a)->v; if (!says.count(n)) return kIOReturnNotFound; if (refused(n)) return kIOReturnNoMemory; if (r) *r = says[n](); return 0; }
+    static inline int level = -1;       // what _BCM was last told
     template <class H> IOReturn registerAddressSpaceHandler(int, H, void *who, int) { if (refused("handler")) return kIOReturnNoMemory; handler = who; return 0; }
     void *handler;
 };
@@ -129,7 +139,9 @@ struct IOHIDDevice : IOService {
     virtual OSNumber *newVendorIDNumber() const { return nullptr; } virtual OSNumber *newProductIDNumber() const { return nullptr; } virtual OSNumber *newLocationIDNumber() const { return nullptr; }
     IOReturn handleReport(IOMemoryDescriptor *, IOHIDReportType, IOOptionBits) { reports++; return 0; }
 };
-struct IODisplay : IOService { template <class... A> static bool addParameter(A...) { return true; } template <class... A> static bool setParameter(A...) { return true; } };
+static std::map<std::string, int> offered;      // the display's parameters, as macOS reads them
+struct IODisplay : IOService { static bool addParameter(OSDictionary *, const OSSymbol *k, int, int) { offered[k->s] = -1; return true; }
+    static bool setParameter(OSDictionary *, const OSSymbol *k, int v) { if (!offered.count(k->s)) return false; offered[k->s] = v; return true; } };
 struct IODisplayParameterHandler : IOService {
     virtual bool setDisplay(IODisplay *) { return true; } virtual bool doIntegerSet(OSDictionary *, const OSSymbol *, UInt32) { return false; }
     virtual bool doDataSet(const OSSymbol *, OSData *) { return false; } virtual bool doUpdate() { return true; }
@@ -158,16 +170,28 @@ static bool queries; static bool PE_parse_boot_argn(const char *n, void *v, int)
 #undef protected
 #undef private
 
+// a display driver with the panel's own PWM
+struct Light : IOACPIPlatformDevice {
+    bool taken = false, silent = false; int level = 80, sets = 0;
+    IOReturn callPlatformFunction(const char *n, bool, void *what, void *v, void *out, void *) override {
+        if (strcmp(n, kPanelLightCall)) return kIOReturnUnsupported;
+        if ((uintptr_t)what == kPanelLightTake) { if (refused("take")) return kIOReturnUnsupported; taken = true; return 0; }
+        if (!taken || silent) return kIOReturnNotResponding;
+        if ((uintptr_t)what == kPanelLightSet) { level = (unsigned)(uintptr_t)v == kPanelLightOff ? -2 : (int)(uintptr_t)v; sets++; return 0; }
+        *(uint32_t *)out = (uint32_t)level; return 0;
+    }
+};
 static int bad;
 static int holders() { int n = 0; for (auto *e : plane) n += e->refs; return n; }
 template <class T> static void every(const char *name, IOACPIPlatformDevice *on)
 {
     int n = 1;
     for (bool more = true; more; n++) {
-        const int had = objects, held = locks, ticking = armed, hold = holders();
+        const int had = objects, held = locks, ticking = armed, hold = holders(), own = on->refs;
         on->handler = nullptr; failed.clear(); failAt = n; T *d = new T; lines = 0;
         const bool up = d->start(on); more = !failAt; failAt = 0;
         auto wrong = [&](const char *what) { printf("  FAILED: %s, request %d (%s): %s\n", name, n, failed.c_str(), what); bad++; };
+        if (up && failed == "take") wrong("goes on though the driver refused its light");
         if (up) {           // it does without that one, or nothing was refused; it stays, like the real ones
             if (!more && powerTree.count(d) != (dynamic_cast<AnathemaPolled *>(d) != nullptr)) wrong("does not hear of a sleep");
             continue;
@@ -176,7 +200,7 @@ template <class T> static void every(const char *name, IOACPIPlatformDevice *on)
         if (on->handler) wrong("its handler stays with the firmware");
         d->release();
         if (objects != had) { printf("  %d objects left: ", objects - had); wrong("objects are left"); }
-        if (holders() != hold) wrong("a device is still held");
+        if (holders() != hold || on->refs != own) wrong("a device is still held");
         if (locks != held) wrong("a lock is left");
         if (armed != ticking) wrong("a timer still runs");
     }
@@ -195,8 +219,35 @@ int main()
     every<AnathemaEC>("embedded controller", ec);
     queries = true; every<AnathemaEC>("embedded controller with queries", ec); queries = false;
     every<AnathemaBattery>("battery", battery);
+    {   // /product says "a built-in battery" once the first one is found, before anybody can see its power source, and once only
+        auto check = [&](bool ok, const char *what) { if (!ok) { printf("  FAILED: battery in the device tree: %s\n", what); bad++; } };
+        auto *p = IORegistryEntry::product = new IORegistryEntry; const int had = p->refs;
+        auto *d = new AnathemaBattery; d->start(battery); d->poll();
+        check(!d->source && !p->says, "said without a battery");
+        d->publish(BatteryInfo(), BatteryState(), true); check(p->says == 1 && p->battery == 1, "not said"); check(d->source && d->source->shown == 2, "said after the power source was shown");
+        d->publish(BatteryInfo(), BatteryState(), false); check(p->says == 1, "said again"); check(p->refs == had, "still held");
+        IORegistryEntry::product = nullptr; d = new AnathemaBattery; d->start(battery);
+        d->publish(BatteryInfo(), BatteryState(), true); check(d->source && d->source->shown, "no power source without /product");
+    }
     every<AnathemaLid>("lid", lid);
     every<AnathemaPanel>("panel", panel);
+    {   // the display driver's light: only without the firmware's own
+        auto *gpu = new Light;
+        if ((new AnathemaPanelDirect)->start(gpu) || gpu->taken) { puts("  FAILED: took the display driver's light beside the firmware's"); bad++; }
+        plane = {ec, lid, battery};
+        every<AnathemaPanelDirect>("the display driver's light", gpu);
+        gpu = new Light; gpu->taken = true; gpu->retain(); offered.clear();
+        auto *l = new AnathemaBacklight; auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); l->init(); l->startPanel(gpu, nullptr, gpu); l->setDisplay(d); l->doUpdate();
+        auto is = [&](const char *what, int want, int value) { if (gpu->level != want || (int)l->value != value) { printf("  FAILED: driver's light, %s: %d, value %u\n", what, gpu->level, l->value); bad++; } };
+        is("found as it was", 80, 819); if (gpu->sets) { puts("  FAILED: driver's light: set at the start"); bad++; }
+        auto slider = [&](int v) { l->doIntegerSet(nullptr, l->askKey, v); l->doUpdate(); l->doIntegerSet(nullptr, l->linearKey, offered["linear-brightness-probe"]); };
+        slider(1024); is("top", 100, 1024); slider(0); is("lowest step, still lit", 4, 0);
+        l->doIntegerSet(nullptr, l->powerKey, 0); is("off", -2, 0); l->doIntegerSet(nullptr, l->powerKey, 2); is("on again", 4, 0);
+        gpu->level = 50; l->macSets = false; l->step(kBrightnessStep, 0); is("a key after the firmware set it", 56, 576);
+        gpu->silent = true; slider(1024); is("no answer", 56, 1024); gpu->silent = false; slider(1024); is("answers again", 100, 1024);
+        const int had = gpu->refs; l->release(); if (gpu->refs != had - 1) { puts("  FAILED: driver's light: still held after the end"); bad++; }
+        plane = {ec, lid, battery, panel};
+    }
     auto *fadt = new OSData; fadt->b.resize(116); fadt->b[57] = 6; fadt->b[88] = 4;
     facp = fadt; acpiTables = new OSDictionary;
     every<AnathemaButtons>("buttons", panel);
@@ -207,6 +258,32 @@ int main()
     b->setPowerState(0, nullptr); pm1 = 0x100; look(0, "while asleep"); look(0, "while asleep"); look(0, "while asleep");
     b->setPowerState(1, nullptr); look(1, "let go at the wake, and the press that woke it is none"); pm1 = 0x100; look(1, "the first after a sleep"); if (pm1on != 0x300) { printf("  FAILED: buttons, events on: %x\n", pm1on); bad++; }
     fadt->b[112] = 0x30; if ((new AnathemaButtons)->start(panel)) { puts("  FAILED: started without buttons"); bad++; }
+    // the slider: macOS asks, reads the answer, sets what the answer says; nothing answered = nothing set
+    for (auto list : {std::vector<int>{100, 50, 0, 1, 5, 10, 50, 100}, std::vector<int>{255, 40, 12, 40, 128, 255}}) {
+        panel->says["_BCL"] = [list]() -> OSObject * { auto *a = new OSArray; for (int v : list) { auto *n = new OSNumber; n->v = v; a->a.push_back(n); } return a; };
+        panel->says["_BQC"] = number(list.back()); offered.clear(); auto &level = IOACPIPlatformDevice::level; level = -1;
+        auto *l = new AnathemaBacklight; auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); panel->retain(); l->init(); l->startPanel(panel, panel); l->setDisplay(d); l->doUpdate();
+        auto is = [&](const char *what, int want) { if (level != want) { printf("  FAILED: brightness, %s: the panel is at %d, not %d\n", what, level, want); bad++; } };
+        auto slider = [&](int v) { level = -1; l->doIntegerSet(nullptr, l->askKey, v); is("only asked", -1); l->doUpdate(); if (offered.count("linear-brightness-probe")) l->doIntegerSet(nullptr, l->linearKey, offered["linear-brightness-probe"]); };
+        int low = list[2] ? list[2] : 5, full = list.back();
+        slider(1024); is("slider at the top", full); slider(512); is("slider in the middle", list[2] ? 128 : 50); slider(0); is("lowest step, still lit", low);
+        l->doIntegerSet(nullptr, l->powerKey, 0); is("display off", list[2]); l->doIntegerSet(nullptr, l->powerKey, 2); is("on again", low);
+        slider(1024); level = -1; UInt32 down = 0x87; AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("a key, macOS sets the light", -1);
+        l->macSets = false; for (int i = 0; i < 20; i++) AnathemaBacklight::notified(l, nullptr, kIOACPIMessageDeviceNotification, nullptr, &down, 0); is("20 times the key, nobody else sets it", low);
+    }
+    // the level of the last session, handed over by the helper: only before anybody chose one, and never a dark login window
+    panel->says["_BCL"] = []() -> OSObject * { auto *a = new OSArray; for (int v = 0; v < 103; v++) { auto *n = new OSNumber; n->v = v < 2 ? 100 : v - 2; a->a.push_back(n); } return a; };
+    panel->says["_BQC"] = number(80);
+    auto kept = [&](uint32_t give, bool chosen, IOReturn say, int want, unsigned shown) {
+        auto *l = new AnathemaBacklight; auto *d = new IODisplay; d->setProperty(kIODisplayParametersKey, new OSDictionary); panel->retain(); l->init(); told = 0;
+        l->startPanel(panel, panel); l->setDisplay(d); if (told != 1) { puts("  FAILED: kept level: a new display is not told of"); bad++; } told = 0; l->doUpdate(); auto &level = IOACPIPlatformDevice::level;
+        if (l->value != 819 || told) { printf("  FAILED: kept level: starts at %u, told %d\n", l->value, told); bad++; }
+        if (chosen) l->doIntegerSet(nullptr, l->linearKey, 512);
+        level = -1; auto *n = new OSNumber; n->v = give; given = n; IOReturn got = l->setProperties(new OSDictionary); given = nullptr;
+        if (got != say || level != want || offered["linear-brightness"] != (int)shown || (want >= 0 && !told)) { printf("  FAILED: kept level %u: %x, panel %d, shown %d, told %d\n", give, got, level, offered["linear-brightness"], told); bad++; }
+    };
+    kept(410, false, 0, 40, 410); kept(1024, false, 0, 100, 1024); kept(0, false, 0, 20, 204); kept(30, false, 0, 20, 204);
+    kept(1025, false, kIOReturnBadArgument, -1, 819); kept(0xffffffff, false, kIOReturnBadArgument, -1, 819); kept(410, true, kIOReturnBusy, -1, 512);
     puts(bad ? "start: FAILED" : "start: ok");
     return bad != 0;
 }

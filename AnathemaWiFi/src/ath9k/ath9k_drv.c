@@ -513,12 +513,15 @@ static void rx_frame(struct rx_buf *rb, const struct a9k_rx_report *r)
 	struct ieee80211_rx_status *st;
 	struct sk_buff *s;
 	unsigned hl, len = r->len;
+	bool sealed;
 	if (r->bad_crc || r->bad_other || r->more || len < 14 || len > RX_SIZE - A9K_RX_HEAD) {
 		A->count.bad++;
 		return;
 	}
 	hl = ieee80211_hdrlen(h->frame_control);
-	if (r->bad_mic || len < hl + 4) {
+	/* a protected management frame is the station code's to open and to judge, whatever the card says about it */
+	sealed = ieee80211_is_mgmt(h->frame_control) && ieee80211_has_protected(h->frame_control);
+	if ((r->bad_mic && !sealed) || len < hl + 4) {
 		A->count.bad++;
 		return;
 	}
@@ -554,7 +557,7 @@ static void rx_frame(struct rx_buf *rb, const struct a9k_rx_report *r)
 		st->rate_idx = (u8)(st->band == NL80211_BAND_2GHZ ? i : i > 4 ? i - 4 : 0);
 		st->nss = 1;
 	}
-	if (ieee80211_has_protected(h->frame_control) && r->key != 0xff && !r->key_miss)
+	if (ieee80211_is_data(h->frame_control) && ieee80211_has_protected(h->frame_control) && r->key != 0xff && !r->key_miss)
 		st->flag |= RX_FLAG_DECRYPTED;
 	if (len >= 20 && ether_addr_equal(h->addr2, A->bssid)) {
 		A->heard_ns = rtw_os_now_ns();
@@ -956,11 +959,13 @@ static void scan_step(struct work_struct *w)
 /* ---- what the station calls ---- */
 static void op_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *control, struct sk_buff *s)
 {
+	const __le16 fc = ((struct ieee80211_hdr *)(void *)s->data)->frame_control;
 	struct ieee80211_key_conf *key = IEEE80211_SKB_CB(s)->control.hw_key;
 	struct buf *b = A->up && !A->muted ? buf_get(true) : NULL;
 	(void)control;
 	if (!b || (key && !A->keys[PAIR_SLOT].on) ||
-	    (!key && ieee80211_has_protected(((struct ieee80211_hdr *)(void *)s->data)->frame_control)) || !fill(b, s, key)) {
+	    (!key && ieee80211_has_protected(fc) && !ieee80211_is_mgmt(fc)) ||	/* (those come sealed) */
+	    !fill(b, s, key)) {
 		if (b)
 			buf_put(b);
 		ieee80211_free_txskb(hw, s);

@@ -1,7 +1,8 @@
 /* rtw88_card.h: our additions to Realtek's files (marked ANX there). SPDX-License-Identifier: BSD-3-Clause */
 #ifndef RTW88_CARD_H
 #define RTW88_CARD_H
-struct rtw_dev;
+struct rtw_dev; struct ieee80211_hw;
+void rtw88_radio_switch(struct ieee80211_hw *hw);	/* mac80211.c, pci.c: has the machine's switch turned the radio off */
 void rtw88_command_taken(bool taken);			/* fw.c */
 void rtw88_bus(struct rtw_dev *rtwdev, bool on);	/* pci.c: may the card use it */
 bool rtw_pci_rings_sent(struct rtw_dev *rtwdev);	/* pci.c: the card has fetched all it was given */

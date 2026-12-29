@@ -12,7 +12,7 @@
 #include "rtw88_card.h"
 
 /* (their headers can't be read together) */
-extern const struct rtw_chip_info rtw8723d_hw_spec, rtw8821c_hw_spec, rtw8822b_hw_spec, rtw8822c_hw_spec;
+extern const struct rtw_chip_info rtw8723b_hw_spec, rtw8723d_hw_spec, rtw8821c_hw_spec, rtw8822b_hw_spec, rtw8822c_hw_spec;
 
 /* ---- complaints: so many at once, then one in a while ---- */
 #define SAY_MOST 20
@@ -65,6 +65,30 @@ void rtw88_given_up(struct ieee80211_hw *hw)
 bool rtw_firmware_silent(struct ieee80211_hw *hw)
 {
 	return W.failed >= COMMANDS_MIN && rtw_os_now_ns() - W.since >= SILENT_NS;
+}
+
+/* ---- the machine's radio switch: a pin of the RTL8723BE (the others are not known to have one here). High: the radio may be on ---- */
+#define SWITCH_LEVEL 0x60
+#define SWITCH_OUTPUT 0x62
+#define SWITCH_PIN BIT(1)
+void rtw88_radio_switch(struct ieee80211_hw *hw)
+{
+	struct rtw_dev *dev = hw->priv;
+	u8 pins;
+	if (dev->chip->id != RTW_CHIP_TYPE_8723B || rtw_hci_type(dev) != RTW_HCI_TYPE_PCIE)
+		return;
+	if (rtw_read32(dev, SWITCH_LEVEL) == ~0u)
+		return;					/* the card is gone */
+	if (rtw_read8(dev, SWITCH_OUTPUT) & SWITCH_PIN)
+		rtw_write8_clr(dev, SWITCH_OUTPUT, SWITCH_PIN);
+	pins = rtw_read8(dev, SWITCH_LEVEL);
+	/* one wrong answer must not end the connection */
+	for (int i = 0; i < 4; i++) {
+		udelay(10);
+		if ((rtw_read8(dev, SWITCH_LEVEL) ^ pins) & SWITCH_PIN)
+			return;
+	}
+	wiphy_rfkill_set_hw_state(hw->wiphy, !(pins & SWITCH_PIN));
 }
 
 /* ---- keys: this card has them in a memory the host writes itself, no command of the firmware ---- */
@@ -126,7 +150,7 @@ u32 rtw_take_back(struct ieee80211_hw *hw)
 #define CARD(id, chip) { PCI_DEVICE(PCI_VENDOR_ID_REALTEK, id), .driver_data = (kernel_ulong_t)&chip }
 static const struct pci_device_id cards[] = {
 	CARD(0xb821, rtw8821c_hw_spec), CARD(0xc821, rtw8821c_hw_spec), CARD(0xb822, rtw8822b_hw_spec),
-	CARD(0xc822, rtw8822c_hw_spec), CARD(0xc82f, rtw8822c_hw_spec), CARD(0xd723, rtw8723d_hw_spec), {}
+	CARD(0xc822, rtw8822c_hw_spec), CARD(0xc82f, rtw8822c_hw_spec), CARD(0xd723, rtw8723d_hw_spec), CARD(0xb723, rtw8723b_hw_spec), {}
 };
 static const struct pci_driver driver = {
 	.name = "rtw88", .id_table = cards, .probe = rtw_pci_probe, .remove = rtw_pci_remove, .driver.pm = &rtw_pm_ops, .shutdown = rtw_pci_shutdown,

@@ -7,6 +7,15 @@ ${CC:-gcc} -Wall -Wextra -Werror -o "$tmp/id" "$here/test_id.c"
 "$tmp/id"
 ${CC:-gcc} -Wall -Wextra -Werror -o "$tmp/name" "$here/test_name.c"
 "$tmp/name"
+${CC:-gcc} -Wall -Wextra -Werror -o "$tmp/board" "$here/test_board.c"
+"$tmp/board"
+${CC:-gcc} -Wall -Wextra -Werror -o "$tmp/sleep" "$here/test_sleep.c"
+"$tmp/sleep"
+${CC:-gcc} -Wall -Wextra -Werror -o "$tmp/watch" "$here/test_watch.c"
+"$tmp/watch"
+python3 "$here/mkswitch.py" "$tmp/switch_cases.h"
+${CC:-gcc} -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -I"$tmp" -o "$tmp/switch" "$here/test_switch.c"
+"$tmp/switch"
 for t in settle hand btfw mtk qca; do
 	${CC:-gcc} -g -O1 -fsanitize=address,undefined -fno-sanitize-recover=undefined -Wall -Wextra -Werror -Wno-format-truncation \
 	    -o "$tmp/$t" "$here/test_$t.c" "$here/model.c" "$here"/../btfw.c "$here"/../btfw_intel.c "$here"/../btfw_rtl.c "$here"/../btfw_mtk.c "$here"/../btfw_qca.c

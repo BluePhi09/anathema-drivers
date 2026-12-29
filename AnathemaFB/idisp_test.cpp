@@ -77,6 +77,14 @@ struct Sim {
 	double lcpllAt = 0;                    // the display PLL locks only at this time
 	bool pllStuck = false;                 // the PLLs don't take a new value
 	int unclocked = 0;                     // pipe, transcoder or port switched on without a clock: hangs a real machine
+	bool selStuck = false;                 // port B's clock select loses what is written
+	int dry = 0;                           // timings, plane or cursor of a pipe that is on, touched without a clock: may hang a real machine
+	void touch(uint32_t a)
+	{
+		if (!((a >= 0x60000 && a < 0x60060) || (a >= 0x70040 && a < 0x70300)) || !(get(0x70008) >> 31)) return;
+		const uint32_t cs = get(0x46104) >> 29;
+		if (cs == 7 || !clock()) dry++;
+	}
 	uint32_t edidPin = 0, edidAt = 0;      // the DDC pins the monitor answers on, 0: none
 	uint32_t otherPin = 0;                 // a second monitor, 1024x768
 	uint8_t other[128];
@@ -104,6 +112,7 @@ struct Sim {
 	uint32_t rd(uint32_t a)
 	{
 		if (gone) return ~0u;
+		touch(a);
 		// a pipe that is on without its PLL: reading its registers may hang the machine
 		uint32_t cs = get(0x46104) >> 29;
 		if (a >= 0x60000 && a < 0x74000 && !(a >= 0x64000 && a < 0x65000) && get(0x70008) >> 31 && (cs == 4 || cs == 5) &&
@@ -145,6 +154,8 @@ struct Sim {
 	void wr(uint32_t a, uint32_t v)
 	{
 		uint32_t sel = get(0x46104) >> 29;
+		touch(a);
+		if (selStuck && a == 0x46104) return;
 		// the PLL and its timings must not change under a running pipe, and the port clock not under a running port
 		if (a == (sel == 5 ? 0x46060u : 0x46040u) && (sel == 4 || sel == 5) && v != get(a)) badOrder++;
 		if ((a >= 0x60000 && a <= 0x60014) && get(0x70008) >> 31) badOrder++;
@@ -231,11 +242,11 @@ static void testPll()
 
 static void testEdid(FBMode *m, uint32_t *n)
 {
-	// the list i915 offers for this monitor, but for 1280x1024, which it squeezes into its 1440x900
+	// the list i915 offers for this monitor, and 1280x1024, which it squeezes into its 1440x900
 	static const uint16_t want[][3] = {
 		{1440, 900, 60}, {1440, 900, 75}, {1152, 864, 75}, {1024, 768, 75}, {1024, 768, 70}, {1024, 768, 60}, {1280, 1024, 60}, {1280, 1024, 75},
 		{800, 600, 75}, {800, 600, 72}, {800, 600, 60}, {800, 600, 56}, {640, 480, 75}, {640, 480, 73},
-		{640, 480, 60}, {640, 480, 67}, {720, 400, 70}, {832, 624, 75},
+		{640, 480, 60}, {832, 624, 75}, {640, 480, 67}, {720, 400, 70},
 	};
 	*n = idEdidModes(kEdid, 128, m, FB_MAX_MODES);
 	CHECK(*n == 18, "%u modes", *n);
@@ -493,6 +504,32 @@ static void testHalfDead(const FBMode *m, uint32_t n)
 	CHECK(!idColdStart(&d) && s.r[0x70008] == before[0x70008], "started without a clock");
 }
 
+// the same, and the clock is gone too: the pipe says that it is on, and nothing of it but that may be asked or written
+static void testDeadClock(const FBMode *m, uint32_t n)
+{
+	for (int what = 0; what < 3; what++) {
+		Sim s;
+		IDisp d = {};
+		d.io = simIO(&s);
+		firmware(&s, false);
+		s.edidPin = 5;
+		if (what == 0) s.r[0x46060] &= ~(1u << 31);         // its PLL off
+		if (what == 1) s.r[0x46104] = 7u << 29;             // the port on no clock
+		if (what == 2) s.r[0x46104] = 3u << 29;             // the port on SPLL, which is off
+		CHECK(!idProbe(&d) && !s.dry, "%d: %d registers of a dead pipe", what, s.dry);
+		CHECK(idColdStart(&d) && !s.dry && !(s.get(0x70008) >> 31), "%d: %d registers of a dead pipe\n%s", what, s.dry, s.log.c_str());
+		IDState st;
+		CHECK(idCanSetModes(&d) && idCompute(&d, pick(m, n, 1440, 60), IDSurface{0x8000000, 5760}, &st) && idSetMode(&d, &st) && s.runs() && !s.dry, "%d: %s", what, s.log.c_str());
+		// the port's clock doesn't take what is written: the pipe stays off, and nobody waits for its frames
+		CHECK(idSetPower(&d, false) && !d.on, "off");
+		s.selStuck = true;
+		s.unclocked = 0;
+		CHECK(!idSetPower(&d, true) && !d.on && !s.unclocked && !s.dry && !(s.get(0x70008) >> 31), "%d: %d on without a clock, %d touched\n%s", what, s.unclocked, s.dry, s.log.c_str());
+		s.selStuck = false;
+		CHECK(idSetPower(&d, true) && d.on && s.runs(), "%s", s.log.c_str());
+	}
+}
+
 // what makes a mode set a guess keeps the firmware's timing
 static void testKeepFirmware()
 {
@@ -657,6 +694,7 @@ int main()
 	testCold(m, n);
 	testFind();
 	testHalfDead(m, n);
+	testDeadClock(m, n);
 	testKeepFirmware();
 	testIrq();
 	testOddFirmware();

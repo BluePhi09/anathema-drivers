@@ -28,6 +28,7 @@
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
 #include "i2chid.h"
+#include "../shared/pci_again.h"
 #include "apple_trackpad.h"
 #include "touch_track.h"
 #include "touch_again.h"
@@ -99,6 +100,7 @@ public:
     TouchAssembler assembler;
     uint32_t location;
     uint8_t asked;                          // what feature report 1 was last asked about
+    uint32_t refused;                       // reports already said no to, one log line each
     volatile bool on;                       // Apple's driver has switched multitouch on
     volatile bool switched;                 // and that is news to the thread that reads: what was down before is over
     void (*fingers)(IOHIDDevice *pad);      // asks the pad for fingers or for a mouse, as "on" says
@@ -122,18 +124,26 @@ public:
     OSNumber *newPrimaryUsageNumber() const override { return OSNumber::withNumber(kHIDUsage_GD_Mouse, 32); }
 
     IOReturn setReport(IOMemoryDescriptor *report, IOHIDReportType type, IOOptionBits options = 0) override {
+        const uint8_t id = options & 0xff;
         uint8_t b[2] = {};
         if (!report || report->prepare() != kIOReturnSuccess) return kIOReturnBadArgument;
         const bool whole = report->readBytes(0, b, 2) == 2;
         report->complete();
-        if (whole && (options & 0xff) == 1) asked = b[1];
-        if (whole && (options & 0xff) == 2 && type == kIOHIDReportTypeFeature && on != (b[1] != 0)) {
-            on = b[1] != 0;
-            switched = true;
-            IOLog("AnathemaI2CHID: trackpad: multitouch %s\n", b[1] ? "on" : "off");
-            fingers(device);
+        if (id == 1 || (id == 2 && type == kIOHIDReportTypeFeature)) {
+            if (!whole) return kIOReturnBadArgument;
+            if (id == 1) { asked = b[1]; return kIOReturnSuccess; }
+            if (on != (b[1] != 0)) {
+                on = b[1] != 0;
+                switched = true;
+                IOLog("AnathemaI2CHID: trackpad: multitouch %s\n", b[1] ? "on" : "off");
+                fingers(device);
+            }
+            return kIOReturnSuccess;
         }
-        return kIOReturnSuccess;
+        // click strength and the like: this pad has none of it, and "yes" would be a lie
+        const uint32_t bit = 1u << (id & 31);
+        if (!(refused & bit)) { refused |= bit; IOLog("AnathemaI2CHID: trackpad: report %u (type %d) refused, no such setting here\n", id, (int)type); }
+        return kIOReturnUnsupported;
     }
     IOReturn getReport(IOMemoryDescriptor *report, IOHIDReportType, IOOptionBits options = 0) override {
         const uint8_t id = options & 0xff;
@@ -979,6 +989,10 @@ public:
     void stop(IOService *provider) override {
         PMstop();
         IOService::stop(provider);
+    }
+    void detach(IOService *provider) override {
+        IOService::detach(provider);
+        anaPCIAgain(this, provider);        // else every second load by hand finds no Intel controller
     }
     // here and not in stop: a start that failed comes only here, and until now somebody may read the counts
     void free() override {

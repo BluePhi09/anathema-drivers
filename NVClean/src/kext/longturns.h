@@ -12,6 +12,7 @@
 #ifndef NVCLEAN_LONGTURNS_H
 #define NVCLEAN_LONGTURNS_H
 #include <stdint.h>
+#include <string.h>
 
 struct LongTurns {
     static constexpr uint64_t kSec = 1000000000ull, kWithin = 10 * kSec, kForget = 30 * kSec, kFreeze = kSec / 4, kTurn = 12 * kSec;
@@ -38,6 +39,32 @@ struct LongTurns {
     {
         const uint64_t few = kFew * ns, full = times(ns, now) * ns, each = kTurn / (programs ? programs : 1), most = each > ns ? each - ns : 0;
         return full <= most ? full : most > few ? most : few;
+    }
+};
+
+// Programs that had such a job which came to its end within the time limit. That is no offence, so it is neither a strike nor lost time as
+// an ended job is. But each new channel would have its first long job free, so those of a remembered program take turns from their
+// first job on. Known by its code, as in strikes.h; a full table forgets the one that had its last such job longest ago.
+struct SlowPrograms {
+    static constexpr uint64_t kKeep = 1800 * LongTurns::kSec;
+    static constexpr int kMany = 64;
+    struct One { uint8_t id[20]; uint64_t at; } one[kMany] = {};        // at 0: a free place
+
+    bool has(const uint8_t (&id)[20], uint64_t now) const
+    {
+        for (const One &x : one) if (x.at && now - x.at < kKeep && !memcmp(x.id, id, sizeof(x.id))) return true;
+        return false;
+    }
+    // true: it is new here
+    bool add(const uint8_t (&id)[20], uint64_t now)
+    {
+        const bool there = has(id, now);
+        One *to = &one[0];
+        for (One &x : one) if (x.at < to->at) to = &x;
+        for (One &x : one) if (x.at && !memcmp(x.id, id, sizeof(x.id))) to = &x;
+        memcpy(to->id, id, sizeof(to->id));
+        to->at = now;
+        return !there;
     }
 };
 #endif

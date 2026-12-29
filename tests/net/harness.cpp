@@ -113,6 +113,7 @@ static uint32_t mangle(uint32_t key, uint32_t truth, int size) {
 	uint32_t v = fault == kOnes ? ~0u : fault == kRandom || fault == kSome ? oddValue(truth) : kept.emplace(key, truth).first->second; return size == 4 ? v : v & ((1u << (8 * size)) - 1); }
 static uint64_t slowTill;             // the card's firmware (AQtion) is still starting: no version, no exit code, "started" but not "ready"
 static bool slowFw(uint32_t off) { return slowTill && mach_absolute_time() < slowTill && (off == 0x18 || off == 0x388 || off == 0x3040 || off == 0xf00); }
+static uint32_t lieAt, lieBits;       // bits a register always shows (commands.h)
 static unsigned dear = 1;             // what a register access costs, in microseconds
 static void access() { touched++; asked += dear; if (faultAt && !--faultAt) faultNow(); }
 // touched: accesses of the driver to its card
@@ -147,6 +148,7 @@ static uint64_t onRead(unsigned b, uint32_t off, int size) {
 	if (nvmAt && nvmReg(b, off) && !--nvmAt) return size == 4 ? nvmOdd : off & 2 ? nvmOdd >> 16 : nvmOdd & 0xffff;
 	if (b == regs && slowFw(off)) return off == 0x3040 ? 1u << 24 : 0;
 	if (fault != kFine) return mangle(b << 24 | off, (uint32_t)v, size);
+	if (b == regs && lieBits && off == lieAt) v |= lieBits;
 	if (seldom && rnd() % 50 == 0) return oddValue((uint32_t)v) & (size >= 4 ? ~0u : (1u << (8 * size)) - 1);
 	if (trace && getenv("READS")) fprintf(trace, "r%u %05x %d %llx\n", b, off, size, (unsigned long long)v);
 	if (b == regs && pausedNow && chip->pauseMask && off == chip->pause) v |= chip->pauseMask;
@@ -374,7 +376,7 @@ static void setupDevice(uint32_t command) { nvmId = (uint16_t)ccfg(2, 2);
 	if (c) { bool w = ccfg(c + 2, 2) & 0x80; ccfgw(c + 4, msiPage, 4); if (w) ccfgw(c + 8, 0, 4); ccfgw(c + (w ? 12 : 8), 0x4141, 2); ccfgw(c + 2, (ccfg(c + 2, 2) & ~0x70) | 1, 2); irqMsi = true; }
 	ccfgw(4, command, 2); busOn = (command & 4) != 0;
 }
-static bool up1() { nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; if (!drv->probe(nub, &s)) { check(false, "probe refused the chip"); return false; }
+static bool up1() { nub->isopen = false; IONetworkMedium::offers = 0; drv = fakeDriver(); drv->init(); SInt32 s = 0; if (!drv->probe(nub, &s)) { check(false, "probe refused the chip"); return false; }
 	bool ok = drv->start(nub); check(ok, "start()"); if (!ok) { drv->release(); drv = NULL; return false; }
 	if (!chip->keeps) check(!master(), "after start(): bus mastering off"); drv->registerWithPolicyMaker(drv); IOEthernetAddress a; drv->getHardwareAddress(&a); memcpy(mac, a.bytes, 6); return true; }
 static void enable() { check(drv->enable(nif) == kIOReturnSuccess, "enable()"); if (drv->fq) drv->fq->running = true; }
@@ -385,6 +387,7 @@ static void down(bool goneAway = false) { if (goneAway) { bool defer = false; dr
 
 #include "faults.h"
 #include "d3.h"
+#include "commands.h"
 
 int main(int argc, char **argv) {
 	for (auto &c : chips) if (!strcmp(c.name, argv[1])) chip = &c;
@@ -402,9 +405,11 @@ int main(int argc, char **argv) {
 	nub = new IOPCIDevice; setupDevice(2);
 	auto T = [&](const char *m) { if (trace) fprintf(trace, "== %s\n", m); };
 
-	if (!trace && strstr(",alc,aq,bge,ix,msk,vmx,", (std::string(",") + chip->name + ",").c_str()) && on("switched-off")) {   // anx_off: the card stays as it is
-		bootArg = chip->name; touched = 0; nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0;
-		check(drv->probe(nub, &s) && !drv->start(nub), "anx_off=%s: start() refuses", chip->name); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", chip->name, touched);
+	if (!trace && on("switched-off")) {   // anx_off: the card stays as it is
+		bootArg = "nvidia," DRIVER; touched = 0; nub->isopen = false; drv = fakeDriver(); drv->init(); SInt32 s = 0; auto lines = logged;
+		check(!drv->probe(nub, &s) || !drv->start(nub), "anx_off=%s: the driver refuses", bootArg); check(!touched && !nub->isopen, "anx_off=%s: the card is left alone (%u accesses)", bootArg, touched);
+		check(logged - lines == 1, "anx_off=%s: one line in the log (%u)", bootArg, unsigned(logged - lines)); bootArg = "x" DRIVER "," DRIVER "x";   // the start below must not mind these
+		check(drv->probe(nub, &s), "anx_off=%s: another driver's name", bootArg);
 		drv->release(); drv = NULL; bootArg = NULL; }
 	phase = "start"; T("start"); if (!up1()) return 1;
 	T("enable"); enable(); T("run"); traffic("first traffic");
@@ -423,6 +428,7 @@ int main(int argc, char **argv) {
 		if (pm) { drv->setPowerState(1, drv); enable(); } traffic("after waking"); }
 	if (on("sleep-down")) { drv->disable(nif); drv->setPowerState(0, drv); uint32_t c = ccfg(4, 2); qmpDo("\"system_reset\""); usleep(100000); setupDevice(c); drv->setPowerState(1, drv); quiet("awake with the interface down"); enable(); traffic("up after waking"); }
 	if (on("d3")) sleepInD3();
+	for (auto &c : commands) if (on(c.name)) { linkWait(12000); go(1200); c.run(); }
 	auto keepQueueing = [&](unsigned ms) { for (unsigned i = 0; i < ms; i += 100) { if (waiting.size() < 600) queueFrame(serial++); go(100); } };
 	if (on("stuck")) { unsigned r = resets; bellStuck = true; uint64_t t = now; while (now - t < 15000000000ull && resets == r) keepQueueing(100); double s = (now - t) / 1e9;
 		check(resets > r && s >= 3 && s <= 8, "a transmitter that sends nothing is reset after %.1f s (%u resets)", s, resets - r); bellStuck = false; go(500); drv->fq->flush(); traffic("after the watchdog"); }

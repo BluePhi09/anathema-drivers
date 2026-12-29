@@ -13,6 +13,7 @@
 #include <IOKit/IOTimerEventSource.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/IOLocks.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pci/IOPCIDevice.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
@@ -21,6 +22,10 @@
 #include <string.h>
 
 #include "rtw89_xnu.h"
+#include "../crypto/obsd_compat.h"		/* our own copy's names: the kernel has no SHA256Init */
+extern "C" {
+#include "../crypto/sha2.h"
+}
 #include "rtw89_sta.h"
 #include "../../../shared/dma_low.h"
 #include "../../../shared/fw_file.h"
@@ -301,6 +306,7 @@ void *rtw_os_alloc(size_t n);
 void rtw_os_free(void *p, size_t n);
 uint64_t rtw_os_now_ns(void);
 uint32_t rtw_os_random(void);
+bool rtw_os_machine(uint8_t *out, size_t n);
 void rtw_os_delay_us(uint32_t us);
 void rtw_os_sleep_us(uint64_t us);
 int rtw_os_wait(void *chan, uint64_t ns);
@@ -355,6 +361,28 @@ uint32_t rtw_os_random(void)
 	uint32_t v;
 	read_random(&v, sizeof v);
 	return v;
+}
+
+/* from the machine's UUID, which can't be found again from it */
+bool rtw_os_machine(uint8_t *out, size_t n)
+{
+	IOService *platform = IOService::getPlatform();
+	IOService *expert = platform ? platform->getProvider() : nullptr;
+	OSObject *o = expert ? expert->copyProperty("IOPlatformUUID") : nullptr;
+	OSString *uuid = OSDynamicCast(OSString, o);
+	bool good = uuid && uuid->getLength() >= 32 && n <= SHA256_DIGEST_LENGTH;
+	if (good) {
+		static const char what[] = "a Wi-Fi card's address";
+		uint8_t sum[SHA256_DIGEST_LENGTH];
+		SHA2_CTX c;
+		SHA256Init(&c);
+		SHA256Update(&c, what, sizeof what);
+		SHA256Update(&c, uuid->getCStringNoCopy(), uuid->getLength());
+		SHA256Final(sum, &c);
+		memcpy(out, sum, n);
+	}
+	OSSafeReleaseNULL(o);
+	return good;
 }
 
 /* the card lock stays with us: nothing else has business with the card meanwhile */

@@ -46,6 +46,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
@@ -121,6 +122,7 @@ public:
     }
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
@@ -841,6 +843,7 @@ bool AnathemaIGC::setupInterrupt(IOService *provider) {
 
 /* igc_attach */
 bool AnathemaIGC::start(IOService *provider) {
+    if (anxOff("igc")) return false;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
     pci->retain();   /* released in free() */
@@ -1057,6 +1060,11 @@ IOReturn AnathemaIGC::setPowerState(unsigned long state, IOService *) {
         workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaIGC::sleepGated), this);
     asleep = state == 0;
     return IOPMAckImplied;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaIGC::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaIGC::getHardwareAddress(IOEthernetAddress *addr) {

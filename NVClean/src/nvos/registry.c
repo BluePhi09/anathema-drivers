@@ -28,6 +28,10 @@ NV_STATUS NV_API_CALL os_registry_init(void)
         mk_log("registry: %s", reg_dwords);
         rm_parse_option_string(NULL, reg_dwords);
     }
+    if (nvc_pm_on()) {      /* RM saves all of the video memory in use, not only what is its own; os_supports_kernel_suspend_notifiers has no say then */
+        NVreg_PreserveVideoMemoryAllocations = NV_REG_PRESERVE_VIDEO_MEMORY_ALLOCATIONS_ENABLED;
+        mk_log("registry: PreserveVideoMemoryAllocations=1 (nvc_sleep=2)");
+    }
     for (i = 0; (entry = &nv_parms[i])->name != NULL; i++)
         rm_write_registry_dword(NULL, NULL, entry->name, *entry->data);
     return NV_OK;

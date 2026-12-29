@@ -6,8 +6,8 @@
 	<key>CFBundleName</key><string>AnathemaACPIPlatform</string>
 	<key>CFBundleExecutable</key><string>AnathemaACPIPlatform</string>
 	<key>CFBundlePackageType</key><string>KEXT</string>
-	<key>CFBundleVersion</key><string>1.0.14</string>
-	<key>CFBundleShortVersionString</key><string>1.0.14</string>
+	<key>CFBundleVersion</key><string>1.0.15</string>
+	<key>CFBundleShortVersionString</key><string>1.0.15</string>
 	<key>OSBundleRequired</key><string>Root</string>
 	<key>IOKitPersonalities</key>
 	<dict>

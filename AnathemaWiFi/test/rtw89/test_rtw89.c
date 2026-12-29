@@ -436,10 +436,11 @@ static struct sk_buff *air(u16 fc, const u8 *a1, const u8 *a2, const u8 *a3, u16
 	return s;
 }
 static void rx(struct sk_buff *s) { rtw_os_lock(); ieee80211_rx_napi(S.hw, NULL, s, NULL); rtw_os_unlock(); }
+static u16 again;	/* 0x0800: the access point says it sends this one again */
 static void rx_data(u8 tid, u16 sn, u64 pn, u8 mark)
 {
 	u8 b[2 + 8 + 8 + 1 + 8] = { tid, 0, (u8)pn, (u8)(pn >> 8), 0, 0x20, (u8)(pn >> 16), (u8)(pn >> 24), (u8)(pn >> 32), (u8)(pn >> 40), 0xaa, 0xaa, 3, 0, 0, 0, 8, 0, mark };
-	rx(air(0x4288, me, ap, ap, sn, b, sizeof b, RX_FLAG_DECRYPTED, 5180));
+	rx(air(0x4288 | again, me, ap, ap, sn, b, sizeof b, RX_FLAG_DECRYPTED, 5180));
 }
 
 static u8 ies80[] = { 1, 8, 0x8c, 18, 0x98, 36, 0xb0, 72, 96, 108, 5, 4, 0, 2, 0, 0, 127, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0x80,
@@ -714,6 +715,10 @@ static void test_join(void)
 	got_data = 0; rx_data(0, 1600, 1, 1); rx_data(0, 1601, 1, 2); OK(got_data == 1 && S.st.rx_replayed == 1 && last_eth[12] == 8 && last_byte == 1);
 	rx(air(0x4208, me, ap, ap, 5, "\0\0\0", 3, RX_FLAG_DECRYPTED, 5180)); OK(got_data == 1);
 	rx(air(0x0208, me, ap, ap, 6, "\xaa\xaa\x03\0\0\0\x08\0Z", 9, 0, 5180)); OK(got_data == 1);	/* in clear text: refused */
+	OK(S.st.rx_clear == 1 && S.st.rx_twice == 0);
+	{ u64 all = S.st.rx_dropped + S.st.rx_replayed, old = S.st.rx_replayed;	/* sent again, our Ack was lost: counted once, as that */
+	  rx_data(0, 1601, 2, 2); got_data = 0; again = 0x0800; rx_data(0, 1601, 2, 2); again = 0;
+	  OK(got_data == 0 && S.st.rx_twice == 1 && S.st.rx_replayed == old && S.st.rx_dropped + S.st.rx_replayed == all + 1); got_data = 1; }
 	before = nframes; rx(air(0x00d0, me, ap, ap, 9, addba, 9, 0, 5180));
 	for (int i = 0; i < 100000 && nframes == before; i++) usleep(100); rtw_os_lock(); rtw_os_unlock();	/* (its copy is made by now) */
 	OK(nframes == before + 1 && frame[before % 64].d[24] == 3 && frame[before % 64].d[25] == 1 && frame[before % 64].d[26] == 7 && !frame[before % 64].d[27]);

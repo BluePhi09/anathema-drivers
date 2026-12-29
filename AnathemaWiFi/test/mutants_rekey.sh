@@ -2,6 +2,7 @@
 # mutants_rekey.sh: each protection around a key change taken out once; test/host/test_rekey must notice every time.
 # From run.sh: OBJS (the driver's C objects), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/iwl/IwlBackend.cpp; H=include/wifi_backend.h
@@ -10,8 +11,9 @@ try() {         # FILE, WHAT, the line, what it becomes
 	grep -qF -- "$3" "$1" || { echo "mutants_rekey: '$3' is not in $1"; bad=1; return; }
 	F=$3 T=$4 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' "$1" > "$t/$1"
 	n=$((n + 1))
-	if clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined ${HT:+-DHT} -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_rekey.cpp" $OBJS -o "$t/m" &&
-	    ! ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > /dev/null 2>&1; then :; else echo "NOT caught: $2"; bad=1; fi
+	if clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined ${HT:+-DHT} -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_rekey.cpp" $OBJS -o "$t/m"; then
+		ASAN_OPTIONS=detect_leaks=0 judge "$2" "$t/out" 300 "$t/m" || bad=1
+	else echo "does not build: $2"; bad=1; fi
 	cp "$1" "$t/$1"
 }
 try $B 'the key changes without waiting' 'if (holdTx()) {' 'if (true) {'
@@ -39,7 +41,7 @@ assert a + b in s
 open(sys.argv[2], "w").write(s.replace(a + b, b + "\t\tfor (int i = 0; i < 100; i++) __builtin_ia32_pause();\n" + a))
 P
 n=$((n + 1))
-if clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && ! timeout 300 "$t/g" > /dev/null 2>&1; then :; else echo "NOT caught: the gate is looked at before the frame is counted"; bad=1; fi
+clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && judge "the gate is looked at before the frame is counted" "$t/out" 300 "$t/g" || bad=1
 # a frame that is never counted out: the wait must end, and say so
 python3 - "$H" "$t/$H" <<'P'
 import sys
@@ -48,6 +50,6 @@ assert s.count(a) == 1
 open(sys.argv[2], "w").write(s.replace(a, "if (eth[0] || g != kGateKeyed || ++gone % 1000) " + a).replace("txInside = 0;", "txInside = 0, gone = 0;"))
 P
 n=$((n + 1))
-if clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && ! timeout 300 "$t/g" > /dev/null 2>&1; then :; else echo "NOT caught: a frame is never counted out of the gate"; bad=1; fi
+clang++ -std=gnu++17 -O2 -w -pthread "$t/test/host/test_gate.cpp" -o "$t/g" && judge "a frame is never counted out of the gate" "$t/out" 300 "$t/g" || bad=1
 [ $bad = 0 ] && echo "mutants_rekey: $n of $n caught"
 exit $bad

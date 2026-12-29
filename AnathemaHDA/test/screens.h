@@ -137,7 +137,7 @@ static bool boot(UInt16 codecs, UInt16 vendor = 0x8086, UInt16 device = 0xa170)
 	static UInt8 regs[0x4000]; memset(regs, 0, sizeof regs); hdaRegs = regs; corbDone = 0; unanswered = 0; said.clear(); presentCodecs = codecs; answers = -1; thereAfter = 0;
 	IOPCIDevice *pci = new IOPCIDevice; pci->bar = regs; pci->configWrite16(0, vendor); pci->configWrite16(2, device); booted = pci; pci->configWrite16(0x2c, 0x1028); pci->configWrite16(0x2e, 0x06bb);
 	*(UInt16 *)(regs + HDA_GCAP) = 0x9701; *(UInt16 *)(regs + HDA_STATESTS) = codecs; regs[HDA_CORBSIZE] = regs[HDA_RIRBSIZE] = 0x42;
-	dev = new AnathemaHDADevice;
+	coefsAtPowerOn(); dev = new AnathemaHDADevice;
 	return dev->initHardware(pci);
 }
 static void sleepAndWake(std::vector<AnathemaHDAEngine *> play, void (*meanwhile)() = nullptr)

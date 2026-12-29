@@ -8,6 +8,9 @@
 #ifndef ATH9K_NAMES_H
 #define ATH9K_NAMES_H
 #define RTW_LOG_NAME "ath9k"
+#define ANX_RTW_PROTECTS false			/* WPA3 and protected management frames: the table in Ath9kBackend.cpp says which cards */
+#define rtw_sta_protect k9_rtw_sta_protect
+#define rtw_sta_set_mgmt_key k9_rtw_sta_set_mgmt_key
 #define rtw89_fw_images k9_rtw89_fw_images
 #define rtw_address_speaks k9_rtw_address_speaks
 #define rtw_address_told k9_rtw_address_told
@@ -43,6 +46,7 @@
 #define rtw_os_log k9_rtw_os_log
 #define rtw_os_now_ns k9_rtw_os_now_ns
 #define rtw_os_random k9_rtw_os_random
+#define rtw_os_machine k9_rtw_os_machine
 #define rtw_os_self k9_rtw_os_self
 #define rtw_os_sleep_us k9_rtw_os_sleep_us
 #define rtw_os_unlock k9_rtw_os_unlock

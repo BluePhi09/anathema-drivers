@@ -74,14 +74,16 @@ struct FBHW {
 	bool bochsDark;                // woke without the card: what its memory still shows is from before the screen was locked
 	struct AnaPCIBack *bochsBack;  // its config space as it was while the card ran (shared/pci_back.h), may be missing
 	void *svga;                    // VMware: the card's state (hw_svga.cpp)
+	void *svga3d;                  // its 3D side (svga3d.cpp), null unless the boot argument turned it on
 	void *amd;                     // AMD: the panel (hw_amd.cpp)
 	uint32_t defMode;              // index of the mode offered as the default (VMware: the size asked for last)
-	uint32_t head;                 // virtio: the output (scanout) this framebuffer shows
+	uint32_t head;                 // virtio, Intel: the output this framebuffer shows
 };
 
 enum { kANFBEnable = 1, kANFBScaled = 2, kANFBNoCursor = 4, kANFBVerbose = 8, kANFBSleep = 16,
        kANFBModes = 32,                // Haswell: real mode sets (idisp); without it the firmware's timing stays
-       kANFBGen9Off = 64 };            // Gen9: the output goes off while the display sleeps, and is started if the firmware left none
+       kANFBGen9Off = 64,              // Gen9: the output goes off while the display sleeps, and is started if the firmware left none
+       kANFBGen9Take = 128 };          // Gen9: the firmware's picture gives way to modes of our own (two outputs, hot plug)
 
 // virtio-gpu's 3D side (VIRGL, contexts, blobs, the AnathemaVirtGPU user client): on where the device offers VIRGL;
 // boot-arg anvgpu3d=0 drives it as a display only, whatever the host offers (probe_policy.h, fb3DWay)
@@ -120,6 +122,16 @@ bool svgaAskSize(FBHW *h, uint32_t w, uint32_t hh);
 bool svgaOwnWatch(FBHW *h, bool on);
 struct SvgaStats { uint64_t looks, frames, rects, pixels, us; };
 void svgaStats(FBHW *h, SvgaStats *st);
+struct AnaScanoutFrame;
+IOReturn svgaFlipShow(FBHW *h, AnaScanoutFrame *f);               // the display pipe's frame; on the way to the screen when it returns
+class IOService;
+void svgaMarksPublish(IOService *fb, FBHW *h);                     // with the 3D side: "AnathemaFBSurfaceBusy" (AnaBusyMarks.h)
+uint64_t svgaFrames(FBHW *h);                                      // frames of the display pipe that went to the screen
+uint64_t svgaFramesChanged(FBHW *h);                               // of these, the ones that changed something on it
+void svgaServer(FBHW *h, const void *task);                        // another WindowServer
+bool svgaSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);
+IOMemoryDescriptor *svgaFlipMemory(FBHW *h);                       // not retained
+void svgaFlipPush(FBHW *h);                                        // the pipe has copied a frame into svgaFlipMemory's
 void svgaStop(FBHW *h);
 void svgaFree(FBHW *h);
 
@@ -154,7 +166,6 @@ void virtioSleep(FBHW *h);
 bool virtioWake(FBHW *h);
 void virtioFree(FBHW *h);
 
-struct AnaScanoutFrame;
 // hw_amd.cpp: the firmware's picture on an AMD laptop's panel, and the display pipe's frames there
 bool amdProbe(FBHW *h);
 bool amdStart(FBHW *h);
@@ -177,6 +188,8 @@ uint32_t amdLook(FBHW *h);                                         // called aga
 FBKind intelKind(uint16_t did);
 bool intelProbe(FBHW *h);          // reads what the firmware left running; false = leave it to IONDRV
 bool intelStart(FBHW *h);          // EDID, mode list, cursor buffer
+uint32_t intelHeads(FBHW *h);      // framebuffers this chip needs, known after the first one's intelStart
+bool intelAttachHead(FBHW *h, FBHW *primary, uint32_t index);      // h uses primary's mappings and state: primary must outlive it
 bool intelSetMode(FBHW *h, uint32_t idx);
 bool intelCursorImage(FBHW *h, const uint32_t *argb64x64);
 void intelCursorState(FBHW *h, int32_t x, int32_t y, bool visible);
@@ -186,6 +199,7 @@ void intelStop(FBHW *h);
 void intelFree(FBHW *h);
 bool intelSetsModes(FBHW *h);      // real mode sets, power and interrupts (Haswell with an external monitor)
 bool intelPower(FBHW *h, bool on);
+struct PanelIO intelPanelIO(FBHW *h);  // the display registers, for the panel's light (panel_light.h)
 bool intelWake(FBHW *h);          // intelPower(on) out of a system sleep
 bool intelInterrupts(FBHW *h);    // a vertical blank from the chip; hot plug only with real mode sets
 bool intelSwitches(FBHW *h);      // Gen9 with kANFBGen9Off: only the output's power, at the firmware's timing
@@ -194,7 +208,7 @@ void intelIrqEnable(FBHW *h, bool on);
 uint32_t intelIrq(FBHW *h);        // interrupt context; kIDEv* (idisp.h)
 bool intelIrqOff(FBHW *h);         // it never stopped and was turned off
 void intelGTInterrupt(FBHW *h, void (*fn)(void *), void *ctx);
-int intelReplug(FBHW *h);
+int intelReplug(FBHW *h, bool probe = false);     // probe: only macOS asks, nothing says that a cable was touched
 bool intelNoMonitor(FBHW *h);           // started without one, or it was pulled: what macOS draws goes nowhere
 bool intelSeesUnplug(FBHW *h);          // a pulled monitor can be noticed here
 bool intelMonitorThere(FBHW *h);        // and it isn't pulled, as far as the chip says now
@@ -205,6 +219,7 @@ IOMemoryDescriptor *intelFlipMemory(FBHW *h);                      // not retain
 IOReturn intelFlipShow(FBHW *h, AnaScanoutFrame *f);
 bool intelFlipDone(FBHW *h, uint64_t seq);
 uint64_t intelFlipFrames(FBHW *h);                                 // shown since the start
+void intelCopied(FBHW *h);                                         // the accelerator copied one into software's screen
 bool intelFlipAsked(FBHW *h, bool forget);                         // for the pipe's memory, since the last forget
 bool intelMark(FBHW *h, uint32_t sid, uint64_t seq, bool start);    // the 3D side draws into a surface (AnaBusyMarks.h). false: no room
 bool intelSurfaceBusy(FBHW *h, uint32_t sid, uint64_t *mark);

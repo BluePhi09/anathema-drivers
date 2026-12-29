@@ -6,4 +6,5 @@ bool hswDeskMay(IOPCIDevice *pci, const volatile bool *stop);   // reads the rec
 void hswDeskFailed(const char *why);                            // the chip failed before it was offered
 void hswDeskOffered();                                          // after hswGpuPublish: lets WindowServer through and watches
 void hswDeskEnd();
-IOService *hswDeskScreen();             // AnathemaFB on the same device, retained, or null
+static const uint32_t kHswScreens = 3;
+uint32_t hswDeskScreens(IOService *fb[kHswScreens]);     // AnathemaFB's on the same device, retained

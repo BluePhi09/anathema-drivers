@@ -35,6 +35,9 @@ NAMES = [
     # 9000 family (gen1): the 9260 card; the CNVi 9560/9462/9461
     "iwlwifi-9260-th-b0-jf-b0-46.ucode",
     "iwlwifi-9000-pu-b0-jf-b0-46.ucode",
+    # 8000 family (gen1): the 8265 and 8260 cards
+    "iwlwifi-8265-36.ucode",
+    "iwlwifi-8000C-36.ucode",
 ]
 
 
@@ -44,6 +47,15 @@ WIFI7 = [
     "iwlwifi-gl-c0-fm-c0.pnvm",
     "iwlwifi-bz-b0-fm-c0-93.ucode",
     "iwlwifi-bz-b0-fm-c0.pnvm",
+]
+
+
+# 7000 family (7260, 3160, 7265): off without the boot argument anxwifi_7000=1, so not in a normal build either
+F7000 = [
+    "iwlwifi-7260-17.ucode",
+    "iwlwifi-3160-17.ucode",
+    "iwlwifi-7265-17.ucode",
+    "iwlwifi-7265D-29.ucode",
 ]
 
 
@@ -57,6 +69,9 @@ def read(path):
 def main():
     if sys.argv[1:] == ["--names-wifi7"]:
         print("\n".join(WIFI7))
+        return
+    if sys.argv[1:] == ["--names-7000"]:
+        print("\n".join(F7000))
         return
     if sys.argv[1:] == ["--names"]:
         print("\n".join(NAMES))

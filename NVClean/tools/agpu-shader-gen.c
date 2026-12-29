@@ -4,7 +4,7 @@
  * One program for each compute class, because the instruction encoding, the descriptor's layout and the method that
  * starts it differ. Only needed to change the program or to add a class. The words of 0xcec0 in the header are from an
  * older Mesa and have run on a card: this one numbers two registers differently and is otherwise the same. Those of 0xc7c0
- * are from Mesa 41b693e.
+ * are from Mesa 41b693e; those of 0xc9c0 (Ada) from 11f1c13, which gives the same words as for 0xc7c0. They have run on no card.
  *
  * Built on Linux against a Mesa tree (26.3.2, 959338a) configured with -Dvulkan-drivers=nouveau: compile this file with
  * the flags of src/nouveau/compiler/nak_nir.c and link it against libnak.a and what that needs (libnak_rs, libnir,
@@ -41,6 +41,11 @@ static const struct nv_device_info devs[] = {
    {  /* GA107 */
       .type = NV_DEVICE_TYPE_DIS, .device_id = 0x25a0, .chipset = 0x177, .sm = 86, .gpc_count = 2, .tpc_count = 10,
       .mp_per_tpc = 2, .max_warps_per_mp = 32, .cls_copy = 0xc7b5, .cls_eng3d = 0xc797, .cls_compute = 0xc7c0,
+      .max_smem_per_wg_kB = 100, .sm_smem_sizes_kB = { 0, 8, 16, 32, 64, 100 }, .sm_smem_size_count = 6,
+   },
+   {  /* AD104 */
+      .type = NV_DEVICE_TYPE_DIS, .device_id = 0x2786, .chipset = 0x194, .sm = 89, .gpc_count = 5, .tpc_count = 23,
+      .mp_per_tpc = 2, .max_warps_per_mp = 32, .cls_copy = 0xc7b5, .cls_eng3d = 0xc997, .cls_compute = 0xc9c0,
       .max_smem_per_wg_kB = 100, .sm_smem_sizes_kB = { 0, 8, 16, 32, 64, 100 }, .sm_smem_size_count = 6,
    },
    {  /* GB206 */

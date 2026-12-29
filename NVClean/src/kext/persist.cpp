@@ -65,6 +65,8 @@
 #include <i386/machine_routines.h>
 #include "../mk.h"
 #include "kext.h"
+#include "keep.h"
+#include <libkern/OSKextLib.h>
 
 extern "C" int vsnprintf(char *, size_t, const char *, va_list);
 
@@ -222,6 +224,7 @@ static void traceAdd(unsigned how, const char *fmt, va_list ap)
     mk_stack_probe("trace");
     if (!traceLock) return;
     vsnprintf(text, sizeof(text), fmt, ap);
+    keep_private(text);
     uint64_t us = mk_load_ns() / 1000;
     IOSimpleLockLock(traceLock);
     TraceLine *same = nullptr, *last = ringCount ? &ring[(ringHead + kTraceLines - 1) % kTraceLines] : nullptr;
@@ -748,6 +751,23 @@ void persist_result(const char *r)
     histUpdate();
     writeLocked(true, true);
     unlockRec();
+}
+
+// Without this the record is only opened by the start's thread, and a start that ends before it leaves no file at all.
+static void notStarted(void *at)
+{
+    if (!persist_open(30000)) {
+        mk_breadcrumb((const char *)at);
+        persist_result("failed");
+    }
+    persist_close();
+    OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
+}
+
+void persist_not_started(const char *at)
+{
+    OSKextRetainKextWithLoadTag(OSKextGetCurrentLoadTag());
+    if (mk_thread_start(notStarted, (void *)at)) OSKextReleaseKextWithLoadTag(OSKextGetCurrentLoadTag());
 }
 
 // ---- which program is this (strikes.h) ---------------------------------------------------------------------------------

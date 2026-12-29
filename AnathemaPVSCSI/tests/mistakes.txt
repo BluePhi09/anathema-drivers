@@ -4,7 +4,7 @@ pvscsi.cpp	fSlot[s].state != POSTED ||
 pvscsi.cpp	if (rq >= 32 || cq >= 32 ||	if (0 &&
 pvscsi.cpp	} else silence();	}
 pvscsi.cpp	n == 0xffffffff || !n ? 16	!n ? 16
-pvscsi.cpp	!fUp || fBroken || t.state != TAKEN	t.state != TAKEN
+pvscsi.cpp	((!fUp || fBroken) && !fTries) || t.state != TAKEN	t.state != TAKEN
 pvscsi.cpp	c.segments > PV_SG || 	
 pvscsi.cpp	 || (c.bytes && !c.segments)	
 pvscsi.cpp	c.cdbLen > 16 || 	
@@ -60,7 +60,7 @@ pvscsi.cpp	for (int s; up() && (s = ownOut(true)) >= 0;) (void)recover(s, NULL);
 pvscsi.cpp	release(d[i].slot);	;
 pvscsi.cpp	if (fSlot[s].state == TAKEN || fSlot[s].state == ENDED) freeSlot(s);	freeSlot(s);
 pvscsi.cpp	t.serial = ++fSerial;	t.serial = 1;
-pvscsi.cpp	if (fUp && fFrees)	if (fFrees)
+pvscsi.cpp	if ((fUp || (fTries && owner)) && fFrees)	if (fFrees)
 pvscsi.cpp	fFrees)	fFrees > 1)
 pvscsi.cpp	case 0x0a: case 0x2a: case 0x8a: case 0xaa:\n	case 0x0a:\n
 pvscsi.cpp	if (broken) (void)restart();\n\telse messages();	messages();
@@ -74,7 +74,7 @@ pvscsi.cpp	fixed ? d.sense[2] : d.sense[1]	d.sense[2]
 pvscsi.cpp	d.moved = 0;\n\t\tbreak;	break;
 pvscsi.cpp	if (bars[i] & 1) continue;	;
 pvscsi.cpp	(wide && bars[i + 1])	false
-pvscsi.cpp	if (!fUp || !absent()) {	if (true) {
+pvscsi.cpp	if ((!fUp && !fTries) || !absent()) {	if (true) {
 pvscsi.cpp	i < 3; i++) if (os.read	i < 1; i++) if (os.read
 pvscsi.cpp	os.master(os.ctx, false);\n\tuint32_t n = endAll(true);	uint32_t n = endAll(true);
 pvscsi.cpp	uint32_t n = endAll(true);	uint32_t n = endAll();
@@ -84,9 +84,24 @@ pvscsi.cpp	if (!busy() || lose()) return true;	if (!busy()) return true;
 pvscsi.cpp	t < ms && absent(); t += 10	false; t += 10
 pvscsi.cpp	i < 2 && !absent(); i++	i < 1 && !absent(); i++
 pvscsi.cpp	os.master(os.ctx, false);\n\t\tos.sleepMs(os.ctx, 100);	os.sleepMs(os.ctx, 100);
-pvscsi.cpp	silence();\n\t\tos.master(os.ctx, false);\n\t\tos.lost(os.ctx);	silence();\n\t\tos.lost(os.ctx);
-pvscsi.cpp	os.master(os.ctx, false);\n\t\tos.lost(os.ctx);	os.master(os.ctx, false);
-pvscsi.cpp	n += collectLost(fAll + n, PV_SLOTS - n, !ok);	n += collectLost(fAll + n, PV_SLOTS - n, false);
+pvscsi.cpp	silence();\n\tos.master(os.ctx, false);\n\tfBroken = true;	silence();\n\tfBroken = true;
+pvscsi.cpp	silence();\n\tos.master(os.ctx, false);\n\tfBroken = true;	silence();\n\tos.master(os.ctx, false);
+pvscsi.cpp	else os.lost(os.ctx);	;
+pvscsi.cpp	else if (!absent()) {	else if (0) {
+pvscsi.cpp	os.down(os.ctx);	;
+pvscsi.cpp	(fTries && owner)	fTries
+pvscsi.cpp	(fUp || (fTries && owner))	fUp
+pvscsi.cpp	if (fTries) { os.unlock(os.ctx); return true; }	;
+pvscsi.cpp	if (fTries < 3) os.log	os.log
+pvscsi.cpp	fTries <= PV_TRIES || 	
+pvscsi.cpp	 || __atomic_load_n(&fKeep, __ATOMIC_RELAXED)	
+pvscsi.cpp	if (ok) enableInterrupts();\n\telse os.lost	if (!ok) os.lost
+pvscsi.cpp	if (trying() && t % 1000 == 0) (void)revive();	;
+pvscsi.cpp	if (trying()) (void)revive();	;
+pvscsi.cpp	bool was = fUp || fTries;	bool was = fUp;
+pvscsi.cpp	if ((!fUp && !fTries) || !absent())	if (!fUp || !absent())
+pvscsi.cpp	if (lose()) return false;	;
+pvscsi.cpp	uint32_t n = collectLost(fAll, PV_SLOTS, !ok);	uint32_t n = collectLost(fAll, PV_SLOTS, false);
 pvscsi.cpp	if (d.what == PV_DONE) fHangs[t.target] = 0;	;
 pvscsi.cpp	if (d.what == PV_DONE) fHangs[t.target] = 0;	if (d.what == PV_DONE) memset(fHangs, 0, sizeof(fHangs));
 pvscsi.cpp	if (fHangs[target] && (int32_t)(serial - fHangSerial[target]) <= 0) return false;	;

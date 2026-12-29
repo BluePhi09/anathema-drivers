@@ -1,0 +1,8 @@
+dvm: card 0887, type 12, antennas 1/1, ROM ETSI, 02:61:6e:61:74:03
+AnathemaWiFi: iwlwifi-2030-6.ucode up in 412 ms, MSI: 68 interrupts, 0 times work found by polling
+AnathemaWiFi: Intel Centrino Wireless-N 2230, iwlwifi-2030-6.ucode: started
+AnathemaWiFi: scan: 4 networks, 0 of them on 5 GHz, strongest -40 dBm
+AnathemaWiFi: will join "Nachbar dvm: Geheim" (WPA2-PSK, sysctl)
+dvm: firmware error log:
+dvm:  error type      = "NMI_INTERRUPT_WDG" (0x00000004)
+AnathemaWiFi: the card did not start (-110)

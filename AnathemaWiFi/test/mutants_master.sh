@@ -2,6 +2,7 @@
 # mutants_master.sh: bus mastering at the wrong moment, in every maker's driver; test/host/test_master must notice each time.
 # From run.sh: OI OM OQ OR (the C objects per maker), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 bad=0; n=0
@@ -14,7 +15,7 @@ try() {         # MAKER FILE, the text, what it becomes, [which occurrence]
 	    { echo "mutants_master: '$3' ($k) is not in $2"; bad=1; cp "$2" "$t/$2"; return; }
 	n=$((n + 1))
 	if ! build $1 $dir "$o"; then echo "does not build: $1 $3 ($k)"; bad=1
-	elif run; then echo "NOT caught: $1 '$3' ($k)"; bad=1; fi
+	else ASAN_OPTIONS=detect_leaks=0 judge "$1 '$3' ($k)" "$t/out" 300 "$t/m" || bad=1; fi
 	cp "$2" "$t/$2"
 }
 # without a mutant every one passes, or "caught" would mean nothing

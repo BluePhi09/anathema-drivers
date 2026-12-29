@@ -72,6 +72,7 @@ int qwx_card_tx_data(qwx_softc *c, const uint8_t *h, size_t, const uint8_t *, si
 }
 int qwx_card_tx_null(qwx_softc *c) { uint8_t h[24] = { 0x48 }; c->nulls++; return qwx_card_tx_data(c, h, 24, nullptr, 0); }
 int qwx_card_tx_waiting(qwx_softc *c) { return (int)c->open.size(); }
+int qwx_card_mgmt_waiting(qwx_softc *) { return 0; }
 uint32_t qwx_card_tx_mark(qwx_softc *c) { return c->nth + 1; }
 int qwx_card_tx_before(qwx_softc *c, uint32_t m) { int n = 0; for (auto &o : c->open) n += o.first < m; return n; }
 int qwx_card_tx_take_back(qwx_softc *c, uint32_t m, uint64_t)
@@ -100,6 +101,7 @@ int qwx_card_intr(struct qwx_softc *c)
 const uint8_t *qwx_card_mac(struct qwx_softc *) { static uint8_t m[6]; return m; }
 const char *qwx_card_name(struct qwx_softc *) { return ""; }
 int qwx_card_rssi(struct qwx_softc *) { return {}; }
+void qwx_card_counts(struct qwx_softc *, struct qwx_counts *c, int) { if (c) *c = {}; }
 void qwx_card_scan_abort(struct qwx_softc *) { }
 void qwx_card_set_country(struct qwx_softc *, const char cc[2]) { }
 void qwx_card_timeouts(struct qwx_softc *, uint64_t now_ms) { }
@@ -179,9 +181,11 @@ int main()
 		b.poller = IOTimerEventSource::timerEventSource(o, [](OSObject *o, IOTimerEventSource *) { ((AnxQwxTarget *)o)->be->service(true); });
 		bad += stormTest("qwx", [](int n) { stormFrames = n; }, [] { return stormFrames; }, &pci, b.irq, b.poller, &b.storm);
 	}
-	{       /* no WPA3 and no protected management frames in this driver: macOS must not be told so */
+	{       /* WPA3 and protected management frames: macOS is told of them once they are allowed (attach() does), not before */
 		WiFiCapabilities c{}; IOPCIDevice pci; FakeClient cl; auto *x = new QwxBackend(&pci, &pci, &cl); x->linkState = kLinkDown; x->getCapabilities(&c);
 		if ((c.securities & kWiFiSecWPA3SAE) || (c.flags & kCapProtectedMgmt)) { bad++; printf("FAIL: WPA3 offered\n"); }
+		x->w3.allow(true); x->getCapabilities(&c);
+		if (!(c.securities & kWiFiSecWPA3SAE) || !(c.flags & kCapProtectedMgmt)) { bad++; printf("FAIL: WPA3 not offered\n"); }
 	}
 	printf(bad ? "%d FAILED\n" : "test_lost_qwx: ok\n", bad);
 	return bad != 0;

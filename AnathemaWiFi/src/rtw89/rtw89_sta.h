@@ -25,6 +25,7 @@ struct rtw_sta_events {
 	void (*fatal)(void *ctx);			/* the firmware died: stop and start again */
 	void (*tx_space)(void *ctx);			/* rtw_sta_tx() said -EBUSY and may be tried again */
 	void (*radio_switch)(void *ctx, int off);
+	void (*forgotten)(void *ctx);			/* protected management frames: the access point does not know us any more */
 };
 
 /* finds the driver for the card and lets it read the efuse. OS: what the rtw_os_* PCI functions get. The two worker threads
@@ -76,13 +77,23 @@ void rtw_sta_drop(void);
 /* a CCMP key. RSC: the packet number to start after (group keys), least significant byte first, or NULL */
 int rtw_sta_set_key(int pairwise, unsigned idx, const uint8_t key[16], const uint8_t rsc[6]);
 
+/* protected management frames for this link: after rtw_sta_join(), before the pairwise key. From that key on farewells and action frames
+ * go out protected and unprotected ones are not believed; ends with rtw_sta_leave() */
+int rtw_sta_protect(void);
+/* the key (number 4 or 5) under which the access point signs such frames to everybody; IPN: the last packet number. 1: new, 0: in use
+ * already, -1: no valid key. The check is ours, the card isn't told */
+int rtw_sta_set_mgmt_key(unsigned kid, const uint8_t key[16], const uint8_t ipn[6]);
+
 /* a management frame to the access point; FC: its frame control field */
 int rtw_sta_tx_mgmt(uint16_t fc, const uint8_t *body, size_t len);
 /* an Ethernet frame. -EBUSY (-16): the queue is full. Data before rtw_sta_authorize() is refused, EAPOL isn't */
 int rtw_sta_tx(const uint8_t *eth, size_t len);
 
 struct rtw_sta_state { int8_t signal; uint16_t width_mhz; uint32_t tx_rate_100k, rx_rate_100k;
-	uint64_t tx_ok, tx_fail, rx_frames, rx_dropped, rx_replayed, beacons; };
+	uint64_t tx_ok, tx_fail, rx_frames, rx_dropped, rx_replayed, beacons;
+	/* what most of rx_dropped is made of: sent again though we had it, in clear text on a network with keys, fragments,
+	 * data before the keys were agreed */
+	uint32_t rx_twice, rx_clear, rx_pieces, rx_early; };
 void rtw_sta_get(struct rtw_sta_state *s);
 
 /* 0: channel CH may not be used, 1: listening only until an access point was heard, 2: free (the project's world table) */

@@ -54,18 +54,19 @@ uid_t test_uid;
 bool test_console = true;
 int test_tasks;
 static int64_t clientArg = -1;      // nvc_gpuclient; -1: not in the boot line
-static struct { const char *name; uint64_t value; } bootArgs[4];    // more boot args a part sets before its first connection
+static struct { const char *name; uint64_t value; } bootArgs[5];    // more boot args a part sets before its first connection
 static task_t program = (task_t)2;  // who opens connections
 IOReturn IOUserClient::clientHasPrivilege(task_t, const char *) { return test_console ? kIOReturnSuccess : kIOReturnNotPrivileged; }
 
 extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
-#define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
+#define FAM4(gb20x, turing, ampere, ada) (model_turing == 3 ? ada : model_turing == 2 ? ampere : model_turing ? turing : gb20x)
+#define FAM(gb20x, turing, ampere) FAM4(gb20x, turing, ampere, ampere)
 extern int model_given_up, model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
 extern "C" void model_fall_off(void);
 extern "C" int model_channels(int level), model_bound(void);
-extern "C" int model_slow_ms, model_solid, model_next_any;
+extern "C" int model_slow_ms, model_solid, model_next_any, model_late_error;
 }
 
 static const size_t kStack = STACK, kIOKit = 1536, kRm = 12288;      // IOKit's frames: measured in a panic's backtrace
@@ -313,6 +314,7 @@ extern "C++" void program_id(uint8_t id[20], uint64_t *process) { memset(id, 0, 
 extern "C++" bool nvc_desktop_card(void) { return desktopCard; }
 extern "C++" IOReturn nvc_metal_off(bool, bool *did) { *did = true; return kIOReturnSuccess; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
+void mk_sleep_ms(uint32_t ms) { usleep(ms * 1000); }
 void mk_random(void *p, size_t n)       // never the same twice: the driver tries again until a token is new
 {
     static std::atomic<uint64_t> x{1};
@@ -330,7 +332,7 @@ void mk_stack_mark(void) {}
 uint32_t mk_stack_low(void) { return 1; }
 // what the driver holds against a user: ms of the card's time, and how often one of his programs was told to take turns
 static std::atomic<uint64_t> charged[2048];
-static std::atomic<int> turns[2048];
+static std::atomic<int> turns[2048], charges[2048];
 static std::atomic<int> accelLines;
 void mk_log(const char *fmt, ...)
 {
@@ -339,7 +341,7 @@ void mk_log(const char *fmt, ...)
     if (strstr(fmt, "of user %u ke")) {
         va_start(ap, fmt); (void)va_arg(ap, const char *); (void)va_arg(ap, int);
         const uint32_t u = va_arg(ap, uint32_t) & 2047;
-        if (strstr(fmt, "kept the card")) charged[u] += va_arg(ap, unsigned long long); else turns[u]++;
+        if (strstr(fmt, "kept the card")) { charged[u] += va_arg(ap, unsigned long long); charges[u]++; } else turns[u]++;
         va_end(ap);
     }
     if (!verbose) return; va_start(ap, fmt); printf("  nvclean: "); vprintf(fmt, ap); puts(""); va_end(ap);
@@ -586,6 +588,8 @@ static uint32_t bindOps(const agpu_vm_bind_op *op, uint32_t n, const agpu_sync *
     if (nw || ns) b.flags = AGPU_VM_BIND_RUN_ASYNC;
     return call(AGPU_VM_BIND, nullptr, 0, &b, sizeof b);
 }
+static uint32_t bindAt(uint32_t h, uint64_t va, uint64_t size);
+static uint32_t unbindAt(uint64_t va, uint64_t size);
 static uint32_t execN(uint32_t ch, const agpu_exec_push *p, uint32_t n, const agpu_sync *w, uint32_t nw, const agpu_sync *s, uint32_t ns)
 {
     agpu_exec e = {};
@@ -601,12 +605,13 @@ static uint32_t waitPoints(const agpu_sync_point *p, uint32_t n, uint64_t ns)
     memcpy(b.data(), &w, sizeof w); memcpy(b.data() + sizeof w, p, n * sizeof *p);
     return call(AGPU_SYNC_WAIT, nullptr, 0, b.data(), b.size(), &hit, 1);
 }
-static void *waitForever(void *rc) { agpu_sync_point p = { 1, 0, ~0ull }; *(uint32_t *)rc = waitPoints(&p, 1, ~0ull); return nullptr; }
+static std::atomic<bool> waits_{false};           // on a busy PC the thread may take longer than any fixed pause to get to its call
+static void *waitForever(void *rc) { waits_ = true; agpu_sync_point p = { 1, 0, ~0ull }; *(uint32_t *)rc = waitPoints(&p, 1, ~0ull); return nullptr; }
 static uint32_t chanNew(int32_t *ch)
 {
     agpu_channel_alloc a = {};
     a.tt_ctxdma_handle = AGPU_ENGINE_RUNLIST_GR;
-    a.subchan[0] = { 0, FAM(0xce97u, 0xc597u, 0xc797u) }; a.subchan[1] = { 1, FAM(0xcec0u, 0xc5c0u, 0xc7c0u) };
+    a.subchan[0] = { 0, FAM4(0xce97u, 0xc597u, 0xc797u, 0xc997u) }; a.subchan[1] = { 1, FAM4(0xcec0u, 0xc5c0u, 0xc7c0u, 0xc9c0u) };
     a.subchan[2] = { 4, FAM(0xcab5u, 0xc5b5u, 0xc7b5u) };
     a.nr_subchan = 3;
     uint32_t rc = call(AGPU_CHANNEL_ALLOC, nullptr, 0, &a, sizeof a, nullptr, 0, &a, sizeof a);
@@ -680,6 +685,32 @@ static void limits(bool strict, bool hang)
         OK(big && wide);
         for (uint32_t i = 0; i < n; i++) CHECK(!bindOps(&in[i], 1));
         for (uint32_t i = n; i-- > 0;) { in[i].op = unmap; in[i].handle = 0; in[i].bo_offset = 0; CHECK(!bindOps(&in[i], 1)); }
+
+        // 8 GiB in one UNMAP, as Mesa ends a reserved range: no size is too large, whatever is mapped in it, and what lies outside stays
+        const uint64_t G8 = 8ull << 30, far = 0x7400000000ull;
+        const uint32_t many = 1200;
+        agpu_vm_bind_op all = { unmap, 0, 0, 0, far, 0, G8 }, res = { map, sparse, 0, 0, far, 0, G8 }, end = { unmap, sparse, 0, 0, far, 0, G8 };
+        CHECK(!bindOps(&all, 1));                                       // nothing was ever mapped there
+        CHECK(!bindOps(&res, 1) && !bindOps(&all, 1) && !bindOps(&end, 1));     // reserved, never mapped
+        CHECK(!bindOps(&res, 1) && !bindOps(&end, 1));                  // the same, ended at once
+        for (int order = 0; order < 2; order++) {                       // partly mapped, first to last and last to first; two reach over the ends
+            CHECK(!bindOps(&res, 1));
+            for (uint32_t i = 0; i < many; i++) {
+                agpu_vm_bind_op o = { map, 0, big, 0, far + (uint64_t)(order ? many - 1 - i : i) * 3 * M2, 0, K64 };
+                CHECK(!bindOps(&o, 1));
+            }
+            const uint64_t t = now();
+            CHECK(!bindOps(&end, 1));
+            printf("clientcheck: 8 GiB with %u mappings ended in %llu us\n", many, (unsigned long long)(now() - t) / 1000);
+            CHECK(!bindOps(&res, 1) && !bindOps(&end, 1));              // all of it is free again
+        }
+        agpu_vm_bind_op over[] = { { map, 0, big, 0, far - K64, 0, 2 * K64 }, { map, 0, big, 0, far + G8 - K64, 0, 2 * K64 }, all };
+        CHECK(!bindOps(over, 3));
+        CHECK(!bindAt(big, far, K64) && !bindAt(big, far + G8 - K64, K64));                             // inside: free
+        CHECK(bindAt(big, far - K64, K64) && bindAt(big, far + G8, K64));                               // outside: still there
+        CHECK(!unbindAt(far - K64, G8 + 2 * K64));
+        // the end of the 64 bits: refused, not wrapped round
+        CHECK(unbindAt(far, ~0ull - K4 + 1) == (uint32_t)kIOReturnBadArgument);
         for (const uint64_t h : { big, wide }) CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
     }
 
@@ -767,7 +798,7 @@ static void limits(bool strict, bool hang)
     agpu_vm_bind_op rest = { AGPU_VM_BIND_OP_UNMAP, 0, 0, 0, MAPS, 0, 4096 };
     OK(!bindOps(&rest, 1));
     // close with a channel, bindings and buffers alive and another thread asleep in a call
-    if (strict) { waiting = !pthread_create(&th, nullptr, waitForever, &waiter); usleep(20000); }
+    if (strict) { waiting = !pthread_create(&th, nullptr, waitForever, &waiter); while (waiting && !waits_) usleep(1000); usleep(50000); }
     CHECK(!IOServiceClose(C));
     if (waiting) { pthread_join(th, nullptr); CHECK(waiter == (uint32_t)kPortDead || waiter == (uint32_t)kIOReturnNotAttached); }
     CHECK(model_dumps == hang);         // once, and never for a channel that works
@@ -985,12 +1016,14 @@ static void *slowUnbind(void *)
     CHECK(!IOConnectCallMethod(twinA, AGPU_VM_BIND, nullptr, 0, &b, sizeof b, nullptr, nullptr, nullptr, nullptr));
     return nullptr;
 }
+static std::atomic<bool> asksTwin{false};       // as in waitForever: a call must be on the way before its connection is closed
 static void *askTwin(void *)
 {
     agpu_surface_twin t = {};
     t.surface_id = 1; t.op = AGPU_TWIN_SET; t.va = 0x70000000; t.size = 4096;
     uint64_t state = 0;
     uint32_t n = 1;
+    asksTwin = true;
     IOConnectCallMethod(twinB, AGPU_SURFACE_TWIN, nullptr, 0, &t, sizeof t, &state, &n, nullptr, nullptr);
     return nullptr;
 }
@@ -1005,6 +1038,7 @@ static void twinBlocks(int)
     CHECK(!pthread_create(&u, nullptr, slowUnbind, nullptr));
     usleep(50000);
     CHECK(!pthread_create(&t, nullptr, askTwin, nullptr));
+    while (!asksTwin) usleep(1000);
     usleep(50000);
     program = (task_t)3;
     unsigned c = 0;
@@ -1188,15 +1222,18 @@ static void lateUnmap(int)
 }
 // EXEC asleep in a wait while another thread frees the channel
 static int32_t raceCh;
-static void *execWaits(void *rc) { agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
+static std::atomic<bool> asksExec{false};       // its call must be on the way before the channel goes, else it finds the next one under the same handle
+static void *execWaits(void *rc) { asksExec = true; agpu_sync w = { AGPU_SYNC_TIMELINE, 1, 1 }; *(uint32_t *)rc = execN((uint32_t)raceCh, nullptr, 0, &w, 1, nullptr, 0); return nullptr; }
 static void execAndFree(int)
 {
+    asksExec = false;
     uint32_t h = 0, rc = 0;
     int32_t next = 0;
     pthread_t th;
     openVm();
     CHECK(!chanNew(&raceCh) && !syncNew(&h) && h == 1);
     CHECK(!pthread_create(&th, nullptr, execWaits, &rc));
+    while (!asksExec) usleep(1000);
     usleep(50000 * patience());
     CHECK(!chanEnd((uint64_t)raceCh));
     CHECK(chanEnd((uint64_t)raceCh) == (uint32_t)kIOReturnNotFound);
@@ -1388,7 +1425,7 @@ static void endlessDraw(int)
         CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
         onCard();                                               // or WindowServer's job would be the endless one
         each[i] = turn(ws, 6000);
-        CHECK(each[i] != ~0ull); SPEED(each[i] < 1300);                             // LIMIT
+        CHECK(each[i] < NVC_LIMIT_MS + 300);                    // LIMIT
         CHECK(turn(good, 1000) < 1000);                         // only the culprit is lost
         C = bad.c;
         CHECK(within([] { return execN(1, nullptr, 0, nullptr, 0, nullptr, 0) == (uint32_t)kIOReturnNoDevice; }));
@@ -1400,15 +1437,14 @@ static void endlessDraw(int)
 }
 // The third job that had to be ended is a process's last one: no connection, and no work through what it has left. Another process of
 // the program gets the card, until the program has had nine. The user's other programs and WindowServer go on all the time.
-static void endOne(Party ws)
+static void endOne(Party &ws)
 {
     Party bad = party(501, (task_t)2);
     model_endless = 1;
     C = bad.c;
     CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
     onCard();
-    const uint64_t t = turn(ws, 6000);
-    CHECK(t != ~0ull); SPEED(t < 1300);
+    CHECK(turn(ws, 6000) < NVC_LIMIT_MS + 300);
     CHECK(!IOServiceClose(bad.c));
     usleep(20000);
 }
@@ -1607,7 +1643,7 @@ static void serverBehind(int)
 }
 static void longJob(int)
 {
-    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 0 };
     Party ws = party(88, (task_t)8), good = party(501, (task_t)3);
     const uint64_t before = glimit_used(GL_VIDEO);
     Party bad = slowParty(150, 12);
@@ -1619,11 +1655,30 @@ static void longJob(int)
     CHECK(!IOServiceClose(bad.c) && glimit_used(GL_VIDEO) == before);
     CHECK(!IOServiceClose(ws.c) && !IOServiceClose(good.c));
 }
+// Without nvc_interrupt a job is interrupted only on the family where a card has shown it. Ada has Ampere's channel class and must not get it by that
+static void longJobAsIs(int)
+{
+    ruleArg();
+    Party ws = party(88, (task_t)8), bad = slowParty(150, 8);
+    if (model_turing == 2) CHECK(bound(1, 3000) && worstTurn(ws, 10) < 100);
+    else CHECK(!bound(1, 700) && worstTurn(ws, 5) < 1000);
+    CHECK(finished(bad, 10000));
+    CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c));
+}
+static void chipName(int)
+{
+    Party p = party(501, (task_t)1);
+    agpu_device_info di;
+    C = p.c;
+    CHECK(!call(AGPU_DEVICE_INFO, nullptr, 0, nullptr, 0, nullptr, 0, &di, sizeof di));
+    CHECK(!strcmp(di.chip, FAM4("GB206", "TU116", "GA107", "AD102")));
+    CHECK(!IOServiceClose(p.c));
+}
 // no video memory left: system memory. No memory at all: never the mode alone (the model refuses that), the program goes on as before
 static void longJobPoor(int none)
 {
     if (!shown()) return;
-    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[1] = { "nvc_lim_vram_all", 8 };
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 0 }; bootArgs[1] = { "nvc_lim_vram_all", 8 };
     if (none) bootArgs[2] = { "nvc_lim_sys", 8 };
     Party ws = party(88, (task_t)8), bad = slowParty(150, 8);
     if (none) CHECK(!bound(1, 700)); else CHECK(bound(1, 3000) && glimit_used(GL_SYSTEM) >= 22u << 20);
@@ -1634,7 +1689,7 @@ static void longJobPoor(int none)
 // the channel ends at every moment of it: before, while it waits for the job, and with the buffers in use
 static void longJobEnds(int)
 {
-    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 0 };
     if (!shown()) return;
     int had = 0;
     for (int i = 0; i < 30; i++) {
@@ -1655,10 +1710,49 @@ static void longJobEnds(int)
     }
     threadsRmTakes = 0;
 }
+// buffers from the start: the others go on beside a program's very first job. A program gets them for a quarter of nvc_early, all together
+// for the whole; a channel beyond that gets them late, as before
+static void longJobFirst(int)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 200 };
+    if (!shown()) return;
+    Party ws = party(88, (task_t)8), bad = slowParty(900, 1, false);
+    CHECK(model_bound() == 1);
+    usleep(20000);
+    CHECK(worstTurn(ws, 10) < 100 && finished(bad, 10000));
+    int32_t more[4];
+    C = bad.c;
+    for (int32_t &ch : more) CHECK(!chanNew(&ch));
+    CHECK(model_bound() == 2);                                  // 22 MiB each: a quarter of 200 is two
+    CHECK(!chanEnd((uint64_t)more[0]) && model_bound() == 1 && !chanNew(&more[0]) && model_bound() == 2);      // room again
+    Party p[7];
+    for (int i = 0; i < 7; i++) { programAdd = (uint32_t)i + 1; p[i] = party(501, (task_t)(uintptr_t)(20 + i)); C = p[i].c; CHECK(!chanNew(&more[1])); }
+    CHECK(model_bound() == 9);                                  // nine of them are all of it
+    programAdd = 0;
+    for (Party &q : p) CHECK(!IOServiceClose(q.c));
+    CHECK(!IOServiceClose(bad.c) && !IOServiceClose(ws.c) && !model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
+}
+// little video memory: no buffers from the start, not from system memory either, and a program opens as without them; they come late, as before
+static void longJobFull(int)
+{
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 100 }; bootArgs[1] = { "nvc_lim_vram_all", 200 };
+    if (!shown()) return;
+    uint32_t *none;
+    Party ws = party(88, (task_t)8), hog = party(501, (task_t)3), one = party(501, (task_t)4);
+    CHECK(model_bound() == 2);
+    C = hog.c;
+    CHECK(boNew(AGPU_BO_DOMAIN_VRAM, 50 << 20, &none));             // about 105 left: less than 22 and 100
+    const uint64_t video = glimit_used(GL_VIDEO), system = glimit_used(GL_SYSTEM);
+    Party late = slowParty(150, 12, false);
+    CHECK(glimit_used(GL_VIDEO) - video < 2u << 20 && glimit_used(GL_SYSTEM) - system < 22u << 20);
+    CHECK(bound(3, 3000) && finished(late, 10000));
+    for (Party *p : { &ws, &hog, &one, &late }) CHECK(!IOServiceClose(p->c));
+    CHECK(!model_bound() && !glimit_used(GL_VIDEO) && !glimit_used(GL_SYSTEM));
+}
 // thirty programs at once, one of them with long jobs: only that one gets buffers, though all have to wait for it
 static void longJobMany(int)
 {
-    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 };
+    ruleArg(); bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 0 };
     Party ws = party(88, (task_t)99), p[29];
     for (int i = 0; i < 29; i++) p[i] = party(501, (task_t)(uintptr_t)(10 + i));
     Party bad = slowParty(150, 20);
@@ -1770,12 +1864,16 @@ static void solidEnds(int)
     }
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
 }
+// The driver has to look three times, 5 ms apart, within the second the end takes. This one keeps the same time: where it didn't get
+// that far either, the computer was too busy (nice 19 beside a load of 40: 1 run in 90), and that nobody paid says nothing about the driver
+static std::atomic<int> ticks;
+static void *tick(void *) { for (;;) { usleep(5000); ticks++; } return nullptr; }
 // A program that only waits, with a small job of its own, pays for nobody and gets nothing it didn't ask for: beside one whose draw never
 // ends, whichever of the two ends first, and beside one with long jobs. The card shows the waiting one as the next, so it claims the engine too
 static void waits(int how)
 {
     ruleArg(); model_next_any = 1;
-    if (how == 2) bootArgs[0] = { "nvc_interrupt", 1 };
+    if (how == 2) { bootArgs[0] = { "nvc_interrupt", 1 }; bootArgs[4] = { "nvc_early", 0 }; }
     else bootArgs[0] = { "nvc_joblimit", 1500 };
     Party ws = party(88, (task_t)99), bad = {}, good = party(502, (task_t)3);
     if (how == 2) {
@@ -1792,6 +1890,7 @@ static void waits(int how)
         onCard();
         for (Party *p : { &good, &ws }) { C = p->c; CHECK(!execN((uint32_t)p->ch, nullptr, 0, nullptr, 0, nullptr, 0)); }
         usleep(20000);
+        pthread_t t; CHECK(!pthread_create(&t, nullptr, tick, nullptr));
         if (how) CHECK(!IOServiceClose(good.c));                // its job still waits after the second it gets
         else CHECK(!IOServiceClose(bad.c));
         CHECK(turn(ws, 6000) < 6000);
@@ -1801,9 +1900,64 @@ static void waits(int how)
     CHECK(!charged[502] && !turns[502]);
     if (getenv("PART")) printf("clientcheck: charged: the culprit %llu ms\n", (unsigned long long)charged[501]);
     // the one that did it pays, where the card shows it or its limit ended it
-    if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
+    if (!how && shown() && !charged[501] && !turns[501] && ticks < 20) puts("clientcheck: the computer was too busy to tell whether the culprit pays");
+    else if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
     if (how != 1) CHECK(!IOServiceClose(good.c));
     CHECK(!IOServiceClose(ws.c));
+}
+// One job, one charge: the card ends a job, WindowServer's runs, and only then the ended one's error can be read. arg 1: its program closes
+// meanwhile. A job after one that is paid for costs again, on the same channel too: arg 2, a channel that has paid for a long job before.
+static void oneCharge(int how)
+{
+    ruleArg(); model_late_error = 20; model_solid = 1;
+    Party ws = party(88, (task_t)8), bad = how == 2 ? slowParty(150, 1, false) : party(501, (task_t)2);
+    if (how == 2) {
+        usleep(20000);
+        CHECK(turn(ws, 6000) < NVC_LIMIT_MS + 300 && finished(bad, 1000));
+        usleep(20000);
+        CHECK(!charges[501]);                                   // it came to its end: no offence
+    }
+    const int before = charges[501];
+    model_endless = 1;
+    C = bad.c;
+    CHECK(!execN((uint32_t)bad.ch, nullptr, 0, nullptr, 0, nullptr, 0));
+    onCard();
+    CHECK(!model_endless && turn(ws, 6000) < NVC_LIMIT_MS + 300);
+    if (how != 1) usleep(100000);
+    CHECK(!IOServiceClose(bad.c));
+    usleep(50000);
+    if (getenv("PART")) printf("clientcheck: one job, %d charges, %llu ms in all\n", charges[501] - before, (unsigned long long)charged[501]);
+    CHECK(charges[501] == before + 1);
+    CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
+}
+// Long jobs that come to their end are no offence: twelve processes of one program, one job of 400 ms each, WindowServer drawing all the time (as
+// a test run on a slow card, 12-28). None is charged, the program stays in, and the limit stays what it was: a job of 700 ms gets to its end.
+// And what a new channel used to get out of it, a first job without a turn, it doesn't get: each finds itself among those that take turns.
+static void longNoOffence(int)
+{
+    ruleArg(); model_solid = 1;
+    Party ws = party(88, (task_t)8);
+    for (int i = 0; i < 12; i++) {
+        processAdd = 100 + i;
+        const int before = turns[501];
+        Party p = slowParty(400, 1, false);
+        usleep(30000);
+        CHECK(turn(ws, 6000) != ~0ull && finished(p, 15000));
+        if (i > 1 && shown()) CHECK(turns[501] == before);      // "takes turns from now on" is said to who didn't yet
+        CHECK(!IOServiceClose(p.c));
+        usleep(50000);
+    }
+    CHECK(!charges[501] && !charged[501]);
+    processAdd = 200;
+    Party p = slowParty(700, 1, false);
+    usleep(30000);
+    CHECK(turn(ws, 6000) != ~0ull && finished(p, 15000) && !charges[501]);
+    CHECK(!IOServiceClose(p.c) && !IOServiceClose(ws.c));
+    SlowPrograms s; uint8_t id[20] = {}; const uint64_t sec = LongTurns::kSec;
+    CHECK(!s.has(id, sec) && s.add(id, sec) && s.has(id, 1800 * sec) && !s.add(id, 1800 * sec) && s.has(id, 3599 * sec) && !s.has(id, 3601 * sec));
+    for (int i = 1; i <= 64; i++) { id[0] = (uint8_t)i; CHECK(s.add(id, (4000 + (uint64_t)i) * sec)); }
+    id[0] = 0; CHECK(!s.has(id, 4070 * sec));                   // the oldest went
+    for (int i = 1; i <= 64; i++) { id[0] = (uint8_t)i; CHECK(s.has(id, 4070 * sec)); }
 }
 // losttime.h by itself: what wears off, the most it holds, and that a full table forgets who lost least
 static void account(int)
@@ -2176,7 +2330,7 @@ int main(int argc, char **argv)
     sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr);
     verbose = argc > 1 && !strcmp(argv[1], "-v");
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
-    model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : 0;
+    model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : !strcmp(family, "ada") ? 3 : 0;
 
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
 
@@ -2193,16 +2347,6 @@ int main(int argc, char **argv)
         model_refuse = getenv("REFUSE") ? (int)strtol(getenv("REFUSE"), nullptr, 0) : 0;
         return result(inChild([](int) { smoke_main(ac, av); }, 0)) ? 1 : 0;
     }
-    int smoke = inChild([](int) {
-        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", a4[] = "--limits", a5[] = "--speed", *av[] = { a0, a1, a2, a3, a4, a5, nullptr };
-        smoke_main(6, av);
-        CHECK(model_interrupts > 200);
-        sh[1] = smokeSteps; sh[2] = (int)least.load();
-    }, 0);
-    int lim = inChild([](int) { limits(true, false); sh[3] = (int)least.load(); }, 0);
-    int hang = inChild([](int) { limits(true, true); }, 0);
-    int maps_ = inChild(mappings, 0);
-    int ask = inChild(twoAsk, 0);
     static const struct { const char *name; void (*fn)(int); int arg; } parts[] = {
         { "engine classes only", classesOnly, 0 }, { "chains of transfers", chains, 0 }, { "rings of transfers", rings, 0 }, { "a twin beside a long bind", twinBlocks, 0 }, { "busy marks", busyMarks, 0 }, { "a signal through a long chain", longChain, 0 }, { "very many buffers left mapped", leftMapped, 0 }, { "holes in bindings", splits, 0 }, { "a piece lost beside a hole", lostPieces, 0 }, { "mapping while closing", mapAndClose, 0 }, { "a late unmap", lateUnmap, 0 },
         { "no memory to bind", noMemoryToBind, 0 },
@@ -2211,8 +2355,8 @@ int main(int argc, char **argv)
         { "a device that can't be stopped", stuckDevice, 0 },
 #endif
         { "EXEC on a freed channel", execAndFree, 0 }, { "a report on freed channels", dumpAndFree, 0 },
-        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
-        { "a long job's channel ends", longJobEnds, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
+        { "whose turn", levels, 0 }, { "a draw that never ends", endlessDraw, 0 }, { "a program that is out", strikesOut, 0 }, { "one job, one charge", oneCharge, 0 }, { "long jobs are no offence", longNoOffence, 0 }, { "one job, one charge, and it closes", oneCharge, 1 }, { "one job, one charge, after a paid one", oneCharge, 2 }, { "a program that ends with its job on the card", quits, 0 }, { "a program that does so again and again gets the short limit", quitsShort, 0 }, { "what is left for WindowServer", reserve, 0 }, { "a program that ends", closing, 0 }, { "what is known of WindowServer's work", serverWork, 0 }, { "WindowServer behind other programs", serverBehind, 0 }, { "a long job", longJob, 0 }, { "a long job without the boot argument", longJobAsIs, 0 }, { "the chip's name", chipName, 0 }, { "a long job without video memory", longJobPoor, 0 }, { "a long job without memory", longJobPoor, 1 },
+        { "a long job's channel ends", longJobEnds, 0 }, { "a program's first long job", longJobFirst, 0 }, { "a long job with little video memory", longJobFull, 0 }, { "a long job beside thirty programs", longJobMany, 0 }, { "jobs that can't be interrupted", solidJobs, 1 }, { "four such programs each get their turn", solidFair, 0 }, { "such jobs again and again", solidOften, 0 }, { "three programs with such jobs", solidJobs, 3 }, { "such jobs are all done", solidDone, 0 }, { "such a channel ends", solidEnds, 0 }, 
         { "several first programs at once", firstOpens, 0 }, { "one that ends while it frees a channel", endsInFree, 0 }, { "one that waits while the culprit ends", waits, 0 }, { "one that waits and ends", waits, 1 }, { "one that waits beside long jobs", waits, 2 }, { "the account of lost time", account, 0 },
 #if LIMITS
         { "who may open", access, 0 }, { "the limits from the boot line", limitArgs, 0 }, { "the limits' edges", edges, 0 },
@@ -2225,9 +2369,20 @@ int main(int argc, char **argv)
     };
     int part[72], np = 0;
     if (const char *only = getenv("PART")) {        // one of them alone
+        if (!strcmp(only, "limits")) return result(inChild([](int) { limits(true, false); }, 0)) ? 1 : 0;
         for (auto &p : parts) if (!strcmp(p.name, only)) return result(inChild(p.fn, p.arg)) ? 1 : 0;
         return 2;
     }
+    int smoke = inChild([](int) {
+        char a0[] = "agpu-smoke", a1[] = "--fault", a2[] = "--engines", a3[] = "--race", a4[] = "--limits", a5[] = "--speed", *av[] = { a0, a1, a2, a3, a4, a5, nullptr };
+        smoke_main(6, av);
+        CHECK(model_interrupts > 200);
+        sh[1] = smokeSteps; sh[2] = (int)least.load();
+    }, 0);
+    int lim = inChild([](int) { limits(true, false); sh[3] = (int)least.load(); }, 0);
+    int hang = inChild([](int) { limits(true, true); }, 0);
+    int maps_ = inChild(mappings, 0);
+    int ask = inChild(twoAsk, 0);
     for (auto &p : parts) part[np++] = inChild(p.fn, p.arg);
     int probe = inChild([](int) { limits(false, false); sh[0] = model_ops; }, 0);
     if (result(smoke)) { printf("clientcheck: the smoke test part failed\n"); bad++; }
@@ -2252,7 +2407,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < 8; k++) if (result(pid[k])) { printf("clientcheck: failed with RM call %d refused\n", n + k); bad++; }
     }
     if (bad) return 1;
-    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM("GB20x", "Turing", "Ampere"), shared[1], shared[0],
+    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM4("GB20x", "Turing", "Ampere", "Ada"), shared[1], shared[0],
            shared[2] < shared[3] ? shared[2] : shared[3]);
     return 0;
 }

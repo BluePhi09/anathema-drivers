@@ -13,6 +13,10 @@ public:
 OSDefineMetaClassAndStructors(AnathemaArcProbe, IOService)
 
 IOService *AnathemaArcProbe::probe(IOService *provider, SInt32 *) {
+    // Off unless asked for: every installation carries this kext, and a diagnostic has no business on other people's PCs.
+    uint32_t wanted = 0;
+    PE_parse_boot_argn(arc::bootSwitch, &wanted, sizeof(wanted));
+    if (!arc::allowed(wanted)) return nullptr;
     auto *pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return nullptr;
     const auto id = pci->configRead16(kIOPCIConfigDeviceID);

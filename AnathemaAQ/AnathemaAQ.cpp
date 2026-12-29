@@ -279,6 +279,7 @@ public:
 	AnaTxWatch txWatch;
 	UInt32 outputPacket(mbuf_t m, void *param) override;
 
+	UInt32 getFeatures() const override;
 	IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
 	IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
 	IOReturn setPromiscuousMode(bool active) override;
@@ -1080,7 +1081,8 @@ void AnathemaAQ::hwInitRxPath() {
 
 	if (aq2) {
 		/* our address and broadcast get tag 1; the action resolver drops frames with neither that tag nor the
-		 * all-multicast one, and VLAN-tagged frames no VLAN filter took, and sends the rest to traffic class 0 */
+		 * all-multicast one and sends the rest to traffic class 0. OpenBSD also drops tagged frames that no VLAN filter
+		 * took; nobody sets such filters here, so that rule stays off, or a VLAN would never receive anything */
 		AQ_WRITE_REG_BIT(SC, AQ2_RPF_REC_TAB_ENABLE_REG, AQ2_RPF_REC_TAB_ENABLE_MASK, 0xffff);
 		AQ_WRITE_REG_BIT(SC, RPF_L2UC_MSW_REG(0), RPF_L2UC_MSW_TAG, 1);
 		AQ_WRITE_REG_BIT(SC, AQ2_RPF_L2BC_TAG_REG, AQ2_RPF_L2BC_TAG_MASK, 1);
@@ -1088,7 +1090,7 @@ void AnathemaAQ::hwInitRxPath() {
 		aq2FilterArtSet(AQ2_RPF_INDEX_L2_PROMISC_OFF, 0, AQ2_RPF_TAG_UC_MASK | AQ2_RPF_TAG_ALLMC_MASK,
 		    AQ2_ART_ACTION_DROP);
 		aq2FilterArtSet(AQ2_RPF_INDEX_VLAN_PROMISC_OFF, 0, AQ2_RPF_TAG_VLAN_MASK | AQ2_RPF_TAG_UNTAG_MASK,
-		    AQ2_ART_ACTION_DROP);
+		    AQ2_ART_ACTION_DISABLE);
 		/* one queue: every priority to traffic class 0 (OpenBSD: i % nqueues) */
 		for (i = 0; i < 8; i++)
 			aq2FilterArtSet(AQ2_RPF_INDEX_PCP_TO_TC + i, (i << AQ2_RPF_TAG_PCP_SHIFT), AQ2_RPF_TAG_PCP_MASK,
@@ -1432,8 +1434,7 @@ bool AnathemaAQ::iff() {
 	if (aq2) {
 		uint32_t action = promisc ? AQ2_ART_ACTION_DISABLE : AQ2_ART_ACTION_DROP;
 
-		ok = aq2FilterArtSet(AQ2_RPF_INDEX_L2_PROMISC_OFF, 0, AQ2_RPF_TAG_UC_MASK | AQ2_RPF_TAG_ALLMC_MASK, action) == 0 &&
-		    aq2FilterArtSet(AQ2_RPF_INDEX_VLAN_PROMISC_OFF, 0, AQ2_RPF_TAG_VLAN_MASK | AQ2_RPF_TAG_UNTAG_MASK, action) == 0;
+		ok = aq2FilterArtSet(AQ2_RPF_INDEX_L2_PROMISC_OFF, 0, AQ2_RPF_TAG_UC_MASK | AQ2_RPF_TAG_ALLMC_MASK, action) == 0;
 	}
 	if (promisc) {
 		AQ_WRITE_REG_BIT(SC, RPF_L2BC_REG, RPF_L2BC_PROMISC, 1);
@@ -1929,9 +1930,10 @@ bool AnathemaAQ::start(IOService *provider) {
 		for (auto &e : list) {
 			IONetworkMedium *m = IONetworkMedium::medium(e.type, e.speed);
 			if (!m) goto fail;
-			if (e.slot == &mediumAuto || (product->rates & e.rate))
+			if (e.slot == &mediumAuto || (product->rates & e.rate)) {
 				IONetworkMedium::addMedium(media, m);
-			*e.slot = m;
+				*e.slot = m;   /* a rate this chip isn't made for stays NULL, also when it reports one */
+			}
 			m->release();   /* the dictionary holds the ones offered */
 		}
 		if (!publishMediumDictionary(media)) { LOG("cannot publish the media"); goto fail; }
@@ -2088,6 +2090,11 @@ IOReturn AnathemaAQ::setPowerState(unsigned long state, IOService *) {
 	asleep = state == 0;
 	anaPCIBackForget(&back);     /* macOS keeps its own copy over the sleep, in the same place */
 	return IOPMAckImplied;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaAQ::getFeatures() const {
+	return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaAQ::getHardwareAddress(IOEthernetAddress *addr) {

@@ -1,0 +1,44 @@
+name: AnathemaRadeon host tests
+
+# Everything of AnathemaRadeon/tests that runs on Linux, only when the driver or a shared file it includes changes.
+# The other sources it compiles against (drm-kmod, freebsd-src, AMD's firmware) are fetched at pinned commits and
+# hashes, cached, checked on every run and never committed.
+on:
+  push:
+    branches: [main]
+    paths: &paths
+      - AnathemaRadeon/**
+      - shared/anx_off.h
+      - shared/radeon_desk.h
+      - .github/workflows/radeon.yml
+  pull_request:
+    paths: *paths
+
+permissions:
+  contents: read
+
+concurrency:
+  group: radeon-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  host-tests:
+    name: AnathemaRadeon host tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/radeon-src
+          key: radeon-src-${{ hashFiles('AnathemaRadeon/tests/fetch_sources.sh') }}
+      - name: LLVM
+        run: |
+          [ -x /usr/lib/llvm-18/bin/llvm-objcopy ] || { sudo apt-get update && sudo apt-get install -y clang-18 llvm-18; }
+          echo /usr/lib/llvm-18/bin >>"$GITHUB_PATH"
+      - name: Sources
+        run: AnathemaRadeon/tests/fetch_sources.sh "$RUNNER_TEMP/radeon-src"
+      - name: Tests
+        run: AnathemaRadeon/tests/run.sh "$RUNNER_TEMP/radeon-src" "$RUNNER_TEMP/radeon-out"

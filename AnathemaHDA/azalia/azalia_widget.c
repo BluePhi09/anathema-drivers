@@ -411,9 +411,11 @@ azalia_resume_codec(codec_t *this)
 			 * Anathema: what is connected to the pin is the
 			 * firmware's to say, and is lost with the power.
 			 * Where it was not written again, put back what
-			 * the pin said at boot.
+			 * the pin said at boot (not what a quirk made of it:
+			 * read back, a dock's jack became headphones that
+			 * are always in, and the speakers stayed silent).
 			 */
-			config = w->d.pin.config;
+			config = w->d.pin.firmware;
 			if (!azalia_comresp(this, w->nid,
 			    CORB_GET_CONFIGURATION_DEFAULT, 0, &result) &&
 			    result != config)
@@ -425,15 +427,18 @@ azalia_resume_codec(codec_t *this)
 			 * Anathema: this asks the pin again.  It cannot
 			 * have become another one: after an odd answer
 			 * the old description holds, or a speaker is
-			 * gone until the next restart.
+			 * gone until the next restart.  The right answer
+			 * changes nothing either: quirks stay in it.
 			 */
 			was = *w;
 			for (j = 0; j < 3; j++) {
 				err = azalia_widget_init_pin(w, this);
-				if (!err && w->d.pin.config == config &&
-				    w->d.pin.cap == was.d.pin.cap)
-					break;
+				if (!err && (w->d.pin.config != config ||
+				    w->d.pin.cap != was.d.pin.cap))
+					err = EINVAL;
 				*w = was;
+				if (!err)
+					break;
 			}
 		}
 		/* Anathema: azalia_codec_init chose a DAC for each jack */
@@ -1926,7 +1931,7 @@ azalia_widget_init_pin(widget_t *this, const codec_t *codec)
 	    0, &result);
 	if (err)
 		return err;
-	this->d.pin.config = result;
+	this->d.pin.config = this->d.pin.firmware = result;
 	this->d.pin.sequence = CORB_CD_SEQUENCE(result);
 	this->d.pin.association = CORB_CD_ASSOCIATION(result);
 	this->d.pin.color = CORB_CD_COLOR(result);

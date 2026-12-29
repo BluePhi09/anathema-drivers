@@ -58,6 +58,43 @@
 
 void NV_API_CALL nvc_rm_user_op(void *ops);     /* src/rm/accel_rm.c */
 
+/* ---- the way into RM, shut while the PC sleeps (pm.c) ---- */
+struct nvc_gate nvc_card_gate;
+
+static void noCard(nvidia_kernel_rmapi_ops_t *o)
+{
+    switch (o->op) {
+    case NV04_ALLOC: o->params.alloc.status = NV_ERR_GPU_IS_LOST; break;
+    case NV04_CONTROL: o->params.control.status = NV_ERR_GPU_IS_LOST; break;
+    case NV01_FREE: o->params.free.status = NV_ERR_GPU_IS_LOST; break;
+    case NV04_DUP_OBJECT: o->params.dupObject.status = NV_ERR_GPU_IS_LOST; break;
+    case NV04_MAP_MEMORY: o->params.mapMemory.status = NV_ERR_GPU_IS_LOST; break;
+    case NV04_UNMAP_MEMORY: o->params.unmapMemory.status = NV_ERR_GPU_IS_LOST; break;
+    case NV04_MAP_MEMORY_DMA: o->params.mapMemoryDma.status = NV_ERR_GPU_IS_LOST; break;
+    case NV04_UNMAP_MEMORY_DMA: o->params.unmapMemoryDma.status = NV_ERR_GPU_IS_LOST; break;
+    }
+}
+static void kernelOp(nvidia_kernel_rmapi_ops_t *o)
+{
+    if (!nvc_card_enter()) { noCard(o); return; }
+    rm_kernel_rmapi_op(NULL, o);
+    nvc_card_leave();
+}
+static void userOp(nvidia_kernel_rmapi_ops_t *o)
+{
+    if (!nvc_card_enter()) { noCard(o); return; }
+    nvc_rm_user_op(o);
+    nvc_card_leave();
+}
+static NvU32 chanState(NvHandle hClient, NvHandle hChan, NvBool regs, nvc_chan_state *s)
+{
+    NvU32 st;
+    if (!nvc_card_enter()) return NV_ERR_GPU_IS_LOST;
+    st = nvc_rm_chan_state(hClient, hChan, regs, s);
+    nvc_card_leave();
+    return st;
+}
+
 #define CHAN_BLOCK      0x10000ULL      /* one channel's system memory */
 #define CHAN_USERD      0x0000          /* 512 bytes (NV_RAMUSERD) */
 #define CHAN_SEM        0x0400          /* 64-bit completion value */
@@ -123,10 +160,24 @@ struct nvc_accel_chan {
     NvU16 endPut[SLOTS];                /* where GP_PUT stood after each completion value's entries (gpGet) */
     volatile NvU8 *err;                 /* kernel mapping of the error notifier */
     int graphics, compute;              /* the classes it has */
+    int off;                            /* nvc_accel_chan_run took it off the card: what it has left is not waited for before a sleep */
     NvU64 ctxVa, ctxSize;               /* its buffers for being interrupted, in the kernel's range; 0: none */
 };
 
 static volatile NvU32 *doorbell;
+
+/* The channels there are, for the sleep. One is out of here before its first object goes, and that goes through the gate: whoever has shut the gate can use what is here.
+ * One too many is only not waited for: RM takes it off the card all the same. */
+#define CHANS_KNOWN 512
+static nvc_accel_chan *volatile chan_list[CHANS_KNOWN];
+static void chanKnown(nvc_accel_chan *was, nvc_accel_chan *is)
+{
+    NvU32 i;
+    for (i = 0; i < CHANS_KNOWN; i++) {
+        nvc_accel_chan *old = was;
+        if (__atomic_compare_exchange_n(&chan_list[i], &old, is, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
+    }
+}
 
 /* ---- completion events: one RM kernel-callback event for the device ------------------------------------------------ */
 static void (*notifyFn)(void);
@@ -151,7 +202,7 @@ static NvU32 kAlloc(NvHandle client, NvHandle parent, NvHandle h, NvU32 cls, voi
     o.params.alloc.hObjectNew = h;
     o.params.alloc.hClass = cls;
     o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(params);
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
     return o.params.alloc.status;
 }
 
@@ -165,7 +216,7 @@ static NvU32 kControl(NvHandle client, NvHandle h, NvU32 cmd, void *params, NvU3
     o.params.control.cmd = cmd;
     o.params.control.params = NV_PTR_TO_NvP64(params);
     o.params.control.paramsSize = size;
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
     return o.params.control.status;
 }
 
@@ -177,7 +228,7 @@ static void kFree(NvHandle client, NvHandle parent, NvHandle h)
     o.params.free.hRoot = client;
     o.params.free.hObjectParent = parent;
     o.params.free.hObjectOld = h;
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
 }
 
 /* A kernel-privilege RM client with the card's device and subdevice. 0 and an error line if RM refuses. */
@@ -325,7 +376,7 @@ static NvU32 uAlloc(nvc_accel_conn *c, NvHandle parent, NvHandle h, NvU32 cls, v
     o.params.alloc.hObjectNew = h;
     o.params.alloc.hClass = cls;
     o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(params);
-    nvc_rm_user_op(&o);
+    userOp(&o);
     if (o.params.alloc.status) {
         noteFailure(cls, o.params.alloc.status);
         mk_log("accel: alloc class 0x%x -> 0x%x", cls, o.params.alloc.status);
@@ -343,7 +394,7 @@ static NvU32 uControl(nvc_accel_conn *c, NvHandle h, NvU32 cmd, void *params, Nv
     o.params.control.cmd = cmd;
     o.params.control.params = NV_PTR_TO_NvP64(params);
     o.params.control.paramsSize = size;
-    nvc_rm_user_op(&o);
+    userOp(&o);
     if (o.params.control.status) {
         noteFailure(cmd, o.params.control.status);
         mk_log("accel: control 0x%x -> 0x%x", cmd, o.params.control.status);
@@ -360,7 +411,7 @@ static void uFree(nvc_accel_conn *c, NvHandle parent, NvHandle h)
     o.params.free.hRoot = c->hClient;
     o.params.free.hObjectParent = parent;
     o.params.free.hObjectOld = h;
-    nvc_rm_user_op(&o);
+    userOp(&o);
 }
 
 /* A kernel CPU mapping of the connection's memory. Not on the connection's client: what RM makes of NV04_MAP_MEMORY
@@ -380,7 +431,7 @@ static NvU32 kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size, c
     o.params.dupObject.hObject = dup;
     o.params.dupObject.hClientSrc = c->hClient;
     o.params.dupObject.hObjectSrc = hMem;
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
     if ((st = o.params.dupObject.status)) {
         noteFailure(NV04_DUP_OBJECT, st);
         mk_log("accel: CPU mapping of %s: duplicate -> 0x%x", what, st);
@@ -392,7 +443,7 @@ static NvU32 kMap(nvc_accel_conn *c, NvHandle hDev, NvHandle hMem, NvU64 size, c
     o.params.mapMemory.hDevice = hDev;
     o.params.mapMemory.hMemory = dup;
     o.params.mapMemory.length = size;
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
     st = o.params.mapMemory.status;
     if (!st && !NvP64_VALUE(o.params.mapMemory.pLinearAddress)) st = NV_ERR_INVALID_ADDRESS;
     if (st) {
@@ -417,7 +468,7 @@ static void kUnmap(nvc_accel_conn *c, kmapping *m)
     o.params.unmapMemory.hDevice = m->hDev;
     o.params.unmapMemory.hMemory = m->hDup;
     o.params.unmapMemory.pLinearAddress = NV_PTR_TO_NvP64(m->va);
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
     if (o.params.unmapMemory.status) mk_log("accel: CPU unmap -> 0x%x", o.params.unmapMemory.status);
     kFree(c->hKern, K_DEVICE, m->hDup);
     mk_memset(m, 0, sizeof(*m));
@@ -438,12 +489,12 @@ static int status_err(NvU32 st)
 int nvc_accel_ready(void)
 {
     nvc_dev *d = nvc_the_dev;
-    return d && d->started && !nvc_mock() && !nvc_bar1_taken();
+    return d && d->started && !nvc_mock() && !nvc_bar1_taken() && nvc_gate_is(&nvc_card_gate) != NVC_GATE_LOST;
 }
 
 int nvc_accel_mock(void) { return nvc_mock(); }
 
-int nvc_accel_keep_pages(void) { return 0; }
+int nvc_accel_keep_pages(void) { return nvc_gate_is(&nvc_card_gate) == NVC_GATE_LOST; }     /* RM can't take them off the card any more */
 
 uint64_t nvc_accel_features(void)
 {
@@ -540,6 +591,7 @@ int nvc_accel_device_info(nvc_accel_conn *c, struct agpu_device_info *o)
     NvU32 b0 = boot0(), chip = (b0 >> 20) & 0x1ff;
     static const struct { NvU32 chip; const char *name; } names[] = {
         { 0x162, "TU102" }, { 0x164, "TU104" }, { 0x166, "TU106" }, { 0x168, "TU116" }, { 0x167, "TU117" }, { 0x174, "GA104" }, { 0x177, "GA107" },
+        { 0x192, "AD102" }, { 0x193, "AD103" }, { 0x194, "AD104" }, { 0x196, "AD106" }, { 0x197, "AD107" },
         { 0x1b2, "GB202" }, { 0x1b3, "GB203" }, { 0x1b5, "GB205" }, { 0x1b6, "GB206" }, { 0x1b7, "GB207" },
     };
     unsigned i;
@@ -673,7 +725,7 @@ int nvc_accel_open(nvc_accel_conn **out)
     o.op = NV04_ALLOC;
     o.params.alloc.hClass = NV01_ROOT;
     o.params.alloc.pAllocParms = NV_PTR_TO_NvP64(&c->hClient);
-    nvc_rm_user_op(&o);
+    userOp(&o);
     if (o.params.alloc.status || !c->hClient) { mk_free(c, sizeof(*c)); return AGPU_EIO; }
     mk_memset(&id, 0, sizeof(id));
     id.gpuId = d->nv.gpu_id;
@@ -798,7 +850,7 @@ static int dupInto(nvc_accel_conn *c, NvHandle hClient, NvHandle hMem, NvU64 siz
     o.params.dupObject.hObject = b->hMem;
     o.params.dupObject.hClientSrc = hClient;
     o.params.dupObject.hObjectSrc = hMem;
-    rm_kernel_rmapi_op(NULL, &o);
+    kernelOp(&o);
     if (o.params.dupObject.status) {
         mk_log("accel: duplicate of %s -> 0x%x", what, o.params.dupObject.status);
         mk_free(b, sizeof(*b));
@@ -809,10 +861,10 @@ static int dupInto(nvc_accel_conn *c, NvHandle hClient, NvHandle hMem, NvU64 siz
     return AGPU_OK;
 }
 
-int nvc_accel_bo_lit(nvc_accel_conn *c, nvc_accel_bo **out, uint64_t *size)
+int nvc_accel_bo_lit(nvc_accel_conn *c, int head, nvc_accel_bo **out, uint64_t *size)
 {
     NvU32 hClient, hMem;
-    if (!nvc_display_memory(&hClient, &hMem, size)) return AGPU_ENODEV;
+    if (!nvc_head_memory(head, &hClient, &hMem, size)) return AGPU_ENODEV;
     return dupInto(c, hClient, hMem, *size, "the lit surface", out);
 }
 
@@ -924,7 +976,7 @@ static int mapAt(nvc_accel_conn *c, NvHandle hMem, int vram, NvU64 off, NvU64 va
     if (nvc_r->snoop) o.params.mapMemoryDma.flags |= DRF_DEF(OS46, _FLAGS, _CACHE_SNOOP, _ENABLE);
     o.params.mapMemoryDma.kindOverride = kind;
     o.params.mapMemoryDma.dmaOffset = va;
-    nvc_rm_user_op(&o);
+    userOp(&o);
     if (o.params.mapMemoryDma.status) {
         noteFailure(NV04_MAP_MEMORY_DMA, o.params.mapMemoryDma.status);
         mk_log("accel: map 0x%llx +0x%llx kind 0x%x -> 0x%x", (unsigned long long)va, (unsigned long long)size, kind,
@@ -960,7 +1012,7 @@ int nvc_accel_unmap(nvc_accel_conn *c, uint64_t va, uint64_t size)
         o.params.unmapMemoryDma.hDma = m.hDma;
         o.params.unmapMemoryDma.hMemory = m.hMem;
         o.params.unmapMemoryDma.dmaOffset = m.va;
-        nvc_rm_user_op(&o);
+        userOp(&o);
         if (m.ownDma) uFree(c, c->hDevice, m.hDma);     /* inside a sparse range the pages go back to sparse */
         c->maps[i] = c->maps[--c->nmaps];
         return status_err(o.params.unmapMemoryDma.status);
@@ -1016,7 +1068,7 @@ static int doorbellCheck(nvc_accel_chan *ch)
     int ok = 0;
     NvU32 st;
     if (!s) return 0;
-    if ((st = nvc_rm_chan_state(ch->c->hClient, ch->hChan, NV_FALSE, s)))
+    if ((st = chanState(ch->c->hClient, ch->hChan, NV_FALSE, s)))
         mk_log("accel: RM does not say where its doorbell is (0x%x): no channel", st);
     else if (s->doorbell != nvc_r->doorbell)
         mk_log("accel: RM's doorbell is at BAR0 0x%x, ours at 0x%x: no channel", s->doorbell, nvc_r->doorbell);
@@ -1123,6 +1175,7 @@ int nvc_accel_chan_alloc(nvc_accel_conn *c, uint32_t runlist, const uint32_t *cl
         pro[ch->prologueDwords++] = mthd(subch[i], NVC46F_SET_OBJECT, 1);
         pro[ch->prologueDwords++] = classes[i] & 0xffff;
     }
+    chanKnown(NULL, ch);
     *out = ch;
     return AGPU_OK;
 
@@ -1135,6 +1188,7 @@ void nvc_accel_chan_free(nvc_accel_conn *c, nvc_accel_chan *ch)
 {
     NvU32 i;
     if (!ch) return;
+    chanKnown(ch, NULL);
     for (i = ch->nobj; i-- > 0;) uFree(c, ch->hChan, ch->hObj[i]);
     if (ch->hChan) uFree(c, c->hDevice, ch->hChan);
     /* with the channel gone nothing reads its block. Its addresses stay used: the kernel range is not reused in version 1 */
@@ -1168,7 +1222,7 @@ static NvU64 ctxLayout(nvc_accel_chan *ch, NvU64 *at)
     NvU32 i;
     mk_memset(size, 0, sizeof(size));
     for (i = 0; i < CTX_PARTS; i++) {
-        if (ctxPart[i].graphics ? !ch->graphics : !ch->compute) continue;
+        if (ctxPart[i].graphics && !ch->graphics) continue;     /* the first belongs to every channel, also to one without the compute class */
         if (!ctxBytes[i] && ctxPart[i].id != 0x19) return 0;    /* the card has no setup buffer: 0 is an answer there */
         if (size[ctxPart[i].slot] < ctxBytes[i]) size[ctxPart[i].slot] = ctxBytes[i];
     }
@@ -1184,7 +1238,7 @@ uint64_t nvc_accel_chan_ctx_size(nvc_accel_chan *ch)
     NvU64 at[NV2080_CTRL_CMD_GR_CTXSW_PREEMPTION_BIND_BUFFERS_END];
     NvU32 i;
     if (!evClient || !(ch->graphics || ch->compute)) return 0;
-    if (nvc_r->chan_class != 0xc56f /* Ampere */ && !mk_boot_arg("nvc_interrupt", 0)) return 0;
+    if (!nvc_r->interrupt && !mk_boot_arg("nvc_interrupt", 0)) return 0;
     if (!__atomic_load_n(&ctxKnown, __ATOMIC_ACQUIRE)) {        /* two at once ask the same and get the same */
         int known = 1;
         for (i = 0; i < CTX_PARTS; i++) {
@@ -1210,7 +1264,7 @@ int nvc_accel_chan_on_card(nvc_accel_chan *ch)
     nvc_chan_state *s = mk_alloc(sizeof(*s));
     int r = -1;
     if (!s) return -1;
-    if (!nvc_rm_chan_state(ch->c->hClient, ch->hChan, NV_FALSE, s) && s->chram_at)      /* NV_CHRAM_CHANNEL: 6 ON_PBDMA, 7 ON_ENG, 11 ENG_BUSY */
+    if (!chanState(ch->c->hClient, ch->hChan, NV_FALSE, s) && s->chram_at)      /* NV_CHRAM_CHANNEL: 6 ON_PBDMA, 7 ON_ENG, 11 ENG_BUSY */
     {
         const NvU32 at = s->chram & (1u << 7 | 1u << 11);
         r = (at == (1u << 7 | 1u << 11) ? 1 : at ? 4 : 0) | (s->chram & 1u << 6 ? 2 : 0);
@@ -1228,7 +1282,11 @@ int nvc_accel_chan_run(nvc_accel_chan *ch, int on)
     mk_memset(&sched, 0, sizeof(sched));
     sched.bEnable = on ? NV_TRUE : NV_FALSE;
     if (uControl(ch->c, ch->hChan, NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &sched, sizeof(sched))) return AGPU_EIO;
-    if (on && nvc_card_here()) *doorbell = ch->token;   /* a ring while it was off may be lost; one too many does nothing */
+    ch->off = !on;
+    if (on && nvc_card_enter()) {
+        if (nvc_card_here()) *doorbell = ch->token;     /* a ring while it was off may be lost; one too many does nothing */
+        nvc_card_leave();
+    }
     return AGPU_OK;
 }
 
@@ -1307,7 +1365,9 @@ static int cardGone(void)
     static NvU32 silent;
     NvU64 now, at = __atomic_load_n(&next, __ATOMIC_ACQUIRE);
     NvU32 n = __atomic_load_n(&silent, __ATOMIC_ACQUIRE);
-    if (n >= GONE_LOOKS) return 1;
+    const int gate = nvc_gate_is(&nvc_card_gate);
+    if (n >= GONE_LOOKS || gate == NVC_GATE_LOST) return 1;
+    if (gate == NVC_GATE_SHUT) return 0;                /* asleep, not gone */
     if ((now = mk_now_ns()) < at || !nvc_the_dev ||
         !__atomic_compare_exchange_n(&next, &at, now + 1000000000ull, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 0;
     if (!reg) reg = mk_map_phys(nvc_the_dev->desc.bar[0].phys, 4, MK_CACHE_UNCACHED);
@@ -1350,7 +1410,7 @@ static void gpEntry(nvc_accel_chan *ch, NvU64 va, NvU32 bytes, int noPrefetch)
     ch->put = (ch->put + 1) % GPFIFO_ENTRIES;
 }
 
-int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq)
+static int push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq)
 {
     NvU64 s = ch->seq + 1, sem = ch->gpu + CHAN_SEM;
     NvU32 slot = (NvU32)(s % SLOTS), *k = (NvU32 *)(ch->cpu + CHAN_SLOTS + slot * SLOT_SIZE), i, w = 0;
@@ -1379,6 +1439,38 @@ int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint
     *doorbell = ch->token;
     *seq = s;
     return AGPU_OK;
+}
+
+int nvc_accel_chan_push(nvc_accel_chan *ch, const struct agpu_exec_push *p, uint32_t n, uint64_t *seq)
+{
+    int e;
+    if (!nvc_card_enter()) return AGPU_ENODEV;
+    e = push(ch, p, n, seq);
+    nvc_card_leave();
+    return e;
+}
+
+/* Before a sleep, with the gate shut: nothing new comes. A job that hangs is not waited for longer than ms; RM takes its channel off the card next. */
+int nvc_accel_drain(NvU32 ms)
+{
+    const NvU64 end = mk_now_ns() + ms * 1000000ULL;
+    NvU32 i;
+    int busy;
+    for (;;) {
+        for (busy = 0, i = 0; i < CHANS_KNOWN; i++) {
+            nvc_accel_chan *ch = chan_list[i];
+            if (ch && !ch->off && !ch->dead && nvc_accel_chan_completed(ch) != ch->seq) busy++;
+        }
+        if (!busy || mk_now_ns() >= end) break;
+        mk_sleep_ms(1);
+    }
+    for (i = 0; busy && i < CHANS_KNOWN; i++) {
+        nvc_accel_chan *ch = chan_list[i];
+        if (ch && !ch->off && !ch->dead && nvc_accel_chan_completed(ch) != ch->seq)
+            mk_log("sleep: channel 0x%x still works after %u ms, completed %llu of %llu: it is taken off the card as it is", ch->hChan, ms,
+                   (unsigned long long)nvc_accel_chan_completed(ch), (unsigned long long)ch->seq);
+    }
+    return busy;
 }
 
 /* ---- a channel that got stuck --------------------------------------------------------------------------------------------
@@ -1418,7 +1510,7 @@ void nvc_accel_chan_dump(nvc_accel_chan *ch, const char *why)
     dumpWords("error notifier", (const volatile NvU32 *)ch->err, 8);
     if (!u) return;
 
-    if ((st = nvc_rm_chan_state(c->hClient, ch->hChan, NV_TRUE, &u->s))) mk_log("stuck: registers: RM says 0x%x", st);
+    if ((st = chanState(c->hClient, ch->hChan, NV_TRUE, &u->s))) mk_log("stuck: registers: RM says 0x%x", st);
     else {
         v = u->s.chram;
         mk_log("stuck: RM: channel %u, runlist %u, doorbell BAR0 0x%x (time 0x%x, 0x%x)", u->s.chid, u->s.runlist, u->s.doorbell,

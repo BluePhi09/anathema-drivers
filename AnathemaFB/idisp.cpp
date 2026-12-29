@@ -336,6 +336,15 @@ bool dpLanes(const uint8_t st[6], uint32_t lanes, uint8_t want)
 	return want == 1 || (st[2] & 1);          // channel equalization also wants the lanes aligned
 }
 
+}
+
+bool idLinkLost(IDisp *d)
+{
+	uint8_t st[6];
+	return d->on && d->link == kIDDP && aux(d, 9, 0x202, st, 6) && !dpLanes(st, d->cur.lanes, 7);
+}
+
+namespace {
 bool dpTrain(IDisp *d, const IDState *s)
 {
 	uint32_t tp = TP_CTL + D(d);
@@ -397,6 +406,18 @@ bool clockFor(const IDisp *d, uint32_t clkSel)
 	return sel <= 2 || ((sel == 4 || sel == 5) && rd(d, WRPLL[sel - 4]) & ON);
 }
 
+// A pipe somebody else left on, by its transcoder's FUNC_CTL: is it certain that nothing clocks its port? Then its timings, its
+// plane and its cursor are not to be touched: such a register may never answer. (CONF and FUNC_CTL are asked of every pipe, on or off)
+bool noClock(const IDisp *d, uint32_t trans, uint32_t func)
+{
+	if (d->gen != kIDHaswell) return false;
+	if ((rd(d, LCPLL) & (3u << 30 | 1u << 21)) != 1u << 30) return true;
+	const uint32_t port = trans == 3 ? 0 : func >> 28 & 7;
+	if (port > 4) return true;
+	const uint32_t sel = rd(d, PORT_CLK_SEL + 4 * port) >> 29;
+	return sel == 7 || ((sel == 4 || sel == 5) && !(rd(d, WRPLL[sel - 4]) & ON)) || (sel == 3 && !(rd(d, SPLL) & ON));
+}
+
 // before an output that is said to run is touched. A PLL that went off gets one try to come back
 bool clockSafe(IDisp *d)
 {
@@ -427,6 +448,99 @@ void linkOff(IDisp *d)
 	post(d, PORT_CLK_SEL + 4 * d->ddi);
 }
 
+// Several outputs on Haswell. PRM vol. 11a (display), "Pseudo-code for Recommended PLL Selection": HDMI and DVI take one of the
+// two WRPLLs, DisplayPort the display PLL, which any number of ports may use
+IDisp *pllUser(const IDisp *d, uint32_t sel)          // another output that runs from this WRPLL
+{
+	for (uint32_t i = 0; i < kIDOuts; i++) if (IDisp *o = other(d, i)) if (o->on && o->cur.clkSel >> 29 == sel) return o;
+	return nullptr;
+}
+
+// The table of changes there: a WRPLL's dividers stay while any port runs from it, so a port may join one that has the same.
+// That comes first: it leaves the second one for a monitor that needs another rate
+bool pickPll(const IDisp *d, IDState *s)
+{
+	uint32_t sel = s->clkSel >> 29;
+	if (sel != 4 && sel != 5) return true;
+	int found = -1;
+	for (int i = 0; i < 2; i++) if (const IDisp *o = pllUser(d, 4 + i)) if (o->cur.pll == s->pll) found = i;
+	if (found < 0 && !pllUser(d, sel)) return true;
+	if (found < 0) found = pllUser(d, 9 - sel) ? -1 : (int)(5 - sel);
+	if (found < 0) return false;
+	s->clkSel = CLK_WRPLL1 + ((uint32_t)found << 29);
+	return true;
+}
+
+// what the plane reads: more than the pixel clock if the panel fitter makes the picture smaller
+uint32_t readsKHz(const IDState &s)
+{
+	uint64_t k = s.pclkKHz;
+	const uint32_t sw = (s.pipesrc >> 16) + 1, sh = (s.pipesrc & 0xffff) + 1, w = s.pfSize >> 16, h = s.pfSize & 0xffff;
+	if (s.pfCtl & ON && w && sw > w) k = k * sw / w;
+	if (s.pfCtl & ON && h && sh > h) k = k * sh / h;
+	return (uint32_t)k;
+}
+
+// PRM vol. 11a, "Display Resolution Capabilities": three screens with four 32 bit planes of 3840x2160 at 30 Hz (297 MHz) need no
+// more than one channel of DDR3-1333, the slowest memory there is for this chip
+const uint32_t kHswPixelsKHz = 4 * 297000;
+
+// may this mode run beside the others? Alone every mode goes, as ever
+bool hswFits(IDisp *d, IDState *s)
+{
+	const char *why = nullptr;
+	uint64_t sum = readsKHz(*s);
+	if (othersOn(d)) {
+		const uint32_t wm = up(up(sum * 4 * idChip(d)->memLat[0], 10000), 64) + 2;       // as idHswWatermarks(), which cuts it off at 127
+		for (uint32_t i = 0; i < kIDOuts; i++) if (const IDisp *o = other(d, i)) if (o->on) sum += readsKHz(o->cur);
+		if (!pickPll(d, s)) why = "both PLLs run at other rates";
+		else if (sum > kHswPixelsKHz || wm > 127) why = "its pixels and the other monitors' are more than the memory is sure to give";
+	}
+	if (why && !d->tight) LOG(d, "output %u stays as it is: %u kHz: %s", d->num, s->pclkKHz, why);
+	d->tight = why;
+	return !why;
+}
+
+// PRM vol. 11b: with several pipes the low power watermarks' maxima are smaller (primary 256 lines, not 768) and one set has to do for
+// all pipes. They stay off then; the pipes' own watermarks (WM_PIPE) are always enough
+void lpOff(IDisp *d)
+{
+	bool was = false;
+	for (int i = 2; i >= 0; i--) {
+		uint32_t v = rd(d, WM_LP[i]);
+		if (v & ON) { wr(d, WM_LP[i], v & ~ON); was = true; }
+	}
+	if (was) usleep_(d, 45000);                        // a frame at 24 Hz: the running pipe has taken it
+}
+
+// one output is left: it may use them again
+void lpAlone(IDisp *d)
+{
+	if (d->on || othersOn(d) != 1) return;
+	for (uint32_t n = 0; n < kIDOuts; n++) {
+		IDisp *o = other(d, n);
+		if (!o || !o->on || !idClockOn(o)) continue;
+		for (int i = 0; i < 3; i++) { wr(o, WM_SPR[i], o->cur.wmSpr[i]); wr(o, WM_LP[i], o->cur.wmLP[i]); }
+	}
+}
+
+// PRM vol. 11a, sequences for HDMI and DisplayPort, notes: from one pipe to several, the new pipe's planes wait for two vertical blanks
+// of the pipe that runs already
+void firstPipesBlanks(IDisp *d)
+{
+	if (othersOn(d) != 1) return;
+	for (uint32_t i = 0; i < kIDOuts; i++) {
+		IDisp *o = other(d, i);
+		if (!o || !o->on) continue;
+		uint32_t us = 0;
+		if (idClockOn(o)) {
+			const uint32_t n = rd(o, FRMCNT + P(o));
+			while (us < 100000 && idClockOn(o) && rd(o, FRMCNT + P(o)) - n < 2) { usleep_(d, 100); us += 100; }
+		} else usleep_(d, 90000);
+		if (us >= 100000) LOG(d, "pipe %c gives no vblanks", 'A' + o->pipe);
+	}
+}
+
 void outputOff(IDisp *d)
 {
 	uint32_t t = T(d), p = P(d);
@@ -454,8 +568,18 @@ void outputOff(IDisp *d)
 	if (isDP(d)) dpcdWr(d, 0x600, 2);                  // before the port goes off, or the monitor reports a lost link
 	else wr(d, DIP_CTL + t, 0);
 	linkOff(d);
-	if ((d->cur.clkSel >> 29) == 4 || (d->cur.clkSel >> 29) == 5) rmw(d, WRPLL[(d->cur.clkSel >> 29) - 4], ON, 0);
+	if (((d->cur.clkSel >> 29) == 4 || (d->cur.clkSel >> 29) == 5) && !pllUser(d, d->cur.clkSel >> 29)) rmw(d, WRPLL[(d->cur.clkSel >> 29) - 4], ON, 0);
 	d->on = false;
+}
+
+// The port on its clock, and read back: behind a write that was lost everything after it would run without one
+bool portClock(IDisp *d, const IDState *s)
+{
+	wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
+	const uint32_t v = rd(d, PORT_CLK_SEL + 4 * d->ddi);
+	if (v >> 29 == s->clkSel >> 29) return true;
+	LOG(d, "port %c's clock holds %08x, not %08x: the pipe stays off", 'A' + d->ddi, v, s->clkSel);
+	return false;
 }
 
 bool outputOn(IDisp *d, IDState *s)
@@ -466,10 +590,13 @@ bool outputOn(IDisp *d, IDState *s)
 	if (!(rd(d, VGA_CTL) & ON)) wr(d, VGA_CTL, ON);
 	// right after a system sleep the display PLL may still be locking. If it doesn't get there, clockFor() refuses below
 	wait(d, LCPLL, 3u << 30 | 1u << 21, 1u << 30, 5000);
+	if (othersOn(d)) lpOff(d);
 
 	if (sel == 4 || sel == 5) {
-		wr(d, WRPLL[sel - 4], s->pll);
-		usleep_(d, 20);
+		if (!pllUser(d, sel)) {                    // else it runs as we need it (pickPll), and must not be written
+			wr(d, WRPLL[sel - 4], s->pll);
+			usleep_(d, 20);
+		}
 		// a pipe or port that is switched on without a clock may never answer a register read again, and the CPU that
 		// reads hangs with it: no frame counter to watch then. So the PLL is checked before anything uses it
 		if (!(s->pll & ON) || rd(d, WRPLL[sel - 4]) != s->pll || !clockFor(d, s->clkSel)) {
@@ -481,7 +608,7 @@ bool outputOn(IDisp *d, IDState *s)
 		return false;
 	}
 	for (int i = 0; i < 20; i++) wr(d, BUF_TRANS + 0x60 * d->ddi + 4 * i, s->trans[i]);
-	wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
+	if (!portClock(d, s)) return false;
 	if (isDP(d)) {
 		// the slowest link that is wide enough first; if the cable or monitor doesn't take it, the next one
 		for (uint32_t skip = 0;; ) {
@@ -491,7 +618,7 @@ bool outputOn(IDisp *d, IDState *s)
 			uint32_t rate = d->sink.dpcd[1] * 27000u, lanes = d->sink.dpcd[2] & 0x1f;
 			if (s == &d->fw || !idDpPick(s->pclkKHz, rate, lanes, ++skip, &l)) return false;
 			dpLink(d, s, l);
-			wr(d, PORT_CLK_SEL + 4 * d->ddi, s->clkSel);
+			if (!portClock(d, s)) return false;
 		}
 	}
 	wr(d, TRANS_CLK_SEL + 4 * d->trans, (uint32_t)(d->ddi + 1) << 29);
@@ -524,6 +651,7 @@ bool outputOn(IDisp *d, IDState *s)
 		post(d, b);
 		usleep_(d, 600);
 	}
+	firstPipesBlanks(d);
 	wr(d, PLANE_LINOFF + p, s->planeLinOff);
 	wr(d, PLANE_OFF + p, s->planeOff);
 	wr(d, PLANE_STRIDE + p, s->planeStride);
@@ -532,7 +660,7 @@ bool outputOn(IDisp *d, IDState *s)
 	post(d, PLANE_SURF + p);
 	uint32_t mHz = 0;
 	if (!idRunning(d, &mHz)) { LOG(d, "pipe %c: no vblank", 'A' + d->pipe); return false; }
-	for (int i = 0; i < 3; i++) { wr(d, WM_SPR[i], s->wmSpr[i]); wr(d, WM_LP[i], s->wmLP[i]); }
+	if (!othersOn(d)) for (int i = 0; i < 3; i++) { wr(d, WM_SPR[i], s->wmSpr[i]); wr(d, WM_LP[i], s->wmLP[i]); }
 	usleep_(d, 20000);
 	bool under = d->underrun = rd(d, ERR_INT) & (1u << (3 * d->pipe));
 	LOG(d, "pipe %c on port %c: %ux%u at %u.%03u Hz, %u kHz%s", 'A' + d->pipe, 'A' + d->ddi, (s->htotal & 0x1fff) + 1,
@@ -682,10 +810,10 @@ void idAviInfoframe(const FBMode &m, uint8_t vic, bool fullRangeSel, uint32_t dw
 static void readLimits(IDisp *d)
 {
 	uint32_t lc = rd(d, LCPLL);
-	d->cdclkKHz = (rd(d, FUSE_STRAP) & (1u << 24)) || !(lc & (3u << 26)) ? 450000 : 540000;
+	idChip(d)->cdclkKHz = (rd(d, FUSE_STRAP) & (1u << 24)) || !(lc & (3u << 26)) ? 450000 : 540000;
 	// off, not locked, or the display runs from the FCLK: a low power state that is not ours to end
-	if ((lc & (3u << 30 | 3u << 21)) != 1u << 30) d->cdclkKHz = 0;
-	idHswLatencies(rd(d, SSKPD), rd(d, SSKPD + 4), d->memLat);
+	if ((lc & (3u << 30 | 3u << 21)) != 1u << 30) idChip(d)->cdclkKHz = 0;
+	idHswLatencies(rd(d, SSKPD), rd(d, SSKPD + 4), idChip(d)->memLat);
 }
 
 // for a chip in a state nobody knows, a driver that died in the middle of a mode set for example. The order is
@@ -701,6 +829,7 @@ void idAllOff(IDisp *d)
 	for (uint32_t p = 0; p < 0x3000; p += 0x1000) {
 		if (!(rd(d, CONF + p) & ON)) continue;
 		any = true;
+		if (noClock(d, p >> 12, rd(d, FUNC_CTL + p))) { LOG(d, "pipe %c is on without a clock", 'A' + (int)(p >> 12)); continue; }
 		wr(d, CURCNTR + p, 0);
 		wr(d, CURBASE + p, 0);
 		if (rd(d, SPR_CTL + p) & ON) { wr(d, SPR_CTL + p, 0); wr(d, SPR_SURF + p, 0); }
@@ -739,7 +868,7 @@ static bool hswCold(IDisp *d)
 	rmw(d, WELL_DRIVER, 0, ON);
 	if (!wait(d, WELL_DRIVER, 1u << 30, 1u << 30, 20000)) { LOG(d, "display power well doesn't come on"); return false; }
 	readLimits(d);
-	if (!d->cdclkKHz) { LOG(d, "the display clock is off (LCPLL %08x)", rd(d, LCPLL)); return false; }
+	if (!idChip(d)->cdclkKHz) { LOG(d, "the display clock is off (LCPLL %08x)", rd(d, LCPLL)); return false; }
 	if (rd(d, CONF + 0xF000) & ON || rd(d, BUF_CTL) & ON || rd(d, BUF_CTL + 0x400) & ON || rd(d, SPLL) & ON) {
 		LOG(d, "a laptop panel or VGA is half on: left alone");
 		return false;
@@ -751,8 +880,11 @@ static bool hswCold(IDisp *d)
 // Skylake PRM vol. 12, display initialization sequence: after S3 all of it is due again, also well 2 and the data buffer
 bool idResume(IDisp *d)
 {
-	if (d->gen != kIDGen9 || !d->cold || d->on) return true;
-	if (!gen9Cold(d)) return false;
+	if (d->gen != kIDGen9 || !d->cold || d->on) { d->asleep = false; return true; }
+	const bool dead = d->dead;
+	d->dead = false;
+	d->asleep = !gen9Cold(d);
+	if (d->asleep) { d->dead = dead; return false; }
 	rmw(d, SHOTPLUG, 0, 0x101010);
 	return true;
 }
@@ -760,7 +892,7 @@ bool idResume(IDisp *d)
 bool idColdStart(IDisp *d)
 {
 	if (!(d->gen == kIDGen9 ? gen9Cold(d) : hswCold(d))) return false;
-	d->pipes = 0;
+	idChip(d)->pipes = 0;
 	d->pipe = d->trans = 0;
 	d->cold = true;
 	d->fw = d->cur = IDState{};
@@ -773,8 +905,76 @@ bool idColdStart(IDisp *d)
 	return true;
 }
 
+bool idJoin(IDisp *d, IDisp *lead)
+{
+	uint32_t n = 1;
+	// Haswell's pipes share no buffer that a running one would have to give up: there the first output may run already
+	const bool hsw = lead->gen == kIDHaswell && idCanSetModes(lead) && lead->pipe == lead->trans;
+	if (lead->lead || lead->dead || !(hsw || (lead->gen == kIDGen9 && lead->cold && !lead->on))) return false;
+	while (n < kIDOuts && lead->out[n]) n++;
+	if (n == kIDOuts) return false;
+	*d = IDisp{};
+	d->io = lead->io;
+	d->gen = lead->gen;
+	d->ultULX = lead->ultULX;
+	d->lead = lead;
+	d->num = n;
+	d->pipe = d->trans = (int)n - (lead->pipe && (int)n <= lead->pipe);      // the n-th of those the first output doesn't have
+	d->ddi = 1;
+	d->link = kIDDVI;
+	d->cold = true;
+	lead->out[0] = lead;
+	lead->out[n] = d;
+	return true;
+}
+
+uint32_t idTaken(const IDisp *d)
+{
+	uint32_t m = 0;
+	for (uint32_t i = 0; i < kIDOuts; i++)
+		if (const IDisp *o = other(d, i)) if (o->on || o->sink.edidLen) m |= 1u << o->ddi;
+	return m;
+}
+
+bool idFwOnly(IDisp *d, IDisp *o)
+{
+	if (d->gen != kIDHaswell || idChip(d)->out[0] || d->cold || !d->on || d->pipes < 2 || d->pipe != d->trans || !d->sink.edidLen) return false;
+	if (rd(d, CONF + 0xF000) & ON || rd(d, BUF_CTL) & ON || rd(d, BUF_CTL + 0x400) & ON || rd(d, SPLL) & ON) return false;      // a laptop panel or VGA
+	const int had = d->pipes;
+	d->pipes = 1;
+	const char *why = idCanSetModes(d) ? nullptr : "the first can't be";
+	d->out[0] = d;                                     // for as long as this takes, so that the other's PLL is known to be ours too
+	for (int go = 0; go < 2 && !why; go++)             // looks at all of them before the first goes off
+		for (int t = 0; t < 3 && !why; t++) {
+			const uint32_t to = (uint32_t)t * 0x1000, func = rd(d, FUNC_CTL + to);
+			if (t == d->trans || !(func & ON) || !(rd(d, CONF + to) & ON)) continue;
+			*o = IDisp{};
+			o->io = d->io;
+			o->gen = d->gen;
+			o->lead = d;
+			o->num = 1;
+			o->pipe = o->trans = t;
+			o->ddi = (int)(func >> 28 & 7);
+			o->link = (int)(func >> 24 & 7);
+			o->on = true;
+			if (func == ~0u || o->ddi < 1 || o->ddi > 3 || (o->link != kIDHDMI && o->link != kIDDVI && o->link != kIDDP)) { why = "one is on a port of another kind"; break; }
+			if (!idClockOn(o)) { why = "one has no clock"; break; }
+			readState(o, &o->fw);
+			o->cur = o->fw;
+			if (!go && (!idReadSink(o) || !o->sink.edidLen || o->sink.otherPin)) why = "one doesn't say what it is";
+			else if (go) { outputOff(o); if (o->on) why = "one doesn't go off"; }
+		}
+	d->out[0] = nullptr;
+	if (why) { d->pipes = had; LOG(d, "the firmware's %d pictures stay: the monitors can't all be ours, %s", had, why); return false; }
+	LOG(d, "the firmware lit %d monitors: all but the one on port %c start anew", had, 'A' + d->ddi);
+	return true;
+}
+
+void idDrop(IDisp *d) { d->sink = IDSink{}; }
+
 bool idFindMonitor(IDisp *d, uint32_t sockets)
 {
+	sockets &= ~idTaken(d);
 	const int ddi = d->ddi, link = d->link;
 	const uint32_t keep = d->lanesKeep;
 	const IDSink sink = d->sink;
@@ -812,15 +1012,15 @@ bool idProbe(IDisp *d)
 {
 	static const int order[4] = {3, 0, 1, 2};      // a laptop panel first
 	d->pipe = d->trans = -1;
-	d->pipes = 0;
+	idChip(d)->pipes = 0;
 	for (int t : order) {
 		uint32_t to = t == 3 ? 0xF000 : (uint32_t)t * 0x1000, func = rd(d, FUNC_CTL + to);
 		if (func == 0xffffffff || !(func & ON) || !(rd(d, CONF + to) & ON)) continue;
 		if (t != 3 && ((func >> 28) & 7) > 4) continue;      // ports A to E
 		uint32_t in = (func >> 12) & 7;
 		int p = t < 3 ? t : in == 5 ? 1 : in == 6 ? 2 : 0;
-		d->pipes++;
-		if (d->pipe >= 0 || !(rd(d, PLANE_CTL + (uint32_t)p * 0x1000) & ON)) continue;
+		idChip(d)->pipes++;
+		if (d->pipe >= 0 || noClock(d, (uint32_t)t, func) || !(rd(d, PLANE_CTL + (uint32_t)p * 0x1000) & ON)) continue;
 		d->pipe = p;
 		d->trans = t;
 		d->ddi = t == 3 ? 0 : (int)((func >> 28) & 7);
@@ -858,12 +1058,14 @@ bool idReadSink(IDisp *d)
 		// is on screen
 		static const uint8_t usual[3] = {5, 4, 6};
 		// (Gen9 with the firmware's picture: always so, Cannon Point numbers the pins differently)
-		uint32_t pin = (d->gen == kIDHaswell || d->cold) && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0;
+		uint32_t pin = (d->gen == kIDHaswell || d->cold) && d->ddi >= 1 && d->ddi <= 3 ? usual[d->ddi - 1] : 0, theirs = 0;
+		for (uint32_t i = 0; i < kIDOuts; i++) if (const IDisp *o = other(d, i)) if (o->sink.pin) theirs |= 1u << o->sink.pin;
+		if (pin && theirs & 1u << pin) pin = 0;
 		if (!pin || !edidOn(d, pin)) {
 			IDSink first = IDSink{};
 			uint32_t firstPin = 0, answers = 0;
 			for (pin = 1; pin <= 6; pin++) {
-				if (!edidOn(d, pin)) continue;
+				if (theirs & 1u << pin || !edidOn(d, pin)) continue;
 				answers++;
 				uint32_t w, h;
 				if (idEdidFirst(d->sink.edid, d->sink.edidLen, &w, &h) && w == d->fwMode.hActive && h == d->fwMode.vActive &&
@@ -873,9 +1075,10 @@ bool idReadSink(IDisp *d)
 			if (pin > 6) { pin = firstPin; d->sink = first; }
 			if (!pin) return false;
 			// one monitor and one answer belong together, whatever the pin's number
-			d->sink.otherPin = d->gen != kIDGen9 || !d->cold || answers != 1 || idPlugged(d) != 1u << d->ddi;
+			d->sink.otherPin = d->gen != kIDGen9 || !d->cold || answers != 1 || (idPlugged(d) & ~idTaken(d)) != 1u << d->ddi;
 		}
 		idEdidSink(&d->sink);
+		d->sink.pin = (uint8_t)pin;
 		// a DisplayPort-to-HDMI adapter names itself at 0x40: one without its own limit is good for 165 MHz
 		uint8_t id[32];
 		static const char name[] = "DP-HDMI ADAPTOR\x04";
@@ -898,8 +1101,8 @@ bool idReadSink(IDisp *d)
 
 bool idCanSetModes(const IDisp *d)
 {
-	return (d->gen == kIDHaswell ? !d->ultULX && d->memLat[0] : d->cold) && d->pipes < 2 && !d->sink.otherPin && d->trans >= 0 && d->trans < 3 && d->ddi >= 1 && d->ddi <= 3 &&
-	       (d->link == kIDHDMI || d->link == kIDDVI || d->link == kIDDP) && d->cdclkKHz;
+	return (d->gen == kIDHaswell ? !d->ultULX && idChip(d)->memLat[0] : d->cold) && idChip(d)->pipes < 2 && !d->sink.otherPin && d->trans >= 0 && d->trans < 3 && d->ddi >= 1 && d->ddi <= 3 &&
+	       (d->link == kIDHDMI || d->link == kIDDVI || d->link == kIDDP) && idChip(d)->cdclkKHz;
 }
 
 bool idModeOK(const IDisp *d, const FBMode &m)
@@ -912,7 +1115,7 @@ bool idModeOK(const IDisp *d, const FBMode &m)
 	if ((uint32_t)m.hSyncOff + m.hSyncW > m.hBlank || (uint32_t)m.vSyncOff + m.vSyncW > m.vBlank) return false;
 	// a pixel per display clock: i915 intel_cdclk.c intel_pixel_rate_to_cdclk() (MIT; the 95 % there are Broadwell's), Skylake PRM
 	// vol. 12 "Pipe maximum pixel rate". 4K60 (533.25 MHz) over DisplayPort at 540 MHz is what Intel promises for both
-	if (m.pclkKHz > d->cdclkKHz) return false;
+	if (m.pclkKHz > idChip(d)->cdclkKHz) return false;
 	// the scaler takes and makes at most 4096 pixels a line: i915 skl_scaler.c skl_scaler_max_src_size(), _max_dst_size() (MIT)
 	if ((m.srcW != m.hActive || m.srcH != m.vActive) && (m.srcW > 4096 || m.hActive > 4096)) return false;
 	if (d->link == kIDDP) {
@@ -969,7 +1172,7 @@ bool idCompute(const IDisp *d, const FBMode &m, const IDSurface &surf, IDState *
 	s->planeStride = surf.stride;
 	s->planeSurf = surf.ggtt;
 	IDWm wm;
-	idHswWatermarks(s->pclkKHz, ht, m.srcW, d->memLat, d->cursor, &wm);
+	idHswWatermarks(s->pclkKHz, ht, m.srcW, idChip(d)->memLat, d->cursor, &wm);
 	s->wmPipe = wm.pipe;
 	// scaled: the pipe reads faster than the formulas assume, so no self refresh
 	for (int i = 0; i < 3; i++) s->wmLP[i] = s->pfCtl ? 0 : wm.lp[i];
@@ -1016,11 +1219,31 @@ static bool gen9On(IDisp *d, IDState *s)
 	}
 }
 
+static uint32_t hswVblank(const IDisp *d) { return 1u << (5 * d->pipe); }
+static void hswIrqNone(IDisp *d);
+
 bool idSetMode(IDisp *d, IDState *s)
 {
 	if (!idCanSetModes(d)) return false;
-	uint32_t irq = d->irqBits, hpd = d->irqHpd;
-	if (irq) idIrqDisable(d);
+	if (d->asleep && !idResume(d)) return false;
+	if (d->gen == kIDGen9 && !gen9Fits(d, s->pclkKHz)) return false;
+	if (d->gen == kIDHaswell && !hswFits(d, s)) {
+		if (!d->on && !d->cold) idRestoreFirmware(d);
+		return false;
+	}
+	uint32_t irq = idChip(d)->irqBits, hpd = idChip(d)->irqHpd;
+	const uint32_t wants = idChip(d)->hpdFor;
+	if (irq && (d->gen == kIDGen9 ? shared(d) : othersOn(d))) {            // the other output's vblanks and the sockets' events go on
+		irq = irq & (d->gen == kIDGen9 ? 1u << d->pipe : hswVblank(d)) ? 1 : 0;
+		hpd = wants & 1u << d->pipe;
+		if (irq) idIrqEnable(d, false, hpd);
+	}
+	else if (irq && d->gen == kIDHaswell) {        // as for a chip with one output, but the others' wish for the sockets' events stays
+		hswIrqNone(d);
+		idChip(d)->hpdFor = wants;
+		if (shared(d)) { irq &= hswVblank(d) | DE_MASTER; hpd = wants & 1u << d->pipe; }
+	}
+	else if (irq) idIrqDisable(d);
 	if (d->on && d->gen == kIDHaswell) outputOff(d);
 	bool ok = !d->dead;
 	if (ok) {
@@ -1041,20 +1264,23 @@ bool idRestoreFirmware(IDisp *d)
 	if (!idCanSetModes(d)) return true;            // never changed
 	if (d->gen == kIDGen9) { gen9Power(d, false); return false; }
 	outputOff(d);
-	if (d->cold || d->dead) return false;
+	if (d->cold || d->dead) { lpAlone(d); return false; }
+	bool ok = hswFits(d, &d->fw);
 	d->cur = d->fw;
-	bool ok = outputOn(d, &d->fw);
+	ok = ok && outputOn(d, &d->fw);
+	lpAlone(d);
 	if (!ok) LOG(d, "the firmware's mode doesn't come back either");
 	return ok;
 }
 
 bool idSetPower(IDisp *d, bool on)
 {
+	if (on && d->asleep && !idResume(d)) return false;
 	if (d->dead && !(on && d->gen == kIDGen9 && gen9Back(d))) return false;
 	if (d->gen != kIDHaswell && !idCanSetModes(d)) return !d->g9.armed || gen9Power(d, on);
 	if (!idCanSetModes(d) || on == d->on) return true;
 	if (!on && d->gen == kIDGen9) return gen9Power(d, false);
-	if (!on) { outputOff(d); return !d->dead; }
+	if (!on) { outputOff(d); lpAlone(d); return !d->dead; }
 	IDState s = d->cur;
 	return idSetMode(d, &s);
 }
@@ -1099,9 +1325,9 @@ static void hswWatch(IDisp *d, uint32_t on)
 
 static uint32_t hswEvent(IDisp *d)
 {
-	const uint32_t s = rd(d, SDEIIR), at = s >> 20 & d->irqHpd;
+	const uint32_t s = rd(d, SDEIIR), at = s >> 20 & idChip(d)->irqHpd;
 	if (s == ~0u) return 0;
-	if (at) detect(d, d->irqHpd);
+	if (at) detect(d, idChip(d)->irqHpd);
 	wr(d, SDEIIR, s);
 	return at;
 }
@@ -1123,33 +1349,52 @@ uint32_t idPlugged(IDisp *d)
 
 bool idConnected(IDisp *d) { return !idPlug(d) || d->ddi < 1 || d->ddi > 3 || idPlugged(d) & 1u << d->ddi; }
 
-static uint32_t gtMaster(const IDisp *d) { return d->gt ? DE_MASTER : 0; }
+static uint32_t hswVblanks(IDisp *d)             // of all outputs
+{
+	uint32_t m = 0;
+	for (uint32_t i = 0; i < kIDOuts; i++) if (const IDisp *o = nth(d, i)) m |= hswVblank(o);
+	return m;
+}
+
+static uint32_t gtMaster(const IDisp *d) { return idChip(d)->gt ? DE_MASTER : 0; }
 
 void idIrqEnable(IDisp *d, bool vblank, bool hotplug)
 {
-	if (d->pipe < 0 || d->irqOff) return;
+	if (d->pipe < 0 || idChip(d)->irqOff) return;
 	hotplug = hotplug && idPlug(d) && d->ddi >= 1 && d->ddi <= 3;         // every socket: the cable may come back in another one
 	if (d->gen == kIDGen9) { gen9IrqOn(d, vblank, hotplug); return; }
-	const uint32_t de = (vblank ? 1u << (5 * d->pipe) : 0) | (hotplug ? DE_PCH : 0);
+	IDChip *c = idChip(d);
+	const uint32_t mine = 1u << d->pipe, was = c->irqHpd;
+	c->hpdFor = (c->hpdFor & ~mine) | (hotplug ? mine : 0);
+	const uint32_t de = (c->irqBits & hswVblanks(d) & ~hswVblank(d)) | (vblank ? hswVblank(d) : 0) | (c->hpdFor ? DE_PCH : 0);
 	wr(d, DEIER, 0);
 	post(d, DEIER);
 	wr(d, DEIMR, ~de);
-	wr(d, DEIIR, rd(d, DEIIR));
-	d->irqHpd = hotplug ? kIDSockets : 0;
-	idPlug(d)->watch(d, d->irqHpd);
-	d->irqBits = de ? de | DE_MASTER : 0;
-	wr(d, DEIER, d->irqBits | gtMaster(d));
+	// what waits for the other outputs is still to come, the sockets' too: watch() forgets those
+	const bool more = othersOn(d);
+	wr(d, DEIIR, more ? hswVblank(d) : rd(d, DEIIR));
+	c->irqHpd = c->hpdFor ? kIDSockets : 0;
+	if (!more || c->irqHpd != was) idPlug(d)->watch(d, c->irqHpd);
+	idChip(d)->irqBits = de ? de | DE_MASTER : 0;
+	wr(d, DEIER, idChip(d)->irqBits | gtMaster(d));
 	post(d, DEIER);
 }
 
 void idIrqDisable(IDisp *d)
 {
 	if (d->gen == kIDGen9) { gen9IrqOff(d); return; }
+	if (shared(d) && (idChip(d)->irqBits & hswVblanks(d) & ~hswVblank(d) || idChip(d)->hpdFor & ~(1u << d->pipe))) { idIrqEnable(d, false, false); return; }
+	hswIrqNone(d);
+}
+
+static void hswIrqNone(IDisp *d)
+{
+	idChip(d)->hpdFor = 0;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
 	idPlug(d)->watch(d, 0);
 	wr(d, DEIMR, ~0u);
-	d->irqBits = d->irqHpd = 0;
+	idChip(d)->irqBits = idChip(d)->irqHpd = 0;
 	wr(d, DEIER, gtMaster(d));                     // the 3D driver's interrupts go on
 }
 
@@ -1159,9 +1404,9 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 	if (d->gen != kIDHaswell) return;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
-	d->gt = fn;
-	d->gtCtx = ctx;
-	d->gtOff = d->gtPause = 0;
+	idChip(d)->gt = fn;
+	idChip(d)->gtCtx = ctx;
+	idChip(d)->gtOff = idChip(d)->gtPause = 0;
 	if (fn) {
 		wr(d, GTIMR, rd(d, GTIMR) & ~GT_RENDER_USER);
 		wr(d, GTIER, rd(d, GTIER) | GT_RENDER_USER);
@@ -1169,37 +1414,37 @@ void idIrqGT(IDisp *d, void (*fn)(void *), void *ctx)
 		wr(d, GTIER, rd(d, GTIER) & ~GT_RENDER_USER);
 		wr(d, GTIMR, rd(d, GTIMR) | GT_RENDER_USER);
 	}
-	wr(d, DEIER, d->irqBits | gtMaster(d));
+	wr(d, DEIER, idChip(d)->irqBits | gtMaster(d));
 	post(d, DEIER);
 }
 
 // idIrq turns the master bit off and on: lose the second write once, or the message itself, and no interrupt comes again
 bool idIrqCheck(IDisp *d)
 {
-	if (d->gen == kIDGen9) return (d->irqBits || d->gt) && gen9IrqCheck(d);
-	const uint32_t want = d->irqBits | gtMaster(d), de = d->irqBits & ~DE_MASTER;
+	if (d->gen == kIDGen9) return (idChip(d)->irqBits || idChip(d)->gt) && gen9IrqCheck(d);
+	const uint32_t want = idChip(d)->irqBits | gtMaster(d), de = idChip(d)->irqBits & ~DE_MASTER;
 	if (d->gen != kIDHaswell || !want) return false;
-	if (d->gt && d->gtOff && !--d->gtOff) {        // whole words, as below
+	if (idChip(d)->gt && idChip(d)->gtOff && !--idChip(d)->gtOff) {        // whole words, as below
 		wr(d, GTIMR, ~GT_RENDER_USER);
 		wr(d, GTIER, GT_RENDER_USER);
 	}
 	const uint32_t ier = rd(d, DEIER);
 	if (ier == ~0u) return false;                  // no chip answers: next time
 	bool bad = ier != want;
-	if (d->irqBits) bad = bad || rd(d, DEIMR) != ~de || (rd(d, SDEIMR) & d->irqHpd << 20) || rd(d, SDEIER) != d->irqHpd << 20;
-	if (d->gt && !d->gtOff) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
+	if (idChip(d)->irqBits) bad = bad || rd(d, DEIMR) != ~de || (rd(d, SDEIMR) & idChip(d)->irqHpd << 20) || rd(d, SDEIER) != idChip(d)->irqHpd << 20;
+	if (idChip(d)->gt && !idChip(d)->gtOff) bad = bad || (rd(d, GTIMR) & GT_RENDER_USER) || !(rd(d, GTIER) & GT_RENDER_USER);
 	// an event that waits is a lost message only if none came since the last look; else it may just be on its way
-	const bool waits = rd(d, DEIIR) & want & ~DE_MASTER, came = d->irqs != d->irqsLooked;
-	d->irqsLooked = d->irqs;
+	const bool waits = rd(d, DEIIR) & want & ~DE_MASTER, came = idChip(d)->irqs != idChip(d)->irqsLooked;
+	idChip(d)->irqsLooked = idChip(d)->irqs;
 	if (!bad && !waits) return false;
 	wr(d, DEIER, 0);
 	post(d, DEIER);
-	if (d->irqBits) {
+	if (idChip(d)->irqBits) {
 		wr(d, DEIMR, ~de);
-		wr(d, SDEIMR, ~(d->irqHpd << 20));
-		wr(d, SDEIER, d->irqHpd << 20);
+		wr(d, SDEIMR, ~(idChip(d)->irqHpd << 20));
+		wr(d, SDEIER, idChip(d)->irqHpd << 20);
 	}
-	if (d->gt && !d->gtOff) {                      // whole words, nothing made from what was read
+	if (idChip(d)->gt && !idChip(d)->gtOff) {                      // whole words, nothing made from what was read
 		wr(d, GTIMR, ~GT_RENDER_USER);
 		wr(d, GTIER, GT_RENDER_USER);
 	}
@@ -1210,43 +1455,43 @@ bool idIrqCheck(IDisp *d)
 
 uint32_t idIrq(IDisp *d, uint64_t ms)
 {
-	uint32_t ev = 0, ier = d->irqBits | gtMaster(d);
+	uint32_t ev = 0, ier = idChip(d)->irqBits | gtMaster(d);
 	if (!ier) return 0;
-	d->irqs++;
+	idChip(d)->irqs++;
 	if (d->gen == kIDGen9) return gen9Irq(d, ms);
 	wr(d, DEIER, ier & ~DE_MASTER);
 	post(d, DEIER);
 	// the PCH interrupt is one level into the CPU's: off while its cause is cleared, or an edge can get lost
-	if (d->irqHpd) wr(d, SDEIER, 0);
+	if (idChip(d)->irqHpd) wr(d, SDEIER, 0);
 	const uint32_t raw = rd(d, DEIIR), iir = raw & ier;
 	const bool gone = raw == ~0u;                  // no chip answers: these are no events
 	if (iir && !gone) {
 		if (iir & DE_PCH) {
 			const uint32_t at = idPlug(d)->event(d);
-			d->plugSeen |= at;
+			idChip(d)->plugSeen |= at;
 			if (at) ev |= kIDEvHotplug;
 		}
 		wr(d, DEIIR, iir);
-		if (iir & (1u << (5 * d->pipe))) ev |= kIDEvVblank;
+		for (uint32_t i = 0; i < kIDOuts; i++) if (const IDisp *o = nth(d, i)) if (iir & hswVblank(o)) ev |= idEvVblank(i);
 	}
-	if (d->gt && !gone) d->gt(d->gtCtx);
-	if (ms - d->irqSince >= 1000) { d->irqSince = ms; d->irqCount = d->irqAll = 0; }
+	if (idChip(d)->gt && !gone) idChip(d)->gt(idChip(d)->gtCtx);
+	if (ms - idChip(d)->irqSince >= 1000) { idChip(d)->irqSince = ms; idChip(d)->irqCount = idChip(d)->irqAll = 0; }
 	// A 3D interrupt that doesn't stop: its cause off, the 3D driver looks by itself when none come. Not for good, since very many
 	// very short jobs could look the same: another try after 1 s, then 2, 4 up to 64
-	if (d->gt && !gone && ++d->irqAll > 30000 && !d->gtOff) {
+	if (idChip(d)->gt && !gone && ++idChip(d)->irqAll > 30000 && !idChip(d)->gtOff) {
 		wr(d, GTIER, 0);
 		wr(d, GTIMR, ~0u);
-		d->gtOff = d->gtPause = d->gtPause ? d->gtPause < 64 ? d->gtPause * 2 : 64 : 1;
-		d->irqAll = 0;
+		idChip(d)->gtOff = idChip(d)->gtPause = idChip(d)->gtPause ? idChip(d)->gtPause < 64 ? idChip(d)->gtPause * 2 : 64 : 1;
+		idChip(d)->irqAll = 0;
 		ev |= kIDEvGTStorm;
 	}
-	if (iir && !gone && ++d->irqCount > 5000) {    // vblanks come 240 times a second at most: rather none than a CPU that does nothing else
-		idIrqDisable(d);
-		d->irqOff = true;
+	if (iir && !gone && ++idChip(d)->irqCount > 5000) {    // vblanks come 240 times a second at most: rather none than a CPU that does nothing else
+		hswIrqNone(d);
+		idChip(d)->irqOff = true;
 		return kIDEvStorm;
 	}
 	wr(d, DEIER, ier);
 	post(d, DEIER);
-	if (d->irqHpd) wr(d, SDEIER, d->irqHpd << 20);
+	if (idChip(d)->irqHpd) wr(d, SDEIER, idChip(d)->irqHpd << 20);
 	return ev;
 }

@@ -2,10 +2,11 @@
 static UInt8 bad_regs[0x4000]; static IOPCIDevice *badPCI;
 static void newMachine()
 {
+	nextPhysical = 0x10000000;
 	memset(bad_regs, 0, sizeof bad_regs); corbDone = 0; said.clear(); answers = -1; thereAfter = 0; nonsense = 0;
 	badPCI = new IOPCIDevice; badPCI->bar = bad_regs; badPCI->configWrite16(0, 0x8086);
 	*(UInt16 *)(bad_regs + HDA_GCAP) = 0x4401; *(UInt16 *)(bad_regs + HDA_STATESTS) = 1; bad_regs[HDA_CORBSIZE] = bad_regs[HDA_RIRBSIZE] = 0x42;
-	dev = new AnathemaHDADevice;
+	coefsAtPowerOn(); dev = new AnathemaHDADevice;
 }
 static void gone(const char *when)	// nothing of it may write into memory now
 {
@@ -15,10 +16,52 @@ static void gone(const char *when)	// nothing of it may write into memory now
 }
 static int lines(const char *what) { int n = 0; for (size_t at = 0; (at = said.find(what, at)) != std::string::npos; at++) n++; return n; }
 static void again() { if (dev->again->armed) { dev->again->armed = false; AnathemaHDADevice::againTimer(dev, dev->again); } }
+static auto amps() { std::map<int, std::vector<int>> a; for (auto &[nid, w] : chip.n) { a[nid] = { w.out[0], w.out[1], (int)w.ctl }; for (auto &i : w.in) { a[nid].push_back(i[0]); a[nid].push_back(i[1]); } } return a; }
+// a volume or a mute that the codec does not take is not reported as done, on every machine: macOS and the codec keep the old one
+static void refused()
+{
+	int checked[3] = {}, kept = 0;
+	for (auto &c : everyChip) for (int e = 0; e < ANA_HDA_ENGINES; e++) for (int kind = 1; kind <= 2; kind++) {
+		who = "refused"; chip = c; newMachine(); if (!ok(dev->initHardware(badPCI), "no start")) return;
+		AnathemaHDAEngine *en = dev->engines[e]; IOAudioControl *k = control(en, kind);
+		if (!k) { dev->stop(badPCI); continue; }
+		en->performAudioEngineStart();
+		SInt32 before = kind == 1 ? k->hi - 3 : 0, now = kind == 1 ? k->hi - 9 : 1;
+		if (!ok(turn(k, before) && k->v == before, "engine %d control %d: a codec that answers is not believed", e, kind)) continue;
+		auto was = amps(); ok(turn(k, now) && k->v == now, "engine %d control %d: the second is not taken", e, kind);
+		std::vector<int> parts; for (auto &[nid, a] : amps()) if (a != was[nid]) parts.push_back(nid);
+		if (!ok(!parts.empty(), "engine %d control %d changes nothing in the codec", e, kind)) continue;
+		ok(turn(k, before), "not back"); was = amps(); said.clear();
+		for (int nid : parts) {
+			dead = nid; ok(!turn(k, now) && k->v == before, "engine %d control %d: done, says the driver, and part %02x did not answer", e, kind, nid); dead = 0;
+			ok(amps() == was, "engine %d control %d: other parts of the codec keep what was refused", e, kind); ok(!dev->asleep, "taken for lost");
+			ok(turn(k, now) && turn(k, before) && amps() == was, "engine %d control %d: not taken when it answers again", e, kind); checked[kind]++;
+		}
+		ok(lines("refused") == (int)parts.size(), "%d lines", lines("refused"));
+		// while macOS sleeps a setting is kept, and the codec has it after the wake
+		dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr); ok(turn(k, now), "asleep: refused"); dev->performPowerStateChange(kIOAudioDeviceSleep, kIOAudioDeviceActive, nullptr);
+		SInt32 is = kind == 1 ? (en->input() ? dev->inputs[en->jack].gain : dev->volumes[en->way()]) : en->input() ? dev->inputs[en->jack].muted : e == kAnaHDALine ? dev->lineMuted : dev->muted; ok(is == now, "asleep: forgotten"); kept++;
+		// lost and given up: nobody will give it to the codec any more
+		answers = 0; UInt32 none; for (int i = 0; i < 30 && !dev->asleep; i++) dev->command(0x000f0000, &none); ok(dev->asleep && turn(k, before), "looked for: refused");
+		for (int i = 0; i < 50; i++) again(); ok(!dev->again->armed && !turn(k, now) && k->v == before, "engine %d control %d: done, on a codec that is given up", e, kind); answers = -1;
+		dev->stop(badPCI);
+	}
+	ok(checked[1] > 20 && checked[2] > 20 && kept > 40, "only %d volumes, %d mutes, %d sleeps", checked[1], checked[2], kept);
+	if (only) printf("refused: %d volumes, %d mutes on %d machines, %d sleeps\n", checked[1], checked[2], (int)everyChip.size(), kept);
+}
+static void switchedOff()	// anx_off=hda: the device stays as the firmware left it, one line says why
+{
+	who = "switched off"; offArg = "nvidia,hda"; chip = desktop; newMachine(); badPCI->cfgReads = 0;
+	static UInt8 regs[0x4000], cfg[256]; memcpy(regs, bad_regs, sizeof regs); memcpy(cfg, badPCI->cfg, sizeof cfg);
+	ok(!dev->initHardware(badPCI), "it starts"); ok(!badPCI->cfgReads && !badPCI->asked && !memcmp(cfg, badPCI->cfg, sizeof cfg) && !memcmp(regs, bad_regs, sizeof regs), "the device was touched");
+	ok(said == "Anathema: driver hda left out (anx_off)\n", "it says: %s", said.c_str());
+	offArg = "hda700,xhda,nvidia"; chip = desktop; newMachine(); ok(dev->initHardware(badPCI), "another driver's name leaves it out"); offArg = nullptr;
+}
 static void allFaults()
 {
 	const Codec good = desktop; uint64_t t;
-	quiet = !only;
+	quiet = !only; switchedOff();
+	refused(); chip = good;
 	// the interrupt line stays up: off after a few looks, on again after pauses that grow, one line in the log
 	who = "stuck interrupt"; chip = good; newMachine(); ok(dev->initHardware(badPCI), "no start");
 	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput]; out->performAudioEngineStart();
@@ -130,7 +173,7 @@ static void allFaults()
 	dev->stop(badPCI); dev->stop(badPCI); t = waited; UInt32 r; ok(!dev->command(0x000f0000, &r) && waited == t, "a verb after the end");
 	dev->performPowerStateChange(kIOAudioDeviceActive, kIOAudioDeviceSleep, nullptr); dev->performPowerStateChange(kIOAudioDeviceSleep, kIOAudioDeviceActive, nullptr);
 	dev->release(); gone("stopped");
-	who = "failed start"; chip = good; newMachine(); answers = 0; t = waited; ok(!dev->initHardware(badPCI), "starts without a codec"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
+	who = "failed start"; chip = good; newMachine(); for (auto &[nid, w] : chip.n) if (!(w.w >> 20 & 15)) w.w |= 15u << 20; t = waited; ok(!dev->initHardware(badPCI), "starts with a codec that has no output"); ok(waited - t < 2000000, "takes %d ms", int((waited - t) / 1000));
 	dev->release(); gone("a start that failed");
 
 	// unloaded by hand: the next load finds the device, wherever it sits, and what macOS can reset is left to macOS
@@ -170,7 +213,7 @@ static void allFaults()
 			for (auto *s : shown) if (s == e[kAnaHDAOutput] || s == e[kAnaHDADigital]) outs.push_back(s);
 			if (outs.size() == 2) { both += !round; ok(outs[round ? 1 : 0] == e[kAnaHDAOutput], "%x, start %d: S/PDIF comes %s the built-in output", c.vid, round, round ? "after" : "before"); }
 			for (int i = 0; i < ANA_HDA_ENGINES; i++) if (e[i]) { ok(!round || was[i] == e[i]->index_, "%x, start %d: engine %d has number %d, not %d", c.vid, round, i, e[i]->index_, was[i]); was[i] = e[i]->index_; }
-			dev->stop(badPCI); dev->release(); gone("loaded anew"); if (round < 2) dev = new AnathemaHDADevice;
+			dev->stop(badPCI); dev->release(); gone("loaded anew"); if (round < 2) coefsAtPowerOn(); dev = new AnathemaHDADevice;
 		}
 	}
 	ok(both > 0, "no machine has S/PDIF"); if (only) printf("loaded anew: %d of %d machines have S/PDIF too\n", both, (int)everyChip.size());

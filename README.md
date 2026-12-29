@@ -25,6 +25,7 @@ that has been seen, on at least one machine or card, not on every card named. An
 | [AnathemaIX](AnathemaIX/README.md) | Intel 10 gigabit Ethernet: 82599, X540, X550 | emulated device only | yes | no real PC has run it yet |
 | [AnathemaMSK](AnathemaMSK) | Marvell Yukon 2 gigabit Ethernet | emulated device only | yes | no real PC has run it yet |
 | [AnathemaVMX](AnathemaVMX/README.md) | the network card of VMware's virtual machines (vmxnet3) | emulated device only | yes | no real PC has run it yet |
+| [AnathemaRNDIS](AnathemaRNDIS) | internet from a phone on the USB cable, for phones that use RNDIS (Android before 14) | emulated device only | yes | no real phone has run it yet |
 | [AnathemaAXEN](AnathemaAXEN) | USB Ethernet adapters with an ASIX AX88178A or AX88179 | emulated device only | no | waits for the loader's reset of the USB controllers to be seen with a real keyboard: without it QEMU's controller wrote into the kernel's memory, a panic in 15 of 15 VMs with this driver (2026-12-23); simulated only |
 | [AnathemaHDA](AnathemaHDA/README.md) | sound on the mainboard (HD Audio) | somebody's PC | yes |  |
 | [AnathemaSD](AnathemaSD) | SD card readers: Realtek PCI Express readers and standard ones (SDHCI) | emulated device only | yes | no real PC has run it yet |
@@ -34,9 +35,9 @@ that has been seen, on at least one machine or card, not on every card named. An
 | [AnathemaAMDGPIO](AnathemaAMDGPIO) | interrupts of AMD laptops' touchpads | emulated device only | yes |  |
 | [AnathemaGbE](AnathemaGbE) | Intel gigabit Ethernet, the older driver | emulated device only | only if the bundle has it | AnathemaEM drives the same cards |
 | [AnathemaWiFi](AnathemaWiFi/README.md) | Wi-Fi as an Ethernet interface: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE | emulated device only | only if the bundle has it | for trying a card; AnxWiFi80211 is the one with Wi-Fi in System Settings, and both match the same cards |
-| [AnxWiFi80211](AnxWiFi80211/README.md) | Wi-Fi: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE; the firmware is fetched on the person's PC | real card in a virtual machine | yes | no real PC has run it yet |
-| [AnathemaBTFirmware](AnathemaBTFirmware) | gives Intel's, Realtek's, MediaTek's and Qualcomm Atheros's (AR3012) USB Bluetooth controllers their firmware, which is fetched on the person's PC | emulated device only | only if the bundle has it | no real PC has run it yet; no real controller has had its firmware from it yet |
-| [NVClean](NVClean/README.md) | NVIDIA graphics: RTX 30 (GA104, GA107) and RTX 50; the firmware is fetched on the person's PC | real card in a virtual machine | yes |  |
+| [AnxWiFi80211](AnxWiFi80211/README.md) | Wi-Fi: Intel, MediaTek, Qualcomm, Atheros AR9380 and its relatives, Realtek RTL8852AE, 8852CE, 8821CE, 8822BE, 8822CE, 8723DE; the firmware comes on the installer's drive | real card in a virtual machine | yes | no real PC has run it yet |
+| [AnathemaBTFirmware](AnathemaBTFirmware) | gives Intel's, Realtek's, MediaTek's and Qualcomm Atheros's (AR3012) USB Bluetooth controllers their firmware, which comes on the installer's drive | emulated device only | only if the bundle has it | no real PC has run it yet; no real controller has had its firmware from it yet |
+| [NVClean](NVClean/README.md) | NVIDIA graphics: RTX 30 (GA104, GA107) and RTX 50; the firmware comes on the installer's drive | real card in a virtual machine | yes |  |
 | [AnathemaMetalNub](AnathemaMetalNub/README.md) | test route from programs to an NVIDIA card | somebody's PC | no | NVClean needs no second route in an installation |
 | [AnathemaRadeon](AnathemaRadeon/README.md) | graphics and laptop panel of AMD's Ryzen 5000 processors (Cezanne, 1002:1638) | real card in a virtual machine | yes | no real PC has run it yet |
 | [AnathemaHSW](AnathemaHSW/README.md) | graphics of Intel's 4th generation Core processors (HD 4600) | real card in a virtual machine | no | no real PC has run it yet; not in 0.2.0 until its run on a real PC has passed |
@@ -56,7 +57,8 @@ does nothing on any other PC. If it drives a network card, `compat.json` needs t
 A driver no real PC has run yet is `new`: it asks `anxOff("name")` ([shared/anx_off.h](shared/anx_off.h)) before it touches its
 card, `compat.json` says "new", and a PC with that card gets a second collection without the new drivers. If three starts
 in a row do not reach macOS, the loader goes back to that one by itself. Take `new` out when somebody's PC has run it.
-`anx_off=msk,ix` in the boot arguments (`anathema/xargs.txt` on the boot partition) leaves drivers out by hand.
+`anx_off=msk,ix` in the boot arguments (`anathema/xargs.txt` on the boot partition) leaves drivers out by hand. Sound and every wired
+network driver ask for it too: the loader uses it for one start when a driver panics three times in a row (hda, re, rge, igc, em, gbe).
 `build-all.sh OUTDIR` builds every kext an installation gets, for a bundle.
 
 # AnathemaAccel: a software GPU for QEMU's VGA framebuffer

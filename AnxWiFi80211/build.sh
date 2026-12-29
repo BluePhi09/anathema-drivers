@@ -4,7 +4,7 @@
 #   bash tools/m27/kext/portable/build.sh tools/m27/kext/AnxWiFi80211
 #   IWL_FW_DIR=dir with the Intel firmware files (default /usr/lib/firmware), or IWL_FW=one file: as
 #   ../AnathemaWiFi/build.sh; embedded in the local build only.
-#   WIFI7=1 embeds the BE200's and BE201's files too, as there.
+#   WIFI7=1 embeds the BE200's and BE201's files too, as there; WIFI7000=1 the 7260 family's.
 #   NO_INTEL=1 builds without the Intel backend (mock only).
 set -e
 cd "$(dirname "$0")"
@@ -27,12 +27,12 @@ if [ -z "${NO_INTEL:-}" ]; then
 	# WIFI_FW=files: as ../AnathemaWiFi/build.sh
 	if [ "${WIFI_FW:-}" = files ]; then MT76_FW_DIR=none; RTW89_FW_DIR=none; RTW88_FW_DIR=none; QWX_FW_DIR=none
 	elif [ -n "${IWL_FW:-}" ]; then FWS=("$IWL_FW")
-	else for n in $(python3 -I $INTEL/src/iwl/fw_blob.py --names; [ -z "${WIFI7:-}" ] || python3 -I $INTEL/src/iwl/fw_blob.py --names-wifi7); do
+	else for n in $(python3 -I $INTEL/src/iwl/fw_blob.py --names; [ -z "${WIFI7:-}" ] || python3 -I $INTEL/src/iwl/fw_blob.py --names-wifi7; [ -z "${WIFI7000:-}" ] || python3 -I $INTEL/src/iwl/fw_blob.py --names-7000); do
 		for c in "${IWL_FW_DIR:-/usr/lib/firmware}/$n" "${IWL_FW_DIR:-/usr/lib/firmware}/$n.zst"; do [ -f "$c" ] && { FWS+=("$c"); break; }; done
 	done; fi
 	[ "${WIFI_FW:-}" = files ] || { [ ${#FWS[@]} -gt 0 ] && [ -f "${FWS[0]}" ]; } || { echo "no Intel firmware (set IWL_FW_DIR or IWL_FW, or NO_INTEL=1)" >&2; exit 1; }
 	python3 -I $INTEL/src/iwl/fw_blob.py "$B/fw_blob.c" "${FWS[@]}"
-	for c in sha1 hmac aes key_wrap pkcs5_pbkdf2 cmac sha2 ec_p256_m31; do cc1 $INTEL/src/crypto/$c.c c_$c; done
+	for c in sha1 hmac aes ccmp key_wrap pkcs5_pbkdf2 cmac sha2 ec_p256_m31; do cc1 $INTEL/src/crypto/$c.c c_$c; done
 	cc1 $INTEL/src/wpa/wpa.c wpa
 	cc1 $INTEL/src/wpa/pmf.c pmf
 	cc1 $INTEL/src/wpa/sae.c sae
@@ -60,6 +60,8 @@ cc1 $B/fw_pins.c fw_pins; cc1 $INTEL/../shared/fw_check.c fw_check; cxx1 $INTEL/
 [ -n "${NO_INTEL:-}" ] || { . $SRC/ath9k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH9K"; }
 # Qualcomm QCA6164, 6174, 9377: their firmware always from the disk
 [ -n "${NO_INTEL:-}" ] || { . $SRC/ath10k/build.inc; HAVE="$HAVE -DANX_HAVE_ATH10K"; }
+# Intel Wireless-N 105, 2230, 6235: their firmware always from the disk
+[ -n "${NO_INTEL:-}" ] || { . $SRC/dvm/build.inc; HAVE="$HAVE -DANX_HAVE_DVM"; }
 CXX="$CXX $HAVE"; cxx1 $SRC/backend_select.cpp select
 cc1 info.c info
 cc1 kmod_glue.c glue

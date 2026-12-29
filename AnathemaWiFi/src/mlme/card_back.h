@@ -3,6 +3,8 @@
  * without its addresses every register reads all ones, and no reset of ours reaches it. So powerOn() keeps the configuration
  * whenever a start went well, and writes it back before the next one if it is gone. Behind the StartGate: never while the
  * machine sleeps. macOS may have moved the card since (waking, a dock): then the old address is not written.
+ * A copy hangs on the PCI device, which stays while the driver is unloaded: a card that lost its power, and whose driver was
+ * then taken out and loaded again by hand, has the configuration before the new driver looks at its first register (found()).
  *
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
@@ -28,7 +30,23 @@ class CardBack {
 		IODeviceMemory *m = pci->getDeviceMemoryWithRegister(bar);
 		return m && (uint32_t)m->getPhysicalAddress() == (kept.address & ~0xfu);
 	}
+	static constexpr const char *kKept = "AnathemaWiFi-configuration";
 public:
+	/* before a driver is made for PCI: true: the driver before it left a copy, the card had lost it, it is written back */
+	static bool found(IOPCIDevice *pci)
+	{
+		CardBack b;
+		OSObject *o = pci->copyProperty(kKept);
+		OSData *d = OSDynamicCast(OSData, o);
+		if (d && d->getLength() == sizeof b.kept)       /* another version's may be longer */
+			memcpy(&b.kept, d->getBytesNoCopy(), sizeof b.kept);
+		OSSafeReleaseNULL(o);
+		b.bar = b.kept.bar;
+		if (!b.restore(pci))
+			return false;
+		IOLog("AnathemaWiFi: the card had lost its power before this driver came: its configuration is written back\n");
+		return true;
+	}
 	/* true: it was gone and is written back */
 	bool restore(IOPCIDevice *pci) { return kept.saved && sameplace(pci) && anaPCIBack(&kept, pci, bar, false); }
 	void keep(IOPCIDevice *pci)
@@ -36,6 +54,10 @@ public:
 		anaPCIBackForget(&kept);
 		if ((bar = window(pci)))
 			anaPCIBack(&kept, pci, bar, true);
+		if (kept.saved)
+			pci->setProperty(kKept, &kept, sizeof kept);
+		else
+			pci->removeProperty(kKept);
 	}
 	template <class Start> int start(IOPCIDevice *pci, Start go)
 	{

@@ -28,7 +28,7 @@ typedef int IOReturn; typedef UInt32 IOOptionBits; typedef unsigned long vm_size
 inline uint64_t kitNs = 1000000000ull;          /* the clock */
 inline int kitSpin = 0;                         /* spin locks held */
 inline bool kitQuiet = true;                    /* swallow the driver's log */
-inline char kitLastLog[512];
+inline char kitLastLog[512]; inline void (*kitOnLog)(const char *) = nullptr;
 inline char kitAllLog[8192];                    /* the lines since a test last emptied it */
 inline int kitLogs = 0;                          /* lines the driver has logged */
 inline long kitDmaCalls = 0, kitDmaFail = 0;    /* the kitDmaFail-th DMA allocation (from 1) fails */
@@ -45,15 +45,19 @@ static inline void IOLog(const char *fmt, ...) __attribute__((format(printf, 1, 
 static inline void IOLog(const char *fmt, ...)
 {
 	va_list a; va_start(a, fmt); vsnprintf(kitLastLog, sizeof kitLastLog, fmt, a); va_end(a); kitLogs++;
+	if (kitOnLog) kitOnLog(kitLastLog);
 	strncat(kitAllLog, kitLastLog, sizeof kitAllLog - 1 - strlen(kitAllLog));
 	if (!kitQuiet) fputs(kitLastLog, stdout);
 }
 /* the boot arguments of the made-up PC: none, unless a test names one with a number */
+inline const char *kitBootArgs = "anxwifi_8000=1";     /* a list of name=number; the untried 8000 family is on for the tests */
 inline const char *kitBootArg = nullptr; inline uint32_t kitBootVal = 0;
 inline const char *kitBootArg2 = nullptr;       /* a second one, always 1 */
 static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
 {
 	if (kitBootArg2 && !strcmp(n, kitBootArg2) && len == 4) { *(uint32_t *)v = 1; return true; }
+	for (const char *p = kitBootArgs; len == 4 && (p = strstr(p, n)); p += strlen(n))
+		if ((p == kitBootArgs || p[-1] == ' ') && p[strlen(n)] == '=') { *(uint32_t *)v = (uint32_t)strtoul(p + strlen(n) + 1, nullptr, 0); return true; }
 	if (!kitBootArg || strcmp(n, kitBootArg) || len != 4) return false;
 	memcpy(v, &kitBootVal, 4); return true;
 }
@@ -147,11 +151,15 @@ struct OSObject {
 #define OSDynamicCast(T, x) (dynamic_cast<T *>(x))
 #define OSSafeReleaseNULL(x) do { if (x) { (x)->release(); (x) = nullptr; } } while (0)
 
+struct OSDictionary : OSObject {};
 /* (the platform object: properties that outlive a driver) */
 struct IOService : OSObject {
 	std::map<std::string, OSObject *> props;
 	bool inactive = false; bool isInactive() const { return inactive; }
 	static IOService *getPlatform() { static IOService *p = new IOService; return p; }
+	static struct OSDictionary *serviceMatching(const char *) { return nullptr; }
+	static IOService *copyMatchingService(struct OSDictionary *) { return nullptr; }
+	IOService *getProvider() { return nullptr; }
 	void removeProperty(const char *k) { auto i = props.find(k); if (i != props.end()) { i->second->release(); props.erase(i); } }
 	bool setProperty(const char *k, OSObject *o) { o->retain(); removeProperty(k); props[k] = o; return true; }
 	OSObject *copyProperty(const char *k) { auto i = props.find(k); if (i == props.end()) return nullptr; i->second->retain(); return i->second; }
@@ -221,14 +229,15 @@ struct IODMACommand : OSObject {
 struct IOMemoryMap : OSObject {
 	uint64_t getVirtualAddress() { return (uint64_t)kitRegs; } uint64_t getLength() { return kitRegsLen; } uint64_t getPhysicalAddress() { return 0xf0000000; }
 };
-struct OSData : OSObject { const void *getBytesNoCopy() { return nullptr; } unsigned getLength() { return 0; } };
+struct OSString : OSObject { const char *getCStringNoCopy() { return ""; } unsigned getLength() { return 0; } };
+struct OSData : OSObject { uint8_t *bytes = nullptr; unsigned n = 0; ~OSData() override { ::free(bytes); } const void *getBytesNoCopy() { return bytes; } unsigned getLength() { return n; } };
 struct IORegistryEntry : OSObject { static IORegistryEntry *fromPath(const char *, const void *) { return nullptr; } OSObject *getProperty(const char *) { return nullptr; } OSObject *copyProperty(const char *) { return nullptr; } };
 inline const void *gIODTPlane; static inline void thread_wakeup(event_t) {}
 struct IOMemoryDescriptor : OSObject {          /* the PC's memory: nothing there */
 	static IOMemoryDescriptor *withAddressRange(uint64_t, uint64_t, unsigned, void *) { return nullptr; }
 	IOReturn prepare() { return 1; } IOReturn complete() { return 0; } IOMemoryMap *map(unsigned) { return nullptr; }
 };
-struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } };
+struct IODeviceMemory : OSObject { uint64_t at = 0xf0000000; uint64_t getPhysicalAddress() { return at; } uint64_t getLength() { return 0x100000; } };
 inline void (*kitOnMaster)(bool on) = nullptr;   /* bus mastering changes */
 struct IOEventSource;
 inline void (*kitOnRemove)(IOEventSource *) = nullptr;      /* a source leaves its work loop */
@@ -247,6 +256,7 @@ struct IOPCIDevice : IOService {
 	void configWrite16(int o, UInt16 v) { if (!inactive) write16(o, v); }
 	UInt16 read16(int o) { UInt16 v = (uint16_t)(cfg[o] | cfg[o + 1] << 8); return kitCfg ? kitCfg(o, v) : v; }
 	bool setProperty(const char *, const char *) { return true; }
+	bool setProperty(const char *k, void *v, unsigned n) { auto *d = new OSData; d->bytes = (uint8_t *)malloc(n); memcpy(d->bytes, v, d->n = n); IOService::setProperty(k, d); d->release(); return true; }
 	void configWrite32(int o, UInt32 v) { memcpy(cfg + o, &v, 4); }
 	UInt32 configRead32(int o) { return configRead16(o) | (uint32_t)configRead16(o + 2) << 16; }
 	void write16(int o, UInt16 v) { if (kitCfgDeaf) return; if (kitOnConfig) kitOnConfig(o, v); cfg[o] = (uint8_t)v; cfg[o + 1] = v >> 8; }
@@ -258,7 +268,7 @@ struct IOPCIDevice : IOService {
 	void configWrite8(int o, UInt8 v) { cfg[o] = v; }
 	uint8_t findPCICapability(uint8_t id, uint8_t *at) { if (kitCfg && kitCfg(0, 0x10ec) != 0x10ec) return 0; for (uint8_t o = cfg[0x34]; o; o = cfg[o + 1]) if (cfg[o] == id) { *at = o; return id; } return 0; }
 	IODeviceMemory place;                   /* where macOS put it, whatever the card says */
-	IODeviceMemory *getDeviceMemoryWithRegister(int) { return &place; }
+	IODeviceMemory *getDeviceMemoryWithRegister(int r) { return r >= kIOPCIConfigBaseAddress0 ? &place : nullptr; }
 	IOMemoryMap *mapDeviceMemoryWithRegister(int) { return new IOMemoryMap; }
 	IOReturn configureInterrupts(int, int, int) { return 0; }
 	IOReturn getInterruptType(int i, int *t) { if (i) return kIOReturnNoResources; *t = kIOInterruptTypePCIMessaged | kIOInterruptTypePCIMessagedX; return 0; }

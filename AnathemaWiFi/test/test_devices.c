@@ -18,7 +18,7 @@ static void fw(uint16_t dev, uint32_t rev, uint32_t rf, const char *want)
 
 static void name(uint16_t dev, uint16_t sub, uint32_t rf, const char *want)
 {
-	const char *got = iwl_dev_name(dev, sub, rf);
+	const char *got = iwl_dev_name(dev, sub, 0, rf);
 	if (strcmp(got, want)) {
 		printf("FAIL name %04x/%04x rf 0x%x: %s, want %s\n", dev, sub, rf, got, want);
 		fails++;
@@ -138,6 +138,46 @@ int main(void)
 		fw(g1[i], 0x312, 0x108110, "iwlwifi-9000-pu-b0-jf-b0-46.ucode");
 		fw(g1[i], 0x310, 0x105110, NULL);                               /* A step: iwlwifi refuses it */
 		fw(g1[i], 0x312, 0x10a100, NULL);                               /* HR radio: no such firmware */
+	}
+	/* the 8000 family: no radio id register, so the PCI id alone names the file and the product */
+	static const uint16_t g8[] = { 0x24fd, 0x24f3, 0x24f4, 0x24f5, 0x24f6 };
+	for (unsigned i = 0; i < 5; i++) {
+		const struct iwl_pci_dev *d = iwl_pci_lookup(g8[i]);
+		if (!d || d->gen != IWL_GEN1 || d->integrated || d->flags != IWL_DEV_8000 || d->ucode_api != 36) {
+			printf("FAIL table %04x\n", g8[i]);
+			fails++;
+		}
+		fw(g8[i], 0x230, 0, i ? "iwlwifi-8000C-36.ucode" : "iwlwifi-8265-36.ucode");
+		fw(g8[i], 0x201, 0xffffffff, i ? "iwlwifi-8000C-36.ucode" : "iwlwifi-8265-36.ucode");
+		name(g8[i], 0x0010, 0, i > 2 ? "Intel Wireless-AC 4165" : i ? "Intel Wireless-AC 8260" : "Intel Wireless-AC 8265");
+		name(g8[i], 0x1550, 0, i > 2 ? "Intel Wireless-AC 4165" : i ? "Intel Wireless-AC 8260" : "Intel Wireless-AC 8265");
+	}
+	/* the 7000 family: the same, whatever the step and the radio id say */
+	static const struct { uint16_t id; const char *file, *name; } g7[] = {
+		{ 0x08b1, "iwlwifi-7260-17.ucode", "Intel Wireless-AC 7260" }, { 0x08b2, "iwlwifi-7260-17.ucode", "Intel Wireless-AC 7260" },
+		{ 0x08b3, "iwlwifi-3160-17.ucode", "Intel Wireless-AC 3160" }, { 0x08b4, "iwlwifi-3160-17.ucode", "Intel Wireless-AC 3160" },
+		{ 0x095a, "iwlwifi-7265-17.ucode", "Intel Wireless-AC 7265" }, { 0x095b, "iwlwifi-7265-17.ucode", "Intel Wireless-AC 7265" },
+	};
+	for (unsigned i = 0; i < 6; i++) {
+		const struct iwl_pci_dev *d = iwl_pci_lookup(g7[i].id);
+		if (!d || d->gen != IWL_GEN1 || d->integrated || d->flags != IWL_DEV_7000 || d->ucode_api != 17) {
+			printf("FAIL table %04x\n", g7[i].id);
+			fails++;
+		}
+		fw(g7[i].id, 0x144, 0, g7[i].file);
+		fw(g7[i].id, 0x201, 0xffffffff, g7[i].file);
+		name(g7[i].id, 0x0010, 0, g7[i].name);
+		name(g7[i].id, 0x1550, 0, g7[i].name);
+	}
+	/* the 7265D: the 7265's ids, its own revision in whatever step; no other card has a name or file by that revision */
+	for (unsigned i = 0; i < 6; i++) {
+		const int d = g7[i].id >= 0x095a;
+		fw(g7[i].id, 0x210, 0, d ? "iwlwifi-7265D-29.ucode" : g7[i].file);
+		fw(g7[i].id, 0x21f, 0xffffffff, d ? "iwlwifi-7265D-29.ucode" : g7[i].file);
+		if (strcmp(iwl_dev_name(g7[i].id, 0x1550, 0x210, 0), d ? "Intel Wireless-AC 7265D" : g7[i].name)) {
+			printf("FAIL name %04x revision 0x210\n", g7[i].id);
+			fails++;
+		}
 	}
 	name(0x2526, 0x0014, 0x105110, "Intel Wireless-AC 9260");
 	name(0x02f0, 0x0034, 0x105110, "Intel Wireless-AC 9560");

@@ -18,10 +18,10 @@
 // ---------------------------------------------------------------- IOKit, as much as the driver uses
 typedef int IOReturn; typedef uint32_t IOOptionBits, IOItemCount, UInt32; typedef uint8_t UInt8; typedef int IOHIDReportType;
 enum { kIOReturnSuccess = 0, kIOReturnNoMemory = 1, kIOReturnIOError, kIOReturnBadArgument, kIOReturnUnsupported };
-enum { kIODirectionIn = 1, kIODirectionOut, kIODirectionInOut, kIOMapInhibitCache, kIOHIDReportTypeInput = 0, kIOHIDReportTypeFeature = 2 };
-enum { IOPMAckImplied = 0, kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, kIOServiceRegisteredState = 2 };
+enum { kIODirectionIn = 1, kIODirectionOut, kIODirectionInOut, kIOMapInhibitCache, kIOHIDReportTypeInput = 0, kIOHIDReportTypeOutput = 1, kIOHIDReportTypeFeature = 2 };
+enum { kIOPCIDeviceOnState = 2, IOPMAckImplied = 0, kIOPMPowerStateVersion1 = 1, kIOPMDeviceUsable = 0x8000, kIOPMPowerOn = 2, kIOServiceRegisteredState = 2 };
 enum { kHIDPage_GenericDesktop = 1, kHIDUsage_GD_Mouse = 2, kIOPCICapabilityIDPowerManagement = 1, kPCIPMCSPowerStateD0 = 0,
-       kIOPCIConfigBaseAddress0 = 0x10, kIORegistryIterateRecursively = 1 };
+       kIOPCIConfigBaseAddress0 = 0x10, kIOPCIPCIExpressCapability = 0x10, kIORegistryIterateRecursively = 1 };
 #define strlcpy my_strlcpy
 #define strlcat my_strlcat
 static size_t my_strlcpy(char *d, const char *s, size_t n) { return (size_t)snprintf(d, n, "%s", s); }
@@ -78,14 +78,20 @@ struct IORegistryEntry : OSObject {
     virtual bool serializeProperties(OSSerialize *) const { return true; }
 };
 struct IORegistryIterator : OSObject { static IORegistryIterator *iterateOver(const IORegistryPlane *, int) { return nullptr; } IORegistryEntry *getNextObject() { return nullptr; } };
+static const IORegistryPlane *const gIOServicePlane = nullptr;
 static const char *const gIOInterruptSpecifiersKey = "s", *const gIOInterruptControllersKey = "c";
 struct IOPMPowerState { unsigned long a, b, c, d, e[8]; };
 struct IOService : IORegistryEntry {
     IOService *under;
     IOService *getProvider() const { return under; }
     virtual bool init() { return true; }
-    virtual bool attach(IOService *p) { under = p; return true; }
-    virtual void detach(IOService *) { under = nullptr; }
+    int kids; bool inactive;
+    virtual bool attach(IOService *p) { under = p; if (p) p->kids++; return true; }
+    virtual void detach(IOService *) { IOService *p = under; under = nullptr; if (p) { p->kids--; p->letGoBy(this); } }
+    virtual void letGoBy(IOService *) {}
+    bool isInactive() const { return inactive; }
+    unsigned long getPowerState() { return kIOPCIDeviceOnState; }
+    IOService *getChildEntry(const IORegistryPlane *) { return kids ? this : nullptr; }
     virtual bool start(IOService *) { return true; }
     virtual void stop(IOService *) {}
     virtual bool willTerminate(IOService *, IOOptionBits) { return true; }
@@ -102,6 +108,10 @@ struct IOPCIDevice : IOService {
     uint32_t configRead32(int) { return 0; } void configWrite32(int, uint32_t) {} bool findPCICapability(int, UInt8 *) { return false; }
     void enablePCIPowerManagement(int) {} void setMemoryEnable(bool) {} void setBusMasterEnable(bool) {}
     struct IOMemoryMap *mapDeviceMemoryWithRegister(int) { return nullptr; }
+    // a driver that was unloaded leaves a mark, the next search for one resets the device first: on bus 0 that fails, once
+    bool marked; int resets;
+    void letGoBy(IOService *driver) override { if (driver->inactive) marked = true; }
+    IOReturn getResources() { if (!marked) return kIOReturnSuccess; marked = false; resets++; return dynamic_cast<IOPCIDevice *>(under->under) ? kIOReturnSuccess : kIOReturnIOError; }
     int getBusNumber() { return 0; } int getDeviceNumber() { return 0; } int getFunctionNumber() { return 0; }
 };
 struct IOACPIPlatformDevice : IOService {
@@ -323,6 +333,13 @@ struct Machine {
         track()->setReport(m, kIOHIDReportTypeFeature, 2);
         m->release();
     }
+    IOReturn setTrackpad(uint8_t id, IOHIDReportType type, size_t n) {
+        const uint8_t b[2] = {id, 1};
+        auto *m = IOBufferMemoryDescriptor::withBytes(b, n, kIODirectionOut);
+        const IOReturn r = track()->setReport(m, type, id);
+        m->release();
+        return r;
+    }
     // what IOKit does when the driver is taken away: tells everybody, stops from the top down, lets go
     void unload() {
         AnathemaI2CDevice *h = dev(); AnathemaTrackpad *t = track();
@@ -438,6 +455,23 @@ int main(int argc, char **) {
         finger(true, 100, 0); AnathemaI2CHID::raised(m.d, m.dev()->interrupt, 1);
         check(m.track()->got > got, "and they arrive");
     }
+    puts("a controller on PCI, its driver unloaded and loaded by hand (only attach and detach: these stand-ins have no PCI registers to start on)");
+    for (int behind = 0; behind < 2; behind++) {
+        auto *above = behind ? (IOService *)new IOPCIDevice : new IOService, *bridge = new IOService; bridge->attach(above);
+        auto *card = new IOPCIDevice; card->attach(bridge);
+        int found = 0;
+        for (int i = 0; i < 6; i++) {
+            if (card->getResources() != kIOReturnSuccess) continue;     // macOS looks for a driver: none is started
+            found++;
+            auto *d = new AnathemaI2CHID; d->attach(card);
+            card->resets = 0;
+            d->inactive = true; d->detach(card);
+            if (behind) check(!card->resets && card->marked, "behind a bridge the reset is left to macOS");
+        }
+        check(found == 6, behind ? "behind a bridge it is there after each load" : "on bus 0 it is there after each load, not every second");
+        auto *tried = new AnathemaI2CHID; tried->attach(card); card->marked = true; card->resets = 0; tried->detach(card);
+        check(!card->resets, "a driver that was only tried asks for nothing");
+    }
     puts("the machine wakes, and an interrupt comes before the pad is set up again");
     {
         Machine m;
@@ -492,6 +526,19 @@ int main(int argc, char **) {
         h->release(); t->release(); timer->release(); irq->release();
         check(objects == m.before && locks == m.locked, "nothing is left over");
         if (objects != m.before || locks != m.locked) printf("    %d objects, %d locks\n", objects - m.before, locks - m.locked);
+    }
+    puts("Apple's driver sets things on the trackpad");
+    {
+        Machine m; m.wire(); m.multitouch(true);
+        const unsigned had = pad.commands;
+        check(m.setTrackpad(1, kIOHIDReportTypeFeature, 2) == kIOReturnSuccess, "a question about a report is taken");
+        check(m.setTrackpad(2, kIOHIDReportTypeFeature, 2) == kIOReturnSuccess, "multitouch on is taken");
+        check(m.setTrackpad(2, kIOHIDReportTypeFeature, 1) == kIOReturnBadArgument, "one byte too short is refused");
+        check(m.setTrackpad(2, kIOHIDReportTypeOutput, 2) == kIOReturnUnsupported, "the same number as an output report is no switch");
+        bool no = true;
+        for (unsigned id = 3; id < 256; id++) no &= m.setTrackpad(id, kIOHIDReportTypeFeature, 2) == kIOReturnUnsupported;
+        check(no, "a setting the pad has not got is refused, not nodded through");
+        check(m.track()->on && pad.commands == had, "and none of it reaches the pad");
     }
     puts("a mouse goes silent, or away, with its button down");
     {

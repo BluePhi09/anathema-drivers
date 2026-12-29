@@ -30,6 +30,7 @@ typedef uint32_t IOPMDriverAssertionLevel;
 #include "acpi_power.h"
 #include "buttons.h"
 #include "ec_query.h"
+#include "panel_call.h"
 #include "laptop_glue.h"
 #include "storage_trace.h"
 
@@ -456,7 +457,16 @@ class AnathemaBattery : public AnathemaPolled {
             source->start(this);
         }
         source->publish(info, s, online);
-        if (first) source->registerService();
+        if (first) {
+            // IOPSPowerSourceSupported("Battery Power") looks for builtin-battery under /product, which our device
+            // tree leaves empty: without it System Information has no Battery Information section
+            if (IORegistryEntry *product = IORegistryEntry::fromPath("/product", gIODTPlane)) {
+                uint32_t yes = 1;
+                product->setProperty("builtin-battery", &yes, sizeof(yes));
+                product->release();
+            }
+            source->registerService();
+        }
         if (!logged) {
             logged = true;
             IOLog("AnathemaBattery: %u%%, %u/%u mAh%s, %s\n", s.percent, s.current_mah, info.full_mah,
@@ -737,19 +747,28 @@ OSDefineMetaClassAndStructors(AnathemaButtons, AnathemaPolled)
 // "brightness" parameter: here the panel's _BCL/_BCM/_BQC. It also makes the "dsyp" one (the display's power: off, dimmed,
 // on): without it IOGraphics takes brightness for that, on a scale of 255, and the panel wakes up at a quarter.
 //
-// 27's own brightness slider does not get here: its corebrightnessd keeps the value to itself on this machine, and
-// nothing in the registry changes. So a brightness key moves the panel here as well as the slider there.
+// The slider (and macOS's own answer to a brightness key) comes in two steps, seen in 26C62: corebrightnessd asks with
+// "brightness-probe" = the slider's place, reads "linear-brightness-probe" = the light that would be, and only then sets
+// "linear-brightness" to that. Without an answer it sets nothing and the panel stays. Our two scales are the same one: the
+// firmware's levels are steps for the eye already. A question must not move the panel.
 enum { kBrightnessRange = 1024, kBrightnessStep = kBrightnessRange / 16 };
+// The level kept from the last session is never given back darker than this: the login window has to be seen.
+enum { kBrightnessAtLogin = kBrightnessRange / 5 };
+#define kLevelKey "AnathemaBrightnessLevel"
 
 class AnathemaBacklight : public IODisplayParameterHandler {
     OSDeclareDefaultStructors(AnathemaBacklight)
-    IOACPIPlatformDevice *output;
+    IOACPIPlatformDevice *output;       // the firmware's way to set the light
+    IOService *light;                   // or, where it has none, the display driver's (panel_call.h)
     IODisplay *display;
     AnathemaHotKeys *keys;
     uint64_t levels[103];       // [0] and [1] are the defaults on AC and on battery
     size_t count;
     uint32_t value;             // 0..kBrightnessRange, as last set or read
+    uint32_t asked;             // the last "brightness-probe"
+    bool macSets;               // macOS sets the light itself: a key is only passed on
     uint32_t power;             // kIODisplayPowerState...
+    bool chosen;                // somebody has set the light since the start: too late to give back the last session's
 
     void range(uint64_t *min, uint64_t *max) {
         *min = ~0ull; *max = 0;
@@ -760,49 +779,81 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     }
     void set(uint32_t v) {
         value = v > kBrightnessRange ? kBrightnessRange : v;
+        chosen = true;
         apply();
+        tell();
+    }
+    // For the helper that keeps the level over a restart (a property and a message, it writes the file).
+    void tell() {
+        setProperty(kLevelKey, value, 32);
+        messageClients(kIOMessageServicePropertyChange);
     }
     void apply() {
         uint64_t min, max, best = levels[2];
         range(&min, &max);
         uint32_t shown = power == kIODisplayPowerStateOff ? 0 : power == kIODisplayPowerStateMinUsable ? value / 2 : value;
         uint64_t want = min + ((max - min) * shown + kBrightnessRange / 2) / kBrightnessRange;
+        // the lowest level is a dark panel on many laptops: while the display is on nothing under 4 % of the highest
+        uint64_t least = max;
+        for (size_t i = 2; i < count; i++) if (levels[i] * 25 >= max && levels[i] < least) least = levels[i];
+        if (power != kIODisplayPowerStateOff) best = max;
         for (size_t i = 2; i < count; i++) {
+            if (power != kIODisplayPowerStateOff && levels[i] < least) continue;
             uint64_t a = levels[i] > want ? levels[i] - want : want - levels[i];
             uint64_t b = best > want ? best - want : want - best;
             if (a < b) best = levels[i];
         }
-        OSObject *arg = OSNumber::withNumber(best, 32);
-        OSObject *result = evaluate(output, "_BCM", &arg, 1);
-        OSSafeReleaseNULL(result);
-        OSSafeReleaseNULL(arg);
-        setProperty("AnathemaBrightness", best, 32);
+        if (light) {
+            if (power == kIODisplayPowerStateOff) best = kPanelLightOff;
+            if (ask(kPanelLightSet, (uint32_t)best) != kIOReturnSuccess) return;
+        } else {
+            OSObject *arg = OSNumber::withNumber(best, 32);
+            OSObject *result = evaluate(output, "_BCM", &arg, 1);
+            OSSafeReleaseNULL(result);
+            OSSafeReleaseNULL(arg);
+        }
+        setProperty("AnathemaBrightness", best == kPanelLightOff ? 0 : best, 32);
+    }
+    IOReturn ask(uintptr_t what, uint32_t level = 0, uint32_t *out = nullptr) {
+        return light->callPlatformFunction(kPanelLightCall, false, (void *)what, (void *)(uintptr_t)level, out, nullptr);
     }
     void read() {
         uint64_t min, max, now;
         range(&min, &max);
-        if (!integer(output, "_BQC", &now) || now < min || now > max || max == min) return;
+        if (light) {
+            uint32_t l = 0;
+            if (ask(kPanelLightGet, 0, &l) != kIOReturnSuccess) return;
+            now = l;
+        } else if (!integer(output, "_BQC", &now)) return;
+        if (now < min || now > max || max == min) return;
         value = (uint32_t)(((now - min) * kBrightnessRange + (max - min) / 2) / (max - min));
         setProperty("AnathemaBrightness", now, 32);
     }
-    const OSSymbol *brightnessKey, *powerKey;
+    const OSSymbol *brightnessKey, *powerKey, *linearKey, *askKey, *answerKey;
     void publish() {
         if (!display) return;
         OSDictionary *old = OSDynamicCast(OSDictionary, display->getProperty(kIODisplayParametersKey));
         OSDictionary *all = old ? OSDictionary::withDictionary(old) : OSDictionary::withCapacity(2);
         if (!all) return;
-        all->removeObject(brightnessKey);       // a copy of the dictionary still shares what is in it
-        IODisplay::addParameter(all, brightnessKey, 0, kBrightnessRange);
-        IODisplay::setParameter(all, brightnessKey, value);
+        const struct { const OSSymbol *key; uint32_t now; } ours[] = {
+            {brightnessKey, value}, {linearKey, value}, {askKey, asked}, {answerKey, asked} };
+        for (auto &o : ours) {
+            all->removeObject(o.key);           // a copy of the dictionary still shares what is in it
+            IODisplay::addParameter(all, o.key, 0, kBrightnessRange);
+            IODisplay::setParameter(all, o.key, o.now);
+        }
         IODisplay::addParameter(all, powerKey, kIODisplayPowerStateOff, kIODisplayPowerStateOn);
         IODisplay::setParameter(all, powerKey, power);
         display->setProperty(kIODisplayParametersKey, all);
         all->release();
     }
     void step(int by, uint8_t pressed) {
-        int v = (int)value + by;
-        set(v < 0 ? 0 : (uint32_t)v);
-        publish();
+        if (!display || !macSets || !keys) {
+            if (light && power == kIODisplayPowerStateOn) read();       // nobody tells when the firmware has set it
+            int v = (int)value + by;
+            set(v < 0 ? 0 : (uint32_t)v);
+            publish();
+        }
         if (keys) keys->press(pressed);
     }
     static IOReturn notified(void *target, void *, UInt32 type, IOService *, void *argument, vm_size_t) {
@@ -817,14 +868,25 @@ class AnathemaBacklight : public IODisplayParameterHandler {
     }
 
 public:
-    bool startPanel(IOService *provider, IOACPIPlatformDevice *panel) {
+    // one of the two; the caller's reference is ours now, also if this fails
+    bool startPanel(IOService *provider, IOACPIPlatformDevice *panel, IOService *driver = nullptr) {
+        output = panel;
+        light = driver;
         brightnessKey = OSSymbol::withCString(kIODisplayBrightnessKey);
         powerKey = OSSymbol::withCString(kIODisplayPowerStateKey);
-        output = panel;         // the caller's reference is ours now
-        count = numbers(output, "_BCL", levels, 103);
+        linearKey = OSSymbol::withCString(kIODisplayLinearBrightnessKey);
+        askKey = OSSymbol::withCString(kIODisplayBrightnessProbeKey);
+        answerKey = OSSymbol::withCString(kIODisplayLinearBrightnessProbeKey);
+        if (!brightnessKey || !powerKey || !linearKey || !askKey || !answerKey) return false;
+        if (light) {
+            count = 103;
+            for (size_t i = 0; i < count; i++) levels[i] = i < 2 ? 100 : i - 2;
+        } else {
+            count = numbers(output, "_BCL", levels, 103);
+        }
         if (count < 4 || !start(provider)) return false;
         value = kBrightnessRange;
-        if (output->validateObject("_BQC") == kIOReturnNotFound) {
+        if (output && output->validateObject("_BQC") == kIOReturnNotFound) {
             auto *adapter = findDevice([](IOACPIPlatformDevice *d) {
                 return d->validateObject("_PSR") == kIOReturnSuccess;
             });
@@ -835,8 +897,9 @@ public:
         }
         power = kIODisplayPowerStateOn;
         read();
+        asked = value;
         keys = AnathemaHotKeys::publish(this);
-        output->registerInterest(gIOGeneralInterest, notified, this);
+        if (output) output->registerInterest(gIOGeneralInterest, notified, this);
         IOLog("AnathemaBacklight: %zu levels, now %u/%u\n", count - 2, value, kBrightnessRange);
         registerService();
         return true;
@@ -844,10 +907,20 @@ public:
     void free() override {
         OSSafeReleaseNULL(brightnessKey);
         OSSafeReleaseNULL(powerKey);
+        OSSafeReleaseNULL(linearKey);
+        OSSafeReleaseNULL(askKey);
+        OSSafeReleaseNULL(answerKey);
         OSSafeReleaseNULL(output);
+        OSSafeReleaseNULL(light);
+        OSSafeReleaseNULL(keys);
         IODisplayParameterHandler::free();
     }
-    bool setDisplay(IODisplay *d) override { display = d; return true; }
+    bool setDisplay(IODisplay *d) override {
+        display = d;
+        if (!d) macSets = false;
+        else messageClients(kIOMessageServicePropertyChange);   // the helper: macOS's slider starts at 100 %, wherever we are
+        return true;
+    }
     // A built-in display's power comes through "dsyp"; without one (the firmware's screen) nobody else turns the panel off.
     IOReturn message(UInt32 type, IOService *provider, void *argument) override {
         if (type != kAnathemaMessageLid) return IODisplayParameterHandler::message(type, provider, argument);
@@ -859,8 +932,11 @@ public:
     }
     bool doIntegerSet(OSDictionary *, const OSSymbol *name, UInt32 v) override {
         if (name == powerKey) { power = v; apply(); return true; }
-        if (name != brightnessKey) return false;
+        if (name == askKey) { asked = v > kBrightnessRange ? kBrightnessRange : v; publish(); return true; }
+        if (name != brightnessKey && name != linearKey) return false;
+        if (name == linearKey) macSets = true;
         set(v);
+        publish();
         return true;
     }
     bool doDataSet(const OSSymbol *, OSData *) override { return false; }
@@ -868,6 +944,14 @@ public:
     // without a display: IORegistryEntrySetCFProperty(service, CFSTR("AnathemaBrightness"), percent)
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *d = OSDynamicCast(OSDictionary, properties);
+        if (OSNumber *kept = d ? OSDynamicCast(OSNumber, d->getObject(kLevelKey)) : nullptr) {
+            uint32_t v = kept->unsigned32BitValue();
+            if (v > kBrightnessRange) return kIOReturnBadArgument;
+            if (chosen) return kIOReturnBusy;
+            set(v < kBrightnessAtLogin ? (uint32_t)kBrightnessAtLogin : v);
+            publish();
+            return kIOReturnSuccess;
+        }
         OSNumber *n = d ? OSDynamicCast(OSNumber, d->getObject("AnathemaBrightness")) : nullptr;
         if (!n) return kIOReturnUnsupported;
         uint32_t percent = n->unsigned32BitValue();
@@ -882,11 +966,9 @@ class AnathemaPanel : public IOService {
     OSDeclareDefaultStructors(AnathemaPanel)
 public:
     bool terminate(IOOptionBits) override { return false; }
-private:
     static bool hasBrightness(IOACPIPlatformDevice *d) {
         return d->validateObject("_BCL") == kIOReturnSuccess && d->validateObject("_BCM") == kIOReturnSuccess;
     }
-public:
     bool start(IOService *provider) override {
         IOACPIPlatformDevice *panel = findDevice(hasBrightness);
         if (!panel || !IOService::start(provider)) { OSSafeReleaseNULL(panel); return false; }
@@ -908,3 +990,29 @@ public:
     }
 };
 OSDefineMetaClassAndStructors(AnathemaPanel, IOService)
+
+// The firmware's tables offer no brightness, but the display driver has found the panel's own PWM (AnathemaFB's panel_light.cpp).
+// Below that driver, so it leaves with it.
+class AnathemaPanelDirect : public IOService {
+    OSDeclareDefaultStructors(AnathemaPanelDirect)
+public:
+    bool start(IOService *provider) override {
+        IOACPIPlatformDevice *acpi = findDevice(AnathemaPanel::hasBrightness);
+        const bool firmware = acpi != nullptr;
+        OSSafeReleaseNULL(acpi);
+        if (firmware || !IOService::start(provider)) return false;
+        AnathemaBacklight *b = OSTypeAlloc(AnathemaBacklight);
+        if (!b || !b->init() || !b->attach(this)) { OSSafeReleaseNULL(b); IOService::stop(provider); return false; }
+        provider->retain();
+        bool ok = provider->callPlatformFunction(kPanelLightCall, false, (void *)(uintptr_t)kPanelLightTake, nullptr, nullptr, nullptr) == kIOReturnSuccess;
+        if (!ok) provider->release();
+        else ok = b->startPanel(this, nullptr, provider);
+        if (!ok) { b->detach(this); b->release(); IOService::stop(provider); return false; }
+        b->release();
+        if (OSObject *address = provider->getProperty("AnathemaPanelAdapter")) setProperty("AnathemaPanelAdapter", address);
+        setName("backlight");
+        registerService();
+        return true;
+    }
+};
+OSDefineMetaClassAndStructors(AnathemaPanelDirect, IOService)

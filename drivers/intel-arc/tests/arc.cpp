@@ -4,6 +4,7 @@
 #include <cstdio>
 using namespace arc;
 int main() {
+    assert(!allowed(0) && allowed(1) && !allowed(2));
     for (unsigned id = 0; id < 65536; ++id) {
         Family want = id == 0x56a5 ? Family::dg2 :
                       id == 0x7d55 ? Family::meteor : Family::unknown;

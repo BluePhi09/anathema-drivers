@@ -93,6 +93,8 @@ int main()
 	assert(anaAcceleratorToCome(0x04128086, false, false, true, false) && anaAcceleratorToCome(0x04128086, false, false, true, true));
 	assert(anaAcceleratorToCome(0x04128086, false, false, false, true) && !anaAcceleratorToCome(0x04128086, false, true, false, true));
 	assert(!anaAcceleratorToCome(0x04128086, false, false, false, false));
+	assert(anaVMware3D(0x040515ad, true, 1) && !anaVMware3D(0x040515ad, false, 1) && !anaVMware3D(0x040515ad, true, 0) && !anaVMware3D(0x040515ad, true, 2) && !anaVMware3D(0x11111234, true, 1));
+	assert(!anaAcceleratorToCome(0x040515ad, false, false, false, false));   // VMware without its 3D: as before
 	assert(!anaAcceleratorToCome(0x11111234, false, true, false, false) && !anaAcceleratorToCome(0x10501af4, false, true, false, false));
 	// a device drawn by the processor: the programs that fail without, whatever the user added, never the desktop, nobody beside a card
 	for (int n : {0, 1, 2, 4, 5, 8, 64}) {

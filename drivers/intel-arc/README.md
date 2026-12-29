@@ -4,6 +4,8 @@ This diagnostic IOKit extension compares the current 32-bit console surface with
 
 The two targets are [Intel device IDs](https://dgpu-docs.intel.com/overview/supported-hardware/i915-driver-gpus.html) 8086:56a5 (discrete A380, DG2 Xe-HPG) and 8086:7d55 (integrated Meteor Lake Xe-LPG). A Core Ultra 7 155H system reported 7d55 rev 08 under Linux with 16 MiB BAR0 and 256 MiB BAR2. These sizes are test inputs, never requirements. A BAR size is not a VRAM measurement. No other device is matched.
 
+The probe is off. It looks at a card only with the boot argument `anarcprobe=1`; without it, it reads nothing and logs nothing.
+
 ## Identify without loading a driver
 
 On Linux run `python3 -I -B identify.py` as a normal user. It prints Intel display PCI IDs, revisions, boot VGA flags, driver names and resource sizes. An empty list means no Intel display function was visible. A different ID requires review.

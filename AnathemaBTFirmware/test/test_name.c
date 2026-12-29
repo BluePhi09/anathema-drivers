@@ -18,8 +18,10 @@ int main(void)
 	IS(btname_next(false, true, false, BTNAME_MS), BTNAME_BACK_LATE);
 	IS(btname_next(true, true, true, BTNAME_MS), BTNAME_LEFT);
 	IS(btname_next(true, false, false, 0), BTNAME_LEFT);
-	IS(btname_service("pid 462, bluetoothd"), true);
-	IS(btname_service("pid 462, bluetoothdx"), false);
+	IS(btname_service("pid 462, bluetoothd"), 462);
+	IS(btname_service("pid 462, bluetoothdx"), 0);
+	IS(btname_service("bid 462, bluetoothd"), 0);
+	IS(btname_service("pid 99999999999999999999, bluetoothd"), 0);
 	IS(btname_service("pid 90, blued"), false);
 	IS(btname_service(", bluetoothd"), false);
 	IS(btname_service(0), false);

@@ -59,6 +59,7 @@
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODMACommand.h>
 #include <IOKit/pci/IOPCIDevice.h>
+#include "../shared/anx_off.h"
 #include "../shared/pci_quiet.h"
 #include "../shared/tx_watch.h"
 #include "../shared/net_card.h"
@@ -203,6 +204,7 @@ public:
     bool asleep;
     UInt32 outputPacket(mbuf_t m, void *param) override;
 
+    UInt32 getFeatures() const override;
     IOReturn getHardwareAddress(IOEthernetAddress *addr) override;
     IOReturn setHardwareAddress(const IOEthernetAddress *addr) override;
     IOReturn setPromiscuousMode(bool active) override;
@@ -1346,6 +1348,7 @@ bool AnathemaEM::registerInterrupt(IOService *provider) {
 
 /* em_attach */
 bool AnathemaEM::start(IOService *provider) {
+    if (anxOff("em")) return false;
     struct em_hw *hw = &sc.hw;
     pci = OSDynamicCast(IOPCIDevice, provider);
     if (!pci) return false;
@@ -1647,6 +1650,11 @@ IOReturn AnathemaEM::setPowerState(unsigned long state, IOService *) {
         workLoop->runAction(OSMemberFunctionCast(IOWorkLoop::Action, this, &AnathemaEM::sleepGated), this);
     asleep = state == 0;
     return IOPMAckImplied;
+}
+
+/* no tag offload, but frames with a VLAN tag (4 bytes more) pass whole: without this macOS gives a VLAN on this card 1496 bytes */
+UInt32 AnathemaEM::getFeatures() const {
+    return kIONetworkFeatureSoftwareVlan;
 }
 
 IOReturn AnathemaEM::getHardwareAddress(IOEthernetAddress *addr) {

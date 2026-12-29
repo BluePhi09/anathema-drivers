@@ -6,18 +6,21 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #include "ath9k_names.h"
+#define RTW_OTHER_CARDS
 #include "../rtw89/Rtw89Backend.cpp"
 
 namespace {
-const struct Card { uint16_t id; const char *chip; uint32_t bar; } cards[] = {	/* as in ath9k_drv.c */
-	{ 0x0030, "Atheros AR9380 Wi-Fi 4", 0x18000 }, { 0x0032, "Atheros AR9485 Wi-Fi 4", 0x18000 },
-	{ 0x0033, "Atheros AR9580 Wi-Fi 4", 0x18000 }, { 0x0034, "Atheros AR9462 Wi-Fi 4", 0x24000 },
-	{ 0x0036, "Atheros QCA9565 Wi-Fi 4", 0x18000 }, { 0x0037, "Atheros AR1111 Wi-Fi 4", 0x18000 },
+/* PROTECTS: the card joins WPA3 networks and protects management frames. All of these encrypt data only: management frames are sealed, opened
+ * and checked in software (HAL_MFP_PASSTHRU), and a card with false joins such networks by WPA2 or not at all, as before */
+const struct Card { uint16_t id; const char *chip; uint32_t bar; bool protects; } cards[] = {	/* as in ath9k_drv.c */
+	{ 0x0030, "Atheros AR9380 Wi-Fi 4", 0x18000, true }, { 0x0032, "Atheros AR9485 Wi-Fi 4", 0x18000, true },
+	{ 0x0033, "Atheros AR9580 Wi-Fi 4", 0x18000, true }, { 0x0034, "Atheros AR9462 Wi-Fi 4", 0x24000, true },
+	{ 0x0036, "Atheros QCA9565 Wi-Fi 4", 0x18000, true }, { 0x0037, "Atheros AR1111 Wi-Fi 4", 0x18000, true },
 };
 
 class Ath9kCard : public Ath9kBackend {
 public:
-	Ath9kCard(IOPCIDevice *p, WiFiBackendClient *c, const Card &k) : Ath9kBackend(p, c), card(k) {}
+	Ath9kCard(IOPCIDevice *p, WiFiBackendClient *c, const Card &k) : Ath9kBackend(p, c), card(k) { protects = k.protects; }
 	void getCapabilities(WiFiCapabilities *c) const override
 	{
 		Ath9kBackend::getCapabilities(c);
@@ -29,7 +32,7 @@ public:
 		bool was = isPoweredOn();
 		int r = Ath9kBackend::powerOn();
 		if (!was)
-			LOG("%s: %s", card.chip, r ? "did not start" : "started");
+			LOG("%s: %s%s", card.chip, r ? "did not start" : "started", card.protects ? "" : "; no WPA3 with this card yet");
 		return r;
 	}
 private:

@@ -74,7 +74,7 @@ bool hswDeskMay(IOPCIDevice *, const volatile bool *) { return true; }
 void hswDeskFailed(const char *why) { given++; }
 void hswDeskOffered() { offered++; }
 void hswDeskEnd() { ended++; }
-IOService *hswDeskScreen() { return nullptr; }
+uint32_t hswDeskScreens(IOService **) { return 0; }
 
 static bool anxOff(const char *) { return false; }
 #define private public
