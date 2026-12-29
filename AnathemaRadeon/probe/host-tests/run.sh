@@ -12,4 +12,7 @@ clang -std=gnu11 -Wall -Wextra -Wno-gnu-empty-struct -g -fsanitize=address,undef
 clang -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all \
   "$here/xtx_firmware.c" -o "$out/xtx-fw"
 "$out/xtx-fw"
+clang -std=c11 -Wall -Wextra -Werror -g -fsanitize=address,undefined -fno-sanitize-recover=all \
+  "$here/xtx_smu_plan.c" -o "$out/xtx-plan"
+"$out/xtx-plan"
 rm -rf "$out"
