@@ -123,7 +123,11 @@ int main() {
         assert(dev.configs == (n == 0 || n == 6 || n == 7 || n == 9 ? 1u : 0u));
         assert(dev.isOpen(&mode) == (n == 0 || n == 9));
         assert(mode.willTerminate(&dev, 0));
+        // USB termination can wait for clients before stop ever runs.
+        assert(!dev.owner && dev.opens == dev.closes);
+        const auto closes = dev.closes;
         mode.stop(&dev);
+        assert(dev.closes == closes);
         assert(!dev.owner && dev.opens == dev.closes);
     }
     X870HubReadback hub;

@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: MIT -->
 # X870Dock 0.1.2
 
-This experimental x86_64 driver is an optional USB Ethernet fallback and three read-only probes. Its four services match by chip ID so they can work independently on other boards.
+This experimental x86_64 driver is an optional USB Ethernet fallback and three read-only probes. The catalog offers it only for 0bda:8153. The hub and controller IDs alone do not identify an affected adapter. Test the native CDC ECM driver first. No failure of native configuration on this physical dock has been established.
 
 | Service | Match | Behaviour |
 |---|---|---|
@@ -20,9 +20,13 @@ Try the stock OS first. Its CDC composite driver also selected configuration 2 i
 
 The descriptor comparison allows the cached remote wake bit to be clear. The replay showed wire 0xa0 and cache 0x80 in the first configuration. All other configuration bytes are checked. The device descriptor's three string indices are ignored. No serial or hardware network address is logged. No vendor requests are sent.
 
+## Reusing the descriptor fixture
+
+The measured numeric fields in [tests/usb_fixture.py](tests/usb_fixture.py) and [tests/fixture.h](tests/fixture.h) are available for other simulated adapters under the included MIT license. Use synthetic strings and network addresses. Expose the 18-byte device at 480 Mb/s with both the 39-byte vendor configuration and the 80-byte ECM configuration. The product revision is 0x3100. Two VIA 2109:2822 high-speed hubs precede the device on the reference machine.
+
 ## Build and test
 
-- Run CXX=clang++ bash test.sh for the descriptor, simulated service and Python 3 socket-pair tests. Set SANITIZE=0 for a compiler without ASan and UBSan. An optional absolute path to a Linux sysfs USB descriptors file checks a live capture without configuring the device.
+- Run CXX=clang++ bash test.sh for the descriptor, simulated service, catalog, match category and Python 3 socket-pair tests. Set SANITIZE=0 for a compiler without ASan and UBSan. An optional absolute path to a Linux sysfs USB descriptors file checks a live capture without configuring the device.
 - On a Mac with the appropriate kernel headers, run bash build.sh followed by a new absolute output directory. On Fedora, export SDK_HEADERS pointing at the kernel headers and KEXTLD pointing at anathema-kextld before running the same command. The SDK and linker are external build requirements. The output needs a collection build before it can load.
 - For an offline test, give a disposable emulator a private Unix socket as a USB redirection server and attach its USB redirection device to a USB 2 port. Run python3 tests/usb_fixture.py with that socket path. The fixture implements the subset of the [USB redirection protocol](https://github.com/SPICEorg/usbredir/blob/master/usb-redirection-protocol.txt) needed to replay the 137 descriptor bytes with synthetic strings. It opens no physical USB device and has no host network. It cannot test actual packets.
 

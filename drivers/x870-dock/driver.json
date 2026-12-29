@@ -7,8 +7,6 @@
   "licence": "MIT",
   "macos": "26C62",
   "hardware": [
-    "usb:0bda:8153",
-    "usb:2109:2822",
-    "pci:1b21:2426"
+    "usb:0bda:8153"
   ]
 }
