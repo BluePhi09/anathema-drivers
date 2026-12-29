@@ -153,7 +153,7 @@ struct IOPCIDevice {
 	}
 	IODeviceMemory *getDeviceMemoryWithRegister(int) { return nullptr; }
 };
-struct IOService; struct IOFilterInterruptEventSource; struct IOWorkLoop { template <class... A> IOReturn runAction(A...) { return 0; } };
+class IOService; struct IOFilterInterruptEventSource; struct IOWorkLoop { template <class... A> IOReturn runAction(A...) { return 0; } };
 enum { kIOMessageSystemWillPowerOff = 1, kIOMessageSystemWillRestart };
 // IOFilterInterruptEventSource;
 static inline bool PE_parse_boot_argn(const char *n, void *v, int len)
