@@ -70,7 +70,7 @@ class Fixture:
         if self.config == 1 or self.alt == 1:
             for ep in (2, 17):
                 types[ep], sizes[ep], interfaces[ep] = 2, 512, self.config - 1
-        self.send(5, types + intervals + interfaces + struct.pack('<32H', *sizes))
+        self.send(5, types + intervals + interfaces + struct.pack('<32H', *sizes) + bytes(128))
         funcs = {0: [], 1: [(0, 255, 255, 0)], 2: [(0, 2, 6, 0), (1, 10, 0, 0)]}[self.config]
         self.send(4, struct.pack('<I', len(funcs)) +
                   b''.join(bytes(x[i] for x in funcs).ljust(32, b'\0') for i in range(4)))
@@ -98,13 +98,17 @@ class Fixture:
         self.send(100, self.ctrl.pack(ep, req, flags, status, value, index, n) + reply, seq)
 
     def run(self):
-        caps = 0x32  # device revision, max packet sizes, 64-bit request IDs
+        # A USB 3 root controller also expects streams metadata and 32-bit
+        # lengths even though this USB 2 device has no stream-capable endpoint.
+        caps = 0x73
         self.send(0, struct.pack('<64sI', b'USB test fixture', caps))
         while True:
             kind, size, seq = self.hdr.unpack(readn(self.sock, self.hdr.size))
             data = readn(self.sock, size)
+            if self.hdr.size == 12 and kind != 0:
+                raise ValueError('expected a hello first')
             if kind == 0:
-                if self.hdr.size != 12 or struct.unpack_from('<I', data, 64)[0] & caps != caps:
+                if self.hdr.size != 12 or len(data) < 68 or struct.unpack_from('<I', data, 64)[0] & caps != caps:
                     raise ValueError('unsupported capability set')
                 self.hdr = struct.Struct('<IIQ')
                 self.endpoints()
@@ -115,14 +119,18 @@ class Fixture:
                 print('reset')
             elif kind in (6, 7):
                 if kind == 6:
-                    if data[0] not in (0, 1, 2):
+                    if len(data) != 1 or data[0] not in (0, 1, 2):
                         raise ValueError('unknown configuration')
                     self.config, self.alt = data[0], 0
                     print(f'configuration {self.config}')
                     self.endpoints()
                 self.send(8, bytes([0, self.config]), seq)
             elif kind in (9, 10):
+                if len(data) != (2 if kind == 9 else 1) or data[0] >= self.config:
+                    raise ValueError('unknown interface')
                 if kind == 9:
+                    if data[1] > data[0]:
+                        raise ValueError('unknown alternate setting')
                     if data[0] == 1:
                         self.alt = data[1]
                     print(f'interface {data[0]} alt {data[1]}')
@@ -135,10 +143,14 @@ class Fixture:
                 self.send(17, bytes([0, data[0]]), seq)
                 notification = struct.pack('<BBHHH', 0xa1, 0, 1, 0, 0)
                 self.send(103, struct.pack('<BBH', 0x83, 0, len(notification)) + notification)
+            elif kind in (18, 19):
+                mask, = struct.unpack_from('<I', data)
+                self.send(20, struct.pack('<IIB', mask, 0, 2), seq)
             elif kind == 101:
-                ep, _, length, stream = struct.unpack_from('<BBHI', data)
+                ep, _, low, stream, high = struct.unpack_from('<BBHIH', data)
+                length = low | (high << 16)
                 if ep == 2:
-                    self.send(101, struct.pack('<BBHI', ep, 0, length, stream), seq)
+                    self.send(101, struct.pack('<BBHIH', ep, 0, low, stream, high), seq)
                 print(f'bulk endpoint {ep:02x} bytes {length}')
             elif kind not in (16, 21, 24):
                 print(f'unhandled packet type {kind} length {size}')

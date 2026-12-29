@@ -12,3 +12,4 @@ mkdir -p "$work"/IOKit/{usb,pci}
 touch "$work"/IOKit/{IOLib.h,pci/IOPCIDevice.h,usb/IOUSBHostDevice.h}
 "${CXX:-c++}" "${args[@]}" -I"$work" tests/lifecycle.cpp -o "$work/lifecycle"
 "$work/lifecycle"
+python3 -B tests/test_fixture.py

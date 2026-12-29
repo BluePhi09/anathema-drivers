@@ -19,7 +19,7 @@ The descriptor comparison allows the cached remote wake bit to be clear. The rep
 
 ## Build and test
 
-- Run CXX=clang++ bash test.sh for the descriptor and simulated service tests. Set SANITIZE=0 for a compiler without ASan and UBSan. An optional absolute path to a Linux sysfs USB descriptors file checks a live capture without configuring the device.
+- Run CXX=clang++ bash test.sh for the descriptor, simulated service and Python 3 socket-pair tests. Set SANITIZE=0 for a compiler without ASan and UBSan. An optional absolute path to a Linux sysfs USB descriptors file checks a live capture without configuring the device.
 - On a Mac with the appropriate kernel headers, run bash build.sh followed by a new absolute output directory. On Fedora, export SDK_HEADERS pointing at the kernel headers and KEXTLD pointing at anathema-kextld before running the same command. The SDK and linker are external build requirements. The output needs a collection build before it can load.
 - For an offline test, give a disposable emulator a private Unix socket as a USB redirection server and attach its USB redirection device to a USB 2 port. Run python3 tests/usb_fixture.py with that socket path. The fixture implements the subset of the [USB redirection protocol](https://github.com/SPICEorg/usbredir/blob/master/usb-redirection-protocol.txt) needed to replay the 137 descriptor bytes with synthetic strings. It opens no physical USB device and has no host network. It cannot test actual packets.
 
