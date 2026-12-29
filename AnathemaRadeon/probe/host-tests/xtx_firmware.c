@@ -49,6 +49,16 @@ static void tests(enum rp_xtx_kind kind)
 	assert(parse((enum rp_xtx_kind)99, file, n, &l));
 	assert(parse(kind, file, n, NULL));
 	assert(rp_xtx_layout_read(kind, NULL, n, &l));
+	// Keep the directory and all component lengths intact. Code must end
+	// exactly at EOF (SOS) or at the directory (SMU).
+	put(20, 31);
+	assert(parse(kind, file, n, &l));
+	put(20, 32);
+	if (!sos) {
+		put(40, n + 1);
+		assert(parse(kind, file, n, &l));
+		put(40, dir);
+	}
 	// A trailing byte belongs to no component, even if the outer sizes agree.
 	put(0, n + 1);
 	if (sos) put(20, 33);

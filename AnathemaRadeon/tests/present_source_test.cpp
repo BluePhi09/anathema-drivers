@@ -14,9 +14,10 @@ enum { PAGE_SIZE=4096, kIODirectionOut=1, kIOMemoryMapperNone=0, kIOReturnSucces
 
 struct IOMemoryDescriptor {
     uint64_t tail = 16;
+    bool failPrepare=false;
     unsigned prepares=0, completes=0, refs=0, reads=0;
     uint64_t getLength() { return PAGE_SIZE+17; }
-    int prepare(int) { ++prepares; return 0; }
+    int prepare(int) { ++prepares; return failPrepare ? EIO : 0; }
     void complete(int) { ++completes; }
     void retain() { ++refs; }
     void release() { assert(refs); --refs; }
@@ -34,14 +35,18 @@ struct gate_call {
     unsigned size;
 };
 static unsigned binds, unbinds;
-static bool gateDead;
+static bool gateDead, failBind, failUnbind;
 static int gate_enter(gate_call *c) {
     if (c->what==gate_call::BIND) {
-        assert(c->size==2 && c->data[1]==3*PAGE_SIZE);
+        assert(c->size==1 || c->size==2);
+        if (c->size==2) assert(c->data[0]==2*PAGE_SIZE && c->data[1]==3*PAGE_SIZE);
+        else assert(c->data[0]==3*PAGE_SIZE);
+        if (failBind) return EIO;
         ++binds;
         c->cookie=&binds;
     } else {
         assert(c->cookie==&binds);
+        if (failUnbind) return EBUSY;
         ++unbinds;
     }
     return 0;
@@ -52,6 +57,16 @@ int main()
 {
     IOMemoryDescriptor md[7];
     present_source *s=nullptr;
+    IOMemoryDescriptor later;
+    later.tail=17;
+    later.failPrepare=true;
+    assert(present_source_for(&later,PAGE_SIZE+2,15,&s)==ENOMEM);
+    assert(!s && !later.refs && !later.reads && !later.completes);
+    later.failPrepare=false;
+    failBind=true;
+    assert(present_source_for(&later,PAGE_SIZE+2,15,&s)==EIO);
+    assert(!s && !later.refs && later.reads==1 && later.completes==1);
+    failBind=false;
     // Even a short first frame must not populate the cache with a split tail.
     assert(present_source_for(md,0,PAGE_SIZE+1,&s)==EINVAL);
     assert(present_source_for(md,0,PAGE_SIZE+17,&s)==EINVAL);
@@ -67,6 +82,14 @@ int main()
     // Refresh slot zero before eviction. Slot one is now the oldest.
     for (int i=1;i<6;++i) assert(!present_source_for(md+i,0,PAGE_SIZE+1,&s));
     assert(!present_source_for(md,0,PAGE_SIZE+1,&s));
+    failUnbind=true;
+    assert(present_source_for(md+6,0,PAGE_SIZE+1,&s)==EBUSY);
+    assert(md[1].refs==1 && !md[1].completes && !md[6].prepares);
+    failUnbind=false;
     assert(!present_source_for(md+6,0,PAGE_SIZE+1,&s));
     assert(binds==7 && unbinds==1 && md->refs==1 && !md[1].refs && md[1].completes==1);
+    assert(!present_source_for(&later,PAGE_SIZE+2,15,&s));
+    assert(s->first==1 && s->pages==1 && later.refs==1 && later.reads==2);
+    assert(!present_source_for(&later,PAGE_SIZE,17,&s));
+    assert(later.reads==2 && binds==8);
 }
