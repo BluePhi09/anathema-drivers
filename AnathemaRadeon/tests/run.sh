@@ -55,7 +55,7 @@ start() {
   runs+=("$1")
 }
 for s in discovery selftest; do start $s "$P" $s; done
-for t in prog spaces compute register stray again reggfx regcomp straygfx straycomp alias closed length endless stubborn stuck double queue lost exit hog; do
+for t in prog spaces compute register stray again reggfx regcomp straygfx straycomp alias closed length endless stubborn stuck double queue lost exit hog brim; do
   start $t "$P" sdma $t
 done
 start noreport radeonprivint=0 "$P" sdma reggfx

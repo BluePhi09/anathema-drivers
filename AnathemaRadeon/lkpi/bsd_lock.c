@@ -87,6 +87,8 @@ mtx_get(struct mtx *m, int try)
 		if (atomic_fcmpset_acq_ptr(&m->mtx_lock, &v, tid))
 			return (1);
 		if ((v & ~MTX_FLAGMASK) == tid) {
+			if (try && !(m->lock_object.lo_flags & LO_RECURSABLE))
+				return (0);	/* as _mtx_trylock_flags_ does */
 			if (!(m->lock_object.lo_flags & LO_RECURSABLE))
 				panic("xkpi: recursed on non-recursive mutex %s", m->lock_object.lo_name);
 			m->mtx_recurse++;
@@ -202,6 +204,8 @@ rww_xlock(volatile uintptr_t *w, struct lock_object *lo, int try)
 		if (atomic_fcmpset_acq_ptr(w, &v, tid))
 			return (1);
 		if (!(v & RWW_SHARED) && SX_OWNER(v) == tid) {
+			if (try && !(lo->lo_flags & LO_RECURSABLE))
+				return (0);	/* as sx_try_xlock does: TTM tries buffers whose lock it holds */
 			if (!(lo->lo_flags & LO_RECURSABLE))
 				panic("xkpi: recursed on non-recursive lock %s", lo->lo_name);
 			lo->lo_data++;
