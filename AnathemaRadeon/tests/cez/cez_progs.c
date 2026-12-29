@@ -47,13 +47,14 @@ ms(void)
 
 static int next_pid = 100;
 
+static int next_system;		/* the next one is as WindowServer: the driver's word "system" */
 static int
 prog_open(struct prog *p)
 {
 	union drm_amdgpu_ctx c = { .in.op = AMDGPU_CTX_OP_ALLOC_CTX };
 	int r;
 
-	if ((r = xkpi_gate_open(getenv("CEZ_ONEPID") != NULL ? 100 : next_pid++, 0, &p->cl)) != 0)
+	if ((r = xkpi_gate_open(getenv("CEZ_ONEPID") != NULL ? 100 : next_pid++, next_system, &p->cl)) != 0)
 		return (r);
 	r = CALL(p, 0x42, c);
 	p->ctx = c.out.alloc.ctx_id;
@@ -783,6 +784,58 @@ t_hog(void)
 	CHECK(cez_host_pages() < before + 1024);
 }
 
+/* the graphics memory is full to the brim, and the driver looks for something to move out while it holds the lock of the very buffers it finds
+ * there: it passes those over, as Linux does (lkpi/bsd_lock.c, a try at a lock of one's own), and everybody's work goes on */
+static void
+t_brim(void)
+{
+	static const struct { const char *what; uint32_t domain; uint64_t flags; int system; } k[] = {
+		{ "a program, graphics memory", VRAM, 0, 0 },
+		{ "a program, graphics memory, buffers of one lock", VRAM, AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, 0 },
+		{ "the system, the machine's memory", GTT, 0, 1 },
+		{ "the system, the machine's memory, buffers of one lock", GTT, AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, 1 },
+	};
+	int c;
+
+	for (c = 0; c < (int)nitems(k) && !bad; c++) {
+		static struct buf d[1024];
+		struct prog a, b;
+		struct buf bi, bd;
+		struct drm_gem_close one;
+		int n = 0, m = 0, i, r = 0, all, again;
+
+		CHECK(prog_open(&b) == 0 && buf_all(&b, &bi, 4096, GTT, VA(1)) == 0 && buf_all(&b, &bd, 4096, GTT, VA(2)) == 0);
+		next_system = k[c].system;
+		CHECK(prog_open(&a) == 0);
+		next_system = 0;
+		while (n < (int)nitems(d) && (r = buf_new(&a, &d[n], 8 << 20, k[c].domain, k[c].flags)) == 0)
+			n++;
+		CHECK(n > 8);
+		all = n;
+		one = (struct drm_gem_close){ .handle = n > 0 ? d[--n].h : 0 };	/* room for page tables */
+		CHECK(CALL(&a, 0x09, one) == 0);
+		for (i = 0; i < n; i++)
+			m += buf_gpu(&a, &d[i], (1ull << 40) + ((uint64_t)i << 30), AMDGPU_VA_OP_MAP) == 0;
+		printf("brim: %s: %d buffers of 8 MiB, then %d; %d of them mapped\n", k[c].what, n + 1, r, m);
+		CHECK(m > 0 && r == ENOMEM);
+		for (i = 0; i < 4; i++)
+			CHECK(job(&b, &bi, &bd, i & 1, 0, i, (uint32_t)i + 7) == 0 && bd.p[i] == (uint32_t)i + 7);
+		xkpi_gate_close(a.cl);
+		xkpi_gate_close(b.cl);
+		for (again = 0, i = 0; i < 100 && again < all && !bad; i++) {	/* all of it comes back: the next program gets as much */
+			usleep(100000);
+			next_system = k[c].system;
+			CHECK(prog_open(&a) == 0);
+			next_system = 0;
+			for (again = 0; again < all && buf_new(&a, &d[again], 8 << 20, k[c].domain, k[c].flags) == 0; again++)
+				;
+			xkpi_gate_close(a.cl);
+		}
+		printf("brim: buffers before and after: %d %d\n", all, again);
+		CHECK(again == all);
+	}
+}
+
 /* R4: whatever a program puts into the calls it may make, none may end in a function the kext doesn't have, or in any panic: that would shut
  * the GPU for everybody. Numbers a program could know (handles, sizes, addresses), mixed with nonsense; CEZ_SEED, CEZ_CALLS */
 static void
@@ -1061,6 +1114,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "closed", t_closed },
 	{ "exit", t_exit },
 	{ "hog", t_hog },
+	{ "brim", t_brim },
 	{ "fuzz", t_fuzz },
 	{ "work", t_work },
 };

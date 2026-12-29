@@ -84,6 +84,19 @@ test_locks(void)
 	mtx_unlock(&m);
 	mtx_destroy(&m);
 
+	/* a try at a lock one holds already is not taken, and nothing else: TTM's walk for buffers to move out counts on it */
+	mtx_init(&m, "st once", NULL, MTX_DEF);
+	mtx_lock(&m);
+	ST(!mtx_trylock(&m));
+	mtx_unlock(&m);
+	ST(!mtx_owned(&m));
+	mtx_destroy(&m);
+	sx_xlock(&sx);
+	ST(!sx_try_xlock(&sx));
+	ST(sx_xlocked(&sx));
+	sx_xunlock(&sx);
+	ST(sx.sx_lock == SX_LOCK_UNLOCKED);
+
 	sx_slock(&sx);
 	ST(!sx_try_xlock(&sx));
 	ST(sx_try_upgrade(&sx));
