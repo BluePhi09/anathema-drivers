@@ -189,9 +189,24 @@ static void machine(uint32_t sub)
 	if (!ok(dev->initHardware(pci), "the driver does not start")) { if (quiet) fputs(said.c_str(), stdout); return; }
 
 	ok(pci->cfg[0x42] == 0x52 && !(pci->cfg[0x44] & 7), "the AMD controller does not snoop");
+	// Same ALC1220 analog pins on two ASUS desktops. Only 8724 has S/PDIF on pin 1e.
+	const bool asus1220 = chip.vid == 0x10ec1168 && (sub == 0x10438724 || sub == 0x1043886d);
+	if (asus1220)
+		ok(!!dev->engines[kAnaHDADigital] == (sub == 0x10438724), "wrong S/PDIF output for pin 1e");
 	AnathemaHDAEngine *out = dev->engines[kAnaHDAOutput];
 	ok(out->performAudioEngineStart() == 0, "the output does not start");
 	auto check = [&](const char *when, bool phonesPlay, bool silent) {
+		if (asus1220) {
+			// The stereo stream reaches green. All three line jacks should mute together.
+			const bool muted = phonesPlay || silent;
+			ok((heardAt(0x14) == kSilent) == muted, "%s: wrong signal on green line out", when);
+			for (int pin : {0x14, 0x15, 0x16}) {
+				auto jack = chip.n.find(pin);
+				if (!ok(jack != chip.n.end(), "%s: missing line out %02x", when, pin)) continue;
+				for (int ch : {0, 1})
+					ok(!!(jack->second.out[ch] & 0x80) == muted, "%s: wrong mute on line out %02x channel %d", when, pin, ch);
+			}
+		}
 		for (int p : speakers) { bool h = heardAt(p) != kSilent; ok(h == (!phonesPlay && !silent), "%s: speaker %02x is %s", when, p, h ? "heard" : "silent"); }
 		if (phonesPlay) for (int p : phones) { bool h = heardAt(p) != kSilent; if (chip.n[p].plugged || !(chip.n[p].pin & 4) || speakers.empty()) ok(h == !silent, "%s: headphones %02x are %s", when, p, h ? "heard" : "silent"); }
 	};
