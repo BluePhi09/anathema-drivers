@@ -2,6 +2,7 @@
 # mutants_pmf_drv.sh: each part of the driver's side of protected management frames taken out once; test/host/test_pmf_drv
 # must notice every time. From run.sh: OBJS (the driver's C objects), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/iwl/IwlBackend.cpp; G=src/iwl/gen1/IwlGen1.inc; M=src/iwl/gen3/IwlMld.inc
@@ -11,7 +12,7 @@ try() {         # FILE, WHAT, the line, what it becomes
 	F=$3 T=$4 perl -0777 -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0' "$1" > "$t/$1"
 	n=$((n + 1))
 	if ! clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/iwl" "$t/test/host/test_pmf_drv.cpp" $OBJS -o "$t/m"; then echo "does not compile: $2"; bad=1
-	elif ASAN_OPTIONS=detect_leaks=0 timeout 300 "$t/m" > /dev/null 2>&1; then echo "NOT caught: $2"; bad=1; fi
+	else ASAN_OPTIONS=detect_leaks=0 judge "$2" "$t/out" 300 "$t/m" || bad=1; fi
 	cp "$1" "$t/$1"
 }
 try $B 'off without the switch' 'pmfCan = !said || arg;' 'pmfCan = said && arg;'

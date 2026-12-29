@@ -2,6 +2,7 @@
 # mutants_7000.sh: one rule of the 7000 family (7260, 3160, 7265, 7265D) taken away at a time; test/host/test_7260 must notice each,
 # or test_pmf_drv with its 7260; group 8: test_8265. From run.sh: OBJS
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 sh "$t/test/host/forward.sh" "$d/inc"; INC=$d/inc      # the headers of the copy, not of the tree beside it
@@ -14,14 +15,12 @@ build() {
 PROG=test_7260 RUN="optIn dCard country images badImages held scans stuckScan badNvm"
 run() { ASAN_OPTIONS=detect_leaks=0 timeout 120 "$t/m" $RUN > "$t/out" 2>&1; }
 try() {         # FILE, the text, what it becomes, [which occurrence]
-	local k=${4:-1} rc
+	local k=${4:-1}
 	F=$2 T=$3 K=$k perl -0pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T}; $k = $ENV{K} } $i = -1; while ($k--) { $i = index($_, $f, $i + 1); last if $i < 0 } $i >= 0 or die "not there\n"; substr($_, $i, length $f) = $t' "$1" > "$t/$1" ||
 	    { echo "mutants_7000: '$2' ($k) is not in $1"; bad=1; cp "$1" "$t/$1"; return; }
 	n=$((n + 1))
 	if ! build; then echo "does not build: '$2' ($k)"; bad=1
-	else run; rc=$?
-		if [ $rc = 0 ]; then echo "NOT caught: '$2' ($k)"; bad=1
-		elif [ $rc = 124 ]; then echo "only a time-out: '$2' ($k)"; bad=1; fi
+	else ASAN_OPTIONS=detect_leaks=0 judge "'$2' ($k)" "$t/out" 120 "$t/m" $RUN || bad=1
 		[ -z "${SHOW:-}" ] || echo "'$(head -1 <<< "$2")': $(tail -1 "$t/out" | cut -c1-150)"
 	fi
 	cp "$1" "$t/$1"

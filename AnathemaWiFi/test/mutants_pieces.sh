@@ -2,6 +2,7 @@
 # mutants_pieces.sh: mistakes in how the MediaTek driver takes its memory in pieces and finds a buffer in them;
 # test/host/test_pieces must notice every one. From run.sh: OBJS (the C objects), INC (the forwarding headers)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/mt76/Mt76Backend.cpp; bad=0; n=0
@@ -14,7 +15,7 @@ try() {         # WHAT, the text, what it becomes
 	F=$2 T=$3 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' $B > "$t/$B"
 	n=$((n + 1))
 	if ! build; then echo "does not build: $1"; bad=1
-	elif run; then echo "NOT caught: $1"; bad=1
+	elif ! ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 300 "$t/m"; then bad=1
 	elif [ -n "$V" ]; then echo "$1: $(grep -a -m1 kit: "$t/out")"; fi
 }
 try 'pieces of 16 KB' 'kPiece = 8192, kPieces = 128' 'kPiece = 16384, kPieces = 64'

@@ -6,7 +6,7 @@
 using namespace anxwifi;
 
 static int bad, lines;
-#define CHECK(c) do { if (!(c)) { printf("eth restart: line %d: %s\n", __LINE__, #c); bad++; } } while (0)
+#define CHECK(c) do { if (!(c)) { printf("FAIL eth restart: line %d: %s\n", __LINE__, #c); bad++; } } while (0)
 #define LOG(...) (lines++)
 typedef int IOReturn;
 enum { kIOReturnSuccess = 0, kIOReturnIOError = -1, kIONetworkLinkValid = 1 };
@@ -61,8 +61,11 @@ struct AnathemaWiFi : IOService {
 	bool next() { if (!timer.at) return false; now = timer.at; timer.at = 0; joinTick(&timer); return true; }
 	/* on to the next start of the card, at most until END */
 	bool nextStart(uint64_t end) {
-		int n = card.starts;
-		while (card.starts == n) if (!timer.at || timer.at > end || !next()) return false;
+		int n = card.starts, looks = 0;
+		while (card.starts == n) {
+			if (!timer.at || timer.at > end || !next()) return false;
+			if (++looks > 100000) { CHECK(!"the timer goes on for ever, and no start comes of it"); return false; }
+		}
 		return true;
 	}
 };

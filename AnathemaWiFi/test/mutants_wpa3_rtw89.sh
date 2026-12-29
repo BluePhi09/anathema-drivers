@@ -3,6 +3,7 @@
 # must notice every time. From test/rtw89/run.sh: O (its objects and forwarding headers), RTW89_FW, CARD (-DCARD_8852A or nothing).
 # PART=1/4 does a quarter of them, ONLY='some words' those with these words in their name
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host test/rtw89 "$t/test/"; cp -r ../shared "$d/"
 R=src/rtw89 B=src/rtw89/Rtw89Backend.cpp S=src/rtw89/rtw89_sta.c J=src/wpa/wpa3_join.h C=src/crypto/ccmp.c
@@ -18,18 +19,21 @@ build() {       # FILE that has changed
 	*) (cd "$t" && nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control ${CARD:-} -I"$d/inc" -Isrc/iwl -c test/rtw89/test_wpa3.cpp -o "$d/t.o") ;;
 	esac
 }
-run() { [ ! -e "$d/ccmp.t" ] || "$d/ccmp.t" > "$d/out" 2>&1 || return 1;
-	nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$d"/{ccmp,card,t}.o -lpthread -o "$d/m" && STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-400}" "$d/m" > "$d/out" 2>&1; }
+link() { nice -n 39 clang++ -fsanitize=address,undefined $OBJ "$d"/{ccmp,card,t}.o -lpthread -o "$d/m"; }
+run() {         # WHAT: 0, the test has noticed. A change to ccmp.c shows in its own test already, or in the driver's
+	[ ! -e "$d/ccmp.t" ] || ! judge "$1" "$d/out" 100 "$d/ccmp.t" > /dev/null || return 0
+	STOP=1 ASAN_OPTIONS=detect_leaks=0 judge "$1" "$d/out" "${LIMIT:-400}" "$d/m"
+}
 for f in $C $S $B; do build "$f" || exit 1; done
-run || { echo "mutants_wpa3_rtw89: the unchanged driver fails"; tail -3 "$d/out"; exit 1; }
+link && run nothing > "$d/said"; [ "$(cat "$d/said")" = 'NOT caught: nothing' ] || { echo "mutants_wpa3_rtw89: the unchanged driver fails"; tail -3 "$d/said" "$d/out"; exit 1; }
 try() {         # FILE, WHAT, the text, what it becomes
 	grep -qF -- "$3" "$1" || { echo "mutants_wpa3_rtw89: '$3' is not in $1"; bad=1; return; }
 	case $2 in *"${ONLY:-}"*) ;; *) return ;; esac
 	n=$((n + 1)); [ $((n % ${part#*/})) = $((${part%/*} - 1)) ] || return
 	F=$3 T=$4 perl -0777 -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0' "$1" > "$t/$1"
-	if ! build "$1" 2> "$d/err"; then echo "does not compile: $2"; head -3 "$d/err"; bad=1
-	elif run; then echo "NOT caught: $2"; bad=1
-	else echo "caught: $2: $(grep -am1 'FAIL\|ERROR\|KIT' "$d/out" | cut -c1-110)"; fi
+	if ! { build "$1" && link; } 2> "$d/err"; then echo "does not compile: $2"; head -3 "$d/err"; bad=1
+	elif run "$2"; then echo "caught: $2: $SEEN"
+	else bad=1; fi
 	cp "$1" "$t/$1"; build "$1"
 }
 try $C 'the nonce without its bit for management frames' 'nonce[0] = 0x10' 'nonce[0] = 0'

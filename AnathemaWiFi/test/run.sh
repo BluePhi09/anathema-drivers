@@ -105,6 +105,7 @@ ASAN_OPTIONS=detect_leaks=0 "$t/test_7260"
 sh test/test_kit.sh
 # the tester report: no names, no addresses
 sh test/test_report.sh
+bash test/test_judge.sh        # what the lists of mutants call caught
 # Realtek; RTW89_FW=directory with rtw8852c_fw-2.bin runs the driver's own code too (test/rtw89/run.sh)
 bash test/rtw89/run.sh
 # its Wi-Fi 5 cards; RTW88_FW=directory with rtw8821c_fw.bin and its like (test/rtw88/run.sh)

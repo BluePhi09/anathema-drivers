@@ -38,7 +38,7 @@ struct Gate : WiFiBackend {
 			txOpen(kGateKeyed);
 			time_t t = time(NULL);
 			for (unsigned long s = sent; sent < s + 20;) {
-				if (time(NULL) - t > 60) { printf("an open gate lets nothing through\n"); late++; return; }
+				if (time(NULL) - t > 60) { printf("FAIL an open gate lets nothing through\n"); late++; return; }
 				sched_yield();
 			}
 			/* it ends as soon as the last sender is out. A sender may get no processor for long: half a minute in all, not txStop()'s thousand short sleeps */
@@ -66,13 +66,13 @@ int main()
 {
 	Gate g;
 	uint8_t f[64] = {};
-	if (g.send(f, sizeof f) != kWiFiErrNotUp) { printf("a gate nobody opened lets frames through\n"); return 1; }
+	if (g.send(f, sizeof f) != kWiFiErrNotUp) { printf("FAIL a gate nobody opened lets frames through\n"); return 1; }
 	std::thread a([&] { g.sender(); }), b([&] { g.sender(); }), c([&] { g.sender(); });
 	g.changer(5000);
 	g.stop = true;
 	a.join(); b.join(); c.join();
 	printf("test_gate: %lu frames, %lu held back, %lu at the wrong moment, %lu waits in vain\n", g.sent.load(), g.busy.load(), g.wrong.load(), g.late.load());
-	if (g.wrong || g.late || !g.busy) return 1;
+	if (g.wrong || g.late || !g.busy) { printf("FAIL the gate\n"); return 1; }
 	printf("test_gate: ok\n");
 	return 0;
 }

@@ -2,6 +2,7 @@
 # mutants.sh: each rule of ours in this backend taken out once; test_card must notice every time. After run.sh with the same O (its
 # objects), F and RTW88_FW
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; n=0
 N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/rtw88_80211.h -Isrc/rtw88/include -Isrc/rtw89/include"
 one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
@@ -12,10 +13,8 @@ one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	mkdir -p "$d/o"; cp -r src test "$d/"; cp -p "$O"/*.o "$d/o/"; [ -z "${ODDLY:-}" ] || { rm "$d/o/test_card.o"; cp -p "$O/odd/test_odd.o" "$d/o/"; with=$OL; }
 	F=$4 T=$5 perl -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0 && !$d++' "$2" > "$d/$2"
 	(cd "$d" && nice -n 39 clang $F $f -w -c "$c" -o "o/$o.o" && nice -n 39 clang -fsanitize=address,undefined o/*.o $with -o m) || { echo "does not build: $3"; return 1; }
-	ODD=${ODDLY:-} CHIP=${CHIP_:-8821c} ASAN_OPTIONS=detect_leaks=0 timeout 200 "$d/m" > "$d/log" 2>&1; e=$?
-	[ -z "${WHY:-}" ] || echo "$3: $(grep -m 1 "^FAIL\|ERROR: \|complains\|^card" "$d/log" || echo "rc $e, $(tail -1 "$d/log")")"
-	[ $e != 0 ] || { echo "NOT caught: $3"; return 1; }
-	[ $e != 124 ] || grep -q "^FAIL\|ERROR: " "$d/log" || { echo "hangs without a word: $3"; return 1; }
+	ODD=${ODDLY:-} CHIP=${CHIP_:-8821c} ASAN_OPTIONS=detect_leaks=0 judge "$3" "$d/log" 200 "$d/m" || return 1
+	[ -z "${WHY:-}" ] || echo "$3: $SEEN"
 }
 try() {
 	n=$((n + 1)); while [ "$(jobs -rp | wc -l)" -ge "${J:-4}" ]; do sleep 0.2; done

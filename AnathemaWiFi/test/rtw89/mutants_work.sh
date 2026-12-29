@@ -2,6 +2,7 @@
 # mutants_work.sh: each rule that keeps a work from outliving the driver's memory taken out once, and the one that keeps the card from going deaf; test_pci must notice every time.
 # Called by run.sh: O and OBJ, its objects, CARD, RTW89_FW
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; d=$r/AnathemaWiFi; bad=0; n=0
 mkdir -p "$d/test"; cp -r ../shared "$r/"; cp -r include src "$d/"; cp -r test/rtw89 test/host "$d/test/"
 F="-DRTW_HOST_MMIO -std=gnu11 -g -O1 -w -fsanitize=address,undefined -fno-sanitize=alignment,shift-base,function -fno-strict-aliasing -I$d/src/rtw89/include"
@@ -17,9 +18,10 @@ try() {         # FILE, WHAT, the text, what it becomes
 	nice -n 39 clang $F -DCARD_$CARD -c "$d/test/rtw89/test_pci.c" -o "$d/t.o" &&
 	nice -n 39 clang -fsanitize=address,undefined $objs "$d/t.o" -lpthread -o "$d/m" || { echo "does not build: $2"; bad=1; }
 	for w in 1 2 3; do
-		WORKS=$w ASAN_OPTIONS=detect_leaks=0 timeout 200 "$d/m" > "$d/log" 2>&1 || { seen="part $w: $(grep -aEm1 'AddressSan|^FAIL|runtime error' "$d/log" | cut -c1-110)"; break; }
+		WORKS=$w ASAN_OPTIONS=detect_leaks=0 judge "$2, part $w" "$d/log" 200 "$d/m" > "$d/said" && { seen="part $w: $SEEN"; break; }
+		grep "NO RESULT" "$d/said" && { bad=1; break; }
 	done
-	[ -n "$seen" ] && echo "  caught: $2, $seen" || { echo "NOT caught: $2"; bad=1; }
+	if [ -n "$seen" ]; then echo "  caught: $2, $seen"; elif ! grep -q "NO RESULT" "$d/said"; then echo "NOT caught: $2"; bad=1; fi
 	cp "$1" "$d/$1"
 }
 S=src/rtw89/rtw89_sta.c; C=src/rtw89/linux/core.c; L=src/rtw89/rtw89_lnx.c

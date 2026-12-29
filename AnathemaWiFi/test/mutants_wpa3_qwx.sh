@@ -3,6 +3,7 @@
 # (qwx.c: test_mgmt_qwx) must notice every time. From test/run.sh: OBJS (the C objects), INC (the forwarding headers), NOINC.
 # PART=1/4 does a quarter of them, ONLY='some words' those with these words in their name
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/qwx/QwxBackend.cpp Q=src/qwx/qwx.c J=src/wpa/wpa3_join.h
@@ -10,30 +11,26 @@ sh "$t/test/host/forward.sh" "$d/inc"
 # the first failure ends a run, but says what it was
 sed -i 's/if (getenv("STOP")) { fflush(stdout); _exit(1); } \(printf.*putchar(.\\n.);\)/\1 if (getenv("STOP")) { fflush(stdout); _exit(1); }/' "$t/test/host/wpa3_ap.h"
 bad=0; n=0; part=${PART:-1/1}
-run() {         # FILE that has changed; 2: it does not compile
+build() {       # FILE that has changed
 	case $1 in
 	*qwx.c) nice -n 39 clang -std=gnu11 -g -fsanitize=address,undefined -fno-sanitize=alignment -O1 -w -ffunction-sections -fdata-sections -I"$NOINC" -I"$t/src/qwx" \
-			"$t/test/host/test_mgmt_qwx.c" -no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$d/m" 2> "$d/err" || return 2 ;;
+			"$t/test/host/test_mgmt_qwx.c" -no-pie -Wl,--gc-sections -Wl,--unresolved-symbols=ignore-all -o "$d/m" 2> "$d/err" || return 1 ;;
 	*) (cd "$t" && nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$d/inc" -Isrc/crypto -Isrc/qwx \
-			test/host/test_wpa3_qwx.cpp $OBJS -o "$d/m") 2> "$d/err" || return 2 ;;
+			test/host/test_wpa3_qwx.cpp $OBJS -o "$d/m") 2> "$d/err" || return 1 ;;
 	esac
-	STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-1500}" nice -n 39 "$d/m" > "$d/out" 2>&1; r=$?
-	[ $r != 124 ] || return 3               # time ran out: says nothing
-	[ $r = 0 ] || return 1
 }
-for f in $Q $B; do run "$f" || { echo "mutants_wpa3_qwx: the unchanged driver fails"; tail -3 "$d/err" "$d/out"; exit 1; }; done
+run() { STOP=1 ASAN_OPTIONS=detect_leaks=0 judge "$1" "$d/out" "${LIMIT:-400}" nice -n 39 "$d/m"; }
+for f in $Q $B; do
+	build "$f" && run nothing > "$d/said"; [ "$(cat "$d/said")" = 'NOT caught: nothing' ] || { echo "mutants_wpa3_qwx: the unchanged driver fails"; tail -3 "$d/err" "$d/said" "$d/out"; exit 1; }
+done
 try() {         # FILE, WHAT, the text, what it becomes
 	F=$3 perl -0777 -ne 'BEGIN { $f = $ENV{F} } exit(index($_, $f) < 0)' "$1" || { echo "mutants_wpa3_qwx: '$3' is not in $1"; bad=1; return; }
 	case $2 in *"${ONLY:-}"*) ;; *) return ;; esac
 	n=$((n + 1)); [ $((n % ${part#*/})) = $((${part%/*} - 1)) ] || return
 	F=$3 T=$4 perl -0777 -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0' "$1" > "$t/$1"
-	run "$1"
-	case $? in
-	0) echo "NOT caught: $2"; bad=1 ;;
-	1) echo "caught: $2: $(grep -am1 'FAIL\|ERROR\|KIT' "$d/out" | cut -c1-110)" ;;
-	3) echo "NO ANSWER in time: $2"; bad=1 ;;
-	*) echo "does not compile: $2"; head -3 "$d/err"; bad=1 ;;
-	esac
+	if ! build "$1"; then echo "does not compile: $2"; head -3 "$d/err"; bad=1
+	elif run "$2"; then echo "caught: $2: $SEEN"
+	else bad=1; fi
 	cp "$1" "$t/$1"
 }
 try $Q 'what the card could not decrypt is handed on' 'WMI_RX_STATUS_ERR_DECRYPT |' '0 |'
