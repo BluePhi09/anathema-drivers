@@ -42,6 +42,8 @@ int main(void)
     assert(rp_xtx_plan_smu(file,total,b,s,i,c,f,r,w,&p)); \
     assert(!memcmp(&saved,&p,sizeof p)); \
 } while (0)
+    // Keep all four regions in bounds so only the zero base rejects it.
+    REJECT(0,size,image-base,cmd-base,fence-base,ring-base,16);
     REJECT(base,size-1,image,cmd,fence,ring,16);
     REJECT(base,UINT64_MAX,image,cmd,fence,ring,16);
     REJECT(base,4096,image,cmd,fence,ring,16);

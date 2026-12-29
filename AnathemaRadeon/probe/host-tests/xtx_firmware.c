@@ -121,6 +121,15 @@ static void directory_limit(enum rp_xtx_kind kind, unsigned count, int ok)
 	struct rp_xtx_layout l;
 	assert((parse(kind, file, n, &l) == 0) == ok);
 	assert(l.count == (ok ? count : 0));
+	if (count == 3 && ok) {
+		// 4 + (2^32 - 4) + 12 wraps to the right end in a 32-bit
+		// accumulator. The middle part alone exceeds the file.
+		put(dir + 2 * stride - 4, UINT32_MAX - 3);
+		put(dir + 3 * stride - 8, start);
+		put(dir + 3 * stride - 4, 12);
+		assert(parse(kind, file, n, &l));
+		assert(!l.count && !l.offset && !l.part[0].length);
+	}
 }
 
 int main(int argc, char **argv)
@@ -128,6 +137,8 @@ int main(int argc, char **argv)
 	if (argc == 1) {
 		tests(RP_XTX_SOS);
 		tests(RP_XTX_SMU);
+		directory_limit(RP_XTX_SOS, 3, 1);
+		directory_limit(RP_XTX_SMU, 3, 1);
 		directory_limit(RP_XTX_SOS, 13, 1);
 		directory_limit(RP_XTX_SOS, 14, 0);
 		directory_limit(RP_XTX_SMU, RP_XTX_MAX_PARTS, 1);

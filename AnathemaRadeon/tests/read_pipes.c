@@ -12,13 +12,13 @@ static const struct xkpi_guard_regs regs = {
 };
 static const struct xkpi_guard_regs *gr = &regs;
 static const uint32_t dcn_base = 16, mmio_len = 4*(16+28);
-static uint32_t values[28];
+static uint32_t values[28], fail_at = UINT32_MAX;
 
 static int rd(uint32_t index, uint32_t *value)
 {
     assert(index >= dcn_base && index < mmio_len/4);
     *value = values[index-dcn_base];
-    return 1;
+    return index != fail_at;
 }
 #include "read_pipes.inc"
 
@@ -46,7 +46,15 @@ int main(void)
     outside.pipe[3].addr_hi=mmio_len/4-dcn_base;
     gr=&outside;
     assert(!read_pipes(pipe));
+    outside=regs;
+    outside.pipe[3].viewport=mmio_len/4-dcn_base;
+    assert(!read_pipes(pipe));
     gr=&regs;
+    // Fail the transport even though the data looks like a successful read.
+    for (fail_at=dcn_base; fail_at<mmio_len/4; ++fail_at)
+        assert(!read_pipes(pipe));
+    fail_at=UINT32_MAX;
+    assert(read_pipes(pipe));
     for (unsigned i=0; i<XKPI_FBGUARD_PIPES; ++i) {
         values[gr->pipe[i].cntl] = UINT32_MAX;
         assert(!read_pipes(pipe));

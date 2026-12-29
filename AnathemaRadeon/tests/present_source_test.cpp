@@ -35,12 +35,13 @@ struct gate_call {
     unsigned size;
 };
 static unsigned binds, unbinds;
+static uint64_t singlePage=3*PAGE_SIZE;
 static bool gateDead, failBind, failUnbind;
 static int gate_enter(gate_call *c) {
     if (c->what==gate_call::BIND) {
         assert(c->size==1 || c->size==2);
         if (c->size==2) assert(c->data[0]==2*PAGE_SIZE && c->data[1]==3*PAGE_SIZE);
-        else assert(c->data[0]==3*PAGE_SIZE);
+        else assert(c->data[0]==singlePage);
         if (failBind) return EIO;
         ++binds;
         c->cookie=&binds;
@@ -92,4 +93,19 @@ int main()
     assert(s->first==1 && s->pages==1 && later.refs==1 && later.reads==2);
     assert(!present_source_for(&later,PAGE_SIZE,17,&s));
     assert(later.reads==2 && binds==8);
+
+    // One descriptor, changing one cache key field at a time.
+    auto *lastPage=s;
+    singlePage=2*PAGE_SIZE;
+    assert(!present_source_for(&later,0,17,&s));
+    assert(s!=lastPage && s->first==0 && s->pages==1);
+    assert(later.reads==3 && binds==9);
+    auto *firstPage=s;
+    assert(!present_source_for(&later,0,PAGE_SIZE+1,&s));
+    assert(s!=firstPage && s->first==0 && s->pages==2);
+    assert(later.reads==5 && binds==10);
+    // Each of the single-page mappings is still a hit.
+    assert(!present_source_for(&later,1,16,&s) && s==firstPage);
+    assert(!present_source_for(&later,PAGE_SIZE,17,&s) && s==lastPage);
+    assert(later.reads==5 && binds==10 && later.refs==3);
 }
