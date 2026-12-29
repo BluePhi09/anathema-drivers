@@ -264,7 +264,7 @@ cez_iv(struct cez *c, int client, int src, int ringid, int vmid, const uint32_t 
 		ih_mem(c, (uint64_t)(c->r[OSSSYS_IH_RB_WPTR_ADDR_HI] & 0xffff) << 32 | c->r[OSSSYS_IH_RB_WPTR_ADDR_LO], &next, 4);
 	if (cntl & 1 << 17) {
 		c->st.irqs++;
-		c->op.irq(c->ctx);
+		if (!(c->how & CEZ_NO_IRQ)) c->op.irq(c->ctx);
 	}
 }
 
@@ -277,7 +277,7 @@ ih_rptr(struct cez *c, uint32_t v)
 		cez_err(c, "interrupt ring: entries up to %#x are said to be read, written are %#x to %#x", v, r, w);
 	c->r[OSSSYS_IH_RB_RPTR] = v;
 	if (v != w && (c->r[OSSSYS_IH_RB_CNTL] & 1 << 17))	/* more came while the driver looked */
-		c->op.irq(c->ctx);
+		if (!(c->how & CEZ_NO_IRQ)) c->op.irq(c->ctx);
 }
 
 /* ---- the power controller (smu_v12_0.c, renoir_ppt.c) ---- */
@@ -330,6 +330,8 @@ psp_run(struct cez *c)
 	uint32_t wptr = c->r[MP_MP0_SMN_C2PMSG_67], f[16], cmd[256], resp[4] = { 0 }, status = 0;
 	uint64_t a;
 
+	if (c->how & CEZ_PSP_STUCK)
+		return;
 	while (c->psp_rptr != wptr) {
 		if (cez_vm(c, HUB_MM, 0, c->psp_ring + c->psp_rptr * 4, f, sizeof(f), 0, "PSP ring") != 0)
 			return;
@@ -379,7 +381,7 @@ psp_run(struct cez *c)
 static void
 psp_control(struct cez *c, uint32_t v)
 {
-	if (v & 0x80000000)
+	if ((v & 0x80000000) || (c->how & CEZ_PSP_DEAD))
 		return;
 	switch (v >> 16 & 0x7fff) {
 	case 1: case 2:		/* a ring of this kind */
@@ -614,13 +616,14 @@ cez_wreg(struct cez *c, uint32_t reg, uint32_t v)
 uint32_t
 cez_mmio_read(struct cez *c, uint32_t off)
 {
-	return (cez_rreg(c, off / 4));
+	return (c->how & CEZ_GONE ? ~0u : cez_rreg(c, off / 4));
 }
 
 void
 cez_mmio_write(struct cez *c, uint32_t off, uint32_t v)
 {
-	cez_wreg(c, off / 4, v);
+	if (!(c->how & CEZ_GONE))
+		cez_wreg(c, off / 4, v);
 }
 
 void
@@ -628,6 +631,8 @@ cez_doorbell(struct cez *c, uint32_t off, uint64_t v, int size)
 {
 	uint32_t ih = c->r[OSSSYS_IH_DOORBELL_RPTR];
 
+	if (c->how & CEZ_GONE)
+		return;
 	if (!(c->r[NBIO_RCC_DOORBELL_APER_EN] & 1))
 		cez_err(c, "doorbell %#x while the aperture is shut", off);
 	if ((ih & 1 << 28) && (ih & 0x3ffffff) * 4 == off) {
@@ -719,16 +724,12 @@ discovery(struct cez *c)
 	P16(t + 8, sum);
 }
 
-struct cez *
-cez_new(const struct cez_ops *ops, void *ctx, uint8_t *vram, uint64_t fb_pa)
+static void
+power_on(struct cez *c)
 {
-	struct cez *c = calloc(1, sizeof(*c));
+	const uint64_t fb_pa = c->fb_pa;
 	unsigned int i;
 
-	c->op = *ops;
-	c->ctx = ctx;
-	c->vram = vram;
-	c->fb_pa = fb_pa;
 	for (i = 0; i < sizeof(cez_regdefs) / sizeof(cez_regdefs[0]); i++)
 		c->blk[cez_regdefs[i].reg] = cez_regdefs[i].block + 1;
 	c->blk[0x16a25] = c->blk[0x16a26] = B_SMUIO + 1;	/* GOLDEN_TSC_COUNT_*_Renoir: named in gfx_v9_0.c only */
@@ -756,5 +757,30 @@ cez_new(const struct cez_ops *ops, void *ctx, uint8_t *vram, uint64_t fb_pa)
 	c->r[DCN_HUBPREQ0_DCSURF_SURFACE_PITCH] = 1919;
 	c->r[DCN_HUBPREQ0_DCSURF_PRIMARY_SURFACE_ADDRESS_HIGH] = 0xf4;
 	discovery(c);
+}
+
+struct cez *
+cez_new(const struct cez_ops *ops, void *ctx, uint8_t *vram, uint64_t fb_pa)
+{
+	struct cez *c = calloc(1, sizeof(*c));
+
+	c->op = *ops;
+	c->ctx = ctx;
+	c->vram = vram;
+	c->fb_pa = fb_pa;
+	power_on(c);
 	return (c);
+}
+
+void
+cez_power_lost(struct cez *c)
+{
+	struct cez *n = cez_new(&c->op, c->ctx, c->vram, c->fb_pa);
+
+	n->st = c->st;
+	n->how = c->how;
+	if (c->how & CEZ_NO_POST)
+		n->r[NBIO_BIOS_SCRATCH_7] = 0;
+	*c = *n;
+	free(n);
 }

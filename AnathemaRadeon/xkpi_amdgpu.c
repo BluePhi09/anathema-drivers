@@ -12,6 +12,7 @@
 #include <linux/pci.h>
 #include "xb/xb.h"
 #include "lkpi/xkpi_steps.h"
+#include "xkpi_sleep.h"
 #include "xkpi_chip.h"
 #include "xkpi_guard_read.h"
 #include "xkpi_smu_rules.h"
@@ -360,6 +361,15 @@ xkpi_main(void *dev, const char *mode)
 	}
 	xkpi_steps_end();
 	return (0);
+}
+
+/* AnathemaRadeon.cpp, when the PC goes to sleep. Only a driver that is up with all its rings can come to rest */
+int
+xkpi_pc_sleeps(int power_off)
+{
+	struct pci_dev *pdev = xkpi_pci_attached();
+
+	return (pdev != NULL && gate_open ? xkpi_sleep(drm_to_adev((struct drm_device *)pci_get_drvdata(pdev)), power_off) : ENXIO);
 }
 
 /* drm_gem_ttm_helper.c is GPL-only and not built (build.py GPL_ONLY); amdgpu_gem.c only takes the address of these two

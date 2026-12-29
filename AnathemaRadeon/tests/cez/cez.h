@@ -26,6 +26,12 @@ enum {
 	CEZ_RING_FAILS = 2,	/* nor does resetting its queue */
 	CEZ_SMU_DEAD = 4,	/* the power controller never answers */
 	CEZ_BLOCK_FAILS = 8,	/* the graphics block's own reset (GRBM_SOFT_RESET) changes nothing */
+	CEZ_GONE = 16,		/* the chip answers nothing: every read is all ones */
+	CEZ_DEAF = 32,		/* no ring starts work any more */
+	CEZ_PSP_DEAD = 128,	/* the security processor answers nothing */
+	CEZ_PSP_STUCK = 256,	/* it sets up its ring, but takes no command from it: no firmware is loaded */
+	CEZ_NO_POST = 512,	/* the PC's firmware has not set the chip up: cez_power_lost with it */
+	CEZ_NO_IRQ = 64,	/* the interrupt doesn't arrive, though the chip notes it in memory */
 };
 
 /* vram: CEZ_VRAM bytes the chip and the BARs share; fb_pa: where the processor sees that memory (the carve-out) */
@@ -38,6 +44,8 @@ int cez_run(struct cez *c);
 /* the machine took this page back: an error if the chip still has a translation to it */
 void cez_page_freed(struct cez *c, uint64_t pa);
 void cez_break(struct cez *c, unsigned int how);
+/* the PC slept and the chip had no power: as after the PC's start, with the firmware's part done again. Its memory (the carve-out) stays */
+void cez_power_lost(struct cez *c);
 
 struct cez_smu_msg { uint8_t msg, way; uint32_t arg; };	/* way 0: the register itself, 1: through an index/data pair */
 struct cez_stats {

@@ -17,6 +17,39 @@ void xkpi_gate_close(void *cookie);
 int xkpi_gate_ioctl(void *cookie, unsigned int cmd, void *data);
 int xkpi_gate_mmap(void *cookie, void *task, uint64_t offset, uint64_t size, uint64_t fixed, uint64_t *addr);
 int xkpi_gate_munmap(void *cookie, uint64_t addr);
+#include <sys/mman.h>
+#include <pthread.h>
+#ifndef __APPLE__
+#include "xkpi_sleep.h"
+
+/* as gate_enter in AnathemaRadeon.cpp: every call waits while the PC sleeps */
+struct gated { int what, pid, system; void *cookie, **out, *data, *task; unsigned int cmd; uint64_t offset, size, fixed, *addr; };
+
+static int
+gated_body(void *p)
+{
+	struct gated *g = p;
+
+	switch (g->what) {
+	case 0: return (xkpi_gate_open(g->pid, g->system, g->out));
+	case 1: xkpi_gate_close(g->cookie); return (0);
+	case 2: return (xkpi_gate_ioctl(g->cookie, g->cmd, g->data));
+	case 3: return (xkpi_gate_mmap(g->cookie, g->task, g->offset, g->size, g->fixed, g->addr));
+	}
+	return (xkpi_gate_munmap(g->cookie, g->fixed));
+}
+
+static int
+gated(struct gated g)
+{
+	return (xkpi_awake_call(gated_body, &g, 1));
+}
+#define xkpi_gate_open(p, s, o) gated((struct gated){ .what = 0, .pid = (p), .system = (s), .out = (o) })
+#define xkpi_gate_close(c) ((void)gated((struct gated){ .what = 1, .cookie = (c) }))
+#define xkpi_gate_ioctl(c, n, d) gated((struct gated){ .what = 2, .cookie = (c), .cmd = (n), .data = (d) })
+#define xkpi_gate_mmap(c, t, o, s, f, a) gated((struct gated){ .what = 3, .cookie = (c), .task = (t), .offset = (o), .size = (s), .fixed = (f), .addr = (a) })
+#define xkpi_gate_munmap(c, a) gated((struct gated){ .what = 4, .cookie = (c), .fixed = (a) })
+#endif
 
 #define CMD(nr, data) (0xc0000000u | (unsigned)sizeof(data) << 16 | 'd' << 8 | (nr))
 #define CALL(p, nr, data) xkpi_gate_ioctl((p)->cl, CMD(nr, data), &(data))
@@ -1067,7 +1100,319 @@ t_work(void)
 	    (unsigned long long)done[9], (unsigned long long)done[10], (unsigned long long)done[11]);
 }
 
+/* ---- the PC's sleep (xkpi_sleep.c) ---- */
+
+struct busy { struct prog p; struct buf ib[8], d; int ip, ring, fails; volatile int stop; volatile uint32_t done; pthread_t t; };
+
+/* eight jobs behind each other, again and again: some are always in the queue only */
+static void *
+busy_thread(void *arg)
+{
+	struct busy *b = arg;
+	const struct buf *use[1] = { &b->d };
+	uint64_t seq[8];
+	uint32_t i, k;
+	int r;
+
+	for (k = 1; !b->stop; k++) {
+		for (i = 0; i < 8; i++)
+			if ((r = submit(&b->p, &b->ib[i], put(b->ib[i].p, 0, b->d.va + 4 * i, k), b->ip, b->ring, use, 1, &seq[i])) != 0 && b->fails++ == 0)
+				printf("busy: submit %u of round %u: %d\n", i, k, r);
+		for (i = 0; i < 8; i++)
+			if (((r = wait_for(&b->p, b->ip, b->ring, seq[i], 20000)) != 0 || b->d.p[i] != k) && b->fails++ == 0)
+				printf("busy: wait %u of round %u: %d, %#x in memory\n", i, k, r, b->d.p[i]);
+		b->done += 8;
+		if (b->fails != 0)
+			break;
+	}
+	return (NULL);
+}
+
+static void
+busy_start(struct busy *b, int ip, int ring)
+{
+	static int n;
+	pthread_attr_t attr;
+	void *at;
+	int i;
+
+	memset(b, 0, sizeof(*b));
+	b->ip = ip, b->ring = ring;
+	CHECK(prog_open(&b->p) == 0 && buf_all(&b->p, &b->d, 4096, GTT, VA(20)) == 0);
+	for (i = 0; i < 8; i++)
+		CHECK(buf_all(&b->p, &b->ib[i], 4096, GTT, VA(1 + i)) == 0);
+	/* a stack where the kernel side looks for a program's (across() in cez_host.c) */
+	pthread_attr_init(&attr);
+#ifndef __APPLE__
+	do		/* the host's own memory may lie in the first ones */
+		at = mmap((void *)(0x7ff000000000ull + (uint64_t)n++ * 0x40000000), 0x100000, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+	while (at == MAP_FAILED && n < 48);
+	CHECK(at != MAP_FAILED);
+	pthread_attr_setstack(&attr, at, 0x100000);
+#endif
+	pthread_create(&b->t, &attr, busy_thread, b);
+}
+
+/* three programs at work for CEZ_SECONDS; macOS sleeps and wakes meanwhile (nap) */
+static void
+t_busy(void)
+{
+	static struct busy b[3];
+	const char *e = getenv("CEZ_SECONDS");
+	int i, s;
+
+	for (i = 0; i < 3; i++)
+		busy_start(&b[i], i == 0 ? GFX : COMP, i == 0 ? 0 : i);
+	for (s = e != NULL ? atoi(e) : 3; s > 0 && !bad; s--) {
+		sleep(1);
+		printf("busy: %ld: %u %u %u jobs, %d failures\n", (long)time(NULL), b[0].done, b[1].done, b[2].done, b[0].fails + b[1].fails + b[2].fails);
+		fflush(stdout);
+	}
+	for (i = 0; i < 3; i++) {
+		b[i].stop = 1;
+		pthread_join(b[i].t, NULL);
+		CHECK(b[i].fails == 0 && b[i].done != 0);
+		xkpi_gate_close(b[i].p.cl);
+	}
+}
+
+#ifndef __APPLE__
+enum { SL_KEPT, SL_LOST, SL_GONE, SL_DEAF, SL_NO_IRQ, SL_SMU, SL_PSP, SL_STUCK, SL_NO_POST };
+static const unsigned int sl_break[] = { 0, 0, CEZ_GONE, CEZ_DEAF, CEZ_NO_IRQ, CEZ_SMU_DEAD, CEZ_PSP_DEAD, CEZ_PSP_STUCK, CEZ_NO_POST };
+static int s3;		/* the driver takes the chip down for it (radeonsleep=3) */
+
+static int nothing(void *p) { return (0); }
+
+/* the PC sleeps for so long, and this is what became of the chip. CEZ_NOSLEEP=1: the driver isn't told, as before xkpi_sleep.c */
+static int
+pc_sleep(int what, unsigned int len)
+{
+	int told = getenv("CEZ_NOSLEEP") == NULL, r = told ? xkpi_pc_sleeps(s3) : 0, w;
+	uint64_t t0;
+
+	if (told)
+		CHECK(xkpi_awake_call(nothing, NULL, 0) == ENXIO);	/* the desktop's frames don't wait */
+	cez_host_lock();
+	cez_break(cez_host_chip(), sl_break[what]);
+	if (what == SL_LOST || (s3 && what != SL_KEPT))
+		cez_power_lost(cez_host_chip());
+	cez_host_unlock();
+	usleep(len * 1000);
+	t0 = ms();
+	w = told ? xkpi_wake() : 0;
+	printf("sleep: down %d, up %d after %llu ms\n", r, w, (unsigned long long)(ms() - t0));
+	CHECK(ms() - t0 < 10000);
+	return (r != 0 ? r : w);
+}
+
+static void
+t_sleep(void)
+{
+	struct prog p;
+	struct buf ib, d;
+	int i;
+
+	CHECK(prog_open(&p) == 0 && buf_all(&p, &ib, 4096, GTT, VA(1)) == 0 && buf_all(&p, &d, 65536, VRAM, VA(2)) == 0);
+	for (i = 0; i < 5 && !bad; i++) {
+		CHECK(job(&p, &ib, &d, GFX, 0, i, 0x10 + i) == 0 && job(&p, &ib, &d, COMP, i & 3, 20 + i, 0x20 + i) == 0);
+		CHECK(pc_sleep(s3 ? SL_LOST : SL_KEPT, 50) == 0);
+		CHECK(d.p[i] == 0x10u + i && d.p[20 + i] == 0x20u + i);
+	}
+	CHECK(job(&p, &ib, &d, GFX, 0, 40, 0x77) == 0 && d.p[40] == 0x77 && !xkpi_gpu_is_lost());
+	xkpi_gate_close(p.cl);
+}
+
+/* twelve sleeps with three programs at work */
+static void
+t_sleepbusy(void)
+{
+	static struct busy b[3];
+	uint32_t before[3];
+	int i, k;
+
+	for (i = 0; i < 3; i++)
+		busy_start(&b[i], i == 0 ? GFX : COMP, i == 0 ? 0 : i);
+	for (k = 0; k < 12 && !bad; k++) {
+		usleep(37000 + 1300 * k);
+		for (i = 0; i < 3; i++)
+			before[i] = b[i].done;
+		CHECK(pc_sleep(s3 ? SL_LOST : SL_KEPT, 60) == 0);
+		usleep(200000);
+		for (i = 0; i < 3; i++)
+			CHECK(b[i].done > before[i]);
+	}
+	for (i = 0; i < 3; i++) {
+		b[i].stop = 1;
+		pthread_join(b[i].t, NULL);
+		printf("sleepbusy: program %d: %u jobs, %d failures\n", i, b[i].done, b[i].fails);
+		CHECK(b[i].fails == 0);
+		xkpi_gate_close(b[i].p.cl);
+	}
+	CHECK(!xkpi_gpu_is_lost());
+}
+
+/* a job without end is on the chip: its program loses its connection as ever, the other goes on after waking */
+static void
+t_sleephung(void)
+{
+	static struct busy b;
+	struct prog a;
+	struct buf ia, ca;
+	uint64_t seq, t0;
+
+	busy_start(&b, COMP, 1);
+	CHECK(prog_open(&a) == 0 && buf_all(&a, &ia, 4096, GTT, VA(1)) == 0 && buf_all(&a, &ca, 4096, GTT, VA(2)) == 0);
+	CHECK(endless(&a, &ia, &ca, GFX, 0, &seq) == 0);
+	usleep(50000);
+	t0 = ms();
+	CHECK(pc_sleep(s3 ? SL_LOST : SL_KEPT, 50) == 0);
+	printf("sleephung: %llu ms in all\n", (unsigned long long)(ms() - t0));
+	CHECK(wait_for(&a, GFX, 0, seq, 3000) != ETIME);
+	usleep(100000);
+	b.stop = 1;
+	pthread_join(b.t, NULL);
+	CHECK(b.fails == 0 && b.done != 0 && !xkpi_gpu_is_lost());
+	xkpi_gate_close(a.cl);
+	xkpi_gate_close(b.p.cl);
+}
+
+/* the chip is not what it was: programs are told, nobody waits for ever, software draws */
+static void
+broken(int what)
+{
+	static struct busy b;
+	struct prog c;
+	uint64_t t0;
+
+	busy_start(&b, GFX, 0);
+	usleep(100000);
+	CHECK(pc_sleep(what, 50) != 0);
+	t0 = ms();
+	pthread_join(b.t, NULL);
+	printf("broken: the program came back after %llu ms, %d failures\n", (unsigned long long)(ms() - t0), b.fails);
+	CHECK(b.fails != 0 && ms() - t0 < 5000 && xkpi_gpu_is_lost() && cez_host_software() == 1);
+	CHECK(xkpi_gate_open(99, 0, &c.cl) != 0);
+	t0 = ms();
+	xkpi_gate_close(b.p.cl);
+	printf("broken: closed after %llu ms\n", (unsigned long long)(ms() - t0));
+	CHECK(ms() - t0 < 5000);
+	CHECK(pc_sleep(SL_KEPT, 10) == 0);	/* the PC still sleeps and wakes */
+}
+static void t_sleeplost(void) { broken(SL_LOST); }
+static void t_sleepgone(void) { broken(SL_GONE); }
+static void t_sleepdeaf(void) { broken(SL_DEAF); }
+static void t_sleepnoirq(void) { broken(SL_NO_IRQ); }
+/* S3: the driver takes the chip down, its power goes, and it is started again from its firmware */
+static void t_offsleep(void) { s3 = 1; t_sleep(); }
+static void t_offbusy(void) { s3 = 1; t_sleepbusy(); }
+static void t_offhung(void) { s3 = 1; t_sleephung(); }
+static void t_offkept(void) { s3 = 1; broken(SL_KEPT); }	/* the sleep was called off: it would need a reset of the whole GPU */
+static void t_offgone(void) { s3 = 1; broken(SL_GONE); }
+static void t_offdeaf(void) { s3 = 1; broken(SL_DEAF); }
+static void t_offnoirq(void) { s3 = 1; broken(SL_NO_IRQ); }
+static void t_offsmu(void) { s3 = 1; broken(SL_SMU); }
+static void t_offpsp(void) { s3 = 1; broken(SL_PSP); }
+static void t_offstuck(void) { s3 = 1; broken(SL_STUCK); }
+static void t_offnopost(void) { s3 = 1; broken(SL_NO_POST); }
+
+/* The desktop's frames: its surfaces stay in the page table through the sleep, and the copy engine takes them to the panel's screens after it */
+int xkpi_desk_state(uint64_t *off, uint64_t *room);
+int xkpi_present_bind(const uint64_t *phys, uint32_t n, void **out);
+void xkpi_present_unbind(void *cookie);
+int xkpi_present_copy(void *cookie, uint64_t off, uint32_t row, uint32_t w, uint32_t h, uint64_t to);
+void *xb_pages_alloc(size_t size, int contig, uint64_t max_phys, void **handle);
+void xb_pages_free(void *handle);
+uint64_t xb_vtophys(const void *va);
+
+enum { FR_W = 1920, FR_H = 1080, FR_WORDS = FR_W * FR_H, FR_PAGES = FR_WORDS / 1024 };	/* cez_host.c's panel */
+struct frame { uint32_t *p; void *mem, *bound; };
+
+static void
+frame_make(struct frame *f)
+{
+	static uint64_t phys[FR_PAGES];
+	int i;
+
+	f->p = xb_pages_alloc(FR_PAGES * 4096, 0, ~0ull, &f->mem);
+	CHECK(f->p != NULL);
+	for (i = 0; i < FR_PAGES; i++)
+		phys[i] = xb_vtophys(f->p + i * 1024);
+	CHECK(xkpi_present_bind(phys, FR_PAGES, &f->bound) == 0);
+}
+
+static void
+frame_show(struct frame *f, uint32_t seed, int screen)
+{
+	const uint32_t *panel;
+	uint64_t off, room;
+	int i;
+
+	CHECK(xkpi_desk_state(&off, &room) & 1);
+	panel = (const uint32_t *)(uintptr_t)(cez_host_vram() + off + screen * room);
+	for (i = 0; i < FR_WORDS; i++)
+		f->p[i] = seed * 0x01000193u + i;
+	CHECK(xkpi_present_copy(f->bound, 0, FR_W * 4, FR_W, FR_H, off + screen * room) == 0);
+	CHECK(memcmp(panel, f->p, FR_WORDS * 4) == 0);
+}
+
+static void
+t_sleepdesk(void)
+{
+	static struct frame f[4];
+	int i, k;
+
+	for (i = 0; i < 3; i++)
+		frame_make(&f[i]);
+	for (k = 0; k < 4 && !bad; k++) {
+		for (i = 0; i < 3; i++)
+			frame_show(&f[i], 10 * k + i, i);
+		CHECK(pc_sleep(s3 ? SL_LOST : SL_KEPT, 50) == 0);
+		for (i = 0; i < 3 && !bad; i++)
+			frame_show(&f[i], 10 * k + i + 5, (i + 1) % 3);
+		frame_make(&f[3]);		/* a new surface, and one that goes, after waking */
+		frame_show(&f[3], 99 + k, 0);
+		xkpi_present_unbind(f[k % 3].bound);
+		xb_pages_free(f[k % 3].mem);
+		f[k % 3] = f[3];
+	}
+	for (i = 0; i < 3; i++) {
+		xkpi_present_unbind(f[i].bound);
+		xb_pages_free(f[i].mem);
+	}
+	CHECK(!xkpi_gpu_is_lost());
+}
+static void t_offdesk(void) { s3 = 1; t_sleepdesk(); }
+
+static void *close_thread(void *p) { xkpi_gate_close(((struct prog *)p)->cl); return (NULL); }
+static void *open_thread(void *p) { return ((void *)(uintptr_t)prog_open(p)); }
+
+/* programs that begin and end while the PC sleeps wait until it wakes */
+static void
+t_sleepdoor(void)
+{
+	struct prog a, b;
+	struct buf ib, d;
+	pthread_t ta, tb;
+	void *r;
+
+	CHECK(prog_open(&a) == 0 && buf_all(&a, &ib, 4096, GTT, VA(1)) == 0 && buf_all(&a, &d, 4096, GTT, VA(2)) == 0);
+	CHECK(job(&a, &ib, &d, GFX, 0, 0, 1) == 0);
+	CHECK(xkpi_pc_sleeps(0) == 0);
+	pthread_create(&ta, NULL, close_thread, &a);
+	pthread_create(&tb, NULL, open_thread, &b);
+	usleep(100000);
+	CHECK(pthread_tryjoin_np(ta, NULL) == EBUSY && pthread_tryjoin_np(tb, NULL) == EBUSY);
+	CHECK(xkpi_wake() == 0);
+	pthread_join(ta, NULL);
+	pthread_join(tb, &r);
+	CHECK(r == NULL && buf_all(&b, &ib, 4096, GTT, VA(1)) == 0 && buf_all(&b, &d, 4096, GTT, VA(2)) == 0 && job(&b, &ib, &d, GFX, 0, 0, 5) == 0 && d.p[0] == 5);
+	xkpi_gate_close(b.cl);
+}
+
+#endif
+
 static const struct { const char *name; void (*fn)(void); } tests[] = {
+	{ "busy", t_busy },
 	{ "prog", t_prog },
 	{ "compute", t_compute },
 	{ "register", t_register },
@@ -1091,6 +1436,29 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
 	{ "hog", t_hog },
 	{ "fuzz", t_fuzz },
 	{ "work", t_work },
+#ifndef __APPLE__
+	{ "sleep", t_sleep },
+	{ "sleepbusy", t_sleepbusy },
+	{ "sleepdesk", t_sleepdesk },
+	{ "offdesk", t_offdesk },
+	{ "offsleep", t_offsleep },
+	{ "offbusy", t_offbusy },
+	{ "offhung", t_offhung },
+	{ "offkept", t_offkept },
+	{ "offgone", t_offgone },
+	{ "offdeaf", t_offdeaf },
+	{ "offnoirq", t_offnoirq },
+	{ "offsmu", t_offsmu },
+	{ "offpsp", t_offpsp },
+	{ "offstuck", t_offstuck },
+	{ "offnopost", t_offnopost },
+	{ "sleephung", t_sleephung },
+	{ "sleepdoor", t_sleepdoor },
+	{ "sleeplost", t_sleeplost },
+	{ "sleepgone", t_sleepgone },
+	{ "sleepdeaf", t_sleepdeaf },
+	{ "sleepnoirq", t_sleepnoirq },
+#endif
 };
 
 int

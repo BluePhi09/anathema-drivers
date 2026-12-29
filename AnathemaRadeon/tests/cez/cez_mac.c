@@ -59,6 +59,31 @@ cez_host_mem(void)
 }
 void cez_prog_memory(void *p, size_t len) { }
 
+/* the numbers of the registry's AnathemaRadeonUse; reading all properties makes the driver count anew */
+int
+xkpi_apps_use(uint64_t *v)
+{
+	io_service_t s = IOServiceGetMatchingService(0, IOServiceMatching(ANRADEON_SERVICE));
+	CFMutableDictionaryRef d = NULL;
+	CFStringRef t;
+	unsigned long long n[8] = { 0 };
+	char b[256] = "";
+	int i;
+
+	if (s != 0 && IORegistryEntryCreateCFProperties(s, &d, NULL, 0) == KERN_SUCCESS && (t = CFDictionaryGetValue(d, CFSTR("AnathemaRadeonUse"))) != NULL)
+		CFStringGetCString(t, b, sizeof(b), kCFStringEncodingUTF8);
+	if (sscanf(b, "programs %llu, %llu KB; system %llu, %llu KB; closed with memory left %llu; jobs ended: left behind %llu, hung %llu; resets %llu",
+	    n, n + 1, n + 2, n + 3, n + 4, n + 5, n + 6, n + 7) != 8)
+		printf("no numbers from the driver: '%s'\n", b);
+	for (i = 0; i < 8; i++)
+		v[i] = i == 1 || i == 3 ? n[i] << 10 : n[i];
+	if (d != NULL)
+		CFRelease(d);
+	if (s != 0)
+		IOObjectRelease(s);
+	return (0);
+}
+
 int
 xkpi_gate_open(int pid, int system, void **out)
 {

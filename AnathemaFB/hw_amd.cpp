@@ -386,13 +386,29 @@ bool amdPower(FBHW *h, bool on)
 	return ok;
 }
 
-void amdSleep(FBHW *h)
+bool amdSleep(FBHW *h, bool dark)
 {
+	Amd *a = A(h);
+	if (dark) {                                     // first, or the firmware's picture is seen on the way
+		IOLockLock(a->lock);
+		if (!a->stopped) adLamp(&a->p.d, false);
+		IOLockUnlock(a->lock);
+	}
 	amdFlipHome(h);
-	amdPower(h, true);                              // the lamp as the firmware had it
-	IOLockLock(A(h)->lock);
-	A(h)->stopped = true;
-	IOLockUnlock(A(h)->lock);
+	if (!dark) amdPower(h, true);                   // the lamp as the firmware had it
+	IOLockLock(a->lock);
+	if (dark) {
+		a->dark = a->due = false;
+		if (!a->stopped && a->p.off) {
+			settle(a);
+			apOn(&a->p, nowNS());
+			settle(a);
+		}
+		dark = !a->stopped && adLamp(&a->p.d, false);
+	}
+	a->stopped = true;
+	IOLockUnlock(a->lock);
+	return dark;
 }
 
 // The picture is back only if the firmware lit the same one again
@@ -400,13 +416,19 @@ bool amdWake(FBHW *h)
 {
 	Amd *a = A(h);
 	IOLockLock(a->lock);
+	// the PC's sleep was called off and the chip never lost its power: nobody else lights the lamp, whatever becomes of the picture
+	const bool left = adLampLeft(&a->p.d);
+	if (left) adLamp(&a->p.d, true);
 	ADisp d = {};
 	d.io = a->p.d.io;
 	d.base = a->p.d.base;
 	const bool ok = adTakeOver(&d) == kADOk && d.pipe == a->p.d.pipe && d.fwAddr == a->p.d.fwAddr && d.strideBytes == h->stride && d.mode.srcW == h->native.srcW && d.mode.srcH == h->native.srcH;
 	if (ok) {
 		d.mode = a->p.d.mode;
+		if (left) d.fwLamp = a->p.d.fwLamp;
 		a->p.d = d;
+		a->due = left && !adLamp(&a->p.d, true);
+		a->dueNS = nowNS();
 		a->p.front = -1;
 		a->p.stuck = a->p.homeNext = false;
 		a->p.going = true;                      // the way home from before may still be under way: the chip takes one at a time
@@ -416,6 +438,39 @@ bool amdWake(FBHW *h)
 		a->p.newest = a->p.home;
 	}
 	a->stopped = !ok;
+	IOLockUnlock(a->lock);
+	return ok;
+}
+
+// The PC sleeps, but the chip keeps its power and its mode, and nobody turns the picture off for us: dark as for display sleep, then
+// no register is touched until amdRise. false: the panel may still be lit
+bool amdRest(FBHW *h)
+{
+	Amd *a = A(h);
+	amdPower(h, false);
+	IOLockLock(a->lock);
+	const bool dark = a->p.off && !a->p.d.dead && !a->due;
+	a->stopped = true;
+	IOLockUnlock(a->lock);
+	return dark;
+}
+
+// The chip counts as gone until it shows the picture it was left with. One that is late, or away for good, is asked again by amdLook
+bool amdRise(FBHW *h, bool lit)
+{
+	Amd *a = A(h);
+	IOLockLock(a->lock);
+	a->stopped = false;
+	a->dark = !lit;
+	a->p.d.dead = a->away = true;
+	a->backNS = nowNS();
+	const bool there = apBack(&a->p, a->backNS);
+	a->away = !there;
+	if (!there) a->due = true;
+	IOLockUnlock(a->lock);
+	if (lit) amdPower(h, true);                     // also without the chip: apBack goes on from there
+	IOLockLock(a->lock);
+	const bool ok = there && !a->p.d.dead && !a->due;
 	IOLockUnlock(a->lock);
 	return ok;
 }

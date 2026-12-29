@@ -285,6 +285,12 @@ bool adLamp(ADisp *d, bool on)
 	return lamp(d) == want;
 }
 
+bool adLampLeft(ADisp *d)
+{
+	const uint32_t off = (d->fwLamp & ~kLampOn) | kLampOurs;
+	return d->taken && !gone(d) && d->fwLamp != kGone && d->fwLamp != off && lamp(d) == off;
+}
+
 ADResult adCrc(ADisp *d, uint32_t *rg, uint32_t *b)
 {
 	if (!d->taken) return kADNoPicture;
