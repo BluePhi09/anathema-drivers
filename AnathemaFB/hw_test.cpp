@@ -1028,7 +1028,7 @@ static void testSvgaMarks()
 	s.vram = screen.data();
 	s.card.width = 64; s.card.height = 16; s.card.stride = 256; s.card.up = s.watching = true;
 	h.kind = kFBSvga; h.pci = &pci; h.svga = &s;
-	int task, other;
+	int task = 0, other = 0;
 	uint64_t mark = 0;
 	vmw::svgaMarksPublish(nullptr, &h);
 	CHECK(!s.markService && !vmw::svgaSurfaceBusy(&h, 7, &mark));         // no 3D side: nothing to wait for
