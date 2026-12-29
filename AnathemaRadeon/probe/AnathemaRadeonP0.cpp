@@ -27,6 +27,8 @@ uint32_t AcpiGetTable(char *signature, uint32_t instance, void **table);
 #endif
 }
 
+#include "dcn32_log.h"
+
 #define LOG(fmt, ...) IOLog("AnathemaRadeonP0: " fmt "\n", ##__VA_ARGS__)
 
 class AnathemaRadeonP0 : public IOService {
@@ -178,15 +180,7 @@ bool AnathemaRadeonP0::start(IOService *provider)
 	bool dcn = !r && src == RP_SRC_APERTURE && !bar2 && !strncmp(arg, "dcn32", sizeof(arg));
 	int ds = dcn ? rp_xtx_snapshot(&ops, regs.dwords, vendor, device, res, &snap) : -22;
 	mmio->release();  // nothing below touches the GPU
-	if (dcn && !ds) {
-		const rp_display &display = snap.masks;
-		for (unsigned i = 0; i < 4; ++i)
-			LOG("DCN32 pipe%u OTG=0x%08x HUBP=0x%08x", i, snap.otg[i], snap.hubp[i]);
-		for (unsigned i = 0; i < 5; ++i)
-			LOG("DCN32 HPD%u STATUS=0x%08x CONTROL=0x%08x", i, snap.hpd_status[i], snap.hpd_control[i]);
-		LOG("DCN32 timing %#x blank %#x HPD enabled %#x sense %#x delayed %#x",
-		    display.timing, display.blank, display.enabled, display.sense, display.delayed);
-	} else if (dcn) LOG("DCN32 snapshot unavailable (%d)", ds);
+	if (dcn) rp_log_dcn32(IOLog, ds, &snap);
 	if (sample && !status) {
 		setProperty("MP0C2PMSG35", mp.boot, 32);
 		setProperty("MP0C2PMSG81", mp.counter, 32);
