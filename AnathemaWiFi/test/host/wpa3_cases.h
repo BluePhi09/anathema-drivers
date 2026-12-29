@@ -9,6 +9,7 @@
  * Copyright (c) 2026 the Anathema project. SPDX-License-Identifier: BSD-3-Clause
  */
 #pragma once
+#include "wait_limit.h"  /* WaitLimit additions under MIT */
 struct Client3 : WiFiBackendClient {
 	unsigned fatal = 0, downs = 0; int reason = -1;
 	void wifiScanResult(const WiFiScanResult &) override {}
@@ -164,7 +165,9 @@ static void nonsense(bool h)
 		for (int how : { (int)kNoCommit, (int)kNoConfirm }) {
 			begin(st == 0 ? "sleep in the middle" : st == 1 ? "unloading in the middle" : "the firmware dies in the middle", h, kRequired, how);
 			rigIn(300, st == 0 ? [] { B0->up = false; } : st == 1 ? [] { B0->post(EV_QUIT); } : [] { B0->post(EV_FW_ERROR); });
+			WaitLimit interrupt(what, 1100, B0->evLock);
 			int r = go();
+			interrupt.finish();
 			T(r == kWiFiErrNotUp || (st == 2 && r < 0), "%d", r);
 			T(took() < 1100 && !joined() && !AP.count(0x00), "%llu ms", took());
 			T(st == 0 || (B0->events & (st == 1 ? EV_QUIT : EV_FW_ERROR)), "the driver's thread doesn't hear of it");
@@ -331,7 +334,10 @@ static void frames(bool cardOpens)
 	up(); leave(); AP.refuse = 1; AP.refuseIes = B({ 56, 5, 3, 0xe8, 3, 0, 0 });
 	{ unsigned n = AP.count(0x00); int r = go(); T(r == kWiFiOK && AP.count(0x00) == n + 2 && took() > 1000 && took() < 2500, "its comeback time: %d, %llu ms", r, took()); } leave();
 	AP.refuse = 9; { int r = go(); T(r != kWiFiOK && !joined() && took() < 6000, "refused again and again: %d, %llu ms", r, took()); } AP.refuse = 0; clean();
-	AP.refuse = 1; AP.refuseIes = B({ 56, 5, 3, 0xff, 0xff, 0xff, 0x7f }); { int r = go(); T(r == kWiFiOK && took() < 3500, "a comeback in years: %d, %llu ms", r, took()); } leave();
+	WaitLimit comeback("association comeback", 3500);
+	AP.refuse = 1; AP.refuseIes = B({ 56, 5, 3, 0xff, 0xff, 0xff, 0x7f }); { int r = go(); T(r == kWiFiOK && took() < 3500, "a comeback in years: %d, %llu ms", r, took()); }
+	comeback.finish();
+	leave();
 	AP.refuse = 1; rigIn(200, [] { B0->post(EV_QUIT); }); { int r = go(); T(r != kWiFiOK && took() < 1000 && (B0->events & EV_QUIT), "unloading while it waits: %d, %llu ms", r, took()); } B0->events = 0; AP.refuse = 0;
 	T(go() == kWiFiOK, "after that: %s", kitLastLog); leave(); clean();
 }
