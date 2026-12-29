@@ -7,4 +7,4 @@ struct IOPMrootDomain {
 	int setPMAssertionLevel(uint64_t, uint32_t level) { on = level != 0; return 0; }
 	int releasePMAssertion(uint64_t) { on = false; return 0; }
 };
-struct IOService { static IOPMrootDomain *getPMRootDomain() { static IOPMrootDomain d; return &d; } };
+class IOService { public: static IOPMrootDomain *getPMRootDomain() { static IOPMrootDomain d; return &d; } };
