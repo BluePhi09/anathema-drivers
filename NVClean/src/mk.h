@@ -302,11 +302,20 @@ int nvc_display_free(void);                 /* 0: a call into NVKMS hangs, and t
 /* Monitors that come and go while the display is up: kms.c */
 int nvc_display_wait(uint64_t us);          /* until something was plugged in or pulled (1), us at most (0) */
 void nvc_display_ask(void);                 /* somebody wants a look now (Detect Displays): as if something had been plugged in; doesn't wait */
+/* A sleep that keeps RM, its clients and their video memory (nvc_sleep=2): pm.c */
+int nvc_pm_on(void);                        /* nvc_sleep=2 */
+int nvc_pm_prepare(void);                   /* while everything still runs: memory for what is in the card's. Up to 20 s. 0: reserved */
+void nvc_pm_unprepare(void);                /* no sleep after all */
+int nvc_pm_down(void);                      /* 0: at rest, nothing reaches the card any more; otherwise it is lost at the wake */
+int nvc_pm_up(int there);                   /* 0: programs, pictures and screens go on. Otherwise the card is lost, everybody is told */
+int nvc_pm_fits(void);                      /* 0: what is in the card's memory now is too much for a sleep */
+uint32_t nvc_card_peek(const nvc_gpu_desc *desc);   /* its ID by a single read, whatever the state */
 void nvc_display_leave(void);               /* the driver goes: nobody waits, looks or lights any more */
 uint32_t nvc_head_serial(int head);
 int nvc_head_seen(int head);                /* a monitor is lit and still there */
 int nvc_head_look(int head, nvc_display *out, int any_size, uint32_t keep_mhz);    /* 1: there is a monitor to light, with this mode and EDID; 2: there is one for a screen without memory: nvc_head_start; any_size=0: the picture keeps its size, scaled if need be */
 int nvc_head_light(int head, nvc_display *out);    /* lights it. 0: lit. Another size than before: only while the display pipe rests (scan_rest) */
+int nvc_head_chosen(int head, uint32_t *w, uint32_t *h, uint32_t *mhz);    /* the size and rate chosen last for the monitor that is lit now. 0: none remembered */
 /* The modes of the lit monitor that the picture d shows can change to: so far the other rates at its size. The caller keeps l (zeroed at first) for as long as the
  * machine runs, for the numbers. Returns how many, 0: d is not what the card shows any more. */
 int nvc_head_modes(int head, nvc_modelist *l, const nvc_display *d);
@@ -323,6 +332,7 @@ void nvc_head_flip_forget(int head);
 int nvc_head_crc(int head, uint32_t v[3], uint32_t is[3]);      /* olut.h: the head's checksums of a frame and the table it was sent with, for tests */
 int nvc_head_colours(int head, const uint16_t *rgb);    /* olut.h: the picture's colour table, 3 x NVC_COLOURS; NULL: plain. 0: the card took the request, 1: kept for the next mode set, -1: not taken */
 void nvc_head_table(int head, uint32_t is[2]);  /* olut.h: the table the card was told last for this screen: its place (1 to 4; 0: none) and its checksum */
+int nvc_mock_injected(const char *stage);       /* mock.c: nvc_mock=1 and nvc_mock_fail or nvc_mock_hang names this stage */
 uint32_t nvc_card_look(const nvc_gpu_desc *desc);  /* gpu.c: PMC_BOOT_0 as it reads now; all ones: no answer */
 int nvc_card_given_up(void);                /* os.c: RM found the card gone (Xid 79) and refuses everything from then on */
 int nvc_head_memory(int head, uint32_t *hClient, uint32_t *hMem, uint64_t *size);   /* RM handles of the lit surface; 0: none */

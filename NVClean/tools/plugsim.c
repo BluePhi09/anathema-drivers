@@ -64,6 +64,23 @@ static int (*set_hook)(const struct NvKmsKapiRequestedModeSetConfig *q);        
 static int (*map_hook)(const void *m, NvU64 size, int on);                                  /* headsim.c: 0: no room */
 static NvU32 heads_of[SOCKETS] = { 0xf, 0xf, 0xf, 0x2 };
 
+/* the core at rest over a sleep that keeps RM (restkms.h): what is lit goes out, and a call then is a mistake */
+static volatile int core_rests, core_naps;
+static void (*rest_hook)(void);                         /* headsim.c: its heads are off */
+#define AWAKE(what) do { if (core_rests) { printf("plugsim: " what " while the core rests\n"); bad++; } } while (0)
+void nvKmsSuspend(NvU32 id) { (void)id; AWAKE("a suspend"); core_rests = 1; core_naps++; on_heads = 0; if (rest_hook) rest_hook(); }
+void nvKmsResume(NvU32 id) { (void)id; if (!core_rests) { printf("plugsim: a resume of a core that runs\n"); bad++; } core_rests = 0; }
+void nvKmsKapiSuspendResume(NvBool on) { static int held; if (!!on == held || core_rests) { printf("plugsim: the client side is stopped in the wrong place\n"); bad++; } held = !!on; }
+/* the file RM saves into (pm.c); here for the simulated card's pictures */
+#include "../src/nvos/tmpfile.h"
+static void *file_get(unsigned long long n) { return malloc(n); }
+static void file_put(void *p, unsigned long long n) { (void)n; free(p); }
+static int file_go(void) { return 0; }
+NV_STATUS NV_API_CALL os_allocate_temporary_file(void **f, NvU64 size) { struct nvc_file *n = calloc(1, sizeof(*n)); if (nvc_file_make(n, size, file_get, file_put, file_go)) { free(n); return NV_ERR_NO_MEMORY; } n->open = 1; *f = n; return NV_OK; }
+void NV_API_CALL os_close_file(void *f) { nvc_file_drop(f, file_put); free(f); }
+NV_STATUS NV_API_CALL os_write_file(void *f, NvU8 *p, NvU64 n, NvU64 at) { return nvc_file_copy(f, p, n, at, 1) ? NV_ERR_INVALID_ARGUMENT : NV_OK; }
+NV_STATUS NV_API_CALL os_read_file(void *f, NvU8 *p, NvU64 n, NvU64 at) { return nvc_file_copy(f, p, n, at, 0) ? NV_ERR_INVALID_ARGUMENT : NV_OK; }
+
 static void report(int i)
 {
     struct NvKmsKapiEvent e;
@@ -88,7 +105,7 @@ static NvBool f_conn(struct NvKmsKapiDevice *d, NvKmsKapiConnector x, struct NvK
 static NvBool f_dyn(struct NvKmsKapiDevice *d, struct NvKmsKapiDynamicDisplayParams *p)
 {
     const int i = which(p->handle);
-    (void)d; asks++;
+    (void)d; asks++; AWAKE("a question about a monitor");
     { struct NvKmsQueryDpyDynamicDataParams q = { 0 }; struct nvkms_per_open o = { 0 }; q.request.dpyId = nvNvU32ToDpyId(p->handle); nvkms_ioctl_from_kapi(&o, NVKMS_IOCTL_QUERY_DPY_DYNAMIC_DATA, &q, sizeof(q)); }
     p->connected = sock[i].there != 0;
     if (p->connected && !sock[i].noedid) { p->edid.bufferSize = 256; memset(p->edid.buffer, 0x40 + i + (int)sock[i].h % 100, 256); }
@@ -126,7 +143,7 @@ static NvBool f_set(struct NvKmsKapiDevice *d, const struct NvKmsKapiRequestedMo
     const struct NvKmsKapiHeadRequestedConfig *c = &q->headRequestedConfig[h];
     const struct NvKmsKapiLayerConfig *l = &c->layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config;
     const struct made *su = (const void *)l->surface;
-    (void)d;
+    (void)d; AWAKE("a mode set or flip");
     if (su && (su->magic != 0x5afe || (c->flags.activeChanged && (l->srcWidth != su->w || l->srcHeight != su->h)))) { printf("plugsim: a surface that is gone or of another size\n"); bad++; }
     r->flipResult = NV_KMS_FLIP_RESULT_SUCCESS;
     if (c->flags.activeChanged || c->flags.olutChanged) {       /* nvkms-kapi.c: a mode set always says it, a flip only when asked */
@@ -209,7 +226,7 @@ static struct NvKmsKapiSurface *f_surf(struct NvKmsKapiDevice *d, struct NvKmsKa
         luts++;
         return (void *)s;
     }
-    if (s->pitch < s->w * 4 || s->pitch % 256 || (NvU64)s->off + (NvU64)s->pitch * s->h > mem_size) { printf("plugsim: a surface past its memory\n"); bad++; }
+    if (s->pitch < s->w * 4 || s->pitch % 256 || (NvU64)s->off + (NvU64)s->pitch * s->h > malloc_usable_size((void *)s->mem)) { printf("plugsim: a surface past its memory\n"); bad++; }
     live++;
     return (void *)s;
 }
@@ -341,14 +358,14 @@ int main(int argc, char **argv)
     /* pulled and back so fast that no look saw it gone */
     plugit(1, 0); nap(100); plugit(1, 1);
     IS(within(&lit_count, 2, 2500), 1);
-    /* pulled: flips go on; swapped for one of another size without the running mode: scaled, macOS's size stays */
+    /* pulled: flips go on; swapped for one of another size without the running mode: it gets its own */
     plugit(1, 0); nap(900);
     IS(nvc_display_seen(), 0);
     IS(nvc_display_flip(1), 0);
     sock[1].w = 1280; sock[1].h = 1024;
     plugit(1, 1);
     IS(within(&lit_count, 3, 5000), 1);
-    IS(lit_w, 1920); IS(lit_h, 1080); IS(last_sw, 1920); IS(last_dw, 1280); IS(last_dh, 720);
+    IS(lit_w, 1280); IS(lit_h, 1024); IS(last_sw, 1280); IS(last_dw, 1280); IS(last_dh, 1024);
     /* pulled with a flip on its way that is never reported: the next monitor's flips don't wait for it */
     n = lit_count; lose_flips = 1; IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 1); plugit(1, 0); nap(900); lose_flips = 0; plugit(1, 1);
     IS(within(&lit_count, n + 1, 9500), 1);
@@ -395,7 +412,7 @@ int main(int argc, char **argv)
     m = modes_find(&l, l.m[1].id); n = sets; i = (int)d.serial;
     lose_flips = 1; IS(nvc_display_flip(1), 0); lose_flips = 0;
     { const NvU64 t0 = mk_now_ns(); IS(nvc_display_set(&d, &l, m), 0); IS(mk_now_ns() - t0 >= 100000000ull, 1); IS(mk_now_ns() - t0 < 2000000000ull, 1); }
-    IS(last_mhz, 144000); IS(sets, n + 1); IS(d.mode.refresh_mhz, 144000); IS(d.shown.mhz, 144000); IS(d.serial, i); IS(lit_w, 1920);
+    IS(last_mhz, 144000); IS(sets, n + 1); IS(d.mode.refresh_mhz, 144000); IS(d.shown.mhz, 144000); IS(d.serial, i); IS(lit_w, 1280);
     IS(nvc_display_flip_pending(), 0); IS(nvc_display_flip(0), 0); IS(nvc_display_flip_pending(), 0);
     nap(2000); IS(sets, n + 1);                                         /* its own report lights nothing again */
     /* one the core refuses when asked: nothing is touched */
@@ -446,8 +463,10 @@ int main(int argc, char **argv)
     nap(9000); d = shown; IS(nvc_display_modes(&l, &d), 5); keep = 0; n = lit_count;
     fail_sets = 1; IS(nvc_display_set(&d, &l, &l.m[1]), -2); IS(nvc_display_seen(), 0); IS(nvc_display_flip(0), 0); fail_sets = 0;
     IS(within(&lit_count, n + 1, 9500), 1); IS(last_mhz, 60000); IS(nvc_display_seen(), 1);
-    /* another monitor, scaled: its rates with macOS's size, and its own sizes */
-    n = lit_count; plugit(1, 0); nap(900); sock[1].w = 1280; sock[1].h = 1024; plugit(1, 1); IS(within(&lit_count, n + 1, 9500), 1);
+    /* another monitor that its own size fails on twice: scaled, its rates with macOS's size, and its own sizes */
+    n = lit_count; plugit(1, 0); nap(900); sock[1].w = 1280; sock[1].h = 1024; k = sets; fail_sets = 1; plugit(1, 1);
+    for (i = 0; i < 3000 && sets - k < 2; i++) nap(10);
+    fail_sets = 0; IS(sets, k + 2); IS(within(&lit_count, n + 1, 19000), 1);
     d = shown; IS(nvc_display_modes(&l, &d), 9); IS(l.m[0].w, 1920); IS(l.m[1].w, 1280); IS(l.m[1].preferred, 1); IS(l.m[8].w, 800); IS(l.m[0].t.h, 1280); IS(d.mode.h_active, 1920);
     m = modes_lit(&l, 1920, 1080, 144000); IS(m != NULL, 1);
     IS(nvc_display_set(&d, &l, m), 0); IS(last_sw, 1920); IS(last_dw, 1280); IS(last_mhz, 144000); IS(d.mode.width, 1920);

@@ -103,7 +103,7 @@ class NVCleanFB : public IOFramebuffer {
         int serverEnded;
         volatile UInt32 restarting;     // cardLost
         bool offered;                   // the accelerator has been asked for (offerCard)
-        bool sleeps;                    // nvc_sleep=1 and nobody draws on the card: it is stopped for a system sleep
+        bool sleeps;                    // it may sleep with the machine: nvc_sleep=1 and nobody draws on it, or nvc_sleep=2
         bool powerOff;                  // all its framebuffers have been told to sleep
         uint32_t sleepBoot0;            // what the card said it is before the sleep
         volatile bool startOver;        // the start-up thread is through with the display
@@ -141,7 +141,12 @@ class NVCleanFB : public IOFramebuffer {
     const nvc_listed *listed(IODisplayModeID id) const { return s->cur == kBootMode ? nullptr : modes_find(s->list, id); }
     Mode mode(IODisplayModeID id) const;
     bool validMode(IODisplayModeID id) const { return id == s->cur || listed(id); }
-    void modeAgain(uint32_t w, uint32_t h, uint32_t mhz);
+    // The monitor before this one had it: macOS asks until it has read the new list, and WindowServer ends itself when it gets no answer
+    const nvc_listed *past(IODisplayModeID id) const { return s->cur == kBootMode || id == s->cur ? nullptr : modes_past(s->list, id); }
+    bool toldMode(IODisplayModeID id) const { return validMode(id) || past(id); }
+    struct Shown { uint32_t w, h, mhz, monitor; bool on; };     // monitor: its EDID's sum
+    Shown shownNow() const { return { s->native.w, s->native.h, s->now.shown.mhz, crc32(0, s->edid, s->edidLen), s->cur != kBootMode }; }
+    void modeAgain(const Shown &was);
     // IOFramebuffer's connection-change handler, which it hands us through registerForInterruptType
     IOFBInterruptProc connectProc;
     OSObject *connectTarget;
@@ -380,6 +385,8 @@ void NVCleanFB::startHeads(IOService *provider)
     mk_log("%d of %d screens have a framebuffer", card->heads, n);
 }
 
+static void sleepBegin(void);
+
 bool NVCleanFB::start(IOService *provider)
 {
     if (card) return startHead(provider);
@@ -412,14 +419,15 @@ bool NVCleanFB::start(IOService *provider)
     card->offerPipe = (accel || card->forced) && mk_boot_arg("nvc_accel", 1) && mk_boot_arg("nvc_pipe", 1) && mk_boot_arg("anametal", 1) &&
                    card->desc.bars_ok && !mk_boot_arg("nvc_gsponly", 0) && sfr_init();
     mk_log("desktop on the card: %s", card->offerPipe ? "yes, if it works out (nvc_accel=0 turns it off)" : "no");
-    card->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1, card->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0)});
+    card->sleeps = sleepAllowed({mk_boot_arg("nvc_sleep", 0) == 1 || nvc_pm_on(), card->offerPipe, mk_boot_arg("nvc_gputest", 0) || mk_boot_arg("nvc_gsponly", 0), nvc_pm_on() != 0});
     if (card->sleeps) {        // for a card that is already gone at the first sleep
         card->sleepBoot0 = nvc_card_look(&card->desc);
         anaPCIBack(&card->back, card->pci, kIOPCIConfigBaseAddress0, card->sleepBoot0 != 0xffffffff);
     }
     // read by the start-up job that greys Sleep out where the display refuses it (anathema-sleep-switch)
     setProperty("AnathemaSystemSleep", card->sleeps ? kOSBooleanTrue : kOSBooleanFalse);
-    if (card->sleeps) mk_log("nvc_sleep=1: the machine may sleep; the card is stopped before and started again after it (never tried on a real card)");
+    if (card->sleeps) mk_log("nvc_sleep=%d: the machine may sleep; the card %s (never tried on a real card)", nvc_pm_on() ? 2 : 1,
+                             nvc_pm_on() ? "and everybody's work on it are kept" : "is stopped before and started again after it");
     persist_init(this);
     desktopOffered = desktopCard = card->offerPipe;
     if (card->offerPipe) nameAccelerator();
@@ -427,7 +435,9 @@ bool NVCleanFB::start(IOService *provider)
     // before IOFramebuffer::start publishes us: an open from then on waits for the GPU start
     screen_start_pending(true);
     if (nvc_heads() > 1) named();
-    if (!IOFramebuffer::start(provider)) {
+    const bool failed = nvc_mock_injected("fb_start");
+    if (failed) mk_thread_start([](void *) { for (;;) IOSleep(250); }, nullptr);        // and a thread nobody ends: only keep_unload is in an unload's way then
+    if (failed || !IOFramebuffer::start(provider)) {
         screen_start_pending(false);
         mk_log("IOFramebuffer::start failed");
         return false;
@@ -438,7 +448,8 @@ bool NVCleanFB::start(IOService *provider)
     mk_log("showing the boot framebuffer %ux%u at 0x%llx", b.w, b.h, b.phys);
 
     card->gpu = NVCleanGPU::create(pci, &card->desc);
-    if (card->gpu && card->sleeps) card->gpu->keepClientsOut();
+    if (card->gpu && card->sleeps && !nvc_pm_on()) card->gpu->keepClientsOut();
+    if (card->gpu && card->sleeps && nvc_pm_on()) sleepBegin();
     if (!card->gpu || !card->gpu->attach(pci)) {
         accelOff("the driver has no service for the card", true);
         screen_start_pending(false);
@@ -577,7 +588,7 @@ struct PlugIo {
     bool light()
     {
         ScanPipe *pipe = fb->s->pipe;
-        if (!pipe || !fb->several()) return nvc_head_light(fb->s->n, d) == 0;
+        if (!pipe) return nvc_head_light(fb->s->n, d) == 0;
         const bool rests = scan_rest(pipe);
         const bool lit = rests && nvc_head_light(fb->s->n, d) == 0;
         if (!rests) mk_log("screen %d: not lit: its display pipe does not stop", fb->s->n);
@@ -630,7 +641,8 @@ void NVCleanFB::mirrorEnds(Card *card)
         if (card->mirror.due((uint32_t)i, mk_now_ns())) { mk_log("screen %d: mirroring has ended: macOS looks at the screens again", i); card->fbs[i]->displayChanged(); }
 }
 
-// Monitors that are switched on or plugged in later, and one that was pulled and comes back: they get the picture there is, in the size it has.
+// Monitors that are switched on or plugged in later, and one that was pulled and comes back: another one than the last gets its own size (kms.c, next_mode),
+// and macOS reads the list of modes again.
 // NVKMS reports a change (nvc_display_wait: once it is quiet again). In case it does not there is a look now and then: every 2 s while nobody sees the picture, else only while
 // nothing moves, as reading a monitor's EDID holds up the flips.
 void NVCleanFB::plugWatch(void *ctx)
@@ -679,10 +691,10 @@ void NVCleanFB::plugWatch(void *ctx)
 void NVCleanFB::monitorCame(const nvc_display &d)
 {
     const bool other = d.edid_len != s->edidLen || memcmp(d.edid, s->edid, d.edid_len);
-    const bool wasGone = !s->told;
+    const bool wasGone = !s->told, sized = d.mode.width != s->native.w || d.mode.height != s->native.h;
     displayUp(d);
     s->told = true;
-    if (other || wasGone) displayChanged();
+    if (other || wasGone || sized) displayChanged();
 }
 
 void NVCleanFB::fill(Mode &n, const nvc_mode &m, uint32_t pitch, uint64_t phys)
@@ -703,6 +715,7 @@ Mode NVCleanFB::mode(IODisplayModeID id) const
 {
     if (id == kBootMode) return s->boot;
     const nvc_listed *l = id == s->cur ? nullptr : listed(id);
+    if (!l) l = past(id);
     if (!l) return s->native;
     Mode m = {};
     nvc_mode told = {};
@@ -711,9 +724,11 @@ Mode NVCleanFB::mode(IODisplayModeID id) const
     return m;
 }
 
-// After a sleep the card starts with the monitor's own choice.
-void NVCleanFB::modeAgain(uint32_t w, uint32_t h, uint32_t mhz)
+// After a sleep the card starts with the monitor's own choice. The one it had goes on with what it showed, another one with what was chosen for it.
+void NVCleanFB::modeAgain(const Shown &was)
 {
+    uint32_t w = was.w, h = was.h, mhz = was.mhz;
+    if (was.monitor != shownNow().monitor && !nvc_head_chosen(s->n, &w, &h, &mhz)) return;
     const nvc_listed *l = modes_lit(s->list, w, h, mhz);
     if (l && l->id != s->cur) setDisplayMode(l->id, 0);
 }
@@ -1275,7 +1290,7 @@ IOReturn NVCleanFB::enableController()
     // while the GPU starts (mk_screen_hold), so the open waits for it.
     screen_opening();
     // As IONDRVFramebuffer does for a boot display: off, doze, on. The card keeps the machine from sleeping, because
-    // bringing it back has never been tried on a real one: nvc_sleep=1 (cardsleep.h) takes that flag away.
+    // bringing it back has never been tried on a real one: nvc_sleep=1 and 2 (cardsleep.h) take that flag away.
     static IOPMPowerState canSleep[3] = {
         { kIOPMPowerStateVersion1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 },
         { kIOPMPowerStateVersion1, 0, 0, IOPMPowerOn, 0, 0, 0, 0, 0, 0, 0, 0 },
@@ -1301,16 +1316,16 @@ IODeviceMemory *NVCleanFB::getApertureRange(IOPixelAperture aperture)
     return IODeviceMemory::withRange(m.phys, round_page((uint64_t)m.pitch * m.h));
 }
 
-// Asked for once, at the first open: a screen without a monitor says how much there is for one that comes.
+// Asked for once, at the first open: it says how much there is for a larger monitor that comes later.
 IODeviceMemory *NVCleanFB::getVRAMRange()
 {
-    if (s->n && s->cur != kBootMode) return IODeviceMemory::withRange(s->memAt, round_page(s->memSize));
-    return getApertureRange(kIOFBSystemAperture);
+    if (s->cur == kBootMode) return getApertureRange(kIOFBSystemAperture);
+    return IODeviceMemory::withRange(s->n ? s->memAt : s->native.phys, round_page(s->n ? s->memSize : s->now.size));
 }
 
 IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayModeInformation *info)
 {
-    if (!validMode(id) || !info) return kIOReturnBadArgument;
+    if (!toldMode(id) || !info) return kIOReturnBadArgument;
     const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->nominalWidth = m.w;
@@ -1318,14 +1333,14 @@ IOReturn NVCleanFB::getInformationForDisplayMode(IODisplayModeID id, IODisplayMo
     info->refreshRate = (IOFixed1616)(((uint64_t)m.refreshMilliHz << 16) / 1000);
     info->maxDepthIndex = 0;
     const nvc_listed *l = listed(id);
-    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | (!l || l->preferred ? kDisplayModeDefaultFlag : 0);
+    info->flags = kDisplayModeValidFlag | kDisplayModeSafeFlag | ((!l && !past(id)) || (l && l->preferred) ? kDisplayModeDefaultFlag : 0);
     return kIOReturnSuccess;
 }
 
 IOReturn NVCleanFB::getPixelInformation(IODisplayModeID id, IOIndex depth, IOPixelAperture aperture,
                                         IOPixelInformation *info)
 {
-    if (!validMode(id) || depth || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
+    if (!toldMode(id) || depth || aperture != kIOFBSystemAperture || !info) return kIOReturnUnsupportedMode;
     const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->bytesPerRow = m.pitch;
@@ -1394,7 +1409,7 @@ IOReturn NVCleanFB::setDisplayMode(IODisplayModeID id, IOIndex depth)
 
 IOReturn NVCleanFB::getTimingInfoForDisplayMode(IODisplayModeID id, IOTimingInformation *info)
 {
-    if (!validMode(id) || !info) return kIOReturnBadArgument;
+    if (!toldMode(id) || !info) return kIOReturnBadArgument;
     const Mode m = mode(id);
     bzero(info, sizeof(*info));
     info->appleTimingID = kIOTimingIDInvalid;
@@ -1454,6 +1469,47 @@ IOReturn NVCleanFB::setAttributeForConnection(IOIndex index, IOSelect attribute,
     return IOFramebuffer::setAttributeForConnection(index, attribute, value);
 }
 
+// nvc_sleep=2 needs room in the computer's memory for what is in the card's, and gets it while everything still runs: told as a priority
+// client, macOS sleeps for certain, and waits for the answer.
+static IOReturn sleepHeard(void *, void *, UInt32 type, IOService *, void *arg, vm_size_t)
+{
+    if (type == kIOMessageSystemWillSleep && arg) {
+        IOPowerStateChangeNotification *note = (IOPowerStateChangeNotification *)arg;
+        note->returnValue = 25 * 1000000;           // us, at most; the reservation itself gives up after 20 s
+        if (mk_thread_start([](void *ref) { nvc_pm_prepare(); acknowledgeSleepWakeNotification(ref); }, note->powerRef)) note->returnValue = 0;
+        return kIOReturnSuccess;
+    }
+    if (type != kIOMessageSystemWillNotSleep && type != kIOMessageSystemHasPoweredOn) return kIOReturnUnsupported;
+    nvc_pm_unprepare();
+    return kIOReturnSuccess;
+}
+
+// Nobody can say no when macOS sleeps, so it is said before: as long as more is in the card's memory than fits, the machine doesn't.
+static void sleepRoom(void *)
+{
+    IOPMrootDomain *root = IOService::getPMRootDomain();
+    IOPMDriverAssertionID no = kIOPMUndefinedDriverAssertionID;
+    bool fits = true;
+    for (;; IOSleep(10000)) {
+        const bool now = nvc_pm_fits() != 0;
+        if (now == fits || !root) continue;
+        if (no == kIOPMUndefinedDriverAssertionID)
+            no = root->createPMAssertion(kIOPMDriverAssertionCPUBit, kIOPMDriverAssertionLevelOff, nullptr, "NVClean: the card's memory does not fit");
+        if (no == kIOPMUndefinedDriverAssertionID) continue;
+        root->setPMAssertionLevel(no, now ? kIOPMDriverAssertionLevelOff : kIOPMDriverAssertionLevelOn);
+        fits = now;
+        mk_log("sleep: what is in the card's memory %s", now ? "fits again" : "does not fit into the computer's: the machine does not sleep");
+    }
+}
+
+static void sleepBegin(void)
+{
+    static IONotifier *heard;
+    if (heard) return;
+    heard = registerPrioritySleepWakeInterest(sleepHeard, nullptr);
+    if (!heard || mk_thread_start(sleepRoom, nullptr)) mk_log("nvc_sleep=2: no word from macOS before a sleep: the card would be lost in one");
+}
+
 struct SleepIo {
     NVCleanFB *fb;
     NVCleanFB::Card *card;
@@ -1463,13 +1519,17 @@ struct SleepIo {
     bool lit()
     {
         for (unsigned i = 0; !card->startOver && i < 1200; i++) IOSleep(100);     // the start has a time limit of its own
+        if (keeps()) return card->startOver && card->gpu && card->gpu->isUp();     // a call that hangs in it: pm.c
         return card->startOver && s->cur != kBootMode && card->gpu && card->gpu->isUp() && nvc_display_free();
     }
+    bool keeps() { return nvc_pm_on(); }
+    void rest() { card->gpu->pause(); }
+    bool again(bool there) { return card->gpu->goOn(there); }
     void hold() { mk_screen_hold_asleep(); }
     void release() { mk_screen_release(); }
     void displayOff() { nvc_display_stop(); }
     void cardStop() { card->gpu->rest(); }
-    bool looks() { const uint32_t v = nvc_card_look(&card->desc); return v != 0xffffffff && v == boot0; }
+    bool looks() { if (nvc_mock_injected("pm_answer")) return false; const uint32_t v = keeps() ? nvc_card_peek(&card->desc) : nvc_card_look(&card->desc); return v != 0xffffffff && v == boot0; }
     // macOS gives a card up that was away when it wanted to write the addresses back, at this wake and all later ones
     bool answers() { return looks() || (anaPCIBack(&card->back, card->pci, kIOPCIConfigBaseAddress0, false) && looks()); }
     bool cardStart() { return card->gpu->startAgain(); }
@@ -1477,21 +1537,18 @@ struct SleepIo {
     bool mayRetry() { return !nvc_start_late(); }
     void redraw()
     {
-        const uint32_t w = s->native.w, h = s->native.h, mhz = s->now.shown.mhz;
+        const NVCleanFB::Shown first = fb->shownNow();
         fb->displayUp(d);
-        fb->modeAgain(w, h, mhz);
+        fb->modeAgain(first);
         fb->displayChanged();
         if (!fb->several()) return;
-        struct { uint32_t w, h, mhz; bool on; } was[NVC_SCREENS] = {};
-        for (int i = 1; i < card->heads; i++) {
-            NVCleanFB::Head *o = card->fbs[i]->s;
-            was[i] = { o->native.w, o->native.h, o->now.shown.mhz, o->cur != kBootMode };
-        }
+        NVCleanFB::Shown was[NVC_SCREENS] = {};
+        for (int i = 1; i < card->heads; i++) was[i] = card->fbs[i]->shownNow();
         NVCleanFB::lightOthers(card, &d);
         for (int i = 1; i < card->heads; i++) {
             NVCleanFB *o = card->fbs[i];
             if (o->s->cur == kBootMode) continue;
-            if (was[i].on) o->modeAgain(was[i].w, was[i].h, was[i].mhz);
+            if (was[i].on) o->modeAgain(was[i]);
             if (o->s->told) o->displayChanged();
         }
         NVCleanFB::tellScreens(card);
@@ -1553,9 +1610,10 @@ void NVCleanFB::tellFamily(IOIndex event, bool there)
 IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
 {
     if (attribute == kIOPowerAttribute) {
-        if (s) s->colours.power(value);
         const UInt32 me = s ? 1u << s->n : 0;
-        if (!s || !card->sleeps || (value == 0) == ((card->resting & me) != 0)) return kIOReturnSuccess;
+        const bool changes = s && card->sleeps && (value == 0) != ((card->resting & me) != 0);
+        if (s && (!value || !changes)) s->colours.power(value);
+        if (!changes) return kIOReturnSuccess;
         NVCleanFB *first = card->fbs[0];
         SleepIo *io = first ? (SleepIo *)IOMallocZero(sizeof(SleepIo)) : nullptr;
         if (!io) return kIOReturnNoMemory;
@@ -1585,6 +1643,7 @@ IOReturn NVCleanFB::setAttribute(IOSelect attribute, uintptr_t value)
                 if (card->sleep.up(*io)) mk_log("wake: the card is started and lit again after %llu ms", (unsigned long long)((mk_now_ns() - t0) / 1000000));
             }
             card->resting &= ~me;
+            s->colours.power(value);        // not before: a table is for a head that is lit
             // the family has the old address: a further screen may have got other memory, or none
             const bool own = s->n && s->cur == kBootMode && !s->sleptAt;
             tellFamily(kIOFBNotifyDidWake, own || (card->sleep.state == kCardAwake && io->answers() &&

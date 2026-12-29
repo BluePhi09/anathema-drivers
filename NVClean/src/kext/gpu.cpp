@@ -426,6 +426,29 @@ bool NVCleanGPU::startAgain()
     return up;
 }
 
+// nvc_sleep=2. up stays: a program that connects now waits at the driver's gate, as those do that are there.
+void NVCleanGPU::pause()
+{
+    nvc_pm_down();
+    if (irqBack) irqBack->cancelTimeout();
+    if (irq) irq->disable();
+}
+
+bool NVCleanGPU::goOn(bool there)
+{
+    if (there) {
+        pci->setMemoryEnable(true);
+        pci->setBusMasterEnable(true);
+        if (irq) irq->enable();
+    }
+    if (nvc_pm_up(there) == 0) return true;
+    up = false;
+    if (irqBack) irqBack->cancelTimeout();
+    if (there && irq) irq->disable();
+    if (there) pci->setBusMasterEnable(false);      // what it may still be at does not reach the memory
+    return false;
+}
+
 // No new connections. Those there are hold nothing of this object, and what they do hold, RM, goes on (nvc_gpu_start).
 void NVCleanGPU::end()
 {

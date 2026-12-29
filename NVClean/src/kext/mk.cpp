@@ -305,6 +305,9 @@ static void threadMain(void *p, wait_result_t)
     thread_terminate(current_thread());
 }
 
+static volatile UInt32 threadsRan;
+bool mk_threads_ran(void) { return threadsRan != 0; }
+
 int mk_thread_start(mk_thread_fn *fn, void *arg)
 {
     ThreadStart *s = (ThreadStart *)IOMallocZero(sizeof(*s));
@@ -312,6 +315,7 @@ int mk_thread_start(mk_thread_fn *fn, void *arg)
     s->fn = fn;
     s->arg = arg;
     thread_t t;
+    OSBitOrAtomic(1, &threadsRan);      // before the thread: an unload must not get in between
     if (kernel_thread_start(threadMain, s, &t) != KERN_SUCCESS) { IOFree(s, sizeof(*s)); return -1; }
     thread_deallocate(t);
     return 0;

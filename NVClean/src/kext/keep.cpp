@@ -65,8 +65,12 @@ void keep_line(const char *stamp, const char *line)
 }
 
 // The kext is being unloaded: no object of ours is left, so nobody logs any more. The text stays with the device.
+//
+// The start-up thread's reference (gpu.cpp) already makes xnu refuse an unload once a card was started, and a start that ends before it
+// ends its threads too (persist_close). This is the second line, for a thread neither covers: an unload would take its code away.
 extern "C" kern_return_t keep_unload(kmod_info_t *, void *)
 {
+    if (mk_threads_ran()) return KERN_FAILURE;
     if (!keepLock) return KERN_SUCCESS;
     mk_timer_cancel_wait(keepTimer);
     publish(nullptr);

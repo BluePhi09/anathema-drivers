@@ -26,7 +26,7 @@ static int hook_set(const struct NvKmsKapiRequestedModeSetConfig *q)
         if (card[i].display == c->displays[0]) { printf("headsim: monitor 0x%x on heads %d and %u\n", c->displays[0], i, h); bad++; }
         sum += card[i].clk;
     }
-    if (budget && sum + c->mode.timings.pixelClockHz > budget) return 0;       /* as NVKMS: nothing has changed then */
+    if (fail_sets || (budget && sum + c->mode.timings.pixelClockHz > budget)) return 0;       /* as NVKMS: nothing has changed then */
     card[h].display = c->displays[0]; card[h].clk = c->mode.timings.pixelClockHz;
     card[h].su = q->headRequestedConfig[h].layerRequestedConfig[NVKMS_KAPI_LAYER_PRIMARY_IDX].config.surface;
     return 1;
@@ -41,6 +41,8 @@ static int hook_map(const void *m, NvU64 size, int on)
     mapped += size; maps[i].m = m; maps[i].size = size;
     return 1;
 }
+
+static void hook_rest(void) { int i; for (i = 0; i < CARD_HEADS; i++) { card[i].display = 0; card[i].clk = 0; card[i].su = NULL; } }
 
 /* ---- fb.cpp's part: one thread for all screens */
 static nvc_display screen[NVC_HEADS];
@@ -87,7 +89,7 @@ int main(int argc, char **argv)
     NvU32 w;
     (void)argv; talk = argc > 1; setvbuf(stdout, NULL, _IOLBF, 0);
     (void)plugsim_main; (void)within; (void)unhang; (void)storm; (void)watch;
-    set_hook = hook_set; map_hook = hook_map; the_dev.desc.bar[1].size = 256ull << 20;
+    set_hook = hook_set; rest_hook = hook_rest; map_hook = hook_map; the_dev.desc.bar[1].size = 256ull << 20;
 
     /* without the switch: one screen, whatever is plugged in, and nothing for the others */
     clean(); arg_heads = 0; sock[1].there = sock[2].there = 1;
@@ -122,6 +124,31 @@ int main(int argc, char **argv)
     down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(live, 8);
     down(); sock[1].there = 0; IS(up(), 0); IS(lit(), 3); IS(shows(0), 0); IS(shows(2), 2); IS(shows(3), 3); IS(shows(1), -1); IS(has_memory(), 4);
     plugit(1, 1); rounds(3000); SHOWS(0, 1, 2, 3);
+    /* the sleep that keeps RM: memory, sizes and surfaces stay, each head shows the surface it had, on its own monitor, with its colours */
+    IS(nvc_head_flip(1, 1), 0); IS(nvc_head_flip(3, 1), 0); nap(100); n = live;
+    for (i = 0; i < 3; i++) {
+        const void *su[4]; NvU32 on[4];
+        for (h = 0; h < 4; h++) { on[h] = heads[h].khead; su[h] = h & 1 ? (const void *)heads[h].ksurf2 : (const void *)heads[h].ksurf; }
+        IS(nvc_display_rest(), 0); IS(on_card(), 0); IS(core_rests, 1); IS(live, n);
+        for (h = 0; h < 4; h++) IS(nvc_head_flip_pending(h), 0);
+        rounds(2500); IS(nvc_head_flip(0, 0), 0); report(1);        /* threads that go on: nobody waits, nothing reaches the core */
+        IS(nvc_display_wake(), 0); SHOWS(0, 1, 2, 3); IS(live, n);
+        for (h = 0; h < 4; h++) { IS(heads[h].khead, on[h]); IS(card[heads[h].khead].su == su[h], 1); }
+        for (h = 0; h < 4; h++) { IS(nvc_head_flip(h, h & 1), 0); }
+        nap(100); for (h = 0; h < 4; h++) IS(nvc_head_flip_pending(h), 0);
+        rounds(2500); SHOWS(0, 1, 2, 3);
+    }
+    /* flips asked while it sleeps: the last one asked for is what is shown */
+    IS(nvc_display_rest(), 0); IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip(1, 0), 0); IS(nvc_display_wake(), 0); SHOWS(0, 1, 2, 3);
+    IS(card[heads[0].khead].su == (const void *)heads[0].ksurf2, 1); IS(card[heads[1].khead].su == (const void *)heads[1].ksurf, 1);
+    /* one pulled and one changed to a smaller monitor meanwhile; then it is back */
+    IS(nvc_display_rest(), 0); sock[2].there = 0; sock[3].w = 1280; sock[3].h = 720; IS(nvc_display_wake(), 0); rounds(4000); IS(shows(2), -1); IS(shows(0), 0); IS(shows(1), 1); IS(shows(3), 3);
+    plugit(2, 1); sock[3].w = 1920; sock[3].h = 1080; report(3); rounds(5000); SHOWS(0, 1, 2, 3);
+    /* the core lights nothing any more: every screen dark, and they come once it does */
+    IS(nvc_display_rest(), 0); fail_sets = 1; IS(nvc_display_wake(), 0); IS(lit(), 0); fail_sets = 0; rounds(5000); SHOWS(0, 1, 2, 3);
+    /* asleep and awake with a report under way */
+    slow_flips = 1; IS(nvc_head_flip(0, 0), 0); IS(nvc_display_rest(), 0); nap(100); IS(nvc_display_wake(), 0); slow_flips = 0; IS(nvc_head_flip_pending(0), 0); IS(nvc_head_flip(0, 1), 0); IS(nvc_head_flip_pending(0), 0); SHOWS(0, 1, 2, 3);
+    down(); IS(up(), 0); SHOWS(0, 1, 2, 3); IS(core_naps, 7);
     /* another socket's plug has a loose contact; one that is pulled and back before anybody looks is lit again all the same, and only that one */
     down(); IS(up(), 0); SHOWS(0, 1, 2, 3); rounds(2000);
     for (i = 0; i < 10; i++) { plugit(5, 1); plugit(5, 0); rounds(500); }
@@ -288,7 +315,13 @@ int main(int argc, char **argv)
         down(); for (h = 0; h < 4; h++) { IS(oluts[h].va == NULL, 1); IS(nvc_head_crc(h, w3, is), 0); }
         IS(up(), 0); nap(70); for (h = 0; h < 4; h++) { uint32_t t[2]; nvc_head_table(h, t); IS(t[0] != 0, h != 3); IS(nvc_head_crc(h, w3, is), 7); }
     }
-    IS(sets, n); down(); sim_mock = 0;
+    IS(sets, n); down();
+    /* monitors that change places while it sleeps with nvc_sleep=2: the same ones are lit at once, others are looked at first and never lit at the old size */
+    clean(); sim_mock = 1; arg_swap = 1; arg_heads = 2; IS(up(), 0); MOCK(0x240003); round_(); IS(screen[0].mode.width, 3840); IS(screen[1].mode.width, 1920);
+    IS(nvc_display_rest(), 0); IS(nvc_display_wake(), 0); IS(heads[0].dark + heads[1].dark, 0);
+    IS(nvc_display_rest(), 0); *sim_switch = 0x40420003; sim_changed(); IS(nvc_display_wake(), 0); IS(heads[0].dark + heads[1].dark, 2);
+    round_(); IS(screen[0].mode.width, 1920); IS(screen[1].mode.width, 3840); IS(heads[0].dark + heads[1].dark, 0);
+    down(); arg_swap = 0; sim_mock = 0;
 
     printf(bad ? "headsim: %d FAILED\n" : "headsim: ok (%d)\n", bad ? bad : sets);
     return bad != 0;

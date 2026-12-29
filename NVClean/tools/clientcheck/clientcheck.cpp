@@ -314,6 +314,7 @@ extern "C++" void program_id(uint8_t id[20], uint64_t *process) { memset(id, 0, 
 extern "C++" bool nvc_desktop_card(void) { return desktopCard; }
 extern "C++" IOReturn nvc_metal_off(bool, bool *did) { *did = true; return kIOReturnSuccess; }
 void mk_delay_us(uint64_t us) { usleep((useconds_t)us); }
+void mk_sleep_ms(uint32_t ms) { usleep(ms * 1000); }
 void mk_random(void *p, size_t n)       // never the same twice: the driver tries again until a token is new
 {
     static std::atomic<uint64_t> x{1};
@@ -587,6 +588,8 @@ static uint32_t bindOps(const agpu_vm_bind_op *op, uint32_t n, const agpu_sync *
     if (nw || ns) b.flags = AGPU_VM_BIND_RUN_ASYNC;
     return call(AGPU_VM_BIND, nullptr, 0, &b, sizeof b);
 }
+static uint32_t bindAt(uint32_t h, uint64_t va, uint64_t size);
+static uint32_t unbindAt(uint64_t va, uint64_t size);
 static uint32_t execN(uint32_t ch, const agpu_exec_push *p, uint32_t n, const agpu_sync *w, uint32_t nw, const agpu_sync *s, uint32_t ns)
 {
     agpu_exec e = {};
@@ -682,6 +685,32 @@ static void limits(bool strict, bool hang)
         OK(big && wide);
         for (uint32_t i = 0; i < n; i++) CHECK(!bindOps(&in[i], 1));
         for (uint32_t i = n; i-- > 0;) { in[i].op = unmap; in[i].handle = 0; in[i].bo_offset = 0; CHECK(!bindOps(&in[i], 1)); }
+
+        // 8 GiB in one UNMAP, as Mesa ends a reserved range: no size is too large, whatever is mapped in it, and what lies outside stays
+        const uint64_t G8 = 8ull << 30, far = 0x7400000000ull;
+        const uint32_t many = 1200;
+        agpu_vm_bind_op all = { unmap, 0, 0, 0, far, 0, G8 }, res = { map, sparse, 0, 0, far, 0, G8 }, end = { unmap, sparse, 0, 0, far, 0, G8 };
+        CHECK(!bindOps(&all, 1));                                       // nothing was ever mapped there
+        CHECK(!bindOps(&res, 1) && !bindOps(&all, 1) && !bindOps(&end, 1));     // reserved, never mapped
+        CHECK(!bindOps(&res, 1) && !bindOps(&end, 1));                  // the same, ended at once
+        for (int order = 0; order < 2; order++) {                       // partly mapped, first to last and last to first; two reach over the ends
+            CHECK(!bindOps(&res, 1));
+            for (uint32_t i = 0; i < many; i++) {
+                agpu_vm_bind_op o = { map, 0, big, 0, far + (uint64_t)(order ? many - 1 - i : i) * 3 * M2, 0, K64 };
+                CHECK(!bindOps(&o, 1));
+            }
+            const uint64_t t = now();
+            CHECK(!bindOps(&end, 1));
+            printf("clientcheck: 8 GiB with %u mappings ended in %llu us\n", many, (unsigned long long)(now() - t) / 1000);
+            CHECK(!bindOps(&res, 1) && !bindOps(&end, 1));              // all of it is free again
+        }
+        agpu_vm_bind_op over[] = { { map, 0, big, 0, far - K64, 0, 2 * K64 }, { map, 0, big, 0, far + G8 - K64, 0, 2 * K64 }, all };
+        CHECK(!bindOps(over, 3));
+        CHECK(!bindAt(big, far, K64) && !bindAt(big, far + G8 - K64, K64));                             // inside: free
+        CHECK(bindAt(big, far - K64, K64) && bindAt(big, far + G8, K64));                               // outside: still there
+        CHECK(!unbindAt(far - K64, G8 + 2 * K64));
+        // the end of the 64 bits: refused, not wrapped round
+        CHECK(unbindAt(far, ~0ull - K4 + 1) == (uint32_t)kIOReturnBadArgument);
         for (const uint64_t h : { big, wide }) CHECK(!call(AGPU_BO_CLOSE, &h, 1, nullptr, 0));
     }
 
@@ -1835,6 +1864,10 @@ static void solidEnds(int)
     }
     CHECK(turn(ws, 1000) < 1000 && !IOServiceClose(ws.c));
 }
+// The driver has to look three times, 5 ms apart, within the second the end takes. This one keeps the same time: where it didn't get
+// that far either, the computer was too busy (nice 19 beside a load of 40: 1 run in 90), and that nobody paid says nothing about the driver
+static std::atomic<int> ticks;
+static void *tick(void *) { for (;;) { usleep(5000); ticks++; } return nullptr; }
 // A program that only waits, with a small job of its own, pays for nobody and gets nothing it didn't ask for: beside one whose draw never
 // ends, whichever of the two ends first, and beside one with long jobs. The card shows the waiting one as the next, so it claims the engine too
 static void waits(int how)
@@ -1857,6 +1890,7 @@ static void waits(int how)
         onCard();
         for (Party *p : { &good, &ws }) { C = p->c; CHECK(!execN((uint32_t)p->ch, nullptr, 0, nullptr, 0, nullptr, 0)); }
         usleep(20000);
+        pthread_t t; CHECK(!pthread_create(&t, nullptr, tick, nullptr));
         if (how) CHECK(!IOServiceClose(good.c));                // its job still waits after the second it gets
         else CHECK(!IOServiceClose(bad.c));
         CHECK(turn(ws, 6000) < 6000);
@@ -1866,7 +1900,8 @@ static void waits(int how)
     CHECK(!charged[502] && !turns[502]);
     if (getenv("PART")) printf("clientcheck: charged: the culprit %llu ms\n", (unsigned long long)charged[501]);
     // the one that did it pays, where the card shows it or its limit ended it
-    if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
+    if (!how && shown() && !charged[501] && !turns[501] && ticks < 20) puts("clientcheck: the computer was too busy to tell whether the culprit pays");
+    else if (how == 1 || (!how && shown())) CHECK(charged[501] >= 900 && charged[501] <= 2100);
     if (how != 1) CHECK(!IOServiceClose(good.c));
     CHECK(!IOServiceClose(ws.c));
 }

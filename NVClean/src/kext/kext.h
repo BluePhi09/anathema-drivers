@@ -51,6 +51,7 @@ void persist_init(IOService *owner);
 int persist_open(uint32_t timeout_ms);
 bool screen_wanted(void);       // somebody waits for the framebuffer, or has it (mk.cpp)
 void persist_result(const char *result);
+bool mk_threads_ran(void);         // a thread of ours was started: the kext stays (keep_unload)
 void persist_not_started(const char *at);       // the start ended before its thread, at this stage (a literal): the record says so
 void persist_restart_reason(const char *why);                       // both for the history line
 void persist_lit(uint32_t width, uint32_t height, uint32_t milli_hz);
@@ -93,6 +94,8 @@ public:
     void keepClientsOut() { noClients = true; }     // before begin: the card will be stopped for a sleep (cardsleep.h)
     void rest();                        // before a system sleep, with the display off: resource manager and GSP stopped
     bool startAgain();                  // after it, as at boot; false: undone
+    void pause();                       // nvc_sleep=2, the same two: resource manager and clients stay
+    bool goOn(bool there);              // false: the card is lost for this start
     void free() override;
     // The GPU user client (gpuclient.cpp, AnathemaGPU.h): type AGPU_CLIENT_TYPE once the GPU is up.
     IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type, OSDictionary *properties,
