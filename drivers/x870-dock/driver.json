@@ -1,7 +1,7 @@
 {
   "id": "org.anathema.x870dock",
   "name": "X870 dock Ethernet mode",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "maker": "Jason-V-hub",
   "about": "Selects CDC ECM on one high-speed RTL8153 profile. Observes VIA hubs and ASM4242 xHCI. Requires working USB and the system ECM stack. Hardware boot untested.",
   "licence": "MIT",

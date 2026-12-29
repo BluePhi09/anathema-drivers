@@ -14,9 +14,9 @@
 	<key>CFBundlePackageType</key>
 	<string>KEXT</string>
 	<key>CFBundleShortVersionString</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 	<key>CFBundleVersion</key>
-	<string>0.1.1</string>
+	<string>0.1.2</string>
 	<key>IOKitPersonalities</key>
 	<dict>
 		<key>X870EthernetMode</key>
@@ -27,6 +27,23 @@
 			<string>X870EthernetMode</string>
 			<key>IOProbeScore</key>
 			<integer>15000</integer>
+			<key>IOProviderClass</key>
+			<string>IOUSBHostDevice</string>
+			<key>bcdDevice</key>
+			<integer>12544</integer>
+			<key>idProduct</key>
+			<integer>33107</integer>
+			<key>idVendor</key>
+			<integer>3034</integer>
+		</dict>
+		<key>X870HostReadback</key>
+		<dict>
+			<key>CFBundleIdentifier</key>
+			<string>org.anathema.x870dock</string>
+			<key>IOClass</key>
+			<string>X870HostReadback</string>
+			<key>IOMatchCategory</key>
+			<string>X870HostReadback</string>
 			<key>IOProviderClass</key>
 			<string>IOUSBHostDevice</string>
 			<key>bcdDevice</key>

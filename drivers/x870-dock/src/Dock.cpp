@@ -29,6 +29,45 @@ public:
 };
 OSDefineMetaClassAndStructors(X870PCIReadback, IOService)
 
+// A hub or adapter can appear even when the host controller does not
+// publish for matching. Walk its retained ancestors up to the first PCI
+// device. The depth limit also bounds work during a disconnect.
+static void readHost(IOService *device, unsigned product) {
+    bool asmedia = false, xhcipci = false;
+    auto *p = device->copyParentEntry(gIOServicePlane);
+    for (unsigned depth = 1; p && depth <= 24; ++depth) {
+        if (auto *pci = OSDynamicCast(IOPCIDevice, p)) {
+            if (!pci->isInactive() && (asmedia || xhcipci) && pci->configRead32(0) == 0x24261b21) {
+                auto power = x870::power([pci](unsigned off) {
+                    return pci->configRead32(static_cast<UInt8>(off));
+                });
+                IOLog("X870Dock host %02x:%02x.%u device=%04x asmedia=%u xhcipci=%u status-command=0x%08x valid=%u pm=%u msi=%u msix=%u\n",
+                      unsigned(pci->getBusNumber()), unsigned(pci->getDeviceNumber()), unsigned(pci->getFunctionNumber()),
+                      product, unsigned(asmedia), unsigned(xhcipci), unsigned(power.header),
+                      unsigned(power.valid), power.state, unsigned(power.msi), unsigned(power.msix));
+            }
+            break;
+        }
+        asmedia |= p->metaCast("AppleASMediaUSBXHCI") != nullptr;
+        xhcipci |= p->metaCast("AppleUSBXHCIPCI") != nullptr;
+        if (depth == 24) break;
+        auto *next = p->copyParentEntry(gIOServicePlane);
+        p->release();
+        p = next;
+    }
+    if (p) p->release();
+}
+
+class X870HostReadback : public IOService {
+    OSDeclareDefaultStructors(X870HostReadback)
+public:
+    IOService *probe(IOService *device, SInt32 *) override {
+        if (device && !device->isInactive()) readHost(device, 0x8153);
+        return nullptr;
+    }
+};
+OSDefineMetaClassAndStructors(X870HostReadback, IOService)
+
 class X870HubReadback : public IOService {
     OSDeclareDefaultStructors(X870HubReadback)
 public:
@@ -40,6 +79,7 @@ public:
         IOLog("X870Dock hub 2109:2822 rev=0x08d4 location=0x%08x\n",
               where ? unsigned(where->unsigned32BitValue()) : 0u);
         if (property) property->release();
+        readHost(dev, 0x2822);
         return nullptr;
     }
 };

@@ -1,15 +1,18 @@
 <!-- SPDX-License-Identifier: MIT -->
-# X870Dock 0.1.1
+# X870Dock 0.1.2
 
-This experimental x86_64 driver is an optional USB Ethernet fallback and two read-only probes. Its three services match by chip ID so they can work independently on other boards.
+This experimental x86_64 driver is an optional USB Ethernet fallback and three read-only probes. Its four services match by chip ID so they can work independently on other boards.
 
 | Service | Match | Behaviour |
 |---|---|---|
 | X870EthernetMode | 0bda:8153 rev 3100, USB 2.10 high speed | Validate the device and both configurations, request configuration 2 once and leave both interfaces to the OS CDC ECM drivers. Already configured adapters are left alone. |
 | X870HubReadback | 2109:2822 rev 08d4 | Log the hub's numeric location, or zero if unavailable. |
+| X870HostReadback | 0bda:8153 rev 3100 | Look for the owning host controller and repeat the PCI snapshot on an ASM4242. |
 | X870PCIReadback | 1b21:2426 | Read PCI identity, status and command, power state, MSI and MSI-X enables. |
 
-The two probes have their own matching categories and never open a device. The PCI snapshot can precede driver activation. A power state of 4 means unknown or absent. A zero valid flag means a capability read or list was invalid.
+The three probes have separate matching categories and never open a device. The PCI snapshot can precede driver activation. A power state of 4 means unknown or absent. A zero valid flag means a capability read or list was invalid.
+
+The hub and adapter probes follow up to 24 retained parents in the service plane. They stop at the first PCI function. Only an xHCI chain ending at 1b21:2426 gets a host snapshot. The driver never reads registry names, strings or network addresses. In a host line, device identifies the child (2822 or 8153). The two class flags are independent inheritance checks. AppleASMediaUSBXHCI reported both asmedia=1 and xhcipci=1. The generic controller reported asmedia=0 and xhcipci=1. A missing line cannot establish why enumeration stopped.
 
 ## When to use it
 

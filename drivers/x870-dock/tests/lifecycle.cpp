@@ -33,7 +33,21 @@ struct OSObject {
 struct OSNumber : OSObject {
     uint32_t unsigned32BitValue() { return 0x12340000; }
 };
+constexpr int gIOServicePlane = 1;
 struct IOService : OSObject {
+    IOService *parent = nullptr;
+    bool asmedia = false, xhcipci = false, inactive = false;
+    virtual bool isInactive() { return inactive; }
+    IOService *copyParentEntry(int plane) {
+        assert(plane == gIOServicePlane && !released);
+        return parent;
+    }
+    IOService *metaCast(const char *name) {
+        if (!std::strcmp(name, "AppleASMediaUSBXHCI")) return asmedia ? this : nullptr;
+        assert(!std::strcmp(name, "AppleUSBXHCIPCI"));
+        return xhcipci ? this : nullptr;
+    }
+
     IOService *owner = nullptr;
     bool available = true;
     unsigned opens = 0, closes = 0;
@@ -68,7 +82,7 @@ struct IOUSBHostDevice : IOService {
     unsigned configs = 0;
     bool invalid = false, configured = false, removeDuringSet = false;
     int rc = 0;
-    bool isInactive() { return invalid; }
+    bool isInactive() override { return invalid; }
     OSObject *copyProperty(const char *s) { assert(!std::strcmp(s, "locationID")); return &where; }
     const uint8_t *getDescriptor(uint8_t type, uint16_t &n, uint8_t which = 0) {
         if (type == 1) { assert(n == 18); return d.dev; }
@@ -126,5 +140,52 @@ int main() {
     assert(logs.find("location=0x12340000") != std::string::npos);
     assert(logs.find("ecm-selected") != std::string::npos);
     assert(logs.find("config-failed status=0xffffffff") != std::string::npos);
+    X870HostReadback witness;
+    assert(!witness.probe(nullptr, &score));
+    for (int i = 0; i < 7; ++i) {
+        IOPCIDevice parent;
+        IOService controller, port;
+        IOUSBHostDevice adapter;
+        adapter.parent = &port;
+        port.parent = &controller;
+        controller.parent = &parent;
+        controller.asmedia = i == 0;
+        controller.xhcipci = i != 2;
+        if (i == 3) parent.id = 0x24251b21;
+        if (i == 4) parent.inactive = true;
+        if (i == 5) adapter.invalid = true;
+        if (i == 6) controller.parent = nullptr;
+        const size_t before = logs.size();
+        assert(!witness.probe(&adapter, &score));
+        assert(controller.released == (i != 5));
+        assert(port.released == (i != 5));
+        assert(parent.released == (i != 5 && i != 6));
+        assert(parent.reads == (i < 2 ? 2u : i == 3 ? 1u : 0u));
+        assert(!adapter.opens && !port.opens && !controller.opens && !parent.opens);
+        if (i < 2) {
+            const auto expected = i == 0 ? "asmedia=1 xhcipci=1" : "asmedia=0 xhcipci=1";
+            assert(logs.substr(before).find(expected) != std::string::npos);
+            assert(logs.substr(before).find("device=8153") != std::string::npos);
+        } else {
+            assert(logs.size() == before);
+        }
+    }
+    {
+        IOService layers[28];
+        for (unsigned i=0; i<27; ++i) layers[i].parent = layers+i+1;
+        assert(!witness.probe(&layers[0], &score));
+        for (unsigned i=0; i<28; ++i) assert(layers[i].released == (i && i <= 24));
+    }
+    {
+        IOPCIDevice pciDev;
+        IOService controller;
+        IOUSBHostDevice via;
+        via.parent = &controller;
+        controller.parent = &pciDev;
+        controller.xhcipci = true;
+        assert(!hub.probe(&via, &score));
+        assert(pciDev.released && controller.released && via.where.released);
+        assert(logs.find("device=2822") != std::string::npos);
+    }
     std::puts("Service lifecycle passed");
 }
