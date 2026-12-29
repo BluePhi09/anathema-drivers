@@ -1,0 +1,32 @@
+<!-- SPDX-License-Identifier: MIT -->
+# X870Dock 0.1.1
+
+This experimental x86_64 driver is an optional USB Ethernet fallback and two read-only probes. Its three services match by chip ID so they can work independently on other boards.
+
+| Service | Match | Behaviour |
+|---|---|---|
+| X870EthernetMode | 0bda:8153 rev 3100, USB 2.10 high speed | Validate the device and both configurations, request configuration 2 once and leave both interfaces to the OS CDC ECM drivers. Already configured adapters are left alone. |
+| X870HubReadback | 2109:2822 rev 08d4 | Log the hub's numeric location, or zero if unavailable. |
+| X870PCIReadback | 1b21:2426 | Read PCI identity, status and command, power state, MSI and MSI-X enables. |
+
+The two probes have their own matching categories and never open a device. The PCI snapshot can precede driver activation. A power state of 4 means unknown or absent. A zero valid flag means a capability read or list was invalid.
+
+## When to use it
+
+Try the stock OS first. Its CDC composite driver also selected configuration 2 in a high-speed replay. Only try the selector if both hubs enumerate and the stock path fails to select ECM. A controller startup timeout needs separate attention. The selector cannot start a USB bus, supply network firmware or implement the data path. Other USB speeds or descriptor layouts decline the match.
+
+The descriptor comparison allows the cached remote wake bit to be clear. The replay showed wire 0xa0 and cache 0x80 in the first configuration. All other configuration bytes are checked. The device descriptor's three string indices are ignored. No serial or hardware network address is logged. No vendor requests are sent.
+
+## Build and test
+
+- Run CXX=clang++ bash test.sh for the descriptor and simulated service tests. Set SANITIZE=0 for a compiler without ASan and UBSan. An optional absolute path to a Linux sysfs USB descriptors file checks a live capture without configuring the device.
+- On a Mac with the appropriate kernel headers, run bash build.sh followed by a new absolute output directory. On Fedora, export SDK_HEADERS pointing at the kernel headers and KEXTLD pointing at anathema-kextld before running the same command. The SDK and linker are external build requirements. The output needs a collection build before it can load.
+- For an offline test, give a disposable emulator a private Unix socket as a USB redirection server and attach its USB redirection device to a USB 2 port. Run python3 tests/usb_fixture.py with that socket path. The fixture implements the subset of the [USB redirection protocol](https://github.com/SPICEorg/usbredir/blob/master/usb-redirection-protocol.txt) needed to replay the 137 descriptor bytes with synthetic strings. It opens no physical USB device and has no host network. It cannot test actual packets.
+
+## What to verify on a real boot
+
+Keep a keyboard on another controller. Check for controller startup, two distinct VIA hub locations and the RTL8153 at 480 Mb/s. Look for the service that selected configuration 2, then AppleUSBECMControl and the data interface. A zero configuration status only establishes configuration. Verify link, DHCP, default route, DNS and reachability separately. Eject storage before testing a disconnect.
+
+## Provenance
+
+MIT under the included LICENSE. Original driver logic and tests use measured numeric USB descriptors and public interface definitions. The module entry glue and build conventions come from the project's MIT AnathemaUSBMap and Intel Arc driver. No SDK, vendor implementation, firmware, captured strings, packet capture or OS binaries are included.
