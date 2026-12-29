@@ -40,6 +40,13 @@ void *anx_xml_copy_value(const char *xml, size_t n, const char *key)
 	return &value;
 }
 
+/* the entitlements object: what slot 0x1a8 attached */
+static struct { int calls, platform; size_t n; const char *xml; struct cs_blob *blob; } attached;
+void anx_attach_entitlements(struct cs_blob *blob, const char *xml, size_t n, int platform)
+{
+	attached.calls++, attached.platform = platform, attached.n = n, attached.xml = xml, attached.blob = blob;
+}
+
 static const char XML[] =
 	"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
 	"<!DOCTYPE plist PUBLIC \"-//Apple//DTD PLIST 1.0//EN\" \"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
@@ -316,9 +323,41 @@ static void signatures(void)
 	CHECK(anx_adjust_context(0, 0) == 0, "no blob");
 }
 
+/* slot 0x1a8 gives a blob its entitlements once, and says whether it is platform code */
+static void entitlements_object(void)
+{
+	const char *x = "<plist><dict><key>a</key><true/></dict></plist>";
+	struct prog *g = process(x, strlen(x), 0), *plain = process(0, 0, 0);
+	struct cs_blob *b = (struct cs_blob *)g->csb;
+	int have;
+	anx_rules_platform_mark = 1;
+	for (int plat = 0; plat < 2; plat++) {
+		g->csb[0x20] = (uint8_t)plat;
+		attached.calls = 0;
+		CHECK(anx_adjust_context(0, b) == 0 && attached.calls == 1 && attached.blob == b && attached.platform == plat &&
+		      attached.n == strlen(x) && !memcmp(attached.xml, x, attached.n), "attached, platform %d", plat);
+	}
+	attached.calls = 0;
+	anx_adjust_context(&have, b);
+	CHECK(!attached.calls, "a blob that has one keeps it");
+	anx_adjust_context(0, (struct cs_blob *)plain->csb);
+	CHECK(!attached.calls, "no entitlements, no object");
+	g->ents[0] ^= 1;
+	anx_adjust_context(0, b);
+	CHECK(!attached.calls, "not an entitlements blob");
+	const char *key = "com.apple.private.security.storage.TCC", *kb = "com.apple.keystore.lockunlock";
+	CHECK(anx_ent_withheld(key, 0) && !anx_ent_withheld(key, 1) && !anx_ent_withheld("com.apple.private.tcc.allow", 0), "withheld");
+	anx_rules_platform_mark = 0;
+	CHECK(!anx_ent_withheld(key, 0) && anx_ent_withheld(kb, 0) && anx_ent_withheld(kb, 1), "withheld without the mark");
+	anx_rules_platform_mark = 1;
+	done(g);
+	done(plain);
+}
+
 int main(void)
 {
 	entitlements();
+	entitlements_object();
 	signatures();
 	printf("amfi_rules_test: %d failures\n", fails);
 	return fails != 0;

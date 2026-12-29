@@ -13,8 +13,8 @@
  * Exceptions: the key families in `gated` count only for a platform process (our trust cache list), see there.
  *
  * Slot 0x1a8 (adjustContextWithoutMonitor), called by _ubc_cs_blob_add with the blob it is building: the validation
- * category (PLATFORM only for platform code while the trust cache mark is on, NONE for the rest) and the team id rule
- * (no team id for a signature no CMS backs).
+ * category (PLATFORM only for platform code while the trust cache mark is on, NONE for the rest), the team id rule
+ * (no team id for a signature no CMS backs) and the entitlements object, which slot 0x08 (asDict) hands out copies of.
  */
 #include "amfi_rules.h"
 #include "xml_walk.h"
@@ -33,11 +33,8 @@ int anx_rules_platform_mark;
 #define CSB_ENTITLEMENTS_BLOB 0xc0
 #define CSB_VALIDATION_CATEGORY 0xe0
 
-static const u8 *ents_xml(const struct proc *proc, u64 *len)
+static const u8 *blob_xml(const u8 *csb, u64 *len)
 {
-	const u8 *p = (const u8 *)proc;
-	void *vp = p ? *(void *const *)(p + PROC_TEXTVP) : 0;
-	const u8 *csb = vp ? (const u8 *)ubc_cs_blob_get(vp, -1, -1, *(const long long *)(p + PROC_TEXTOFF)) : 0;
 	const u8 *b = csb ? *(const u8 *const *)(csb + CSB_ENTITLEMENTS_BLOB) : 0;
 	if (!b || *(const u32 *)b != 0x7171defau) /* CSMAGIC_EMBEDDED_ENTITLEMENTS, big endian */
 		return 0;
@@ -46,6 +43,13 @@ static const u8 *ents_xml(const struct proc *proc, u64 *len)
 		return 0;
 	*len = n - 8;
 	return b + 8;
+}
+
+static const u8 *ents_xml(const struct proc *proc, u64 *len)
+{
+	const u8 *p = (const u8 *)proc;
+	void *vp = p ? *(void *const *)(p + PROC_TEXTVP) : 0;
+	return blob_xml(vp ? (const u8 *)ubc_cs_blob_get(vp, -1, -1, *(const long long *)(p + PROC_TEXTOFF)) : 0, len);
 }
 
 /* past the value that starts at x */
@@ -153,14 +157,17 @@ static int in_families(const char *t, const char *key)
 	return 0;
 }
 
-/* a gated key asked about a process that is not platform code: not held, whatever its signature says */
-static int withheld(struct proc *proc, const char *key)
+/* a gated key of code that is not platform code: not held, whatever its signature says */
+int anx_ent_withheld(const char *key, int platform)
 {
 	if (!anx_rules_platform_mark)
 		return in_families(keybag, key);
-	if (in_families(gated, key) || in_families(keybag, key))
-		return !proc || !csproc_get_platform_binary(proc);
-	return 0;
+	return !platform && (in_families(gated, key) || in_families(keybag, key));
+}
+
+static int withheld(struct proc *proc, const char *key)
+{
+	return anx_ent_withheld(key, proc && csproc_get_platform_binary(proc));
 }
 
 int anx_ent_bool(struct proc *proc, const char *key)
@@ -284,12 +291,20 @@ int anx_drop_unbacked_team_id(const u8 *sb, u64 n, u8 *cd)
  * still 0 (spec 12, 2). TIGHTENS. With the mark off nothing is platform, so every signature keeps PLATFORM and its
  * team id, as without the mark. The category is written into the caller's local blob directly, as the loader's setter
  * did: the blob is not in its read-only zone yet.
+ *
+ * It also gives the blob its entitlements object (ents: the one it has, 0 as nothing else sets it), as AMFI does on a
+ * Mac. csblob_entitlements_dictionary_copy reads only that. Apple's Quarantine.kext takes from it what a responsible
+ * process holds, for tccd: without it every screenshot was refused, although SystemUIServer, which starts
+ * screencapture, may take them. The kernel releases the object with the blob, also when it drops this one.
  */
 int anx_adjust_context(void *ents, struct cs_blob *blob)
 {
-	(void)ents;
 	if (!blob)
 		return 0;
+	u64 n = 0;
+	const u8 *xml = ents ? 0 : blob_xml((const u8 *)blob, &n);
+	if (xml)
+		anx_attach_entitlements(blob, (const char *)xml, n, csblob_get_platform_binary(blob));
 	volatile u32 *cat = (volatile u32 *)((u8 *)blob + CSB_VALIDATION_CATEGORY);
 	if (!anx_rules_platform_mark || csblob_get_platform_binary(blob)) {
 		*cat = ANX_CAT_PLATFORM;

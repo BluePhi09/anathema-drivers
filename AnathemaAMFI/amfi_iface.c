@@ -5,10 +5,11 @@
  * The kernel calls AMFI only through that table, and a NULL one crashes, so the loader points `amfi` at a table of its
  * own before macOS starts. That table answers every slot "no" (crates/anathema-xboot boot_data.rs,
  * write_amfi_standin): the loader's call log (boot arg anx_amfi_trace=1) showed that nothing calls through it before
- * AnathemaAMFI starts, and that only four slots are ever called: 0x1a8, 0x1c8, 0x1d8, 0x1e8. Here AnathemaAMFI builds
- * a whole table, every slot copied from the loader's and its four answers (amfi_rules.c) put in, and then switches the
- * kernel to it with one aligned 8-byte store, so no caller ever sees a NULL or half-written slot; a call already on its
- * way through the old table finishes there (the loader's table is never freed).
+ * AnathemaAMFI starts, and that only four slots are ever called: 0x1a8, 0x1c8, 0x1d8, 0x1e8 (and 0x00 and 0x08 since
+ * blobs have an entitlements object; 0x00, invalidate, keeps the loader's answer, which does nothing). Here
+ * AnathemaAMFI builds a whole table, every slot copied from the loader's and its five answers (amfi_rules.c) put in, and
+ * then switches the kernel to it with one aligned 8-byte store, so no caller ever sees a NULL or half-written slot; a
+ * call already on its way through the old table finishes there (the loader's table is never freed).
  *
  * Not through amfi_interface_register: it panics when `amfi` is already set ("AppleMobileFileIntegrity interface
  * already set"), and it is. `amfi` is in the kernel's __DATA_CONST, writable until machine_lockdown protects it
@@ -26,6 +27,7 @@ extern const void *amfi;
 extern void anx_launchd_find_mailbox(const void *loader_table); /* launchd_wait.c */
 
 #define SLOTS 256
+#define SLOT_ENTS_COPY_DICT 0x08
 #define SLOT_ADJUST_CONTEXT 0x1a8
 #define SLOT_ENT_BOOL 0x1c8
 #define SLOT_ENT_STRING 0x1d8
@@ -75,6 +77,7 @@ int anx_amfi_take_over(void)
 	anx_launchd_find_mailbox(old);
 	for (int i = 0; i < SLOTS; i++)
 		anx_iface[i] = old[i];
+	anx_iface[SLOT_ENTS_COPY_DICT / 8] = (uint64_t)anx_ents_copy_dict;
 	anx_iface[SLOT_ADJUST_CONTEXT / 8] = (uint64_t)anx_adjust_context;
 	anx_iface[SLOT_ENT_BOOL / 8] = (uint64_t)anx_ent_bool;
 	anx_iface[SLOT_ENT_STRING / 8] = (uint64_t)anx_ent_string;

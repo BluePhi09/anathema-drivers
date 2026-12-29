@@ -161,17 +161,23 @@ ordinary app cannot load its own frameworks.
 
 The kernel asks AMFI through a table its `amfi` global points at (xnu libkern/libkern/amfi/amfi.h), not through a MAC
 policy, and calls it without a NULL check. The loader points `amfi` at a table that refuses everything (no entitlement
-held, validation category NONE); AnathemaAMFI, when it starts, copies that table, puts its four answers in and switches
+held, validation category NONE); AnathemaAMFI, when it starts, copies that table, puts its five answers in and switches
 `amfi` to the copy with one 8-byte store (amfi_interface_register panics once `amfi` is set). The loader's call log
 (boot arg `anx_amfi_trace=1`, tools/amfi_trace.c) found nothing calling before AnathemaAMFI starts (the first call
-came about 0.3 s later) and only four slots called at all:
+came about 0.3 s later) and only four slots called at all; 0x08 came with
+the entitlements object:
 
 - 0x1c8 / 0x1d8 / 0x1e8, the entitlement queries (`IOTaskHasEntitlement`, `IOTaskHasStringEntitlement`,
   `copyClientEntitlement` / `IOTaskGetEntitlement`): answered from the XML entitlements in the program's own signature
   (not verified). The responsibility, task port, `com.apple.private.amfi.`, `com.apple.rootless.`,
   `com.apple.private.security.` and key bag families count only for platform code (the trust cache mark).
 - 0x1a8, called by `_ubc_cs_blob_add`: validation category PLATFORM only for platform code while the mark is on, NONE
-  for the rest (a category devid.c gave stays), and no team id for a signature no CMS backs.
+  for the rest (a category devid.c gave stays), and no team id for a signature no CMS backs. It also gives the blob its
+  entitlements as an object (`csblob_os_entitlements_set`), without the key families above for code that is not
+  platform code.
+- 0x08, a copy of that object (`csblob_entitlements_dictionary_copy`). Apple's Quarantine.kext tells tccd with it what
+  the responsible process of a request holds; without it every screenshot was refused. THIS RELAXES A SECURITY CHECK: a
+  request can now be allowed by the entitlements of the responsible program, as on a Mac.
 - `tests/amfi_rules_test.c` (in `tests/run.sh`) runs them against a made-up kernel. These rules were the loader's
   until 2026-12 (tools/amfi_entitlement.c, tools/amfi_teamid.c).
 

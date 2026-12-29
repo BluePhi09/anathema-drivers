@@ -7,6 +7,7 @@
 #include <sys/proc.h>
 #include <libkern/c++/OSUnserialize.h>
 #include <libkern/c++/OSDictionary.h>
+#include <libkern/c++/OSCollectionIterator.h>
 
 extern "C" int anx_amfi_register(void);
 
@@ -69,9 +70,8 @@ int AppleMobileFileIntegrity::AMFIEntitlementGetBool(struct ucred *cred, const c
     return 0;
 }
 
-// amfi_rules.c's entitlement object query (interface slot 0x1e8): the value of `key` in the program's XML entitlements
-// (n bytes, not terminated), as the object OSUnserializeXML makes of it, retained for the caller; 0 if there is none.
-extern "C" void *anx_xml_copy_value(const char *xml, size_t n, const char *key) {
+// the program's XML entitlements (n bytes, not terminated) as a dictionary, 0 if they are none
+static OSDictionary *xml_dict(const char *xml, size_t n) {
     char *buf = (char *)IOMallocData(n + 1);
     if (!buf) {
         return nullptr;
@@ -80,14 +80,48 @@ extern "C" void *anx_xml_copy_value(const char *xml, size_t n, const char *key) 
     buf[n] = 0;
     OSObject *obj = OSUnserializeXML(buf, n + 1);
     IOFreeData(buf, n + 1);
-    if (!obj) {
-        return nullptr;
-    }
     OSDictionary *dict = OSDynamicCast(OSDictionary, obj);
+    if (obj && !dict) {
+        obj->release();
+    }
+    return dict;
+}
+
+// amfi_rules.c's entitlement object query (interface slot 0x1e8): the value of `key` in the program's XML entitlements,
+// as the object OSUnserializeXML makes of it, retained for the caller; 0 if there is none.
+extern "C" void *anx_xml_copy_value(const char *xml, size_t n, const char *key) {
+    OSDictionary *dict = xml_dict(xml, n);
     OSObject *v = dict ? dict->getObject(key) : nullptr;
     if (v) {
         v->retain();
     }
-    obj->release();
+    OSSafeReleaseNULL(dict);
     return v;
+}
+
+struct cs_blob;
+extern "C" void csblob_os_entitlements_set(struct cs_blob *blob, void *entitlements); // retains it
+extern "C" int anx_ent_withheld(const char *key, int platform);
+
+// amfi_rules.c, slot 0x1a8
+extern "C" void anx_attach_entitlements(struct cs_blob *blob, const char *xml, size_t n, int platform) {
+    OSDictionary *all = xml_dict(xml, n), *held = all ? OSDictionary::withDictionary(all) : nullptr;
+    OSCollectionIterator *it = held ? OSCollectionIterator::withCollection(all) : nullptr;
+    if (it) {
+        while (OSSymbol *key = OSDynamicCast(OSSymbol, it->getNextObject())) {
+            if (anx_ent_withheld(key->getCStringNoCopy(), platform)) {
+                held->removeObject(key);
+            }
+        }
+        csblob_os_entitlements_set(blob, held);
+    }
+    OSSafeReleaseNULL(it);
+    OSSafeReleaseNULL(held);
+    OSSafeReleaseNULL(all);
+}
+
+// slot 0x08: a deep copy, since Quarantine takes a key out of what it gets (entitlements_remove_fda)
+extern "C" void *anx_ents_copy_dict(void *ents) {
+    OSDictionary *dict = OSDynamicCast(OSDictionary, (OSObject *)ents);
+    return dict ? OSDynamicCast(OSDictionary, dict->copyCollection()) : nullptr;
 }

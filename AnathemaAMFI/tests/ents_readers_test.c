@@ -12,6 +12,7 @@ int csblob_get_platform_binary(struct cs_blob *b) { (void)b; return 0; }
 const uint8_t *csblob_get_addr(struct cs_blob *b) { (void)b; return 0; }
 unsigned long csblob_get_size(struct cs_blob *b) { (void)b; return 0; }
 const uint8_t *csblob_get_code_directory(struct cs_blob *b) { (void)b; return 0; }
+void anx_attach_entitlements(struct cs_blob *b, const char *xml, size_t n, int platform) { (void)b; (void)xml; (void)n; (void)platform; }
 void *anx_xml_copy_value(const char *xml, size_t n, const char *key) { (void)xml; (void)n; return (void *)(uintptr_t)key; }
 
 static int fails;
