@@ -113,8 +113,11 @@ static void *asks(void *task)
     return nullptr;
 }
 
+#include "scan_copy_test.cpp"
+
 int main()
 {
+    check_scan_copy();
     void *const server = (void *)0x1000, *const other = (void *)0x2000;
     static uint32_t lit[64 * 16];
     uint64_t state = 9;

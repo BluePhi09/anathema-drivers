@@ -62,7 +62,7 @@ extern "C" {
 void clientcheck_rm_init(void);
 int model_gpu(void), model_clean(void), model_memories(void), smoke_main(int argc, char **argv);
 #define FAM(gb20x, turing, ampere) (model_turing == 2 ? ampere : model_turing ? turing : gb20x)
-extern int model_given_up, model_turing, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
+extern int model_given_up, model_turing, model_gb205, model_ops, model_fail_op, model_interrupts, model_hang, model_dumps, model_refuse, model_endless, model_interleaved;
 extern "C" void model_fall_off(void);
 extern "C" int model_channels(int level), model_bound(void);
 extern "C" int model_slow_ms, model_solid, model_next_any;
@@ -796,10 +796,16 @@ static void mappings(int)
     C = first; CHECK(!call(AGPU_VM_INIT, nullptr, 0, &vi, sizeof vi));
 
     // the card says so in every place a program may look
-    agpu_device_info di;
+    agpu_device_info di = {};
     CHECK(!call(AGPU_GETPARAM, &p, 1, nullptr, 0, &v, 1) && v == 0);
     p = AGPU_PARAM_FEATURES; CHECK(!call(AGPU_GETPARAM, &p, 1, nullptr, 0, &v, 1) && !(v & AGPU_FEATURE_VRAM_MAP) && v & AGPU_FEATURE_EXEC);
     CHECK(!call(AGPU_DEVICE_INFO, nullptr, 0, nullptr, 0, nullptr, 0, &di, sizeof di) && di.vram_bar_size == 0 && di.vram_size);
+    if (model_gb205) {
+        CHECK(di.vendor_id == 0x10de && di.device_id == 0x2f04 && di.chipset == 0x1b5);
+        CHECK(!memcmp(di.chip, "GB205", 6));
+        p = AGPU_PARAM_CHIPSET_ID;
+        CHECK(!call(AGPU_GETPARAM, &p, 1, nullptr, 0, &v, 1) && v == di.chipset);
+    }
     // asked for outright: refused. With system memory allowed: that. Not asked for: video memory with no number to map it by
     agpu_bo_new n = {}; agpu_bo_info i = {};
     int before = model_memories();
@@ -2176,6 +2182,7 @@ int main(int argc, char **argv)
     sigaction(SIGSEGV, &sa, nullptr); sigaction(SIGBUS, &sa, nullptr);
     verbose = argc > 1 && !strcmp(argv[1], "-v");
     const char *family = getenv("FAMILY");         // turing: a family whose channels have run only here
+    model_gb205 = family && !strcmp(family, "gb205");
     model_turing = !family ? 0 : !strcmp(family, "turing") ? 1 : !strcmp(family, "ampere") ? 2 : 0;
 
     if (argc > 2) return result(inChild([](int op) { model_fail_op = op; limits(false, false); }, atoi(argv[2]))) ? 1 : 0;
@@ -2252,7 +2259,7 @@ int main(int argc, char **argv)
         for (int k = 0; k < 8; k++) if (result(pid[k])) { printf("clientcheck: failed with RM call %d refused\n", n + k); bad++; }
     }
     if (bad) return 1;
-    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM("GB20x", "Turing", "Ampere"), shared[1], shared[0],
+    printf("clientcheck: ok (%s, %d smoke test steps, %d refused RM calls, at least %d bytes of stack left for RM)\n", FAM(model_gb205 ? "GB205" : "GB206", "Turing", "Ampere"), shared[1], shared[0],
            shared[2] < shared[3] ? shared[2] : shared[3]);
     return 0;
 }

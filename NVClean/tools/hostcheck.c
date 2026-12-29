@@ -159,6 +159,8 @@ int main(void)
     reads = 0;
     CHECK(family(0x2188, 0, 0) == NVC_FAMILY_TURING && reads == 0);     /* GTX 1650: no register read, as before */
     CHECK(family(0x2d04, 0x1b6000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX 5060 Ti */
+    CHECK(family(0x2f04, 0x1b5000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX 5070 */
+    CHECK(family(0x2f04, 0xffffffffu, 0) == -1);
     CHECK(family(0x2c34, 0x1b3000a1u, 0) == NVC_FAMILY_GB20X);         /* RTX PRO 4000 Blackwell */
     CHECK(family(0x2c34, 0xffffffffu, 0) == -1);                      /* BAR0 does not answer */
     CHECK(family(0x2484, 0x174000a1u, 0) == NVC_FAMILY_GA10X_AD10X);  /* RTX 3070 (GA104): has run */
