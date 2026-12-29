@@ -856,6 +856,7 @@ t_brim(void)
 		{ "the system, the machine's memory", GTT, 0, 1 },
 		{ "the system, the machine's memory, buffers of one lock", GTT, AMDGPU_GEM_CREATE_VM_ALWAYS_VALID, 1 },
 	};
+	uint64_t v0[8], v[8];
 	int c;
 
 	for (c = 0; c < (int)nitems(k) && !bad; c++) {
@@ -863,8 +864,9 @@ t_brim(void)
 		struct prog a, b;
 		struct buf bi, bd;
 		struct drm_gem_close one;
-		int n = 0, m = 0, i, r = 0, all, again;
+		int n = 0, m = 0, i, r = 0;
 
+		xkpi_apps_use(v0);
 		CHECK(prog_open(&b) == 0 && buf_all(&b, &bi, 4096, GTT, VA(1)) == 0 && buf_all(&b, &bd, 4096, GTT, VA(2)) == 0);
 		next_system = k[c].system;
 		CHECK(prog_open(&a) == 0);
@@ -872,7 +874,6 @@ t_brim(void)
 		while (n < (int)nitems(d) && (r = buf_new(&a, &d[n], 8 << 20, k[c].domain, k[c].flags)) == 0)
 			n++;
 		CHECK(n > 8);
-		all = n;
 		one = (struct drm_gem_close){ .handle = n > 0 ? d[--n].h : 0 };	/* room for page tables */
 		CHECK(CALL(&a, 0x09, one) == 0);
 		for (i = 0; i < n; i++)
@@ -883,17 +884,15 @@ t_brim(void)
 			CHECK(job(&b, &bi, &bd, i & 1, 0, i, (uint32_t)i + 7) == 0 && bd.p[i] == (uint32_t)i + 7);
 		xkpi_gate_close(a.cl);
 		xkpi_gate_close(b.cl);
-		for (again = 0, i = 0; i < 100 && again < all && !bad; i++) {	/* all of it comes back: the next program gets as much */
+		for (i = 0; i < 100; i++) {		/* all of it comes back */
+			xkpi_apps_use(v);
+			if (v[1] <= v0[1] && v[3] <= v0[3])
+				break;
 			usleep(100000);
-			next_system = k[c].system;
-			CHECK(prog_open(&a) == 0);
-			next_system = 0;
-			for (again = 0; again < all && buf_new(&a, &d[again], 8 << 20, k[c].domain, k[c].flags) == 0; again++)
-				;
-			xkpi_gate_close(a.cl);
 		}
-		printf("brim: buffers before and after: %d %d\n", all, again);
-		CHECK(again == all);
+		printf("brim: held before and after, KB: programs %llu %llu, system %llu %llu\n", (unsigned long long)v0[1] >> 10,
+		    (unsigned long long)v[1] >> 10, (unsigned long long)v0[3] >> 10, (unsigned long long)v[3] >> 10);
+		CHECK(i < 100);
 	}
 }
 
