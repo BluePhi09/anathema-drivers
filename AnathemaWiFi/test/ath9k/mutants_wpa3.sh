@@ -3,6 +3,7 @@
 # here, taken out once each; test_wpa3 must notice every time (the rest: test/mutants_wpa3_rtw89.sh). From wpa3.sh (O, F).
 # ONLY_M='some words': those with these words in their name
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; n=0
 H="-O1 -g -std=gnu11 -w -fno-strict-aliasing -fsanitize=address,undefined -fno-sanitize=alignment,shift,shift-base,function -I src/ath9k/hal -I src/ath9k/hal/ar9300 -I src/ath9k"
 one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
@@ -20,10 +21,8 @@ one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	*ath9k_drv.c) nice -n 39 clang $F -Isrc/ath9k -c "$2" -o o/ath9k_drv.o ;;
 	*) nice -n 39 clang $H -c "$2" -o "o/$b.o" ;;
 	esac && nice -n 39 clang++ -fsanitize=address,undefined o/*.o -lpthread -o m) > "$d/err" 2>&1 || { echo "does not build: $3"; head -3 "$d/err"; return 1; }
-	STOP=1 CHIP=${CHIP_:-AR9485} ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" "$d/AnathemaWiFi/m" > "$d/log" 2>&1; e=$?
-	[ $e != 0 ] || { echo "NOT caught: $3"; return 1; }
-	grep -q "FAIL\|ERROR: \|KIT\|kit: " "$d/log" || { echo "ends with $e without a word: $3"; return 1; }
-	echo "caught: $3: $(grep -am1 'FAIL\|ERROR: \|KIT\|kit: ' "$d/log" | cut -c1-120)"
+	STOP=1 CHIP=${CHIP_:-AR9485} ASAN_OPTIONS=detect_leaks=0 judge "$3" "$d/log" "${LIMIT:-600}" "$d/AnathemaWiFi/m" || return 1
+	echo "caught: $3: $SEEN"
 }
 try() {
 	case $2 in *"${ONLY_M:-}"*) ;; *) return ;; esac

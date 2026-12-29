@@ -2,6 +2,7 @@
 # mutants_wpa3.sh: what is this driver's own in WPA3 and protected management frames, and the main rules of the shared code as it is compiled
 # here, taken out once each; test_wpa3 must notice every time. From wpa3.sh (O, S). ONLY_M='some words': those with these words in their name
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; n=0
 one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	local d=$1 e b
@@ -17,11 +18,8 @@ one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	*sta.c) nice -n 39 clang $S -include src/ath10k/ath10k_names.h -Isrc/rtw89/include -c test/ath10k/wpa3_card.c -o o/wpa3_card.o ;;
 	*) nice -n 39 clang $S -include src/ath10k/ath10k_80211.h -Isrc/ath10k/include -Isrc/rtw89/include -Isrc/ath10k/athk/ath10k -c "$2" -o "o/$b.o" ;;
 	esac && nice -n 39 clang++ -fsanitize=address,undefined o/*.o -lpthread -o m) > "$d/err" 2>&1 || { echo "does not build: $3"; head -3 "$d/err"; return 1; }
-	STOP=1 CARD=6174 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0:handle_abort=1 timeout -s ABRT "${LIMIT:-900}" "$d/AnathemaWiFi/m" > "$d/log" 2>&1; e=$?
-	[ $e != 0 ] || { echo "NOT caught: $3"; return 1; }
-	grep -q "FAIL\|ERROR: \|KIT\|kit: " "$d/log" || { echo "ends with $e without a word: $3"; return 1; }
-	[ $e != 124 ] || { echo "hangs, not counted: $3"; return 1; }
-	echo "caught: $3: $(grep -am1 'FAIL\|ERROR: \|KIT\|kit: ' "$d/log" | cut -c1-120)"
+	STOP=1 CARD=6174 ATH10K_FW="$O/fw" ASAN_OPTIONS=detect_leaks=0:handle_abort=1 judge "$3" "$d/log" "${LIMIT:-900}" "$d/AnathemaWiFi/m" || return 1
+	echo "caught: $3: $SEEN"
 }
 try() {
 	case $2 in *"${ONLY_M:-}"*) ;; *) return ;; esac

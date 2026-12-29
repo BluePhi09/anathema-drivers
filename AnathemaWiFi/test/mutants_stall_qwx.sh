@@ -2,6 +2,7 @@
 # mutants_stall_qwx.sh: each rule about a machine that stood still taken out once; test/host/test_stall_qwx.cpp (station code) or .c (the watchdog) must notice every time.
 # From run.sh: OBJS (the C objects), INC (the forwarding headers), NOINC (the folder with the empty libkern.h)
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 bad=0; n=0
@@ -16,7 +17,7 @@ try() {         # FILE, WHAT, the text, what it becomes
 	else
 		clang++ -std=gnu++17 -O1 -w -fsanitize=address,undefined -fno-access-control -I"$INC" -I"$t/src/crypto" -I"$t/src/qwx" "$t/test/host/test_stall_qwx.cpp" $OBJS -o "$t/m"
 	fi || { echo "does not build: $1"; bad=1; cp $B "$t/$B"; return; }
-	! ASAN_OPTIONS=detect_leaks=0 timeout 100 "$t/m" > /dev/null 2>&1 || { echo "NOT caught: $1"; bad=1; }
+	ASAN_OPTIONS=detect_leaks=0 judge "$1" "$t/out" 100 "$t/m" || bad=1
 	cp $B "$t/$B"
 }
 try QwxBackend.cpp 'no nap is ever long' 'return t > kStandMs ? t : 0;' 'return 0;'

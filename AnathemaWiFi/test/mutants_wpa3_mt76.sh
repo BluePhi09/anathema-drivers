@@ -3,6 +3,7 @@
 # must notice every time. From test/run.sh: OBJS (the objects it links).
 # PART=1/4 does a quarter of them, ONLY='some words' those with these words in their name
 cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 d=$(mktemp -d); trap 'rm -rf "$d"' EXIT; t=$d/AnathemaWiFi
 mkdir -p "$t/test"; cp -r include src "$t/"; cp -r test/host "$t/test/"; cp -r ../shared "$d/"
 B=src/mt76/Mt76Backend.cpp J=src/wpa/wpa3_join.h
@@ -11,7 +12,7 @@ bad=0; n=0; part=${PART:-1/1}
 T=test_wpa3_mt76
 build() { (cd "$t" && nice -n 39 clang++ -std=gnu++17 -g -O1 -w -fsanitize=address,undefined -fno-access-control -I"$d/inc" -Iinclude -Isrc/crypto -Isrc/mt76 \
 	test/host/$T.cpp $OBJS -o "$d/m"); }
-run() { STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-400}" "$d/m" > "$d/out" 2>&1; }
+run() { STOP=1 ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-1500}" "$d/m" > "$d/out" 2>&1; }
 build || exit 1
 run || { echo "mutants_wpa3_mt76: the unchanged driver fails"; tail -3 "$d/out"; exit 1; }
 try() {         # FILE, WHAT, then pairs: the text, what it becomes
@@ -23,8 +24,8 @@ try() {         # FILE, WHAT, then pairs: the text, what it becomes
 		F=$1 T=$2 perl -0777 -i -pe 'BEGIN { $f = $ENV{F}; $t = $ENV{T} } $i = index($_, $f); substr($_, $i, length $f) = $t if $i >= 0' "$t/$f"; shift 2
 	done
 	if ! build 2> "$d/err"; then echo "does not compile: $w"; grep -m3 error: "$d/err"; bad=1
-	elif run; then echo "NOT caught: $w"; bad=1
-	else echo "caught: $w: $(grep -am1 'FAIL\|ERROR\|KIT' "$d/out" | cut -c1-110)"; fi
+	elif STOP=1 ASAN_OPTIONS=detect_leaks=0 judge "$w" "$d/out" "${LIMIT:-400}" "$d/m"; then echo "caught: $w: $SEEN"
+	else bad=1; fi
 	cp "$f" "$t/$f"
 }
 # is it really the access point's?

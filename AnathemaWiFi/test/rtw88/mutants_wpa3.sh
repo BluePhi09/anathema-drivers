@@ -4,6 +4,7 @@
 # (MFP_CAPABLE and SW_MGMT_TX in Realtek's files have no reader here: rtw89_sta.c seals management frames for every card. Not tested.)
 # ONLY_M='some words': those with these words in their name
 cd "$(dirname "$0")/../.." || exit 1
+. test/judge.sh
 r=$(mktemp -d); trap 'rm -rf "$r"' EXIT; n=0
 N="-include src/rtw88/rtw88_names.h -Isrc/rtw89/include"; Z="-include src/rtw88/rtw88_80211.h -Isrc/rtw88/include -Isrc/rtw89/include"
 one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
@@ -17,10 +18,8 @@ one() {         # DIRECTORY, FILE, WHAT, the text, what it becomes
 	*sta.c) nice -n 39 clang $F $N -w -c test/rtw88/wpa3_card.c -o o/card.o ;;
 	*) o=$(basename "$2" .c); nice -n 39 clang $F $Z -w -c "$2" -o "o/$o.o" ;;
 	esac && nice -n 39 clang++ -fsanitize=address,undefined o/*.o -lpthread -Wl,--wrap=ieee80211_stop_queue -o m) > "$d/err" 2>&1 || { echo "does not build: $3"; head -3 "$d/err"; return 1; }
-	STOP=1 PULL_LINK=${LINK:-} CHIP=${CHIP_:-8821c} ASAN_OPTIONS=detect_leaks=0 timeout "${LIMIT:-600}" "$d/AnathemaWiFi/m" > "$d/log" 2>&1; e=$?
-	[ $e != 0 ] || { echo "NOT caught: $3"; return 1; }
-	grep -q "FAIL\|ERROR: \|KIT\|kit: " "$d/log" || { echo "ends with $e without a word: $3"; return 1; }
-	echo "caught: $3: $(grep -am1 'FAIL\|ERROR: \|KIT\|kit: ' "$d/log" | cut -c1-120)"
+	STOP=1 PULL_LINK=${LINK:-} CHIP=${CHIP_:-8821c} ASAN_OPTIONS=detect_leaks=0 judge "$3" "$d/log" "${LIMIT:-600}" "$d/AnathemaWiFi/m" || return 1
+	echo "caught: $3: $SEEN"
 }
 try() {
 	case $2 in *"${ONLY_M:-}"*) ;; *) return ;; esac

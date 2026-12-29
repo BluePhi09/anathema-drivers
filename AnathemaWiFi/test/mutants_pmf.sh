@@ -1,7 +1,8 @@
 #!/bin/bash
 # each line takes one check out of src/wpa/pmf.c or wpa.c; test_pmf must notice every one
 set -eu
-cd "$(dirname "$0")/.."
+cd "$(dirname "$0")/.." || exit 1
+. test/judge.sh
 t=$(mktemp -d); mkdir -p "$t/src" "$t/test"
 cp -r src/crypto src/wpa "$t/src/"; cp test/test_pmf.c "$t/test/"
 bad=0 n=0
@@ -11,7 +12,7 @@ while IFS='@' read -r file from to; do
 	F=$from T=$to perl -0pi -e 'BEGIN{($f,$r)=@ENV{qw(F T)}} $c=s/\Q$f\E/$r/; END{exit !$c}' "$t/src/wpa/$file" || { echo "NOT FOUND $from"; bad=1; continue; }
 	(cd "$t"; clang -w -fsanitize=address -Isrc/crypto src/crypto/{sha1,hmac,aes,key_wrap,pkcs5_pbkdf2,cmac,sha2,ec_p256_m31}.c src/wpa/{wpa,pmf,sae}.c test/test_pmf.c -o m) || { echo "DOES NOT BUILD $from"; bad=1; continue; }
 	n=$((n + 1))
-	if "$t/m" >"$t/out"; then echo "NOT NOTICED $from"; bad=1; fi
+	judge "$from" "$t/out" 100 "$t/m" || bad=1
 done <<'M'
 pmf.c@if (ipn <= p->igtk[kid - 4].ipn) {@if (0) {
 pmf.c@if (ipn <= p->igtk[kid - 4].ipn) {@if (ipn < p->igtk[kid - 4].ipn) {
